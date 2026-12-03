@@ -1,0 +1,104 @@
+# 06 Security
+
+A remote desktop host hands full control of a computer to whoever authenticates. The Windows host runs with LocalSystem rights and the Mac host with root rights. The design treats the network, the broker, and the relays as untrusted for confidentiality and keeps every sign-in decision on the host.
+
+## Assets and threats
+
+| Asset | Threat | Primary control |
+| --- | --- | --- |
+| Control of the host | Network attacker, stolen credentials, brute force | Host-side sign-in, rate limiting, device keys |
+| Session content | Eavesdropping relay or broker | DTLS-SRTP with fingerprints signed by device keys |
+| Host integrity | Memory corruption in network parsing | Rust, fuzzing, process isolation in Phase 5 |
+| Display availability on Windows hosts | Local process reconfiguring VDD | Detection and restore, settings directory permissions, upstream fix |
+| Privacy permissions on Mac hosts | Another process borrowing DesktopArc's Screen Recording or Accessibility grants | Hardened runtime, library validation, signature checks on every IPC connection |
+| People receiving support | Remote support scams | View-only default, visible session indicator, explicit approval before control |
+| Update channel | Tampered updates | Signed update manifests |
+
+## Device identity
+
+Every host and every client device generates an ECDSA P-256 key pair on first start.
+
+| Platform | Key storage |
+| --- | --- |
+| Windows host | Microsoft Platform Crypto Provider when a TPM 2.0 exists, which supports P-256, and DPAPI in machine scope otherwise |
+| Windows client | The same providers in user scope |
+| macOS client | Secure Enclave, which supports P-256, with the key's data representation kept in the Keychain |
+| macOS host | System keychain. Spike S9 checks whether the root daemon can use a Secure Enclave key |
+
+For each session both peers sign their DTLS certificate fingerprint with the device key and send the signature alongside the SDP. Each peer checks the signature against the key it knows for the other side.
+
+- Direct mode uses trust on first use with a fingerprint comparison, or a launch link that pins the host key.
+- Brokered mode registers device public keys with the account. The client warns when a known host's key changes.
+
+## Sign-in on the host
+
+Every session signs in on the host after the encrypted channel opens and before any media flows. The host accepts three methods.
+
+| Method | Use |
+| --- | --- |
+| Host account credentials | Default. Windows hosts verify them with `LogonUser` and Mac hosts through Open Directory, both over the encrypted control channel, and both refuse accounts with empty passwords |
+| Paired device | A client device the host owner approved earlier, proven by a signature over a host challenge, optionally with a PIN |
+| Attended approval | Support links. The person at the host approves, and the session starts view-only |
+
+Failed attempts are rate limited per client key and per source address, and repeated failures lock the method for a cool-down period.
+
+## Authorization
+
+Each session carries a role of owner, controller, or viewer. Share-link grants follow screen-relay's model with a scope of watch or control, a lifetime, and an optional single-connection limit, and revoking a grant ends its connections. ([screen-relay remote access](https://screen-relay.dev/docs/remote-access)) One client owns input at a time.
+
+## Visibility on the host
+
+An active session shows an indicator in the Windows notification area or the macOS menu bar, and a notification with the remote user's name and device. Support sessions on the host's own displays also draw a border around the shared screens. macOS adds its own screen recording indicator to the menu bar while the agent captures.
+
+In host displays mode and in host and virtual displays mode, anyone at the host sees what the session shows on the host's monitors. Virtual displays only mode turns those monitors off, and a local shortcut at the host's keyboard turns them back on and moves the session to host displays mode ([03](03-virtual-display-driver.md)), so a person at the host can always get the screen back.
+
+## Privilege separation
+
+### Windows host
+
+| Process | Privileges | Exposure |
+| --- | --- | --- |
+| arc-host service | LocalSystem | Network-facing in Phases 1 to 4 |
+| arc-agent | LocalSystem token in the console session | Local IPC only |
+| arc-user helper, Phase 4 | The signed-in user's token | Local IPC only |
+
+The frame ring and the control pipe carry access control lists that admit SYSTEM only. The agent accepts commands from the service alone and validates every message.
+
+### Mac host
+
+| Process | Privileges | Exposure |
+| --- | --- | --- |
+| arc-hostd launch daemon | root | Network-facing in Phases 3 and 4 |
+| DesktopArc Agent | The signed-in user, holder of the privacy permissions | Local IPC only |
+| Login-window agent | root in the login window session | Local IPC only |
+
+The daemon's socket admits only processes signed by DesktopArc's Developer ID team with the agent's bundle identifier, checked against the audit token of each connection. The agents check the daemon the same way. The hardened runtime with library validation keeps foreign code out of the processes that hold the privacy permissions.
+
+### Both hosts
+
+In Phase 5 the WebRTC transport moves into its own process on both hosts, under a virtual service account on Windows and an unprivileged user on macOS. The privileged process keeps orchestration and sign-in.
+
+Network parsing of STUN, DTLS, SRTP, RTCP, SCTP, and SDP runs in Rust, and the transport crate gets a fuzz target for each parser from Phase 1 on.
+
+## VDD exposure
+
+VDD's named pipe grants full access to every local user, so any process can change the monitor count or the render GPU, or reload the adapter, during a session ([03](03-virtual-display-driver.md)). The pipe carries no screen content, so the exposure concerns availability and display configuration. DesktopArc detects unexpected monitor departures, restores the session layout, logs the event, restricts write access to the settings directory, and proposes an upstream change that limits the pipe to Administrators and SYSTEM.
+
+## macOS signing and permissions
+
+- The macOS client, the agent, and the daemon are signed with Developer ID, run with the hardened runtime, and are notarized by Apple. A signed and notarized installer package delivers the Mac host.
+- macOS records privacy permissions against the app's bundle identifier and code signature. A stable Developer ID identity keeps the Screen Recording and Accessibility grants across updates (open question 3 in the [README](README.md)).
+- The Mac client asks for Accessibility only when the user turns on system shortcuts.
+- [08 macOS host](08-macos-host.md) covers the Mac host's permissions, the Remote Desktop permission, and the Persistent Content Capture entitlement.
+
+## Policy changes on Windows hosts
+
+Ctrl+Alt+Del through `SendSAS` requires the software SAS generation policy. The installer enables it for services only and lists the change in its summary.
+
+## Updates and installers
+
+Update manifests are signed with an offline key, and the updater verifies the manifest signature and every file hash before installing. The bundled VDD package is verified against a pinned hash. Authenticode signing of DesktopArc's Windows binaries depends on open questions 1 and 2 and Apple signing on open question 3 in the [README](README.md), and [10 Licensing](10-licensing.md) lists SignPath Foundation's conditions. Unsigned Windows builds trigger SmartScreen warnings on download and make antivirus detections of a remote access service more likely.
+
+## Audit
+
+The host keeps a local log of connection attempts, sign-in results, role changes, and session start and end. Brokered mode mirrors connection events to the account's activity log.
