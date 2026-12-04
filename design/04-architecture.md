@@ -181,9 +181,9 @@ Retina Macs report a backing scale of 2. The panel of a 14-inch MacBook Pro has 
 ### Input
 
 - Keys travel as USB HID usages. The agent maps them to scan codes and injects them with `SendInput` and `KEYEVENTF_SCANCODE`, so the host's keyboard layout decides the character.
-- Key conversions for Mac clients, such as Cmd+C sent as Ctrl+C, run on the client, so the agent receives ordinary Windows key combinations ([05](05-connectivity-and-protocol.md)).
+- Key remapping, the Mac and Windows layout switch, and key conversions for Mac clients, such as Cmd+C sent as Ctrl+C, run on the client, so the agent receives ordinary Windows key combinations ([11](11-keyboard-cursor-and-game-mode.md)).
 - Text from IMEs and on-screen keyboards travels as Unicode scalars and goes through `KEYEVENTF_UNICODE`.
-- Absolute pointer positions travel as a display index plus coordinates from 0 to 65535 within that display, and the agent converts them to virtual-desktop coordinates. Pointer-lock sessions send relative motion.
+- Absolute pointer positions travel as a display index plus coordinates from 0 to 65535 within that display, and the agent converts them to virtual-desktop coordinates. Game mode sends relative motion as running totals, which the agent injects as relative `SendInput` moves. The agent also watches the cursor and the foreground window and sends the capture hints of automatic game mode ([11](11-keyboard-cursor-and-game-mode.md)).
 - Pen and touch go through `CreateSyntheticPointerDevice` and `InjectSyntheticPointerInput`, available since Windows 10 version 1809.
 - The agent releases all held keys and buttons when the client disconnects, loses input ownership, or reports lost focus.
 - The agent runs with a LocalSystem token on the current input desktop, so its input reaches elevated windows, UAC prompts, and the sign-in screen.
@@ -192,15 +192,15 @@ Retina Macs report a backing scale of 2. The panel of a 14-inch MacBook Pro has 
 
 ### Cursor
 
-Desktop Duplication reports the pointer position and shape separately from the frame, for physical outputs and for VDD with its hardware cursor enabled. The agent sends each shape once, keyed by a hash, and sends position and visibility updates on an unreliable channel. The client draws the cursor with its own operating system cursor, so pointer movement shows no network delay. In pointer-lock mode the client hides its own cursor and shows the host's position.
+Desktop Duplication reports the pointer position and shape separately from the frame, for physical outputs and for VDD with its hardware cursor enabled. The agent converts each shape to ARGB with an optional inversion mask, sends it once keyed by a hash, and sends position and visibility updates on an unreliable channel. The client draws the cursor with its own operating system cursor, scaled like the video, so pointer movement shows no network delay. Each position update names the last pointer record the host applied, so the client can tell when something on the host moved the cursor and follow it. [11](11-keyboard-cursor-and-game-mode.md) covers shape types, inverting cursors, and the cursor in game mode.
 
 ### Audio
 
-The agent captures the default render endpoint with WASAPI loopback at 48 kHz and follows default-device changes. It encodes Opus with 10 ms frames, and the service sends the result as a WebRTC audio track. Stereo comes first and multichannel later. A host without any render endpoint has no audio to capture (open question 5 in the [README](README.md)).
+The agent captures the default render endpoint, or one the user chose, with WASAPI loopback at 48 kHz and follows default-device changes. It encodes Opus with 10 ms frames, and the service sends the result as a WebRTC audio track. Stereo comes first and multichannel later. From Phase 2 the agent plays the client's microphone into the render side of a virtual audio cable. A host without any render endpoint has no audio to capture (open question 5 in the [README](README.md)). [13](13-audio-and-stream-settings.md) covers device selection and the microphone.
 
 ### Clipboard
 
-The agent registers with `AddClipboardFormatListener` and sends UTF-8 text in Phase 1, and PNG images and HTML in Phase 2, on a reliable data channel. Clipboard messages carry MIME types, and each side converts them to and from its native clipboard formats. Each change carries a sequence number so neither side echoes a change back. Transfers above 16 MB are refused.
+The agent registers with `AddClipboardFormatListener` and offers UTF-8 text in Phase 1, and PNG images, HTML, and RTF in Phase 2, on a reliable data channel. Offers carry MIME types and sizes, and each side converts them to and from its native clipboard formats. Received formats go on the clipboard with delayed rendering, and the data follows in the background. Each change carries a sequence number so neither side echoes a change back. Formats above the size limit, 32 MB by default, stay out of the offer. [12](12-clipboard.md) covers the transfer, sensitive content, and permissions.
 
 ### Statistics
 
@@ -217,11 +217,13 @@ The macOS client ships in Phase 1.
 - Presentation goes either through a `CAMetalLayer` with display sync turned off or through `AVSampleBufferDisplayLayer`, the path OpenDisplay's receivers use. Spike S5 measures both and keeps the one with lower decode-to-photon latency. ([OpenDisplay](https://github.com/peetzweg/opendisplay))
 - Frames are presented as soon as they are decoded, with no jitter buffer. On ProMotion screens the client asks for a 120 Hz virtual display.
 - Matched displays are sized in pixels, the window's size in points times its `backingScaleFactor`. The client sends a new display request when a window moves to a screen with a different scale or refresh rate.
-- `NSEvent` key codes map to HID usages through the core's tables. System shortcuts such as Cmd+Tab and Cmd+Space reach the session only through a `CGEventTap`, which the client installs while a session window has focus and the user has turned system shortcuts on. The tap needs the Accessibility permission, which the client requests the first time the user turns the option on. Spike S5 lists which shortcuts the tap can capture.
+- `NSEvent` key codes map to HID usages through the core's tables. System shortcuts such as Cmd+Tab and Cmd+Space reach the session only through a `CGEventTap`, which the client installs while a session window has focus and the user has turned system shortcuts on or game mode has captured the mouse. The tap needs the Accessibility permission, which the client requests the first time the user turns the option on or game mode first captures. Spike S5 lists which shortcuts the tap can capture.
+- The session window has a Send keys menu for keys and combinations that the Mac keyboard lacks or that macOS keeps for itself ([11](11-keyboard-cursor-and-game-mode.md)).
+- In game mode the client holds and hides its cursor with `CGAssociateMouseAndMouseCursorPosition` and reads raw mouse counts through `GCMouse` ([11](11-keyboard-cursor-and-game-mode.md)).
 - Trackpad scrolling uses the precise scrolling deltas of `NSEvent`, converted to wheel records in units of 1/120 notch. Momentum events pass through too, so inertial scrolling behaves like the Mac's own. Pinch becomes Ctrl plus wheel, which Windows apps treat as zoom. Right and middle clicks follow the mouse shortcuts in the key profile.
-- The host's cursor shapes become `NSCursor` objects, so pointer movement stays local.
-- The client polls the `changeCount` of `NSPasteboard`, because macOS has no clipboard change notification.
-- The core decodes Opus, and the client plays the PCM through an Audio Unit.
+- The host's cursor shapes become `NSCursor` objects, scaled like the video, so pointer movement stays local. Inverting pixels become black with a white outline, because `NSCursor` takes images only.
+- The client polls the `changeCount` of `NSPasteboard`, because macOS has no clipboard change notification, and follows the pasteboard access behavior of macOS 15.4 and later ([12](12-clipboard.md)).
+- The core decodes Opus, and the client plays the PCM through an Audio Unit on the chosen output device. The microphone records through the voice processing I/O unit for echo cancellation ([13](13-audio-and-stream-settings.md)).
 
 ### Windows client
 
@@ -231,7 +233,8 @@ The Windows client ships in Phase 2.
 - A Rust render engine owns decoding and presentation. It decodes into Direct3D 11 textures, converts to RGB in a shader, and presents through a flip-model swap chain.
 - Two present paths are candidates. A composition swap chain in a WinUI 3 `SwapChainPanel` keeps the video inside the WinUI window. A separate Win32 window with its own swap chain can reach independent flip in full screen, which skips a composition pass. Spike S6 measures both.
 - Media Foundation's HEVC decoder depends on Microsoft's HEVC Video Extensions package. Spike S6 decides between requiring that package and decoding HEVC through Direct3D 11 video decoding directly. ([heic-decoder-rs decoder backends](https://github.com/imazen/heic-decoder-rs))
-- Raw input captures the keyboard and mouse, plus a low-level keyboard hook while a session window has focus, so Alt+Tab and the Windows key reach the host.
+- Raw input captures the keyboard and mouse, plus a low-level keyboard hook while a session window has focus, so Alt+Tab and the Windows key reach the host. In game mode `ClipCursor` holds the hidden cursor inside the window, and raw input supplies unaccelerated motion ([11](11-keyboard-cursor-and-game-mode.md)).
+- The host's cursor shapes become Windows cursors through `CreateIconIndirect`, including inverting cursors.
 - Pen and touch from Windows devices follow in Phase 4.
 
 ## macOS host
@@ -247,7 +250,9 @@ crates/
     arc-transport      WebRTC session on str0m, TURN client, pacing
     arc-session        session state machine, signaling, capability negotiation, sign-in protocol
     arc-identity       device keys behind a key store interface, fingerprint signatures
-    arc-keymap         HID usage tables and key conversion profiles
+    arc-keymap         HID usage tables, keyboard profiles, key remapping, Send keys entries
+    arc-clipboard      clipboard offers and transfers, MIME conversions, CF_HTML
+    arc-gamepad        SDL3 controller input for both clients, Phase 4
     arc-audio          Opus encoding and decoding
     arc-stats          frame timing and clock sync
     arc-client         client API for UniFFI and the media C ABI
@@ -267,6 +272,8 @@ apps/
   macos-host-agent     Swift, virtual displays, capture, encoding, input, Phase 3
 services/
   broker               Rust
+installers/
+  windows              Inno Setup scripts for the host and client setup programs, shared include files
 deploy/
   coturn
 LICENSE                MPL 2.0 license text

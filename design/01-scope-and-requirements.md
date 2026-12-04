@@ -48,12 +48,12 @@ The spikes confirm or correct these numbers. Glass-to-glass latency is the time 
 | Glass-to-glass latency, LAN, 60 Hz | 40 ms median or less, 60 ms p95 or less | About half of it comes from capture and scan-out timing at 60 Hz |
 | Glass-to-glass latency, LAN, 120 Hz | 25 ms median or less | ProMotion MacBooks run at 120 Hz, and the virtual display has to match |
 | Added latency over the internet | One-way network delay plus 15 ms at most | Compared with the LAN figure |
-| Frame rate | Follows the client's refresh rate, capped at 144 fps in Phase 1 | Phase 4 supports refresh rates up to 240 Hz |
+| Frame rate | Follows the client's refresh rate or the user's frame rate limit, capped at 144 fps in Phase 1 | Phase 4 supports refresh rates up to 240 Hz |
 | Resolution per display | Up to 4096 × 2304 with H.264 and 5120 × 2880 with HEVC in Phase 1 | Covers built-in MacBook panels and 5K Apple displays |
 | Displays per session | 1 in Phase 1, up to 4 in Phase 2 | |
 | Connect to first frame | 3 s or less on a LAN, virtual display creation included | Measured in spike S0 |
 | Host CPU with GPU encoding at 2560 × 1440 and 60 fps | 10 % of a 6-core desktop CPU or less | |
-| Bitrate | Adaptive between 1 and 50 Mbps | |
+| Bitrate | Automatic between 1 and 50 Mbps, or a fixed rate the user sets up to 150 Mbps | [13](13-audio-and-stream-settings.md) |
 | Recovery after packet loss | No visible freeze longer than one round trip | Retransmission first, keyframe last |
 
 ## Feature map
@@ -72,8 +72,16 @@ The spikes confirm or correct these numbers. Glass-to-glass latency is the time 
 | Keyboard and mouse profiles with key conversions | 1 | Profiles in the Rust core, with Mac-to-Windows defaults such as Cmd+C sent as Ctrl+C ([05](05-connectivity-and-protocol.md)) |
 | System shortcuts sent to the host | 1 | Event tap on the Mac client, low-level keyboard hook on the Windows client |
 | Trackpad scrolling and gestures | 1 | High-resolution wheel records, pinch sent as Ctrl and wheel |
-| System audio | 1 on Windows hosts, 3 on Mac hosts | WASAPI loopback, ScreenCaptureKit audio, Opus |
-| Clipboard sync | 1 for text, 2 for images and rich text | Reliable data channel |
+| Key remapping and a switch between Mac and Windows key layouts | 1 | Keyboard profiles in the Rust core ([11](11-keyboard-cursor-and-game-mode.md)) |
+| Send keys menu for special keys and combinations such as Ctrl+Alt+Del, F1 to F24, Print Screen, and Num Lock | 1 | Fixed key records and control messages ([11](11-keyboard-cursor-and-game-mode.md)) |
+| Typing with the client's keyboard layout | 2 | Text records resolved on the client ([11](11-keyboard-cursor-and-game-mode.md)) |
+| Host cursor with matching shapes, sizes, inverting cursors, and cursor moves made on the host | 1 | Cursor shapes drawn by the client's operating system ([11](11-keyboard-cursor-and-game-mode.md)) |
+| Game mode with automatic mouse capture | 2 on Windows hosts, 3 on Mac hosts after spike S11 | Relative motion with running totals, host-side capture hints ([11](11-keyboard-cursor-and-game-mode.md)) |
+| Game controllers, optional | 4 or later, after spike S12 | SDL3 on the clients, a virtual controller on Windows hosts that the user installs ([11](11-keyboard-cursor-and-game-mode.md)) |
+| Host sound with a choice of captured and playback devices | 1 on Windows hosts, 3 on Mac hosts | WASAPI loopback of a chosen endpoint, ScreenCaptureKit and Core Audio taps, Opus ([13](13-audio-and-stream-settings.md)) |
+| Microphone from the client with a choice of input device | 2 on Windows hosts with a virtual audio cable the user installs, 4 on Mac hosts | Opus to a virtual audio cable on Windows hosts, a HAL plug-in on Mac hosts ([13](13-audio-and-stream-settings.md)) |
+| Automatic and manual bandwidth, frame rate limit | 1 | Encoder rate control and capture pacing ([13](13-audio-and-stream-settings.md)) |
+| Clipboard sync | 1 for text, 2 for images, HTML, and RTF, 4 for files | Offers with delayed rendering on a reliable data channel ([12](12-clipboard.md)) |
 | File transfer | 4 | Data channel and a helper process with the user's rights |
 | Sign-in screen and unattended access | 1 on Windows hosts, 3 on Mac hosts | LocalSystem service and session agent, launch daemon and login-window agent |
 | Sign in to hosts without a password | 4 | Windows credential provider, a user-mode COM DLL. Mac hosts need research |
@@ -87,7 +95,7 @@ The spikes confirm or correct these numbers. Glass-to-glass latency is the time 
 | Organization accounts, SSO, SCIM, REST API | 5 | Broker features |
 | CLI and AI agent control | 5 | Scripted control API modeled on screen-relay |
 | RDP and VNC client connections | Later | |
-| Microphone, USB devices, security keys, game controllers | Blocked on Windows hosts, microphone possible on Mac hosts | See the next section |
+| USB devices and security keys | Blocked on Windows hosts | See the next section |
 
 ## Features that need a driver
 
@@ -97,10 +105,11 @@ Windows loads drivers only when they carry a trusted signature, and DesktopArc c
 
 | Feature | Driver it needs | Options |
 | --- | --- | --- |
-| Microphone redirection | Virtual audio capture endpoint | Use a signed virtual audio device the user already has, or defer |
+| Microphone redirection | Virtual audio capture endpoint | Use a signed virtual audio cable that the user installs, such as VB-CABLE, or the Virtual Audio Driver from the VirtualDrivers project once it ships signed ([13](13-audio-and-stream-settings.md)) |
 | USB device and FIDO security key redirection | Virtual USB host controller or bus driver | Defer |
-| Game controllers | Virtual HID or XInput bus | ViGEmBus is signed and widely installed, but its author has retired it, so defer |
-| Sound on a host without any audio device | Virtual audio render endpoint | Check the signing state of the virtual audio driver in the VDD repository |
+| Game controllers | Virtual HID device, virtual USB controller, or XInput bus | Use a signed option that the user installs, such as usbip-win2 with VIIPER or an existing ViGEmBus, chosen in spike S12 ([11](11-keyboard-cursor-and-game-mode.md)) |
+| Mouse for games that ignore injected input | Virtual HID mouse | A later option with the same choices as game controllers ([11](11-keyboard-cursor-and-game-mode.md)) |
+| Sound on a host without any audio device | Virtual audio render endpoint | A virtual audio cable from the microphone row also provides one ([13](13-audio-and-stream-settings.md)) |
 | Virtual displays | Indirect display driver | Covered by the signed VDD release, installed as an optional component |
 
 Pen, touch, keyboard, mouse, clipboard, audio capture from an existing device, display configuration, and credential providers all work through user-mode APIs.

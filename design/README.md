@@ -20,6 +20,10 @@ The research behind these documents was checked on 3 December 2026. The design i
 | [08 macOS host](08-macos-host.md) | CGVirtualDisplay, ScreenCaptureKit, VideoToolbox, input, launchd processes, permissions, login window |
 | [09 Languages](09-languages.md) | Language per component, options for the shared core, Windows UI frameworks, bindings between Rust, Swift, and C#, toolchains |
 | [10 Licensing](10-licensing.md) | MPL 2.0 obligations, dependency licenses, code signing through SignPath Foundation, alternative licenses |
+| [11 Keyboard, cursor, and game mode](11-keyboard-cursor-and-game-mode.md) | Keyboard profiles, key remapping, Mac and Windows key layouts, Send keys menu, cursor shapes and positions, game mode with automatic mouse capture, game controllers |
+| [12 Clipboard](12-clipboard.md) | Formats including images, delayed transfers, size limit, sensitive content, directions, macOS pasteboard privacy |
+| [13 Audio and stream settings](13-audio-and-stream-settings.md) | Host sound and microphone with device selection, virtual audio cables, bandwidth modes, quality preference, frame rate limit |
+| [14 Windows installers](14-windows-installers.md) | Inno Setup programs for host and client, components, system changes, upgrades, silent installation, updates, signing |
 
 ## Proposed decisions
 
@@ -38,6 +42,14 @@ The research behind these documents was checked on 3 December 2026. The design i
 | D11 | Remote hosts need no port forwarding. They keep an outbound TLS WebSocket to the broker, ICE connects them over server-reflexive, IPv6, and port-mapped candidates, and coturn relays over UDP, TCP, or TLS on port 443 cover every other network | Proposed, spike S10 | [05](05-connectivity-and-protocol.md) |
 | D12 | Each session uses one of three display modes. Host displays streams the host's own monitors without virtual displays, host and virtual displays adds virtual displays next to them, and virtual displays only turns the host's monitors off for the session. Virtual displays are an optional host component | Proposed, spikes S0 and S7 | [01](01-scope-and-requirements.md), [03](03-virtual-display-driver.md), [08](08-macos-host.md) |
 | D13 | DesktopArc is open source under MPL 2.0 without the Exhibit B notice. Libraries carry a permissive license or MPL 2.0, platform runtimes from Apple and Microsoft aside, and GPL code stays out | Proposed | [10](10-licensing.md) |
+| D14 | Keyboard profiles per computer hold key remapping, a switch between Mac and Windows key layouts, shortcut conversions, and the choice of host or client character layout. A Send keys menu sends special keys and combinations | Proposed, spike S5 | [11](11-keyboard-cursor-and-game-mode.md) |
+| D15 | The client draws the host cursor with its own operating system cursor, scaled like the video, with inverting cursors exact on Windows clients and outlined on Mac clients, and follows cursor moves made on the host | Proposed, spike S4 | [11](11-keyboard-cursor-and-game-mode.md) |
+| D16 | Game mode captures the mouse Off, Automatic, or Always per computer. The host sends capture hints when a game confines or hides the cursor, the clients send raw relative motion as running totals, and Windows hosts inject it with `SendInput` | Proposed, spike S11 | [11](11-keyboard-cursor-and-game-mode.md) |
+| D17 | Game controllers are optional and follow in Phase 4 or later, read with SDL3 on the clients and presented on Windows hosts through a signed virtual controller that the user installs | Open until spike S12 | [11](11-keyboard-cursor-and-game-mode.md) |
+| D18 | The clipboard offers text, HTML, RTF, and PNG images with delayed rendering and background transfer, a 32 MB default limit per format, sensitive markers kept across platforms, and pasteboard reads on Macs within the access behavior of macOS 15.4 and later | Proposed, spike S13 | [12](12-clipboard.md) |
+| D19 | Host sound comes from a chosen endpoint, and the client microphone reaches Windows hosts through a signed virtual audio cable that the user installs and Mac hosts through a HAL plug-in. Both clients pick their own audio devices | Proposed, spike S14 | [13](13-audio-and-stream-settings.md) |
+| D20 | Bandwidth runs Automatic, Automatic with a limit, or Fixed, with a quality preference for short bandwidth, and a frame rate limit enforced in the host's capture pacing | Proposed | [13](13-audio-and-stream-settings.md) |
+| D21 | Windows hosts and clients install through separate setup programs built with Inno Setup. The host setup needs administrator rights and leaves system changes to `arc-host install`, and the client setup installs per user by default | Decided | [14](14-windows-installers.md) |
 
 ## Working assumptions
 
@@ -63,3 +75,11 @@ The research behind these documents was checked on 3 December 2026. The design i
 11. Should hosts request router port mappings through PCP, NAT-PMP, or UPnP by default? Mappings raise the share of direct sessions, and each one opens a UDP port on the user's router for the length of a session ([05](05-connectivity-and-protocol.md)).
 12. Should the Windows installer select the virtual display component by default? This design selects it, because the Phase 1 scenario relies on a matched virtual display, and users who want host displays only can deselect it ([03](03-virtual-display-driver.md)).
 13. Should the broker use AGPL-3.0, so that anyone who runs a modified broker as a service publishes the changes? The core, the hosts, and the clients keep MPL 2.0, which allows the combination ([10 Licensing](10-licensing.md)).
+14. Which virtual controller should Windows hosts use, and is a third-party driver acceptable for an optional feature? usbip-win2 with VIIPER and an existing ViGEmBus are the leading options ([11](11-keyboard-cursor-and-game-mode.md)).
+15. Should DesktopArc support a virtual HID mouse for games that ignore injected motion? It needs the same kind of third-party driver as game controllers ([11](11-keyboard-cursor-and-game-mode.md)).
+16. Is Ctrl+Option+Shift+M on the Mac client and Ctrl+Alt+Shift+M on the Windows client the right default for releasing the mouse in game mode ([11](11-keyboard-cursor-and-game-mode.md))?
+17. Should content that password managers mark as sensitive cross the clipboard by default? Pasting a password into the host needs it, and keeping secrets on one machine argues against it ([12](12-clipboard.md)).
+18. Should the Windows host installer offer VB-CABLE for the microphone? It is donationware with licenses sold separately, so bundling it needs VB-Audio's agreement. The Virtual Audio Driver from the VirtualDrivers project becomes the alternative once it ships signed ([13](13-audio-and-stream-settings.md)).
+19. Should game mode move into Phase 1? The Phase 1 scenario centers on desktop work, and spike S11 needs a set of games and anti-cheat tests first ([07](07-roadmap-and-spikes.md)).
+20. Do organizations need an MSI package for Group Policy deployment in Phase 5? The Inno Setup programs install silently through Intune and other distribution tools ([14](14-windows-installers.md)).
+21. When does DesktopArc buy an Inno Setup commercial license? Its authors ask commercial users with more than USD 5000 in annual revenue, donations included, to buy one ([10 Licensing](10-licensing.md)).

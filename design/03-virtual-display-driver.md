@@ -107,7 +107,7 @@ HDR needs Windows 11 23H2 or later and the `HDRPlus` option. The HDR capture pat
 
 ## Installation and removal
 
-The installer carries VDD's signed driver-only package. When the virtual display component stays selected, it verifies the package hash, adds the package to the driver store with `pnputil /add-driver`, creates the `Root\MttVDD` device node through SetupAPI, and leaves the device disabled. It records whether VDD was present before. The host settings run the same steps when the user adds the component later. Removing the component or uninstalling DesktopArc removes the device and the driver package only when DesktopArc installed them.
+The host's Inno Setup installer carries VDD's signed driver-only package ([14](14-windows-installers.md)). When the virtual display component stays selected, it verifies the package hash, adds the package to the driver store with `pnputil /add-driver`, creates the `Root\MttVDD` device node through SetupAPI, and leaves the device disabled. It records whether VDD was present before. The host settings run the same steps when the user adds the component later. Removing the component or uninstalling DesktopArc removes the device and the driver package only when DesktopArc installed them.
 
 The VDD README tells users to remove the driver before a major GPU or chipset driver update, and it documents a Safe Mode recovery for a physical monitor that stays black afterwards. DesktopArc keeps the device disabled outside sessions and restores the physical topology at service start, which narrows that exposure. Support documentation needs the Safe Mode procedure. ([VDD README](https://github.com/VirtualDrivers/Virtual-Display-Driver#troubleshooting))
 

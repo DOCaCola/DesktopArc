@@ -151,18 +151,19 @@ One peer connection with BUNDLE carries the whole session over a single UDP flow
 | Stream | Direction | Content |
 | --- | --- | --- |
 | Video, one transceiver per display | Host to client | H.264, HEVC, or AV1 with NACK, RTX, PLI, and transport-wide congestion control feedback |
-| Audio | Host to client | Opus |
+| Audio | Host to client, and client to host for the microphone from Phase 2 | Opus |
 | Data channels over SCTP | Both | See the next table |
 
 | Channel | Delivery | Content |
 | --- | --- | --- |
-| `control` | Reliable, ordered | hello, sign-in, display requests, codec and color changes, input ownership, statistics, errors |
+| `control` | Reliable, ordered | hello, sign-in, display requests, codec and color changes, input ownership, stream settings, game mode capture hints, lock key states, controller arrival and removal, statistics, errors |
 | `input` | Reliable, ordered | Key, button, wheel, text, and release-all records |
-| `pointer` | Unordered, no retransmissions | Absolute and relative pointer motion records |
+| `pointer` | Unordered, no retransmissions | Absolute pointer motion records, and relative records with running totals in game mode |
 | `pen` | Reliable, ordered | Pen and touch samples from Windows clients, Phase 4 |
 | `cursor` | Reliable, ordered | Cursor shapes and visibility |
-| `cursor-pos` | Unordered, no retransmissions | Host cursor position |
-| `clipboard` | Reliable, ordered | Clipboard changes |
+| `cursor-pos` | Unordered, no retransmissions | Host cursor position and visibility, with the sequence number of the last applied pointer record |
+| `clipboard` | Reliable, ordered | Clipboard offers, requests, and data chunks ([12](12-clipboard.md)) |
+| `gamepad` | Unordered, no retransmissions | Controller state records and feedback such as rumble, Phase 4 or later ([11](11-keyboard-cursor-and-game-mode.md)) |
 | `file-*` | Reliable, ordered, one channel per transfer | File transfer, Phase 4 |
 
 Button and wheel records carry their own coordinates, so a click lands in the right place even when an earlier motion record was lost.
@@ -181,10 +182,10 @@ Control messages use Protocol Buffers, which keeps them compact and lets either 
 | --- | --- | --- | --- |
 | 0 | 1 | Type | Event type from the next table |
 | 1 | 1 | Display | Index of the target display |
-| 2 | 2 | Code | HID usage, button number, or wheel axis |
-| 4 | 4 | Value | Signed wheel delta, Unicode scalar, or relative X and Y as two signed 16-bit values |
-| 8 | 2 | X | 0 to 65535 across the display |
-| 10 | 2 | Y | 0 to 65535 down the display |
+| 2 | 2 | Code | HID usage, button number, wheel axis, or capture epoch of relative motion |
+| 4 | 4 | Value | Signed wheel delta or Unicode scalar |
+| 8 | 2 | X | 0 to 65535 across the display, or the running X total of relative motion |
+| 10 | 2 | Y | 0 to 65535 down the display, or the running Y total of relative motion |
 | 12 | 2 | Buttons | Button mask |
 | 14 | 2 | Modifiers | Modifier mask |
 | 16 | 4 | Sequence | Increases by one per record on each channel |
@@ -197,15 +198,17 @@ Control messages use Protocol Buffers, which keeps them compact and lets either 
 | 6 | Wheel, 120 per notch, smaller steps for high-resolution wheels and touchpads |
 | 7 | Release all |
 | 8 | Text, one Unicode scalar |
-| 9 | Relative pointer move |
+| 9 | Relative pointer move with running totals that wrap around at 16 bits |
 
-The host drops pointer records whose sequence number is older than the last one applied.
+The host drops pointer records whose sequence number is older than the last one applied. For relative records it applies the difference between the record's totals and the last applied totals of the same capture epoch, so the motion of a lost record arrives with the next one ([11](11-keyboard-cursor-and-game-mode.md)).
 
 ## Keys across platforms
 
 Key records carry usages from the USB HID Usage Tables, so each key keeps its physical position on every platform. The core holds the tables that translate macOS virtual key codes and Windows scan codes to usages and back. The Option key of a Mac keyboard shares its usage with Alt, and the Command key shares its usage with the Windows key, so a Windows host receives them as Alt and Win without any conversion.
 
 The client converts some key combinations before it encodes them, as set in a keyboard profile. The core applies the profile, the client picks the default profile from the host's platform, and users can edit a profile or assign another one per computer.
+
+Keyboard profiles also hold key remapping, the switch between Mac and Windows key layouts, and the choice of character layout. The Send keys menu sends special keys and combinations that the client keyboard lacks. [11 Keyboard, cursor, and game mode](11-keyboard-cursor-and-game-mode.md) covers all three.
 
 | Client and host | Pressed on the client | Received by the host |
 | --- | --- | --- |
@@ -225,7 +228,7 @@ A secure attention request travels as a control message, and a Windows host answ
 
 System shortcuts such as Cmd+Tab and Cmd+Space on a Mac, or Alt+Tab and the Windows key on Windows, reach the host only while system shortcuts are on for the session. The macOS client captures them with an event tap and the Windows client with a low-level keyboard hook ([04 Architecture](04-architecture.md)).
 
-When a session window gains focus, the client sends its Caps Lock state, and the host toggles Caps Lock once if its own state differs. Mac keyboards have no Num Lock key, so a Mac client leaves the host's Num Lock state as it is.
+When a session window gains focus, the client sends its Caps Lock state, and the host toggles Caps Lock once if its own state differs. Mac keyboards have no Num Lock key, so a Mac client leaves the host's Num Lock state as it is on focus changes. The Clear key of full-size Apple keypads and the Send keys menu toggle Num Lock on purpose.
 
 Apple ISO keyboards, such as the German layout, report the key left of 1 and the key right of the left Shift key with each other's codes compared with PC keyboards. With a plain lookup table, a Windows host would type ^ on the < key and the reverse. The macOS client swaps the two usages when macOS reports an ISO keyboard, and spike S5 verifies the swap on a German Apple keyboard.
 

@@ -46,6 +46,15 @@ Failed attempts are rate limited per client key and per source address, and repe
 
 Each session carries a role of owner, controller, or viewer. Share-link grants follow screen-relay's model with a scope of watch or control, a lifetime, and an optional single-connection limit, and revoking a grant ends its connections. ([screen-relay remote access](https://screen-relay.dev/docs/remote-access)) One client owns input at a time.
 
+| Capability | Owner | Controller | Viewer | Support links |
+| --- | --- | --- | --- | --- |
+| Keyboard, mouse, game controllers | While owning input | While owning input | No | Only after the person at the host grants control |
+| Clipboard | While owning input, in the directions both sides allow | While owning input, in the directions both sides allow | No | Off until the person at the host turns it on |
+| Microphone to the host | While owning input | While owning input | No | Off until the person at the host turns it on |
+| Host sound | Yes | Yes | Yes | Yes |
+
+Clipboard sharing pauses on the secure desktop, the lock screen, and the sign-in screen, and the audit log records each transfer without its content. Content that password managers mark as sensitive keeps that marking on the other side ([12](12-clipboard.md)).
+
 ## Visibility on the host
 
 An active session shows an indicator in the Windows notification area or the macOS menu bar, and a notification with the remote user's name and device. Support sessions on the host's own displays also draw a border around the shared screens. macOS adds its own screen recording indicator to the menu bar while the agent captures.
@@ -88,7 +97,8 @@ VDD's named pipe grants full access to every local user, so any process can chan
 
 - The macOS client, the agent, and the daemon are signed with Developer ID, run with the hardened runtime, and are notarized by Apple. A signed and notarized installer package delivers the Mac host.
 - macOS records privacy permissions against the app's bundle identifier and code signature. A stable Developer ID identity keeps the Screen Recording and Accessibility grants across updates (open question 3 in the [README](README.md)).
-- The Mac client asks for Accessibility only when the user turns on system shortcuts.
+- The Mac client asks for Accessibility only when the user turns on system shortcuts or game mode first captures the mouse, and for the Microphone permission only when the user first turns the microphone on.
+- On macOS 15.4 and later, the Mac client and the Mac host agent read the pasteboard only as the pasteboard access behavior allows ([12](12-clipboard.md)).
 - [08 macOS host](08-macos-host.md) covers the Mac host's permissions, the Remote Desktop permission, and the Persistent Content Capture entitlement.
 
 ## Policy changes on Windows hosts
@@ -97,7 +107,7 @@ Ctrl+Alt+Del through `SendSAS` requires the software SAS generation policy. The 
 
 ## Updates and installers
 
-Update manifests are signed with an offline key, and the updater verifies the manifest signature and every file hash before installing. The bundled VDD package is verified against a pinned hash. Authenticode signing of DesktopArc's Windows binaries depends on open questions 1 and 2 and Apple signing on open question 3 in the [README](README.md), and [10 Licensing](10-licensing.md) lists SignPath Foundation's conditions. Unsigned Windows builds trigger SmartScreen warnings on download and make antivirus detections of a remote access service more likely.
+Windows hosts and clients install and update through setup programs built with Inno Setup ([14](14-windows-installers.md)). Update manifests are signed with an offline key, and the updater verifies the manifest signature and every file hash before installing. The bundled VDD package is verified against a pinned hash. Authenticode signing of DesktopArc's Windows binaries depends on open questions 1 and 2 and Apple signing on open question 3 in the [README](README.md), and [10 Licensing](10-licensing.md) lists SignPath Foundation's conditions. Unsigned Windows builds trigger SmartScreen warnings on download and make antivirus detections of a remote access service more likely.
 
 ## Audit
 

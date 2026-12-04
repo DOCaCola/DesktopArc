@@ -1,0 +1,76 @@
+# 14 Windows installers
+
+DesktopArc installs on Windows with setup programs built by Inno Setup, for the host and for the client. Inno Setup is an open source installation builder that Visual Studio Code and Git for Windows also use. It builds 64-bit installers for x64 and Arm64, supports installations with and without administrator rights, and signs Setup, the uninstaller, and chosen files during compilation. Inno Setup 7.1.1 is the current release. ([Inno Setup](https://jrsoftware.org/isinfo.php), [Inno Setup 7 revision history](https://jrsoftware.org/files/is7-whatsnew.htm))
+
+## Setup programs
+
+| Setup program | Installs | Rights | Architectures | Phase |
+| --- | --- | --- | --- | --- |
+| DesktopArc Host Setup | arc-host service, arc-agent, the host's tray app, VDD as an optional component | Administrator, for all users | x64, Arm64 once VDD's Arm64 package passes testing | 1 |
+| DesktopArc Client Setup | The Windows client with its Rust render engine | Without administrator rights for the current user, or with them for all users | x64 and Arm64 in one setup program | 2 |
+
+Host and client ship as separate setup programs, because the host needs administrator rights and the client does not. A computer that is host and client runs both. The two scripts live in `installers/windows` and share include files for version information, branding, signing, and translations.
+
+## Host setup
+
+### Components and wizard
+
+| Component | Selected by default | Contents |
+| --- | --- | --- |
+| Host service | Yes, fixed | arc-host, arc-agent, the tray app, the firewall rules, the software SAS generation policy |
+| Virtual displays | Yes | VDD's signed driver-only package ([03](03-virtual-display-driver.md)) |
+
+- A wizard page lists every system change before Setup applies it, which covers the service, VDD, the firewall rules, and the SAS policy, as SignPath Foundation's conditions require ([10](10-licensing.md)).
+- A wizard page shows the privacy policy for the broker, the relays, and update checks, and offers direct mode only, with all three off ([10](10-licensing.md)).
+- A last page shows the host's pairing code or opens the tray app for sign-in to an account.
+
+### System changes through arc-host
+
+Inno Setup copies files and writes registry entries itself, and has no built-in steps for Windows services, device nodes, or firewall rules. Setup therefore runs `arc-host.exe install` after copying the files, with the selected components as arguments, and the uninstaller runs `arc-host.exe uninstall` before it removes files.
+
+| Step | Done by `arc-host install` |
+| --- | --- |
+| Service | Registers arc-host as an automatic service under LocalSystem with recovery actions, and starts it at the end |
+| VDD | Verifies the package hash, adds it with `pnputil /add-driver`, creates the `Root\MttVDD` device node through SetupAPI, leaves the device disabled, and records whether VDD was present before ([03](03-virtual-display-driver.md)) |
+| Firewall | Adds the inbound rules for UDP 40401 to 40499 and TCP 40400 ([05](05-connectivity-and-protocol.md)) |
+| SAS policy | Enables software SAS generation for services ([06](06-security.md)) |
+
+- The same Rust code serves the host settings, which add or remove VDD later, so Setup and the settings cannot drift apart.
+- `arc-host uninstall` reverses every step and removes VDD only when DesktopArc installed it.
+- Each step writes to Setup's log, and a failed step stops Setup with the step's error and rolls back the steps before it.
+
+### Upgrades
+
+- Every release keeps the same `AppId`, so a new Setup upgrades in place and keeps settings, device keys, and pairings, which live under `ProgramData`.
+- In its `PrepareToInstall` step, Setup ends active sessions with a notice to connected clients and stops the service and the agents before it replaces files.
+- `arc-host install` runs again after the upgrade and changes only what differs, such as a newer VDD package.
+
+## Client setup
+
+- By default Setup installs for the current user under `%LOCALAPPDATA%\Programs\DesktopArc` without administrator rights. With `PrivilegesRequiredOverridesAllowed`, users and administrators can choose an installation for all users under `Program Files`.
+- The client ships self-contained, with .NET 10 and the Windows App SDK inside the application folder, so Setup installs no runtime and needs no download ([09](09-languages.md)). Spike S6 checks that the self-contained WinUI 3 build runs on a clean Windows installation.
+- Setup registers the `desktoparc:` URL scheme for share links and adds Start menu entries. It closes running clients through the Restart Manager before an upgrade.
+
+## Silent installation
+
+Both setup programs accept Inno Setup's standard parameters, such as `/VERYSILENT`, `/SUPPRESSMSGBOXES`, `/NORESTART`, `/COMPONENTS`, `/TASKS`, `/DIR`, and `/LOG`. The host setup adds parameters of its own.
+
+| Parameter | Effect |
+| --- | --- |
+| `/DIRECTONLY` | Direct mode only, with broker, relays, and update checks off |
+| `/ENROLL=token` | Enrolls the host in an account or organization with a token from the broker, Phase 2 |
+| `/NOVDD` | Leaves out the virtual display component, the same as deselecting it |
+
+Organizations deploy both setup programs as Win32 apps through Intune or other software distribution tools with these parameters. Whether DesktopArc also needs an MSI package for Group Policy deployment stays open until Phase 5 (open question 20 in the [README](README.md)).
+
+## Updates
+
+The updater downloads the next setup program, checks the signed update manifest and the file hash ([06](06-security.md)), and runs Setup with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`. On a host the service starts Setup as a separate process, so the update continues while Setup stops the service. On a client the update waits until no session is open.
+
+## Signing
+
+Setup signs during compilation through Inno Setup's `SignTool` directive. Setup, the uninstaller, Setup's temporary self-copies, and DesktopArc's own files marked with the `sign` flag carry signatures that way. Inno Setup's documentation warns that signing Setup only after compilation leaves those temporary self-copies unsigned, which security software such as Microsoft Defender's attack surface reduction rules can block. ([SignTool directive](https://jrsoftware.org/ishelp/topic_setup_signtool.htm))
+
+- With an Authenticode certificate of its own, the `SignTool` command calls `signtool.exe` with the certificate and a timestamp server (open question 2 in the [README](README.md)).
+- With SignPath Foundation, each signing request needs a manual approval ([10](10-licensing.md)). The release build therefore signs every DesktopArc binary in one request before compiling, and the `SignTool` command submits Setup and the uninstaller with SignPath's command-line client. The first signed release finds how many approvals one compile needs.
+- VDD keeps its upstream signature, and Setup copies its package unchanged.

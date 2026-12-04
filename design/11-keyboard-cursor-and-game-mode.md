@@ -1,0 +1,211 @@
+# 11 Keyboard, cursor, and game mode
+
+This document covers how the clients present the keyboard, the mouse, the cursor, and game controllers to a host. [05 Connectivity and protocol](05-connectivity-and-protocol.md) defines the input records and data channels, and [04 Architecture](04-architecture.md) and [08 macOS host](08-macos-host.md) cover the platform APIs on each side.
+
+## Keyboard profiles
+
+Each saved computer has a keyboard profile. The Rust core keeps the profiles in `arc-keymap` and applies them on the client before it encodes key records, so both clients behave the same and the host receives ordinary key combinations. A profile has four parts, applied in this order.
+
+| Part | Effect | Default |
+| --- | --- | --- |
+| Key remapping | Sends a physical key as another key or as a key combination | No entries |
+| Key layout switch | Places Alt, Win, Option, and Command where the host platform's keyboards have them | The client platform's layout |
+| Shortcut conversions | Converts combinations such as Cmd+C to Ctrl+C, as listed in [05](05-connectivity-and-protocol.md) | On when client and host platforms differ, off in game mode |
+| Character layout | Decides whether the host's or the client's keyboard layout produces characters | The host's layout |
+
+### Key remapping
+
+- Users map any physical key to another key, to a key combination, or to an entry of the Send keys menu below. Typical entries send Caps Lock as Ctrl, right Command as the Menu key, or F13 as Print Screen.
+- Entries use HID usages, so an entry means the same physical key on every client keyboard.
+- The editor records the source key from a key press and takes the target from a key press or from a list, which covers keys that the client keyboard lacks.
+- The client remembers which target each held key went down as and sends the key-up for that target. Editing the profile or flipping the layout switch while a key is held leaves no stuck key.
+- Remapping applies in game mode too, so a player can move a key that a game needs.
+
+### Mac and Windows key layout
+
+| Keyboard | Keys left of the space bar, from the outside in |
+| --- | --- |
+| Mac | Control, Option, Command |
+| PC | Ctrl, Win, Alt |
+
+By HID usage, Option is Alt and Command is Win. A Mac client on a Windows host therefore sends Win from the key next to the space bar, where PC keyboards have Alt, and a Windows client on a Mac host sends Option from the spot where Mac keyboards have Command. The layout switch lets the user choose which arrangement the host sees.
+
+| Setting | Mac client, Windows host | Windows client, Mac host |
+| --- | --- | --- |
+| Mac layout | Default. Option sends Alt, Command sends Win, and the shortcut conversions turn Cmd shortcuts into their Ctrl equivalents | Alt and Win swap, so the key next to the space bar sends Command and the key beside it sends Option. Shortcut conversions are off |
+| Windows layout | Option and Command swap, so the key next to the space bar sends Alt and the key beside it sends Win. Shortcut conversions are off | Default. Alt sends Option, Win sends Command, and the shortcut conversions turn Ctrl shortcuts into their Cmd equivalents |
+
+Both sides of the keyboard swap together, and Control stays Ctrl in both settings. The switch sits in the computer's settings and in the session menu, takes effect at the next key press, and can carry a client shortcut. Clients connected to a host of their own platform keep the switch available, with no swap in their default setting.
+
+### Character layout
+
+| Setting | How characters arise | Suits |
+| --- | --- | --- |
+| Host layout | Keys travel by position, and the host's active keyboard layout produces the characters | Shortcuts, games, users who type by the host's layout |
+| Client layout | The client produces each character with its own active keyboard layout and sends it as a text record | Users who type by their client's layout, for example a German Mac layout on a Windows host |
+
+Mac and Windows layouts of the same language differ in places. The German Mac layout types @ with Option+L, and the German Windows layout with AltGr+Q. In host layout mode the right Option key of a Mac sends right Alt, which Windows layouts with AltGr treat as AltGr, and key remapping can make the left Option key do the same.
+
+In client layout mode the Mac client resolves characters through the current keyboard input source with `UCKeyTranslate`, and the Windows client through `ToUnicodeEx`. Key presses that produce a character travel as text records, and the client composes dead keys itself. Shortcuts with Command on a Mac client, or with Ctrl and without AltGr on a Windows client, travel as key records, together with all keys that produce no character. Windows hosts inject text records through `KEYEVENTF_UNICODE`, which many games ignore, so game mode always uses the host layout. Client layout mode arrives in Phase 2.
+
+## Special keys and the Send keys menu
+
+Some keys and combinations cannot reach a host from the client keyboard.
+
+- Mac keyboards lack Insert, Print Screen, Scroll Lock, Pause, and the Menu key, laptops lack a keypad, and only some keyboards have F13 and above.
+- The top row of a Mac laptop sends media functions unless the user holds Fn or turns on "Use F1, F2, etc. keys as standard function keys", which macOS applies to all apps.
+- Windows handles Ctrl+Alt+Del and Win+L itself, so a Windows client cannot capture them.
+- System shortcuts reach the host only while the user has turned system shortcuts on ([05](05-connectivity-and-protocol.md)).
+
+The session window has a Send keys menu in its toolbar and in the menu bar. Its entries follow the host platform.
+
+| Group | Windows host | Mac host |
+| --- | --- | --- |
+| System | Ctrl+Alt+Del, Ctrl+Shift+Esc, Lock (Win+L) | Force Quit (Cmd+Option+Esc), Lock Screen (Ctrl+Cmd+Q), Spotlight (Cmd+Space) |
+| Apps and windows | Alt+Tab, Alt+F4, Win, Win+R, Win+D, Win+E, Win+Tab | Cmd+Tab, Cmd+Q, Cmd+W, Mission Control (Ctrl+Up) |
+| Screenshots | Print Screen, Alt+Print Screen, Win+Shift+S | Cmd+Shift+3, Cmd+Shift+4, Cmd+Shift+5 |
+| Keys | F1 to F24, Insert, Pause, Scroll Lock, Num Lock, Caps Lock, Menu | F1 to F20, Caps Lock |
+
+- An entry sends key records with fixed HID usages. It presses the keys in order and releases them in reverse, bypassing key remapping, the layout switch, and shortcut conversions, so it does the same thing in every profile.
+- Ctrl+Alt+Del travels as a secure attention request, and the Windows service answers it with `SendSAS` ([04](04-architecture.md)). Spike S4 checks whether Windows accepts an injected Win+L or the agent has to call `LockWorkStation`.
+- Users add their own entries per computer, as a key combination or a sequence of combinations, and can bind any entry to a client shortcut.
+- The host reports Caps Lock, Num Lock, and Scroll Lock whenever they change, and the menu shows their state. The Clear key on full-size Apple keypads carries the HID usage of Num Lock, and the Mac client sends it as Num Lock.
+
+## Cursor
+
+The client draws the host's cursor with its own operating system cursor, so pointer movement shows no network delay. The cursor has to match the host in shape, size, hotspot, visibility, and position, including animated cursors, inverting cursors, and cursors that apps set themselves.
+
+### Shapes
+
+Windows hosts read shapes from Desktop Duplication, which reports three shape types ([DXGI_OUTDUPL_POINTER_SHAPE_TYPE](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ne-dxgi1_2-dxgi_outdupl_pointer_shape_type)).
+
+| Shape type | Content | Handling |
+| --- | --- | --- |
+| Color | 32-bit BGRA with alpha | Sent as is |
+| Masked color | 32-bit pixels whose alpha byte marks each pixel as opaque or as XOR with the screen | Sent as ARGB plus an inversion mask |
+| Monochrome | A 1-bit AND mask followed by a 1-bit XOR mask | Sent as ARGB plus an inversion mask, with the pixels that have both bits set marked as inverting |
+
+- The agent converts every shape to ARGB with an optional 1-bit inversion mask, keyed by a 64-bit hash. The client keeps the last 64 shapes, and the agent sends a shape's pixels only the first time and its hash afterwards. Animated cursors such as the busy cursor arrive as a series of shape changes and cost only their hashes after the first cycle, which spike S4 confirms.
+- Each shape carries its hotspot and the scale it was drawn for. Windows renders cursors at the display's scale factor and at the size set in the accessibility settings, so large cursors arrive large.
+- The Windows client rebuilds inverting cursors exactly with `CreateIconIndirect` and a monochrome mask. `NSCursor` takes images only, so the Mac client draws inverting pixels black with a one-pixel white outline, which keeps the I-beam of Windows text fields readable on dark and light backgrounds.
+- Mac hosts read shapes from `NSCursor.currentSystemCursor` and send its highest-resolution image ([08](08-macos-host.md)).
+
+### Size
+
+The client scales each shape by the same factor as the video of its display. In matched virtual display sessions that factor is 1, so the cursor has the size the host draws. In host displays mode the client scales the host display into its window, and the cursor scales with it. The Mac client builds the `NSCursor` image in points, the shape's pixel size times the video scale divided by the window's `backingScaleFactor`, and scales the hotspot the same way.
+
+### Visibility
+
+- The agent sends visibility changes with the position updates. A hidden host cursor hides the client cursor inside the session window, and the client cursor returns as soon as the pointer leaves the window.
+- `GetCursorInfo` reports `CURSOR_SUPPRESSED` when Windows stops drawing the cursor because the user works with touch or pen. The agent reports that state separately, and game mode detection ignores it ([CURSORINFO](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-cursorinfo)).
+- Streaming hosts without a physical mouse have shown missing cursors in other products. Spike S4 tests a headless Windows host without a mouse in both display modes.
+
+### Position
+
+- Every cursor position update carries the sequence number of the last pointer record the host applied. When the reported position differs from the position that record set, something on the host moved the cursor, such as an app, a dialog that moves the cursor to its default button, or a person at the host.
+- The client then moves its own cursor to the reported position, with `CGWarpMouseCursorPosition` on the Mac and `SetCursorPos` on Windows, while the session window has focus and the pointer is inside the video.
+- Clients without input ownership, such as observers, draw the host cursor as an image over the video at the reported position.
+- Position updates carry the display index, so the cursor follows the host across displays.
+
+## Game mode
+
+Games and 3D apps read relative mouse motion and hide or confine the cursor. Game mode captures the client's mouse, sends relative motion, and sends the keyboard without shortcut conversions.
+
+| Area | Desktop use | Game mode |
+| --- | --- | --- |
+| Mouse | Absolute positions, client cursor visible | Captured relative motion, client cursor hidden and held in place |
+| Cursor | Drawn by the client from host shapes | Hidden while the host hides it, otherwise drawn as an image over the video at the host position |
+| Keyboard | Profile with shortcut conversions and the chosen character layout | Key remapping and the layout switch apply, shortcut conversions are off, host layout |
+| System shortcuts | As set for the session | Captured while the mouse is captured, so Cmd+Tab or Alt+Tab reach the game |
+| Video | Quality preference from the stream settings | Prefers frame rate ([13](13-audio-and-stream-settings.md)) |
+
+### Capture setting
+
+Each computer has a mouse capture setting of Off, Automatic, or Always, with Automatic as the default. The session menu and a client shortcut toggle capture at any time. The proposed release shortcut is Ctrl+Option+Shift+M on the Mac client and Ctrl+Alt+Shift+M on the Windows client. The client always handles it itself and never forwards it, and users can change it.
+
+### Automatic capture
+
+The host watches for the signs of a game that wants relative input and sends a capture hint on the control channel.
+
+| Signal | Windows host | Mac host |
+| --- | --- | --- |
+| Cursor confined | `GetClipCursor` returns a rectangle smaller than the virtual desktop | Spike S11 finds a signal |
+| Cursor hidden | Desktop Duplication or `GetCursorInfo` reports the cursor hidden and not suppressed | `CGCursorIsVisible`, checked in spike S11 |
+| Full-screen window | The foreground window covers its whole display | The frontmost app owns a full-screen window |
+
+- A confined cursor starts capture at once.
+- A hidden cursor starts capture only when it disappeared within one second of pointer input from the client, which is how games hide it on a click or on focus. Video players that hide an idle cursor after a few seconds do not start capture.
+- A full-screen window supports the other signals and starts nothing by itself.
+- The client captures when the hint is on, its window has focus, and the pointer is inside the video. It releases when the host shows and frees the cursor again for 200 ms, when the window loses focus, or when the user presses the release shortcut. After a manual release, automatic capture waits for the next click into the video.
+- Users can mark the foreground app as always or never captured from the session menu. The host keeps that list by executable path, and it overrides the signals.
+- On release, the client places its own cursor at the host's cursor position, so the pointer continues where the host left it.
+- Spike S11 tunes the time limits against a set of games, browsers in pointer lock, 3D modeling apps, and video players.
+
+### Capture on the clients
+
+| Client | Mouse capture | Keyboard |
+| --- | --- | --- |
+| macOS | `CGAssociateMouseAndMouseCursorPosition(false)` holds the cursor in place and `NSCursor.hide` hides it. Mice deliver raw, unaccelerated counts through `GCMouse` from the GameController framework. Trackpads are not `GCMouse` devices, so their motion comes from `NSEvent` deltas | The event tap captures system shortcuts, which needs the Accessibility permission. The client asks for it the first time capture starts |
+| Windows | `RegisterRawInputDevices` delivers unaccelerated `WM_INPUT` deltas, `ClipCursor` holds the cursor inside the window, and the cursor is hidden | The low-level keyboard hook captures Alt+Tab and the Windows key |
+
+SDL uses `GCMouse` for its raw relative mouse mode on macOS for the same reason, because `NSEvent` deltas carry the system's pointer acceleration. ([SDL raw input notes](https://discourse.libsdl.org/t/sdl-updated-raw-mouse-input-section-in-docs/68566), [OpenH1 GCMouse change](https://github.com/OpenH1/OpenH1/pull/161), [Taking advantage of high-definition mouse movement](https://learn.microsoft.com/windows/win32/dxtecharts/taking-advantage-of-high-dpi-mouse-movement))
+
+### Relative motion on the wire
+
+Relative motion travels on the unordered `pointer` channel without retransmissions, so a lost record must not lose movement. Relative pointer records therefore carry running totals.
+
+- When capture starts, the client increments a capture epoch and resets its totals to zero.
+- Each relative record carries the epoch in its Code field and the running totals of X and Y motion in its X and Y fields, as 16-bit values that wrap around.
+- The host keeps the last totals it applied per epoch and moves the cursor by the difference, computed with wrapping arithmetic. A lost record's motion arrives with the next record. A new epoch resets the host's totals.
+- The client sends at most one record per millisecond and adds up the motion in between, so mice that report at 8000 Hz cost no more than 1000 records per second. Fractional `NSEvent` deltas keep their remainder for the next record.
+
+### Injection on the hosts
+
+- Windows hosts inject relative motion with `SendInput` and `MOUSEEVENTF_MOVE`. Windows applies the pointer speed and acceleration settings to relative injected motion, so the clients send unaccelerated counts and acceleration happens once, on the host, as with a local mouse. Games that read raw input receive the counts unchanged. ([MOUSEINPUT](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-mouseinput))
+- Some games that read raw input handle injected motion badly, and some anti-cheat systems ignore injected input. Other streaming hosts have reported broken mouse motion in such games, and products that solve it install a signed virtual HID mouse driver. DesktopArc tests a list of games in spike S11 and treats a virtual mouse as a later option with the same driver choices as game controllers below. ([Apollo issue 1479](https://github.com/ClassicOldSong/Apollo/issues/1479), [FiveM issue 3957](https://github.com/citizenfx/fivem/issues/3957))
+- Mac hosts post mouse-moved events with the delta fields set. Games that read `GCMouse` or HID devices directly do not see posted events, which spike S11 measures before game mode reaches Mac hosts.
+
+## Game controllers
+
+Game controller support is optional and follows in Phase 4 or later, after spike S12.
+
+### On the clients
+
+Both clients read controllers through SDL3's gamepad API, which maps hundreds of controller models to one layout and reads the gyro, accelerometer, and touchpad of PlayStation controllers. SDL3 uses the zlib license, which fits MPL 2.0, and a Rust crate in the core wraps it for both clients. The native alternatives are the GameController framework on the Mac and GameInput on Windows, and spike S12 compares them. ([SDL](https://github.com/libsdl-org/SDL))
+
+### Protocol
+
+- A `gamepad` data channel, unordered without retransmissions, carries a full state record per controller whenever its state changes, and repeats the latest state every 100 ms. A lost record costs nothing, and a lost button release cannot leave a button stuck.
+- A state record holds the controller index, a sequence number, 32 button bits, two sticks as signed 16-bit axes, two triggers as unsigned 16-bit values, and optionally gyro, accelerometer, and up to two touchpad points.
+- Controllers arriving and leaving travel on the control channel with their index, type, and name. Sessions support up to four controllers.
+- Rumble, trigger effects, and light bar colors travel from host to client on the same channel as state records that repeat every 100 ms while active.
+
+### Virtual controllers on Windows hosts
+
+A host needs a virtual controller that games accept, and every option depends on a driver that DesktopArc cannot sign itself ([01](01-scope-and-requirements.md)).
+
+| Option | How it works | Signing and status |
+| --- | --- | --- |
+| ViGEmBus | Kernel bus driver that emulates Xbox 360 and DualShock 4 controllers | WHQL-signed and still working, but retired and archived since November 2023 with 1.22.0 as the final release. Its successor VirtualPad is in development. DesktopArc could use an existing installation ([ViGEmBus](https://vigembus.com/), [LizardByte roadmap](https://github.com/LizardByte/roadmap/issues/10)) |
+| WinUHid | UMDF2 driver on Microsoft's Virtual HID Framework, from the author of Moonlight, MIT-licensed. A pending Sunshine change uses it for DualSense emulation | A driver package that still needs a trusted signature, signing state unverified ([WinUHid](https://github.com/cgutman/WinUHid)) |
+| HIDMaestro | UMDF2 driver with controller profiles that XInput, DirectInput, SDL3, and GameInput see | Signed on the machine with a self-signed certificate that the installer trusts locally. ARM64 does not accept that, so it falls back to usbip-win2 ([HIDMaestro](https://github.com/hifihedgehog/HIDMaestro)) |
+| libvirtualhid | UMDF2 and Virtual HID Framework library from the Sunshine developers | Its Windows driver needs a paid license ([libvirtualhid](https://github.com/LizardByte/libvirtualhid)) |
+| usbip-win2 with VIIPER | Emulates whole USB controllers over a virtual USB host controller, so every game API sees a real device | usbip-win2's kernel driver carries a Microsoft signature, and DS4Windows 5 uses this path ([VIIPER](https://github.com/Alia5/VIIPER), [DS4Windows on usbip](https://pav-osmolski.github.io/DS4Windows/docs/usbip-upgrade/)) |
+| `InputInjector` gamepad injection | Windows API since Windows 10 version 1709, no driver | Needs the restricted `inputInjectionBrokered` capability, and unpackaged apps have reported Access denied. Games that read XInput may not see it ([InjectGamepadInput](https://learn.microsoft.com/en-us/uwp/api/windows.ui.input.preview.injection.inputinjector.injectgamepadinput), [windows-rs issue 2574](https://github.com/microsoft/windows-rs/issues/2574)) |
+
+Spike S12 tests usbip-win2 with VIIPER, an existing ViGEmBus installation, and `InputInjector`, and records which of XInput, Windows.Gaming.Input, GameInput, DirectInput, and SDL see each option. A self-signed certificate in the machine's trusted store weakens the host's security, so HIDMaestro's approach stays out unless the user installs it separately.
+
+### Mac hosts
+
+A virtual HID controller on macOS needs an entitlement that Apple grants on request ([01](01-scope-and-requirements.md)). Mac hosts get controllers only after Apple grants it.
+
+## Spikes
+
+| Spike | Covers |
+| --- | --- |
+| S4 | Cursor shape types, inverting cursors on both clients, host-moved cursors, animated cursors, a headless host without a mouse, Win+L |
+| S5 | Key remapping, the layout switch, and the Send keys menu on a German Apple keyboard |
+| S11 | Automatic capture signals and time limits, raw mouse counts on both clients, injected relative motion in a list of games, Mac host signals and posted mouse events |
+| S12 | Client controller libraries and the virtual controller options on Windows hosts |
+
+[07 Roadmap and spikes](07-roadmap-and-spikes.md) lists their methods and exit criteria.

@@ -106,6 +106,7 @@ swift-bridge generates bindings between Rust and Swift, and csbindgen generates 
 - Rust stable, pinned in `rust-toolchain.toml`, with the targets `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-apple-darwin`, and `aarch64-apple-darwin`.
 - Xcode on a Mac for the Swift apps, Developer ID signing, and notarization. Mac builds need a Mac, in CI too.
 - The .NET SDK, pinned in `global.json`, plus the Visual Studio Build Tools, whose MSVC linker the Rust Windows targets also use.
+- Inno Setup 7 builds the Windows setup programs, with its version pinned in CI ([14](14-windows-installers.md)).
 - Cargo builds the XCFramework for the Mac apps and the DLL for the Windows client, and each app's build runs Cargo before it compiles.
 - CI runs on Windows and macOS machines and builds every target on every change.
 

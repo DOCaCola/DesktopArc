@@ -10,9 +10,10 @@ Mac hosts arrive in Phase 3. They reuse the Rust core and the protocol and repla
 | Capture | ScreenCaptureKit, macOS 12.3 and later | IOSurface-backed frames with dirty rectangles |
 | Encoding | VideoToolbox `VTCompressionSession` | Hardware encoder on every Mac |
 | Input | Quartz events through `CGEventPost` | Needs the Accessibility permission |
-| System audio | ScreenCaptureKit audio capture, macOS 13 and later | Falls under the Screen Recording permission |
+| System audio | ScreenCaptureKit audio capture, macOS 13 and later, and Core Audio process taps, macOS 14.2 and later, for a chosen app or output device | Falls under the Screen Recording permission |
+| Microphone | Core Audio HAL plug-in, Phase 4 | See [13](13-audio-and-stream-settings.md) |
 | Cursor | `NSCursor.currentSystemCursor` and the pointer position | Left out of the captured frames |
-| Clipboard | `NSPasteboard` | Changes found by polling `changeCount` |
+| Clipboard | `NSPasteboard` | Changes found by polling `changeCount`, reads governed by the pasteboard access behavior ([12](12-clipboard.md)) |
 | Sign-in | Open Directory password verification | Accounts with empty passwords refused |
 | Processes | launchd daemon and agents | See the process model below |
 
@@ -65,6 +66,8 @@ screen-relay's macOS backend attaches to the logged-in user's display on macOS 1
 - Pointer coordinates from 0 to 65535 within a display convert to global display coordinates in points.
 - Wheel records become scroll events in pixel units, so high-resolution deltas from Windows precision touchpads scroll smoothly.
 - Text records post Unicode strings with `CGEventKeyboardSetUnicodeString`.
+- Relative records of game mode become mouse-moved events with the delta fields set. Games that read `GCMouse` or HID devices directly do not see posted events, which spike S11 measures ([11](11-keyboard-cursor-and-game-mode.md)).
+- The agent sends capture hints for automatic game mode from the cursor visibility and full-screen state, with signals that spike S11 picks.
 - Posting events needs the Accessibility permission.
 - Windows clients send Alt as Option and the Windows key as Command, as OpenRDP does, and convert Ctrl shortcuts such as Ctrl+C to Cmd+C before sending ([05](05-connectivity-and-protocol.md)). ([OpenRDP](https://github.com/org-event/OpenRDP))
 
@@ -106,6 +109,7 @@ flowchart LR
 | Screen Recording, named Screen & System Audio Recording on recent releases | Capture of displays and system audio |
 | Accessibility, named Device Control and Data Access on macOS 27, which the macOS 27.3 beta splits into System & App Protection Override and Accessibility | Posting keyboard and mouse events. Spike S9 finds which of the two settings event posting needs |
 | Remote Desktop, macOS 14 and later | Unattended access without new screen recording approval prompts |
+| Paste from Other Apps, macOS 15.4 and later | Reading the pasteboard without an alert, which unattended hosts need for clipboard sharing toward the client ([12](12-clipboard.md)) |
 
 Sources are Apple's [Change Privacy & Security settings on Mac](https://support.apple.com/guide/mac-help/change-privacy-security-settings-on-mac-mchl211c911f/mac) and [Updates to Device Control and Data Access, and Full Disk Access in macOS](https://developer.apple.com/news/?id=oqng0zjk), Microsoft's [Endpoint DLP changes in macOS 27](https://learn.microsoft.com/en-us/purview/endpoint-dlp-macos-27-changes), and the [screen-relay macOS guide](https://screen-relay.dev/docs/macos).
 
