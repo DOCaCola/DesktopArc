@@ -92,7 +92,7 @@ flowchart LR
 
 | Process | Runs as | Responsibilities |
 | --- | --- | --- |
-| arc-hostd | root, launch daemon | Rust core, direct-mode listener and broker connection, WebRTC transport, sign-in, policy, agent supervision, audit log |
+| arc-hostd | root, launch daemon | Rust core, direct-mode listener, local network advertising, and broker connection, WebRTC transport, sign-in, policy, agent supervision, audit log |
 | DesktopArc Agent | The signed-in user, launch agent in every GUI session | Virtual displays, capture, encoding, input, cursor, audio, clipboard, holder of the privacy permissions |
 | Login-window agent | root in the login window session, launch agent limited to the `LoginWindow` session type | Capture of the physical displays and input while no one is signed in |
 
@@ -112,6 +112,8 @@ flowchart LR
 | Paste from Other Apps, macOS 15.4 and later | Reading the pasteboard without an alert, which unattended hosts need for clipboard sharing toward the client ([12](12-clipboard.md)) |
 
 Sources are Apple's [Change Privacy & Security settings on Mac](https://support.apple.com/guide/mac-help/change-privacy-security-settings-on-mac-mchl211c911f/mac) and [Updates to Device Control and Data Access, and Full Disk Access in macOS](https://developer.apple.com/news/?id=oqng0zjk), Microsoft's [Endpoint DLP changes in macOS 27](https://learn.microsoft.com/en-us/purview/endpoint-dlp-macos-27-changes), and the [screen-relay macOS guide](https://screen-relay.dev/docs/macos).
+
+macOS 15 added Local Network privacy, which requires the user's permission before an app browses with Bonjour or connects to an address on the local network. macOS exempts launch daemons and processes running as root, so arc-hostd registers the host with mDNSResponder and accepts LAN connections without a prompt. The agents leave networking to the daemon. ([15 Local discovery](15-local-discovery.md), [Local network privacy is getting better](https://eclecticlight.co/2026/10/22/local-network-privacy-is-getting-better/))
 
 DesktopArc captures system audio through ScreenCaptureKit, which falls under the Screen Recording permission. The host app gets a setup assistant that checks each permission it can detect and opens the matching settings pane. The assistant asks the user to confirm the Remote Desktop permission by hand until spike S9 shows that the host can read its state.
 

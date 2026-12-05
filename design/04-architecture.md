@@ -93,7 +93,7 @@ The Mac client links the core as an XCFramework built by Cargo. The Windows clie
 
 | Process | Account and session | Responsibilities |
 | --- | --- | --- |
-| arc-host service | LocalSystem in session 0 | Direct-mode listener and broker connection, signaling, WebRTC transport and UDP sockets, authentication, policy, VDD settings and device state, agent supervision, `SendSAS`, audit log |
+| arc-host service | LocalSystem in session 0 | Direct-mode listener, local network advertising, and broker connection, signaling, WebRTC transport and UDP sockets, authentication, policy, VDD settings and device state, agent supervision, `SendSAS`, audit log |
 | arc-agent | LocalSystem token in the active console session | Desktop tracking, display topology, capture, GPU color conversion, encoding, input injection, cursor, audio capture, clipboard |
 | arc-user helper, Phase 4 | The signed-in user's token | File transfer and other operations that must respect the user's file permissions |
 
@@ -213,6 +213,7 @@ Every frame carries its capture time. The agent records encode start and end, th
 The macOS client ships in Phase 1.
 
 - A Swift app uses SwiftUI for the computer list and settings, and AppKit windows for sessions, where full screen, key handling, and cursor control need AppKit's event APIs.
+- The computer list shows nearby hosts found through one-shot mDNS queries from `arc-discovery`, and connects to any host by IP address or host name. Browsing and direct connections on the LAN need the Local Network permission, which the client requests on first use ([15](15-local-discovery.md)).
 - `VTDecompressionSession` decodes H.264 and HEVC in hardware into IOSurface-backed pixel buffers.
 - Presentation goes either through a `CAMetalLayer` with display sync turned off or through `AVSampleBufferDisplayLayer`, the path OpenDisplay's receivers use. Spike S5 measures both and keeps the one with lower decode-to-photon latency. ([OpenDisplay](https://github.com/peetzweg/opendisplay))
 - Frames are presented as soon as they are decoded, with no jitter buffer. On ProMotion screens the client asks for a 120 Hz virtual display.
@@ -230,6 +231,7 @@ The macOS client ships in Phase 1.
 The Windows client ships in Phase 2.
 
 - A C# app uses WinUI 3 and the Windows App SDK for the computer list, settings, and session window chrome.
+- The computer list shows nearby hosts found through one-shot mDNS queries from `arc-discovery`, which work without a firewall rule, and connects to any host by IP address or host name ([15](15-local-discovery.md)).
 - A Rust render engine owns decoding and presentation. It decodes into Direct3D 11 textures, converts to RGB in a shader, and presents through a flip-model swap chain.
 - Two present paths are candidates. A composition swap chain in a WinUI 3 `SwapChainPanel` keeps the video inside the WinUI window. A separate Win32 window with its own swap chain can reach independent flip in full screen, which skips a composition pass. Spike S6 measures both.
 - Media Foundation's HEVC decoder depends on Microsoft's HEVC Video Extensions package. Spike S6 decides between requiring that package and decoding HEVC through Direct3D 11 video decoding directly. ([heic-decoder-rs decoder backends](https://github.com/imazen/heic-decoder-rs))
@@ -250,6 +252,7 @@ crates/
     arc-transport      WebRTC session on str0m, TURN client, pacing
     arc-session        session state machine, signaling, capability negotiation, sign-in protocol
     arc-identity       device keys behind a key store interface, fingerprint signatures
+    arc-discovery      mDNS and DNS-SD, mdns-sd on Windows hosts, mDNSResponder on Mac hosts, one-shot queries
     arc-keymap         HID usage tables, keyboard profiles, key remapping, Send keys entries
     arc-clipboard      clipboard offers and transfers, MIME conversions, CF_HTML
     arc-gamepad        SDL3 controller input for both clients, Phase 4

@@ -92,6 +92,8 @@ The spikes confirm or correct these numbers. Glass-to-glass latency is the time 
 | Browser, iPhone, iPad, and Android clients | Unplanned | |
 | Relays, relay-only, and direct-only modes | 2 | coturn and ICE policies |
 | Direct connections without a cloud service | 1 | Direct mode with a pinned host key |
+| Nearby computers list through local network discovery | 1 for Windows hosts and the macOS client, 2 for the Windows client, 3 for Mac hosts | mDNS and DNS-SD, with no Bonjour installation on Windows ([15](15-local-discovery.md)) |
+| Connections by IP address or host name | 1 for the macOS client, 2 for the Windows client | Direct mode to a typed address ([15](15-local-discovery.md)) |
 | Organization accounts, SSO, SCIM, REST API | 5 | Broker features |
 | CLI and AI agent control | 5 | Scripted control API modeled on screen-relay |
 | RDP and VNC client connections | Later | |

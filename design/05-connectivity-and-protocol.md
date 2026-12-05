@@ -9,7 +9,7 @@
 | Relay only | 2 | Brokered | ICE restricted to relay candidates |
 | Direct only | 2 | Brokered | ICE without relay candidates |
 
-Direct mode needs no cloud service, which lets Phase 1 run entirely on a LAN. The proposed host defaults are TCP 40400 for signaling and UDP 40401 to 40499 for ICE, both configurable.
+Direct mode needs no cloud service, which lets Phase 1 run entirely on a LAN. The proposed host defaults are TCP 40400 for signaling and UDP 40401 to 40499 for ICE, both configurable. Hosts advertise the signaling port on the LAN over mDNS and DNS-SD, so clients list them as nearby computers, and users can also connect by IP address or host name ([15 Local discovery](15-local-discovery.md)).
 
 ## Direct mode flow
 
@@ -134,7 +134,7 @@ Many German cable and fiber connections use DS-Lite. The router receives only IP
 
 ### Host firewalls
 
-Windows Defender Firewall and the macOS application firewall filter inbound traffic on the host itself. A DesktopArc host binds its ICE sockets in UDP 40401 to 40499 in every connection mode. The Windows installer adds an inbound rule for arc-host on that range for all network profiles, because checks through a port mapping can arrive from a client port the host has not sent to. The inbound rule for TCP 40400, which only direct mode uses, covers the Private and Domain profiles. The macOS application firewall lets downloaded software signed with a valid certificate receive incoming connections by default, which covers the Developer ID-signed Mac host. ([Change Firewall settings on Mac](https://support.apple.com/guide/mac-help/mh11783/mac))
+Windows Defender Firewall and the macOS application firewall filter inbound traffic on the host itself. A DesktopArc host binds its ICE sockets in UDP 40401 to 40499 in every connection mode. The Windows installer adds an inbound rule for arc-host on that range for all network profiles, because checks through a port mapping can arrive from a client port the host has not sent to. The inbound rule for TCP 40400, which only direct mode uses, covers the Private and Domain profiles. A rule for UDP 5353 on the same profiles lets arc-host answer mDNS queries ([15](15-local-discovery.md)). The macOS application firewall lets downloaded software signed with a valid certificate receive incoming connections by default, which covers the Developer ID-signed Mac host. ([Change Firewall settings on Mac](https://support.apple.com/guide/mac-help/mh11783/mac))
 
 ### Measuring the outcome
 

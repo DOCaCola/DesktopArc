@@ -40,12 +40,14 @@ New libraries need a permissive license or MPL 2.0. Platform frameworks and runt
 | OpenH264 | BSD-2-Clause | Software encoder, used as the binary downloaded from Cisco, which carries Cisco's patent coverage |
 | Inno Setup | Inno Setup License, a permissive license that allows commercial use | Builds the Windows setup programs and ships inside them as Setup's runtime ([14](14-windows-installers.md)) |
 | libopus | BSD-3-Clause | Audio encoding and decoding |
+| mdns-sd | Apache-2.0 or MIT | mDNS responder on Windows hosts ([15](15-local-discovery.md)) |
+| simple-dns | MIT | One-shot mDNS queries from both clients |
 | coturn | BSD-3-Clause | Runs on DesktopArc's relay servers and ships to no user |
 | screen-relay | Apache-2.0, with an engine that links x264 under GPL-2.0-or-later | Measurement baseline in spike S1, its engine code stays out |
 | OpenRDP | Apache-2.0 and MIT | Reference for the Mac host |
 | Sunshine, Moonlight | GPL-3.0 | Design reference only |
 
-Licenses come from each project's repository, crates.io entry, or NuGet package, checked on 3 December 2026. ([.NET license information](https://github.com/dotnet/core/blob/main/license-information.md), [Windows App SDK package license](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.0/license))
+Licenses come from each project's repository, crates.io entry, or NuGet package, checked on 3 December 2026, and for mdns-sd and simple-dns on 5 December 2026. ([.NET license information](https://github.com/dotnet/core/blob/main/license-information.md), [Windows App SDK package license](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.0/license))
 
 Inno Setup's license allows use for any purpose and asks redistributions to keep its copyright notice and web addresses, for example in About boxes. Its authors ask commercial users to buy a commercial license and state that it is not strictly required. They count for-profit organizations and individuals with more than USD 5000 in annual revenue as commercial users, donations to open source projects included, and count each CI machine that runs the compiler as one user. DesktopArc buys a license once its income passes that threshold (open question 21 in the [README](README.md)). The Inno Setup License is not on the Open Source Initiative's list, so SignPath confirms that Inno Setup's runtime inside the setup programs is acceptable, together with the Microsoft runtimes. ([Inno Setup License](https://jrsoftware.org/files/is/license.txt), [Inno Setup commercial licenses](https://jrsoftware.org/isorder.php))
 

@@ -13,6 +13,7 @@ A remote desktop host hands full control of a computer to whoever authenticates.
 | Privacy permissions on Mac hosts | Another process borrowing DesktopArc's Screen Recording or Accessibility grants | Hardened runtime, library validation, signature checks on every IPC connection |
 | People receiving support | Remote support scams | View-only default, visible session indicator, explicit approval before control |
 | Update channel | Tampered updates | Signed update manifests |
+| Host list on clients | Forged local network advertisements | Pinned host keys and the fingerprint comparison on first use ([15](15-local-discovery.md)) |
 
 ## Device identity
 
@@ -28,6 +29,7 @@ Every host and every client device generates an ECDSA P-256 key pair on first st
 For each session both peers sign their DTLS certificate fingerprint with the device key and send the signature alongside the SDP. Each peer checks the signature against the key it knows for the other side.
 
 - Direct mode uses trust on first use with a fingerprint comparison, or a launch link that pins the host key.
+- Hosts found through local network discovery go through the same checks. mDNS advertisements carry no authentication, and a discovered entry only supplies an address ([15](15-local-discovery.md)).
 - Brokered mode registers device public keys with the account. The client warns when a known host's key changes.
 
 ## Sign-in on the host

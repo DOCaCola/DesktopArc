@@ -4,7 +4,7 @@ DesktopArc is a low-latency remote desktop product for reaching your own compute
 
 The project cannot sign its own drivers. Windows hosts therefore rely on Windows user-mode APIs, plus the signed Virtual Display Driver (VDD) from the VirtualDrivers project for virtual displays. Mac hosts create virtual displays from user space through the private CGVirtualDisplay API and need no driver for them. Virtual displays are an optional host component, and every host can stream its own monitors without them.
 
-The research behind these documents was checked on 3 December 2026. The design is a proposal, and the spikes in [07 Roadmap and spikes](07-roadmap-and-spikes.md) validate its riskiest parts before each phase starts.
+The research behind these documents was checked on 3 December 2026, and for local discovery on 5 December 2026. The design is a proposal, and the spikes in [07 Roadmap and spikes](07-roadmap-and-spikes.md) validate its riskiest parts before each phase starts.
 
 ## Documents
 
@@ -24,6 +24,7 @@ The research behind these documents was checked on 3 December 2026. The design i
 | [12 Clipboard](12-clipboard.md) | Formats including images, delayed transfers, size limit, sensitive content, directions, macOS pasteboard privacy |
 | [13 Audio and stream settings](13-audio-and-stream-settings.md) | Host sound and microphone with device selection, virtual audio cables, bandwidth modes, quality preference, frame rate limit |
 | [14 Windows installers](14-windows-installers.md) | Inno Setup programs for host and client, components, system changes, upgrades, silent installation, updates, signing |
+| [15 Local discovery](15-local-discovery.md) | mDNS and DNS-SD advertising, nearby computers, connections by IP address or host name, responder options, one-shot queries, Local Network privacy, firewall, security |
 
 ## Proposed decisions
 
@@ -50,6 +51,7 @@ The research behind these documents was checked on 3 December 2026. The design i
 | D19 | Host sound comes from a chosen endpoint, and the client microphone reaches Windows hosts through a signed virtual audio cable that the user installs and Mac hosts through a HAL plug-in. Both clients pick their own audio devices | Proposed, spike S14 | [13](13-audio-and-stream-settings.md) |
 | D20 | Bandwidth runs Automatic, Automatic with a limit, or Fixed, with a quality preference for short bandwidth, and a frame rate limit enforced in the host's capture pacing | Proposed | [13](13-audio-and-stream-settings.md) |
 | D21 | Windows hosts and clients install through separate setup programs built with Inno Setup. The host setup needs administrator rights and leaves system changes to `arc-host install`, and the client setup installs per user by default | Decided | [14](14-windows-installers.md) |
+| D22 | Hosts advertise `_desktoparc._tcp` over mDNS and DNS-SD by default, with a setting to turn it off, and both clients list nearby computers and connect by IP address or host name. Windows hosts answer through the mdns-sd crate, Mac hosts register with the system's mDNSResponder, and both clients send one-shot queries from the same Rust code, so Windows needs no Bonjour installation and Macs keep a single mDNS responder | Proposed, spike S15 | [15](15-local-discovery.md) |
 
 ## Working assumptions
 
@@ -83,3 +85,4 @@ The research behind these documents was checked on 3 December 2026. The design i
 19. Should game mode move into Phase 1? The Phase 1 scenario centers on desktop work, and spike S11 needs a set of games and anti-cheat tests first ([07](07-roadmap-and-spikes.md)).
 20. Do organizations need an MSI package for Group Policy deployment in Phase 5? The Inno Setup programs install silently through Intune and other distribution tools ([14](14-windows-installers.md)).
 21. When does DesktopArc buy an Inno Setup commercial license? Its authors ask commercial users with more than USD 5000 in annual revenue, donations included, to buy one ([10 Licensing](10-licensing.md)).
+22. Should Windows hosts also advertise on networks in the Public profile? This design keeps them silent there, which matches the firewall rule for TCP 40400 and keeps the computer name off hotel and café networks. Users then connect to such hosts by IP address ([15](15-local-discovery.md)).

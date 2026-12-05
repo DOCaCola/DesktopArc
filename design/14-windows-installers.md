@@ -22,6 +22,7 @@ Host and client ship as separate setup programs, because the host needs administ
 
 - A wizard page lists every system change before Setup applies it, which covers the service, VDD, the firewall rules, and the SAS policy, as SignPath Foundation's conditions require ([10](10-licensing.md)).
 - A wizard page shows the privacy policy for the broker, the relays, and update checks, and offers direct mode only, with all three off ([10](10-licensing.md)).
+- The same page lists advertising on the local network with its own checkbox, selected by default ([15](15-local-discovery.md)).
 - A last page shows the host's pairing code or opens the tray app for sign-in to an account.
 
 ### System changes through arc-host
@@ -32,7 +33,7 @@ Inno Setup copies files and writes registry entries itself, and has no built-in 
 | --- | --- |
 | Service | Registers arc-host as an automatic service under LocalSystem with recovery actions, and starts it at the end |
 | VDD | Verifies the package hash, adds it with `pnputil /add-driver`, creates the `Root\MttVDD` device node through SetupAPI, leaves the device disabled, and records whether VDD was present before ([03](03-virtual-display-driver.md)) |
-| Firewall | Adds the inbound rules for UDP 40401 to 40499 and TCP 40400 ([05](05-connectivity-and-protocol.md)) |
+| Firewall | Adds the inbound rules for UDP 40401 to 40499, TCP 40400, and UDP 5353 for local network advertising ([05](05-connectivity-and-protocol.md), [15](15-local-discovery.md)) |
 | SAS policy | Enables software SAS generation for services ([06](06-security.md)) |
 
 - The same Rust code serves the host settings, which add or remove VDD later, so Setup and the settings cannot drift apart.
@@ -60,6 +61,7 @@ Both setup programs accept Inno Setup's standard parameters, such as `/VERYSILEN
 | `/DIRECTONLY` | Direct mode only, with broker, relays, and update checks off |
 | `/ENROLL=token` | Enrolls the host in an account or organization with a token from the broker, Phase 2 |
 | `/NOVDD` | Leaves out the virtual display component, the same as deselecting it |
+| `/NOADVERTISE` | Turns off advertising on the local network, the same as clearing its checkbox |
 
 Organizations deploy both setup programs as Win32 apps through Intune or other software distribution tools with these parameters. Whether DesktopArc also needs an MSI package for Group Policy deployment stays open until Phase 5 (open question 20 in the [README](README.md)).
 
