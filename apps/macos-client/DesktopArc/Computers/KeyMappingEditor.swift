@@ -133,14 +133,17 @@ struct CustomSendKeysEditor: View {
     }
 
     let host: Platform
+    /// Shortcuts of the computer's other entries.
+    let takenShortcuts: Set<String>
     let onSave: (CustomSendKeys) -> Void
 
     @State private var entry: CustomSendKeys
     @State private var steps: [Step]
     @Environment(\.dismiss) private var dismiss
 
-    init(entry: CustomSendKeys?, host: Platform, onSave: @escaping (CustomSendKeys) -> Void) {
+    init(entry: CustomSendKeys?, host: Platform, takenShortcuts: Set<String>, onSave: @escaping (CustomSendKeys) -> Void) {
         self.host = host
+        self.takenShortcuts = takenShortcuts
         self.onSave = onSave
         let entry = entry ?? CustomSendKeys(title: "", steps: [[remapTargetKeys()[0]]])
         _entry = State(initialValue: entry)
@@ -153,6 +156,14 @@ struct CustomSendKeysEditor: View {
                 .font(.headline)
             Form {
                 TextField("Title", text: $entry.title)
+                Picker("Shortcut", selection: $entry.shortcut) {
+                    Text("None").tag(String?.none)
+                    ForEach(CustomSendKeys.shortcutKeys, id: \.self) { key in
+                        Text("⌃⌥⌘\(key)").tag(String?.some(key))
+                            .selectionDisabled(takenShortcuts.contains(key))
+                    }
+                }
+                .help("Runs the entry during sessions while DesktopArc shortcuts are turned on in Settings")
                 Section("Sends in order") {
                     ForEach($steps) { $step in
                         HStack {

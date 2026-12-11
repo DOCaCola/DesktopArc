@@ -49,9 +49,15 @@ struct KeyMapping: Codable, Hashable, Identifiable {
 /// one after another. Each combination holds HID keyboard usages, modifiers
 /// first and the key last.
 struct CustomSendKeys: Codable, Hashable, Identifiable {
+    /// Keys that run an entry with Control, Option, and Command, as the app's
+    /// other shortcuts during sessions do.
+    static let shortcutKeys = (1...8).map(String.init)
+
     var id = UUID()
     var title: String
     var steps: [[UInt16]]
+    /// One of `shortcutKeys`, nil for an entry without a shortcut.
+    var shortcut: String?
 }
 
 /// A modifier that turns a click into another button.
