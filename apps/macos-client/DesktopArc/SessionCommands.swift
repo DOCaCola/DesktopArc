@@ -94,6 +94,13 @@ private struct SessionMenu: View {
                     }
                 }
             }
+            if let customEntries = state?.keyboard?.customSendKeys, !customEntries.isEmpty {
+                Section("Custom") {
+                    ForEach(customEntries) { entry in
+                        Button(entry.title) { session?.send(entry) }
+                    }
+                }
+            }
         }
         .disabled(!isStreaming)
         Group {

@@ -45,6 +45,15 @@ struct KeyMapping: Codable, Hashable, Identifiable {
     var to: [UInt16]
 }
 
+/// A Send Keys entry the user defines, a sequence of key combinations sent
+/// one after another. Each combination holds HID keyboard usages, modifiers
+/// first and the key last.
+struct CustomSendKeys: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var title: String
+    var steps: [[UInt16]]
+}
+
 /// A modifier that turns a click into another button.
 enum ClickModifier: String, Codable, CaseIterable {
     case control
@@ -90,6 +99,8 @@ struct KeyboardSettings: Codable, Hashable {
     /// Game controllers reach hosts that create virtual controllers while
     /// the session window is the last one the user worked in. Nil means true.
     var sendsGameControllers: Bool?
+    /// Entries of the Send Keys menu that the user added. Nil means none.
+    var customSendKeys: [CustomSendKeys]?
 
     func layout(host: HostPlatform) -> Platform {
         layout ?? Platform(defaultKeyboardProfile(host: host).layout)

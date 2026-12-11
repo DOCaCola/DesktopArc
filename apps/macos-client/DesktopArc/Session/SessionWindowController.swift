@@ -1617,6 +1617,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
+    /// Sends the combinations of a Send keys entry of the user one after another.
+    func send(_ entry: CustomSendKeys) {
+        for step in entry.steps {
+            session?.sendKeyCombination(usages: step)
+        }
+    }
+
     /// Asks for text and types it on the host as characters, whatever the
     /// host's keyboard layout. The text field also takes dictation and the
     /// characters of the Emoji & Symbols viewer.
@@ -1655,14 +1662,33 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 sendKeysToolbarMenu.addItem(item)
             }
         }
+        let customEntries = menuState.keyboard?.customSendKeys ?? []
+        if !customEntries.isEmpty {
+            sendKeysToolbarMenu.addItem(.sectionHeader(title: "Custom"))
+        }
+        for entry in customEntries {
+            let item = NSMenuItem(title: entry.title, action: #selector(customSendKeysItemChosen), keyEquivalent: "")
+            item.target = self
+            item.representedObject = entry
+            sendKeysToolbarMenu.addItem(item)
+        }
     }
 
     @objc private func sendKeysItemChosen(_ sender: NSMenuItem) {
         send(sender.representedObject as! SendKeysAction)
     }
 
+    @objc private func customSendKeysItemChosen(_ sender: NSMenuItem) {
+        send(sender.representedObject as! CustomSendKeys)
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        menuItem.action == #selector(sendKeysItemChosen) ? menuState.isStreaming : true
+        switch menuItem.action {
+        case #selector(sendKeysItemChosen), #selector(customSendKeysItemChosen):
+            menuState.isStreaming
+        default:
+            true
+        }
     }
 
     /// Applies the settings to the session and keeps them for the computer.
@@ -1670,6 +1696,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     func setKeyboard(_ settings: KeyboardSettings) {
         guard let hostPlatform = menuState.hostPlatform else { return }
         menuState.keyboard = settings
+        fillSendKeysMenu()
         session?.setKeyboardProfile(profile: settings.profile(host: hostPlatform))
         setClickMappings(settings.clickMappings ?? [])
         updatePenInput()
