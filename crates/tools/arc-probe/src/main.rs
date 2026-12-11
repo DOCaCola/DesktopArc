@@ -714,7 +714,8 @@ fn main() -> anyhow::Result<()> {
                     session.console_sign_in(user.clone(), console_password.clone());
                 }
             }
-            SessionState::Streaming { displays, notice } => {
+            SessionState::Streaming { displays, virtual_displays, notice } => {
+                println!("streaming {}", if virtual_displays { "virtual displays" } else { "host displays" });
                 for display in &displays {
                     println!(
                         "streaming display {}: {:?} {:?}{} {}x{} @ {} mHz from {}",

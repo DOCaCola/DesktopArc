@@ -1197,7 +1197,8 @@ impl Worker {
             self.display_mids.insert(streamed.display, streamed.mid.clone());
         }
         let displays = status.displays.into_iter().map(streamed_info).collect();
-        self.delegate.on_state(SessionState::Streaming { displays, notice: status.notice });
+        let virtual_displays = status.mode != DisplayMode::HostDisplays as i32;
+        self.delegate.on_state(SessionState::Streaming { displays, virtual_displays, notice: status.notice });
     }
 
     /// Passes an access unit to the video sink. After loss, frames wait for

@@ -647,6 +647,10 @@ pub enum SessionState {
     /// example when the host switched encoders.
     Streaming {
         displays: Vec<StreamedDisplayInfo>,
+        /// The host streams virtual displays. False after the host moved the
+        /// session to its own monitors, for example after the local restore
+        /// shortcut or when another program removed the virtual displays.
+        virtual_displays: bool,
         /// Message for the user, for example after the host switched back to its own displays.
         notice: String,
     },
