@@ -108,6 +108,12 @@ private struct SessionMenu: View {
         Toggle("Send System Shortcuts", isOn: capturesSystemShortcuts)
             .keyboardShortcut("s", modifiers: appShortcutModifiers)
             .disabled(session == nil)
+        Toggle("Full Screen", isOn: Binding(
+            get: { state?.isFullScreen ?? false },
+            set: { _ in session?.toggleFullScreen() }
+        ))
+        .keyboardShortcut("f", modifiers: appShortcutModifiers)
+        .disabled(session == nil)
         Divider()
         Button("Add to Computers") { session?.addToComputers() }
             .disabled(!isStreaming || state?.isSaved != false)

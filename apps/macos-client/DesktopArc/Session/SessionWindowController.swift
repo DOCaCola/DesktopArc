@@ -29,6 +29,8 @@ final class SessionMenuState {
     var screenRate = 60
     /// The statistics overlay shows over the video.
     var showsStatistics = UserDefaults.standard.bool(forKey: AppSettings.showsStatistics)
+    /// The window is in full screen, in its own Space or on the current desktop.
+    var isFullScreen = false
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
@@ -111,6 +113,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var displaySleepActivity: NSObjectProtocol?
     /// The host stopped the video because the window is minimized or covered.
     private var isVideoPaused = false
+    /// The window's frame and style before full screen on the current
+    /// desktop, nil outside of it.
+    private var desktopFullScreen: (frame: NSRect, style: NSWindow.StyleMask)?
 
     init(computer: Computer, isSaved: Bool, computers: ComputerStore, nearby: NearbyComputers) {
         self.computer = computer
@@ -129,7 +134,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             onVideoSize: { [weak videoView] size in videoView?.videoSize = size },
             onKeyframeNeeded: { [weak videoView] in videoView?.requestKeyframe() }
         )
-        let window = NSWindow(
+        let window = SessionWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
@@ -141,6 +146,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         // Session windows join each other's tabs, also when macOS prefers tabs.
         window.tabbingIdentifier = "DesktopArc Session"
         super.init(window: window)
+        window.session = self
         videoView.capturesSystemShortcuts = menuState.capturesSystemShortcuts
         window.delegate = self
         configureContent(of: window)
@@ -794,6 +800,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     // MARK: - Window
 
     func windowDidBecomeKey(_ notification: Notification) {
+        if desktopFullScreen != nil {
+            NSApp.presentationOptions = FullScreenMode.barOptions
+        }
         if menuState.isStreaming {
             sendFocusCapsLock()
         }
@@ -801,14 +810,68 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        // Other windows of the app show the menu bar and the Dock.
+        if desktopFullScreen != nil {
+            NSApp.presentationOptions = []
+        }
         // The host must not keep keys or buttons down that the Mac released
         // while another window had focus.
         videoView.releaseAll()
         videoView.updateSystemShortcutTap()
     }
 
+    /// Enters or leaves full screen in the way the settings choose. A window
+    /// in full screen leaves it in the way it entered.
+    func toggleFullScreen() {
+        let window = window as! SessionWindow
+        if let windowed = desktopFullScreen {
+            desktopFullScreen = nil
+            window.styleMask = windowed.style
+            window.setFrame(windowed.frame, display: true)
+            window.toolbar?.isVisible = true
+            NSApp.presentationOptions = []
+            menuState.isFullScreen = false
+        } else if window.styleMask.contains(.fullScreen) || FullScreenMode.current == .space {
+            window.toggleSpaceFullScreen()
+        } else if let screen = window.screen {
+            desktopFullScreen = (window.frame, window.styleMask)
+            window.toolbar?.isVisible = false
+            window.styleMask = .borderless
+            window.setFrame(screen.frame, display: true)
+            NSApp.presentationOptions = FullScreenMode.barOptions
+            enteredFullScreen()
+        }
+    }
+
+    func window(
+        _ window: NSWindow,
+        willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions = []
+    ) -> NSApplication.PresentationOptions {
+        let options = FullScreenMode.barOptions.union(.fullScreen)
+        // The toolbar comes and goes with the menu bar.
+        return options.contains(.autoHideMenuBar) ? options.union(.autoHideToolbar) : options
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        if FullScreenMode.barOptions.contains(.hideMenuBar) {
+            window?.toolbar?.isVisible = false
+        }
+    }
+
     func windowDidEnterFullScreen(_ notification: Notification) {
-        showNameOverlay()
+        enteredFullScreen()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        window?.toolbar?.isVisible = true
+        menuState.isFullScreen = false
+    }
+
+    private func enteredFullScreen() {
+        menuState.isFullScreen = true
+        if UserDefaults.standard.bool(forKey: AppSettings.fullScreenShowsName) {
+            showNameOverlay()
+        }
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
