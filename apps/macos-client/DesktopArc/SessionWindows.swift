@@ -17,6 +17,8 @@ final class SessionWindows: NSObject {
     @ObservationIgnored private let computers: ComputerStore
     @ObservationIgnored private let nearby: NearbyComputers
     @ObservationIgnored private var controllers: [NSWindowController] = []
+    /// The computers with an open session window, once for each window.
+    private(set) var sessionComputerIDs: [Computer.ID] = []
     /// The video window the user works in.
     private(set) var keyVideoWindow: VideoWindowController?
     /// The session window that was key last, which takes new tabs.
@@ -72,7 +74,19 @@ final class SessionWindows: NSObject {
 
     private func open(_ controller: NSWindowController) {
         controllers.append(controller)
+        updateSessionComputerIDs()
         controller.showWindow(nil)
+    }
+
+    /// Closes the session windows of a computer, which disconnects their sessions.
+    func disconnect(_ computerID: Computer.ID) {
+        for case let session as SessionWindowController in controllers where session.computerID == computerID {
+            session.close()
+        }
+    }
+
+    private func updateSessionComputerIDs() {
+        sessionComputerIDs = controllers.compactMap { ($0 as? SessionWindowController)?.computerID }
     }
 
     /// Connects to the saved computer at this address, or else without saving
@@ -103,6 +117,7 @@ final class SessionWindows: NSObject {
 
     private func windowClosed(_ controller: NSWindowController?) {
         controllers.removeAll { $0 === controller }
+        updateSessionComputerIDs()
         if keyVideoWindow === controller {
             keyVideoWindow = nil
         }

@@ -112,6 +112,8 @@ struct Computer: Identifiable, Codable, Hashable {
     /// The host's platform, learned at the first sign-in.
     var platform: Platform?
     var lastConnected: Date?
+    /// When the host last answered on the local network, as far as this Mac saw it.
+    var lastSeen: Date?
     /// Shown under Favorites in the sidebar. Nil means false.
     var isFavorite: Bool?
     /// Tags such as "Home" or "Work/Servers", where a slash nests a tag in another.
