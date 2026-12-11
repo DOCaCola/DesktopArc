@@ -27,18 +27,20 @@ const MAX_SID_SIZE: usize = 68;
 /// Errors that describe the account or the credentials. The client sees the
 /// same rejection for all of them, so a caller cannot probe which accounts
 /// exist or are disabled. The log keeps the detail.
-const REJECTIONS: [WIN32_ERROR; 10] = [
+const REJECTIONS: [WIN32_ERROR; 8] = [
     ERROR_LOGON_FAILURE,
     ERROR_ACCOUNT_RESTRICTION,
     ERROR_ACCOUNT_DISABLED,
     ERROR_ACCOUNT_EXPIRED,
     ERROR_ACCOUNT_LOCKED_OUT,
-    ERROR_PASSWORD_EXPIRED,
-    ERROR_PASSWORD_MUST_CHANGE,
     ERROR_LOGON_TYPE_NOT_GRANTED,
     ERROR_INVALID_LOGON_HOURS,
     ERROR_INVALID_WORKSTATION,
 ];
+
+/// Errors that Windows returns only after the password checked out, so the
+/// client may learn that the password needs changing.
+const PASSWORD_CHANGES: [WIN32_ERROR; 2] = [ERROR_PASSWORD_EXPIRED, ERROR_PASSWORD_MUST_CHANGE];
 
 pub struct WindowsAuthenticator;
 
@@ -62,6 +64,9 @@ impl Authenticator for WindowsAuthenticator {
             tracing::info!(user = user_name, %error, "LogonUser refused the sign-in");
             if REJECTIONS.iter().any(|rejection| error.code() == rejection.to_hresult()) {
                 return Err(AuthError::Rejected);
+            }
+            if PASSWORD_CHANGES.iter().any(|change| error.code() == change.to_hresult()) {
+                return Err(AuthError::PasswordChangeRequired);
             }
             return Err(AuthError::System(error.message()));
         }

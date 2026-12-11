@@ -10,8 +10,8 @@ use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
     ClockReply, CodecCapability, ControlMessage, DisplayRequest, ErrorCode, ErrorReport, FocusLockKeys, FrameTimes,
-    Hello, InputOwnership, Platform, Role, SignIn, SignInChallenge, SignInMethod, SignInResult, StreamSettings,
-    VideoPause,
+    Hello, InputOwnership, Platform, Role, SignIn, SignInChallenge, SignInFailure, SignInMethod, SignInResult,
+    StreamSettings, VideoPause,
 };
 use rand::RngCore;
 
@@ -237,13 +237,15 @@ impl HostSession {
             Method::ResumeToken(_) => (SignInKind::ResumeToken, true),
         };
         if !enabled {
-            return self.reject(kind, "this sign-in method is turned off on the host", false, services);
+            let reason = "this sign-in method is turned off on the host";
+            return self.reject(kind, (SignInFailure::MethodDisabled, reason.into()), false, services);
         }
         if let Some(remaining) = services.limiter.locked(self.client_fingerprint, self.client_address, services.now) {
             let result = SignInResult {
                 success: false,
                 message: "too many failed attempts".into(),
                 retry_after_seconds: remaining.as_secs().max(1) as u32,
+                failure: SignInFailure::TooManyAttempts as i32,
                 ..Default::default()
             };
             return vec![
@@ -260,11 +262,11 @@ impl HostSession {
                 .resume
                 .redeem(&token, self.client_fingerprint, services.now)
                 .map(|grant| VerifiedAccount { name: grant.account, role: grant.role })
-                .ok_or_else(|| "the resume token is unknown or expired".to_string()),
+                .ok_or_else(|| (SignInFailure::ResumeExpired, "the resume token is unknown or expired".into())),
         };
         match outcome {
             Ok(account) => self.accept(account, kind, services),
-            Err(reason) => self.reject(kind, &reason, true, services),
+            Err(rejection) => self.reject(kind, rejection, true, services),
         }
     }
 
@@ -274,11 +276,12 @@ impl HostSession {
         password: &str,
         pair_device: bool,
         services: &mut SignInServices<'_>,
-    ) -> Result<VerifiedAccount, String> {
+    ) -> Result<VerifiedAccount, Rejection> {
+        let rejection = |error: AuthError| (error.failure(), error.to_string());
         if password.is_empty() {
-            return Err(AuthError::EmptyPassword.to_string());
+            return Err(rejection(AuthError::EmptyPassword));
         }
-        let account = services.authenticator.verify(user_name, password).map_err(|error| error.to_string())?;
+        let account = services.authenticator.verify(user_name, password).map_err(rejection)?;
         if pair_device {
             let device_name = self.client_hello.as_ref().map(|hello| hello.device_name.clone()).unwrap_or_default();
             let record = PairedDevice {
@@ -295,11 +298,15 @@ impl HostSession {
         Ok(account)
     }
 
-    fn paired_device(&self, signature: &[u8], services: &mut SignInServices<'_>) -> Result<VerifiedAccount, String> {
-        let device = services.paired.get(&self.client_fingerprint).ok_or("this device is not paired")?;
-        let role = Role::try_from(device.role).map_err(|_| "the pairing record is invalid")?;
+    fn paired_device(&self, signature: &[u8], services: &mut SignInServices<'_>) -> Result<VerifiedAccount, Rejection> {
+        let device = services
+            .paired
+            .get(&self.client_fingerprint)
+            .ok_or_else(|| (SignInFailure::NotPaired, "this device is not paired".into()))?;
+        let role = Role::try_from(device.role)
+            .map_err(|_| (SignInFailure::HostError, "the pairing record is invalid".to_string()))?;
         arc_identity::verify_challenge(&self.client_key, &self.host_fingerprint, &self.challenge, signature)
-            .map_err(|_| "the device proof is invalid")?;
+            .map_err(|_| (SignInFailure::NotPaired, "the device proof is invalid".to_string()))?;
         Ok(VerifiedAccount { name: device.account.clone(), role })
     }
 
@@ -328,6 +335,7 @@ impl HostSession {
             account_name: account.name.clone(),
             resume_token: token,
             mac_addresses: self.info.mac_addresses.clone(),
+            failure: SignInFailure::Unspecified as i32,
         };
         vec![
             HostAction::Send(Body::SignInResult(result)),
@@ -339,7 +347,7 @@ impl HostSession {
     fn reject(
         &mut self,
         kind: SignInKind,
-        reason: &str,
+        (failure, reason): Rejection,
         counts_toward_limit: bool,
         services: &mut SignInServices<'_>,
     ) -> Vec<HostAction> {
@@ -350,12 +358,14 @@ impl HostSession {
             .limiter
             .locked(self.client_fingerprint, self.client_address, services.now)
             .map_or(0, |remaining| remaining.as_secs().max(1) as u32);
-        let result =
-            SignInResult { success: false, message: reason.to_string(), retry_after_seconds, ..Default::default() };
-        vec![
-            HostAction::Send(Body::SignInResult(result)),
-            HostAction::SignInFailed { kind, reason: reason.to_string() },
-        ]
+        let result = SignInResult {
+            success: false,
+            message: reason.clone(),
+            retry_after_seconds,
+            failure: failure as i32,
+            ..Default::default()
+        };
+        vec![HostAction::Send(Body::SignInResult(result)), HostAction::SignInFailed { kind, reason }]
     }
 
     fn signed_in(&mut self, body: Body) -> Vec<HostAction> {
@@ -400,6 +410,9 @@ impl HostSession {
         actions
     }
 }
+
+/// Why a sign-in failed, and the message for the client and the audit log.
+type Rejection = (SignInFailure, String);
 
 fn invalid(message: &str) -> HostAction {
     HostAction::Send(Body::Error(ErrorReport {
