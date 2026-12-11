@@ -23,6 +23,9 @@ final class DisplayWindowController: NSWindowController, NSWindowDelegate {
         let content = NSView()
         videoView.frame = content.bounds
         videoView.autoresizingMask = [.width, .height]
+        // The arrangement view hides views it has no display for, and the
+        // view came from there before the session streamed this display.
+        videoView.isHidden = false
         content.addSubview(videoView)
         window.contentView = content
         super.init(window: window)
