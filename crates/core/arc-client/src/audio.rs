@@ -3,7 +3,8 @@
 //! Host sound for the native clients, design document 13.
 //!
 //! The session thread decodes Opus into a lock-free ring buffer. The client's
-//! audio output pulls interleaved stereo at 48 kHz through
+//! audio output pulls interleaved samples at 48 kHz in the channel order of
+//! its speaker layout through
 //! `arc_client_read_audio`, declared in `include/arc_client.h`, from its
 //! real-time render callback. The playout side holds back sound until the
 //! buffer reaches its delay, starting at 20 ms. Each underrun adds 10 ms up
@@ -12,6 +13,13 @@
 //! The low-latency mode works between 10 and 40 ms with a smaller margin,
 //! and the user's sync delay adds to the delay to hold sound back for a
 //! picture that trails it.
+//!
+//! Host sound arrives as Opus multistream packets in the layout of the
+//! host's last AudioFormat message, stereo until the first one, with the
+//! channels in Vorbis order. The receiver puts each channel on the client's
+//! speaker in the order front left, front right, center, LFE, rear left, rear
+//! right, side left, side right, as far as the layout has them. The rear pair
+//! of 5.1 sound plays on the side pair of 7.1 speakers.
 //!
 //! The microphone runs the other way. The client's input callback writes
 //! mono samples at 48 kHz through `arc_client_write_microphone` into a ring
@@ -22,13 +30,15 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use arc_audio::{FRAME_SAMPLES, OpusDecoder, OpusEncoder, SAMPLE_RATE};
+use anyhow::Context;
+use arc_audio::{FRAME_SAMPLES, MultistreamDecoder, MultistreamLayout, OpusEncoder, SAMPLE_RATE};
 use arc_transport::AudioPacket;
 use rtrb::{Consumer, Producer, RingBuffer};
 
-const CHANNELS: usize = 2;
-/// Interleaved samples in one millisecond.
-const SAMPLES_PER_MS: usize = SAMPLE_RATE as usize / 1000 * CHANNELS;
+use crate::SpeakerLayout;
+
+/// Frames in one millisecond.
+const FRAMES_PER_MS: usize = SAMPLE_RATE as usize / 1000;
 /// Room in the ring buffer, enough for the longest delay and a burst on top.
 const RING_MS: usize = 1000;
 const DELAY_STEP_MS: usize = 10;
@@ -62,20 +72,25 @@ static PLAYOUTS: LazyLock<Mutex<HashMap<u64, Playout>>> = LazyLock::new(|| Mutex
 /// when sending starts or stops.
 static MICROPHONES: LazyLock<Mutex<HashMap<u64, Producer<f32>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Fills `frames` stereo frames of `out`, 2 × `frames` floats, with the
-/// session's host sound, and the rest with silence. Returns the number of
-/// frames that carry sound. A session without sound, or one that ended, gives
-/// silence.
+/// Fills `frames` frames of `out` with the session's host sound, and the
+/// rest with silence. A frame holds `channels` floats, the channel count of
+/// the session's `ClientConfig.speakers`. Returns the number of frames that
+/// carry sound. A session without sound, or one that ended, gives silence.
 ///
 /// # Safety
-/// `out` must point to `2 * frames` writable floats.
+/// `out` must point to `channels * frames` writable floats.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn arc_client_read_audio(session_id: u64, out: *mut f32, frames: usize) -> usize {
+pub unsafe extern "C" fn arc_client_read_audio(
+    session_id: u64,
+    out: *mut f32,
+    frames: usize,
+    channels: usize,
+) -> usize {
     // The caller guarantees the buffer's size.
-    let out = unsafe { std::slice::from_raw_parts_mut(out, frames * CHANNELS) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, frames * channels) };
     let mut playouts = PLAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
     match playouts.get_mut(&session_id) {
-        Some(playout) => playout.read(out) / CHANNELS,
+        Some(playout) => playout.read(out) / channels,
         None => {
             out.fill(0.0);
             0
@@ -110,16 +125,31 @@ pub unsafe extern "C" fn arc_client_write_microphone(session_id: u64, samples: *
 /// The session thread's side, which decodes packets into the ring buffer.
 pub(crate) struct SoundReceiver {
     session_id: u64,
-    decoder: OpusDecoder,
+    speakers: SpeakerLayout,
+    decoder: MultistreamDecoder,
+    /// For each speaker, the decoded channel it plays, or silence.
+    speaker_sources: Vec<Option<usize>>,
     producer: Producer<f32>,
 }
 
 impl SoundReceiver {
-    pub(crate) fn new(session_id: u64) -> anyhow::Result<SoundReceiver> {
-        let decoder = OpusDecoder::new(CHANNELS as u16)?;
-        let (producer, consumer) = RingBuffer::new(RING_MS * SAMPLES_PER_MS);
-        PLAYOUTS.lock().unwrap_or_else(PoisonError::into_inner).insert(session_id, Playout::new(consumer));
-        Ok(SoundReceiver { session_id, decoder, producer })
+    pub(crate) fn new(session_id: u64, speakers: SpeakerLayout) -> anyhow::Result<SoundReceiver> {
+        let decoder = MultistreamDecoder::new(&MultistreamLayout::stereo())?;
+        let speaker_sources = speaker_sources(2, speakers).expect("stereo plays on every layout");
+        let channels = speaker_channels(speakers);
+        let (producer, consumer) = RingBuffer::new(RING_MS * FRAMES_PER_MS * channels);
+        PLAYOUTS.lock().unwrap_or_else(PoisonError::into_inner).insert(session_id, Playout::new(consumer, channels));
+        Ok(SoundReceiver { session_id, speakers, decoder, speaker_sources, producer })
+    }
+
+    /// Decodes the following packets in the host's new layout.
+    pub(crate) fn set_format(&mut self, layout: &MultistreamLayout) -> anyhow::Result<()> {
+        let speaker_sources = speaker_sources(layout.channels.into(), self.speakers).with_context(|| {
+            format!("the host sends {} sound channels, which {:?} speakers do not take", layout.channels, self.speakers)
+        })?;
+        self.decoder = MultistreamDecoder::new(layout)?;
+        self.speaker_sources = speaker_sources;
+        Ok(())
     }
 
     /// Sets the user's sync delay, up to `MAX_SYNC_DELAY_MS`, and the low-latency mode.
@@ -139,13 +169,17 @@ impl SoundReceiver {
     }
 
     fn decode(&mut self, packet: &[u8]) {
-        let samples = match self.decoder.decode(packet) {
-            Ok(samples) => samples,
+        let decoded = match self.decoder.decode(packet) {
+            Ok(decoded) => decoded,
             Err(error) => {
                 tracing::debug!(%error, "sound packet does not decode");
                 return;
             }
         };
+        let samples: Vec<f32> = decoded
+            .chunks_exact(self.decoder.channels())
+            .flat_map(|frame| self.speaker_sources.iter().map(|source| source.map_or(0.0, |channel| frame[channel])))
+            .collect();
         // A full buffer means nobody plays the sound, so the samples go.
         if let Ok(mut chunk) = self.producer.write_chunk(samples.len()) {
             let (first, second) = chunk.as_mut_slices();
@@ -160,6 +194,33 @@ impl Drop for SoundReceiver {
     fn drop(&mut self) {
         PLAYOUTS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.session_id);
     }
+}
+
+pub(crate) fn speaker_channels(speakers: SpeakerLayout) -> usize {
+    match speakers {
+        SpeakerLayout::Stereo => 2,
+        SpeakerLayout::Surround51 => 6,
+        SpeakerLayout::Surround71 => 8,
+    }
+}
+
+/// For each of the client's speakers, the channel of the host's Vorbis order
+/// that plays on it, None for silence. None when the speakers do not take the
+/// host's channel count.
+fn speaker_sources(host_channels: usize, speakers: SpeakerLayout) -> Option<Vec<Option<usize>>> {
+    // Vorbis order: front left, center, front right, then the side pair for
+    // 7.1, the rear pair, and LFE last. The speakers' order: front left,
+    // front right, center, LFE, rear left, rear right, side left, side right.
+    let sources: &[Option<usize>] = match (host_channels, speakers) {
+        (2, _) => &[Some(0), Some(1)],
+        (6, SpeakerLayout::Surround51) => &[Some(0), Some(2), Some(1), Some(5), Some(3), Some(4)],
+        (6, SpeakerLayout::Surround71) => &[Some(0), Some(2), Some(1), Some(5), None, None, Some(3), Some(4)],
+        (8, SpeakerLayout::Surround71) => &[Some(0), Some(2), Some(1), Some(7), Some(5), Some(6), Some(3), Some(4)],
+        _ => return None,
+    };
+    let mut sources = sources.to_vec();
+    sources.resize(speaker_channels(speakers), None);
+    Some(sources)
 }
 
 /// The session thread's side of the microphone, which exists while the
@@ -208,6 +269,8 @@ impl Drop for MicrophoneSender {
 
 struct Playout {
     consumer: Consumer<f32>,
+    /// Channels in a frame of the ring buffer.
+    channels: usize,
     buffering: Buffering,
     /// The jitter delay, which follows underruns.
     delay_ms: usize,
@@ -220,9 +283,10 @@ struct Playout {
 }
 
 impl Playout {
-    fn new(consumer: Consumer<f32>) -> Playout {
+    fn new(consumer: Consumer<f32>, channels: usize) -> Playout {
         Playout {
             consumer,
+            channels,
             buffering: NORMAL,
             delay_ms: NORMAL.min_delay_ms,
             sync_delay_ms: 0,
@@ -244,14 +308,15 @@ impl Playout {
 
     /// Returns the number of samples that carry sound.
     fn read(&mut self, out: &mut [f32]) -> usize {
-        let delay = (self.delay_ms + self.sync_delay_ms) * SAMPLES_PER_MS;
+        let samples_per_ms = FRAMES_PER_MS * self.channels;
+        let delay = (self.delay_ms + self.sync_delay_ms) * samples_per_ms;
         if !self.playing && self.consumer.slots() < delay {
             out.fill(0.0);
             return 0;
         }
         self.playing = true;
 
-        let excess = self.consumer.slots().saturating_sub(delay + self.buffering.skip_margin_ms * SAMPLES_PER_MS);
+        let excess = self.consumer.slots().saturating_sub(delay + self.buffering.skip_margin_ms * samples_per_ms);
         if excess > 0 {
             self.consumer.read_chunk(excess).expect("the excess is available").commit_all();
         }
@@ -280,9 +345,11 @@ impl Playout {
 mod tests {
     use super::*;
 
+    const SAMPLES_PER_MS: usize = FRAMES_PER_MS * 2;
+
     fn playout() -> (Producer<f32>, Playout) {
         let (producer, consumer) = RingBuffer::new(RING_MS * SAMPLES_PER_MS);
-        (producer, Playout::new(consumer))
+        (producer, Playout::new(consumer, 2))
     }
 
     fn push_ms(producer: &mut Producer<f32>, ms: usize) {
@@ -333,6 +400,49 @@ mod tests {
         assert_eq!(playout.read(&mut out), 0);
         push_ms(&mut producer, 90);
         assert_eq!(playout.read(&mut out), out.len());
+    }
+
+    #[test]
+    fn surround_from_the_host_lands_on_the_right_speakers() {
+        let session_id = u64::MAX - 1;
+        let mut encoder = arc_audio::SurroundEncoder::new(6, 448).unwrap();
+        // Front left, center, front right, rear left, rear right, and LFE
+        // each get a sine with its own amplitude, so every speaker shows
+        // where its channel went. LFE carries only low frequencies.
+        let amplitudes = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let frames: Vec<f32> = (0..FRAME_SAMPLES * 30)
+            .flat_map(|frame| {
+                let time = frame as f32 / SAMPLE_RATE as f32;
+                amplitudes.iter().enumerate().map(move |(channel, amplitude)| {
+                    let frequency = if channel == 5 { 60.0 } else { 1000.0 };
+                    amplitude * (time * frequency * std::f32::consts::TAU).sin()
+                })
+            })
+            .collect();
+        let packets = encoder.push(&frames).unwrap();
+
+        let mut receiver = SoundReceiver::new(session_id, SpeakerLayout::Surround71).unwrap();
+        receiver.set_format(encoder.layout()).unwrap();
+        for packet in &packets {
+            receiver.receive(true, packet);
+        }
+        // The playout skips all but its delay and margin, 60 ms, and 50 ms of the rest are read.
+        let frames_wanted = 5 * FRAME_SAMPLES;
+        let mut out = vec![0f32; 8 * frames_wanted];
+        let frames_read = unsafe { arc_client_read_audio(session_id, out.as_mut_ptr(), frames_wanted, 8) };
+        assert_eq!(frames_read, frames_wanted);
+        let levels: Vec<f32> = (0..8)
+            .map(|speaker| {
+                let power = out.iter().skip(speaker).step_by(8).map(|sample| sample * sample).sum::<f32>();
+                (power / frames_wanted as f32 * 2.0).sqrt()
+            })
+            .collect();
+        // The speakers' order: front left, front right, center, LFE, rear pair, side pair.
+        let expected = [0.1, 0.3, 0.2, 0.6, 0.0, 0.0, 0.4, 0.5];
+        for (speaker, (level, expected)) in levels.iter().zip(expected).enumerate() {
+            assert!((level - expected).abs() < 0.04, "speaker {speaker} plays at {level}, expected {expected}");
+        }
+        assert_eq!(speaker_sources(8, SpeakerLayout::Surround51), None);
     }
 
     #[test]

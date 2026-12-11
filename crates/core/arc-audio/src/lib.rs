@@ -2,6 +2,10 @@
 
 //! Opus encoding and decoding with 10 ms frames at 48 kHz, design document 13.
 
+mod multistream;
+
+pub use multistream::{MultistreamDecoder, MultistreamLayout, SurroundEncoder};
+
 pub const SAMPLE_RATE: u32 = 48_000;
 
 /// Samples per channel in one 10 ms frame.
@@ -15,6 +19,8 @@ const MAX_PACKET: usize = 1500;
 pub enum AudioError {
     #[error("Opus failed: {0}")]
     Opus(#[from] opus::Error),
+    #[error("Opus failed with error code {0}")]
+    Code(i32),
     #[error("unsupported channel count {0}")]
     Channels(u16),
 }
@@ -99,10 +105,12 @@ impl OpusDecoder {
         })
     }
 
-    /// Decodes one packet. An empty packet asks Opus to conceal a lost frame.
+    /// Decodes one packet. An empty packet asks Opus to conceal one lost
+    /// 10 ms frame, because Opus conceals as much as the output holds.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Vec<f32>, AudioError> {
         // 120 ms is the longest frame Opus defines.
-        let mut output = vec![0f32; SAMPLE_RATE as usize / 1000 * 120 * self.channels];
+        let frame_capacity = if packet.is_empty() { FRAME_SAMPLES } else { SAMPLE_RATE as usize / 1000 * 120 };
+        let mut output = vec![0f32; frame_capacity * self.channels];
         let samples = self.decoder.decode_float(packet, &mut output, false)?;
         output.truncate(samples * self.channels);
         Ok(output)

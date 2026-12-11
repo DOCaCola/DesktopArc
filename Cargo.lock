@@ -94,6 +94,7 @@ name = "arc-audio"
 version = "0.1.0"
 dependencies = [
  "opus",
+ "opusic-sys",
  "thiserror 2.0.21",
 ]
 

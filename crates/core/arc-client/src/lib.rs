@@ -274,6 +274,9 @@ pub struct ClientConfig {
     /// The codecs and color formats the client decodes. The session offers
     /// the host only these.
     pub decoders: Vec<DecoderFormat>,
+    /// The speakers that play host sound. `arc_client_read_audio` fills
+    /// frames with their channels, and the host sends at most as many.
+    pub speakers: SpeakerLayout,
     /// Clipboard sharing from the start of the session. `ClientSession::set_clipboard_options` changes it.
     pub clipboard: ClipboardOptions,
     /// File transfer from the start of the session. `ClientSession::set_file_options` changes it.
@@ -506,6 +509,18 @@ pub enum ColorFormat {
 pub struct DecoderFormat {
     pub codec: VideoCodecKind,
     pub format: ColorFormat,
+}
+
+/// The speakers that play host sound, design document 13. Frames from
+/// `arc_client_read_audio` hold front left, front right, center, LFE, rear
+/// left, rear right, side left, and side right, as far as the layout has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SpeakerLayout {
+    Stereo,
+    /// Six channels, front left to rear right.
+    Surround51,
+    /// Eight channels, the six of 5.1 and the side pair.
+    Surround71,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
