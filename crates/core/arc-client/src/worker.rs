@@ -31,9 +31,10 @@ use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
     BandwidthMode, ChromaFormat, ClientScreen, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition,
-    DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, FocusLockKeys, HostAccountCredentials, HostMonitor,
-    HostStatistics, InputOwnership, LogRequest, PairedDeviceProof, Platform, RemoveAccess, Role, SecureAttention,
-    SignIn, SignInMethod, StreamSettings, StreamedDisplay, VideoPause, cursor_message,
+    DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, ErrorCode, FocusLockKeys, HostAccountCredentials,
+    HostMonitor, HostStatistics, InputOwnership, LogRequest, MicrophoneState, PairedDeviceProof, Platform,
+    RemoveAccess, Role, SecureAttention, SignIn, SignInMethod, StreamSettings, StreamedDisplay, VideoPause,
+    cursor_message,
 };
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
@@ -47,9 +48,9 @@ use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
     AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientScreenInfo, CodecPreference, CursorImage,
-    CursorPlacement, HostAudioEndpoint, HostIdentity, HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute,
-    QualityPreference, SessionDelegate, SessionEnd, SessionState, SignInOption, StreamStatistics, StreamedDisplayInfo,
-    VideoCodecKind, VideoSettings, VirtualDisplayOffer,
+    CursorPlacement, HostAudioEndpoint, HostIdentity, HostMicrophoneCable, HostMonitorInfo, HostPlatform, LockKeyState,
+    MediaRoute, QualityPreference, SessionDelegate, SessionEnd, SessionState, SignInOption, StreamStatistics,
+    StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplayOffer,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -533,10 +534,15 @@ impl Worker {
 
     /// Starts or stops sending the microphone. It runs while the user wants
     /// it and the client owns input, which a client that observes never does.
+    /// The host learns when it starts and when the user turns it off. When
+    /// the client loses input, the host stops it on its own.
     fn update_microphone(&mut self) -> anyhow::Result<()> {
         let sending = self.microphone_on && self.owns_input;
         if sending == self.microphone.is_some() {
             return Ok(());
+        }
+        if sending || !self.microphone_on {
+            self.send_control(Body::Microphone(MicrophoneState { on: sending }))?;
         }
         if sending {
             self.microphone = Some(MicrophoneSender::start(self.id)?);
@@ -796,6 +802,12 @@ impl Worker {
                 num_lock: keys.num_lock,
                 scroll_lock: keys.scroll_lock,
             }),
+            // The host has no cable to play the microphone into, so sending it is no use.
+            Body::Error(report) if report.code == ErrorCode::DeviceUnavailable as i32 => {
+                self.microphone_on = false;
+                self.update_microphone()?;
+                self.delegate.on_microphone_unavailable(report.message);
+            }
             Body::Error(report) => self.delegate.on_error(report.message),
             Body::InputOwnership(ownership) => {
                 self.owns_input = ownership.owns_input;
@@ -824,6 +836,10 @@ impl Worker {
                         is_default: endpoint.is_default,
                     })
                     .collect(),
+                list.microphone_cable.map(|cable| HostMicrophoneCable {
+                    render_name: cable.render_name,
+                    capture_name: cable.capture_name,
+                }),
             ),
             other => tracing::debug!(?other, "control message not handled"),
         }

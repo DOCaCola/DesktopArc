@@ -51,6 +51,8 @@ final class SessionMenuState {
     var capturesMouse = false
     /// The host's sound outputs, reported after sign-in and on every change.
     var hostAudioEndpoints: [HostAudioEndpoint]?
+    /// The host's cable for the microphone, reported with the sound outputs.
+    var hostMicrophoneCable: HostMicrophoneCable?
     /// The session takes the microphone, which it does while the settings
     /// turn it on and this Mac controls the host.
     var isMicrophoneSending = false
@@ -565,17 +567,28 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         videoView.setCapturesMouse(true)
     }
 
-    fileprivate func showHostAudioEndpoints(_ endpoints: [HostAudioEndpoint]) {
+    fileprivate func showHostAudioEndpoints(_ endpoints: [HostAudioEndpoint], microphoneCable: HostMicrophoneCable?) {
         // The IDs match the host's logs.
         let names = endpoints.map { "\($0.name) \($0.id)\($0.isDefault ? " default" : "")" }.joined(separator: ", ")
-        Self.logger.notice("Host sound outputs: \(names, privacy: .public)")
+        let cable = microphoneCable.map { "\($0.renderName) to \($0.captureName)" } ?? "none"
+        Self.logger.notice("Host sound outputs: \(names, privacy: .public), microphone cable: \(cable, privacy: .public)")
         menuState.hostAudioEndpoints = endpoints
+        menuState.hostMicrophoneCable = microphoneCable
     }
 
     fileprivate func showMicrophoneSending(_ sending: Bool) {
         Self.logger.notice("Microphone sending: \(sending)")
         menuState.isMicrophoneSending = sending
         updateSessionAudio()
+    }
+
+    /// The host refused the microphone, so it goes off for this computer
+    /// until the user turns it on again.
+    fileprivate func showMicrophoneUnavailable(_ message: String) {
+        var sound = menuState.sound
+        sound.usesMicrophone = false
+        setSound(sound)
+        showMessage("The microphone is off, because \(message).")
     }
 
     private func mouseCaptureChanged(_ captures: Bool) {
@@ -1668,12 +1681,16 @@ private final class SessionEvents: SessionDelegate {
         deliver { $0.applyCaptureHint(hint) }
     }
 
-    func onHostAudioEndpoints(endpoints: [HostAudioEndpoint]) {
-        deliver { $0.showHostAudioEndpoints(endpoints) }
+    func onHostAudioEndpoints(endpoints: [HostAudioEndpoint], microphoneCable: HostMicrophoneCable?) {
+        deliver { $0.showHostAudioEndpoints(endpoints, microphoneCable: microphoneCable) }
     }
 
     func onMicrophoneSending(sending: Bool) {
         deliver { $0.showMicrophoneSending(sending) }
+    }
+
+    func onMicrophoneUnavailable(message: String) {
+        deliver { $0.showMicrophoneUnavailable(message) }
     }
 
     func onHostLog(name: String, size: UInt64, text: String) {

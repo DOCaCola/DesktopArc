@@ -532,6 +532,15 @@ pub struct HostAudioEndpoint {
     pub is_default: bool,
 }
 
+/// The virtual audio cable that carries the microphone to apps on the host, design document 13.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct HostMicrophoneCable {
+    /// The side the host plays the microphone into.
+    pub render_name: String,
+    /// The side apps on the host record from, which users pick as their microphone there.
+    pub capture_name: String,
+}
+
 /// How the host sets the video bitrate, design document 13.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Bandwidth {
@@ -655,14 +664,20 @@ pub trait SessionDelegate: Send + Sync {
     /// The host's output devices, sent after sign-in and whenever one is
     /// added, removed, renamed, or becomes the default. A chosen device that
     /// is missing from the list plays no sound until it returns.
-    fn on_host_audio_endpoints(&self, endpoints: Vec<HostAudioEndpoint>);
+    /// `microphone_cable` is the cable for the microphone, None when the host has none.
+    fn on_host_audio_endpoints(&self, endpoints: Vec<HostAudioEndpoint>, microphone_cable: Option<HostMicrophoneCable>);
     /// The end of one host log file, after `ClientSession::request_host_log`.
     /// `size` is the whole file's size in bytes, `text` at most its last 64 KiB.
     fn on_host_log(&self, name: String, size: u64, text: String);
     /// The session started or stopped taking the microphone through
     /// `arc_client_write_microphone`, after `ClientSession::set_microphone`
-    /// or a change of input ownership. Clients record only while it runs.
+    /// or a change of input ownership. Clients record only while it runs. A
+    /// host without a microphone cable refuses the microphone with
+    /// `on_microphone_unavailable`, and the session turns it off.
     fn on_microphone_sending(&self, sending: bool);
+    /// The host has no cable to play the microphone into, so the session
+    /// turned the microphone off. The message says so for the user.
+    fn on_microphone_unavailable(&self, message: String);
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);

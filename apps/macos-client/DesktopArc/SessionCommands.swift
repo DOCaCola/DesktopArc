@@ -140,6 +140,11 @@ private struct SessionMenu: View {
         ))
         .keyboardShortcut("u", modifiers: appShortcutModifiers)
         .disabled(session == nil)
+        if let cable = state?.hostMicrophoneCable {
+            Text("Apps on the remote computer record the microphone from \(cable.captureName)")
+        } else if state?.hostAudioEndpoints != nil {
+            Text("The remote computer has no virtual audio cable for the microphone")
+        }
         Divider()
         Picker("Key Layout", selection: keyLayout) {
             Text("Mac (Control, Option, Command)").tag(Platform.mac)
