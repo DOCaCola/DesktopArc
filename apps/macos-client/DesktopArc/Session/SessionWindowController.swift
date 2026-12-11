@@ -119,6 +119,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var displaySleepActivity: NSObjectProtocol?
     /// The host stopped the video because the window is minimized or covered.
     private var isVideoPaused = false
+    /// A pause that waits for the window to stay hidden, because a sheet or
+    /// a Space switch hides it only for a moment and a resume costs a keyframe.
+    private var pendingPause: Task<Void, Never>?
+    private static let pauseDelay = Duration.milliseconds(500)
     /// The window's frame and style before full screen on the current
     /// desktop, nil outside of it.
     private var desktopFullScreen: (frame: NSRect, style: NSWindow.StyleMask)?
@@ -457,9 +461,25 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Pauses the video while the window is minimized or covered, so the host
     /// stops capturing and encoding it. The host sends a keyframe on resume.
     private func updateVideoPause() {
-        guard let session, let window, menuState.isStreaming else { return }
-        let paused = !window.occlusionState.contains(.visible)
-        guard paused != isVideoPaused else { return }
+        guard let window, menuState.isStreaming else { return }
+        pendingPause?.cancel()
+        pendingPause = nil
+        if window.occlusionState.contains(.visible) {
+            setVideoPaused(false)
+            return
+        }
+        pendingPause = Task { [weak self] in
+            do {
+                try await Task.sleep(for: Self.pauseDelay)
+            } catch {
+                return
+            }
+            self?.setVideoPaused(true)
+        }
+    }
+
+    private func setVideoPaused(_ paused: Bool) {
+        guard let session, paused != isVideoPaused else { return }
         isVideoPaused = paused
         Self.logger.notice("Video \(paused ? "paused" : "resumed", privacy: .public)")
         session.setVideoPaused(display: videoView.display, paused: paused)
