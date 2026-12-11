@@ -70,6 +70,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// The computer as it will be saved after a successful sign-in and after changes in the session.
     private var computer: Computer
     private let save: (Computer) -> Void
+    private let nearby: NearbyComputers
+    /// The address of the current connection attempt.
+    private var address = ""
+    /// The host answered on the current connection, so it was reachable.
+    private var hostAnswered = false
     private let decoder: VideoDecoder
     private let statusLabel = NSTextField(labelWithString: "")
     private let displayPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -81,9 +86,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Keeps the Mac's display awake while video runs.
     private var displaySleepActivity: NSObjectProtocol?
 
-    init(computer: Computer, isSaved: Bool, computers: ComputerStore) {
+    init(computer: Computer, isSaved: Bool, computers: ComputerStore, nearby: NearbyComputers) {
         self.computer = computer
         save = { computers.save($0) }
+        self.nearby = nearby
         menuState = SessionMenuState(isSaved: isSaved)
         let videoView = VideoView()
         self.videoView = videoView
@@ -109,7 +115,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         if isSaved {
             restoreFrame()
         }
-        connect()
+        connect(to: computer.address)
     }
 
     @available(*, unavailable)
@@ -149,8 +155,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         window?.setFrameAutosaveName("Session \(computer.id.uuidString)")
     }
 
-    private func connect() {
+    private func connect(to address: String) {
         showStatus("Connecting to \(computer.name)…")
+        self.address = address
+        hostAnswered = false
         let keyPath: String
         do {
             keyPath = try Self.deviceKeyPath()
@@ -159,7 +167,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             return
         }
         let config = ClientConfig(
-            host: computer.address,
+            host: address,
             port: computer.port,
             keyPath: keyPath,
             deviceName: Host.current().localizedName ?? "Mac",
@@ -174,6 +182,22 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         self.session = session
     }
 
+    /// A saved computer that also advertises on the local network keeps its
+    /// own address, and a connection there that never reached the host
+    /// tries the advertised address once. Returns whether it started that connection.
+    private func connectToAdvertisedAddress() -> Bool {
+        guard let session, !hostAnswered, menuState.isSaved,
+              let advertised = nearby.host(matching: computer)?.connectAddress, advertised != address
+        else {
+            return false
+        }
+        Self.logger.notice("Trying the address the host advertises on the local network")
+        // The failed session sends no more frames.
+        arc_client_set_video_sink(session.id(), nil, nil)
+        connect(to: advertised)
+        return true
+    }
+
     // MARK: - Session events
 
     fileprivate func apply(_ state: SessionState) {
@@ -183,6 +207,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showStatus("Connecting to \(computer.name)…")
         case .awaitingSignIn(let host, let options):
             Self.logger.notice("Host answered, awaiting sign-in")
+            hostAnswered = true
             awaitSignIn(host: host, options: options)
         case .signInFailed(let message, let retryAfterSeconds):
             Self.logger.notice("Sign-in failed: \(message, privacy: .public)")
@@ -242,6 +267,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showStatus("Reconnecting to \(computer.name)…")
         case .closed(let reason):
             Self.logger.notice("Closed: \(reason, privacy: .public)")
+            if connectToAdvertisedAddress() {
+                return
+            }
             dismissSignIn()
             showStatus(reason)
             displayPopUp.isEnabled = false
@@ -523,6 +551,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             arc_client_set_video_sink(session.id(), nil, nil)
             session.disconnect()
         }
+        // The session's last state change finds no session to retry.
+        session = nil
         endDisplaySleepActivity()
         onClose?()
     }

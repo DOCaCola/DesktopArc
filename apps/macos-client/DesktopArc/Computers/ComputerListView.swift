@@ -9,14 +9,23 @@ final class ComputerListState {
     var isConnectingToAddress = false
 }
 
+/// A row of the computer list. Nearby hosts go by their names, which are
+/// unique on the local network.
+private enum ListItem: Hashable {
+    case saved(Computer.ID)
+    case nearby(String)
+}
+
 struct ComputerListView: View {
     let computers: ComputerStore
+    let nearby: NearbyComputers
     let windows: SessionWindows
     @Bindable var state: ComputerListState
 
-    @State private var selection: Set<Computer.ID> = []
+    @State private var selection: Set<ListItem> = []
     @State private var editedComputer: Computer?
     @State private var searchText = ""
+    @AppStorage(AppSettings.showsNearbyComputers) private var showsNearbyComputers = true
 
     var body: some View {
         List(selection: $selection) {
@@ -29,46 +38,44 @@ struct ComputerListView: View {
                 .buttonStyle(.plain)
                 .selectionDisabled()
             }
-            ForEach(shownComputers) { computer in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(computer.name)
-                            .font(.headline)
-                        Text(verbatim: HostAddress(host: computer.address, port: computer.port).text)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if let lastConnected = computer.lastConnected {
-                        Text(lastConnected, format: .relative(presentation: .named))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .help("Last connected")
-                    }
+            if !shownComputers.isEmpty {
+                Section("Computers") {
+                    ForEach(shownComputers, content: savedRow)
                 }
-                .padding(.vertical, 4)
+            }
+            if !shownNearbyHosts.isEmpty {
+                Section("Nearby") {
+                    ForEach(shownNearbyHosts, id: \.name, content: nearbyRow)
+                }
             }
         }
         .searchable(text: $searchText, placement: .toolbar, prompt: "Search or enter an address")
         .onSubmit(of: .search) {
-            if shownComputers.isEmpty, let address = typedAddress {
+            if shownComputers.isEmpty, shownNearbyHosts.isEmpty, let address = typedAddress {
                 connect(to: address)
             }
         }
-        .contextMenu(forSelectionType: Computer.ID.self) { ids in
-            let chosen = computers(withIDs: ids)
+        .contextMenu(forSelectionType: ListItem.self) { items in
+            let chosen = savedComputers(in: items)
+            let hosts = nearbyHosts(in: items)
+            if !items.isEmpty {
+                Button("Connect") { connect(items) }
+            }
+            if !hosts.isEmpty {
+                Button("Add to Computers") { hosts.forEach(add) }
+            }
             if !chosen.isEmpty {
-                Button("Connect") { chosen.forEach(connect) }
                 Button("Edit…") { editedComputer = chosen.first }
-                    .disabled(chosen.count > 1)
+                    .disabled(items.count > 1)
                 Button("Duplicate") { chosen.forEach(computers.duplicate) }
                 Divider()
                 Button("Delete", role: .destructive) { chosen.forEach(computers.remove) }
             }
-        } primaryAction: { ids in
-            computers(withIDs: ids).forEach(connect)
+        } primaryAction: { items in
+            connect(items)
         }
         .overlay {
-            if computers.computers.isEmpty, searchText.isEmpty {
+            if computers.computers.isEmpty, nearbyOnlyHosts.isEmpty, searchText.isEmpty {
                 ContentUnavailableView {
                     Label("No Computers", systemImage: "desktopcomputer")
                 } description: {
@@ -83,9 +90,19 @@ struct ComputerListView: View {
             Button("Connect to Address", systemImage: "bolt.horizontal") { state.isConnectingToAddress = true }
             Button("Add Computer", systemImage: "plus") { editedComputer = newComputer() }
             Button("Connect", systemImage: "play.fill") {
-                computers(withIDs: selection).forEach(connect)
+                connect(selection)
             }
             .disabled(selection.isEmpty)
+        }
+        .onChange(of: showsNearbyComputers, initial: true) { _, shows in
+            if shows {
+                nearby.start()
+            } else {
+                nearby.stop()
+            }
+        }
+        .onDisappear {
+            nearby.stop()
         }
         .sheet(item: $editedComputer) { computer in
             ComputerEditor(computer: computer) { computers.save($0) }
@@ -96,10 +113,47 @@ struct ComputerListView: View {
         .frame(minWidth: 360, minHeight: 280)
     }
 
+    private func savedRow(_ computer: Computer) -> some View {
+        ComputerRow(name: computer.name, address: HostAddress(host: computer.address, port: computer.port), platform: computer.platform) {
+            if let host = nearby.host(matching: computer) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .foregroundStyle(.green)
+                    .help("On the local network at \(host.addresses.joined(separator: ", "))")
+                    .accessibilityLabel("On the local network")
+            }
+            if let lastConnected = computer.lastConnected {
+                Text(lastConnected, format: .relative(presentation: .named))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .help("Last connected")
+            }
+        }
+        .tag(ListItem.saved(computer.id))
+    }
+
+    private func nearbyRow(_ host: NearbyHostInfo) -> some View {
+        let address = HostAddress(host: host.connectAddress, port: host.port)
+        return ComputerRow(name: host.name, address: address, platform: host.platform.map(Platform.init)) {}
+            .tag(ListItem.nearby(host.name))
+    }
+
     private var shownComputers: [Computer] {
         guard !searchText.isEmpty else { return computers.computers }
         return computers.computers.filter {
             $0.name.localizedStandardContains(searchText) || $0.address.localizedStandardContains(searchText)
+        }
+    }
+
+    /// Nearby hosts that match no saved computer, which shows them itself.
+    private var nearbyOnlyHosts: [NearbyHostInfo] {
+        let savedIDs = Set(computers.computers.compactMap(\.hostID))
+        return nearby.hosts.filter { host in host.id.map { !savedIDs.contains($0) } ?? true }
+    }
+
+    private var shownNearbyHosts: [NearbyHostInfo] {
+        guard !searchText.isEmpty else { return nearbyOnlyHosts }
+        return nearbyOnlyHosts.filter { host in
+            host.name.localizedStandardContains(searchText) || host.addresses.contains { $0.localizedStandardContains(searchText) }
         }
     }
 
@@ -113,17 +167,33 @@ struct ComputerListView: View {
         return address
     }
 
-    /// The computers with these identities, in list order.
-    private func computers(withIDs ids: Set<Computer.ID>) -> [Computer] {
-        computers.computers.filter { ids.contains($0.id) }
+    /// The saved computers among the items, in list order.
+    private func savedComputers(in items: Set<ListItem>) -> [Computer] {
+        computers.computers.filter { items.contains(.saved($0.id)) }
+    }
+
+    /// The nearby hosts among the items, in list order.
+    private func nearbyHosts(in items: Set<ListItem>) -> [NearbyHostInfo] {
+        nearby.hosts.filter { items.contains(.nearby($0.name)) }
     }
 
     private func newComputer() -> Computer {
         Computer(name: "", address: "", port: HostAddress.defaultPort)
     }
 
+    private func connect(_ items: Set<ListItem>) {
+        savedComputers(in: items).forEach(connect)
+        for host in nearbyHosts(in: items) {
+            windows.connect(to: host.computer(saving: false), isSaved: false)
+        }
+    }
+
     private func connect(to computer: Computer) {
         windows.connect(to: computer, isSaved: true)
+    }
+
+    private func add(_ host: NearbyHostInfo) {
+        computers.save(host.computer(saving: true))
     }
 
     /// Connects without saving the computer, and remembers the address for the next connection.
@@ -275,4 +345,39 @@ private struct ComputerEditor: View {
 private struct EditedMapping: Identifiable {
     let id = UUID()
     let mapping: KeyMapping?
+}
+
+/// A computer with an icon for its platform, its name and address, and an accessory at the end.
+private struct ComputerRow<Accessory: View>: View {
+    let name: String
+    let address: HostAddress
+    let platform: Platform?
+    @ViewBuilder let accessory: Accessory
+
+    var body: some View {
+        HStack {
+            Image(systemName: iconName)
+                .font(.title2)
+                .foregroundStyle(.secondary)
+                .frame(width: 28)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.headline)
+                Text(verbatim: address.text)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            accessory
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var iconName: String {
+        switch platform {
+        case .mac: "desktopcomputer"
+        case .windows: "pc"
+        case nil: "display"
+        }
+    }
 }

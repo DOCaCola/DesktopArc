@@ -8,7 +8,12 @@ struct DesktopArcApp: App {
 
     var body: some Scene {
         Window("DesktopArc", id: "computers") {
-            ComputerListView(computers: appDelegate.computers, windows: appDelegate.windows, state: appDelegate.computerList)
+            ComputerListView(
+                computers: appDelegate.computers,
+                nearby: appDelegate.nearby,
+                windows: appDelegate.windows,
+                state: appDelegate.computerList
+            )
         }
         .commands {
             CommandGroup(after: .newItem) {
@@ -37,13 +42,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let dockMenuLimit = 8
 
     let computers: ComputerStore
+    let nearby = NearbyComputers()
     let windows: SessionWindows
     let computerList = ComputerListState()
 
     override init() {
         AppSettings.registerDefaults()
         computers = ComputerStore()
-        windows = SessionWindows(computers: computers)
+        windows = SessionWindows(computers: computers, nearby: nearby)
         super.init()
     }
 
