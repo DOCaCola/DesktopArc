@@ -184,7 +184,7 @@ struct ComputerListView: View {
             if let host = nearby.host(matching: computer) {
                 Image(systemName: "dot.radiowaves.left.and.right")
                     .foregroundStyle(.green)
-                    .help("On the local network at \(host.addresses.joined(separator: ", "))")
+                    .help("On the local network at \(host.connectAddress)")
                     .accessibilityLabel("On the local network")
             }
             if let lastConnected = computer.lastConnected {
@@ -199,8 +199,14 @@ struct ComputerListView: View {
 
     private func nearbyRow(_ host: NearbyHostInfo) -> some View {
         let address = HostAddress(host: host.connectAddress, port: host.port)
-        return ComputerRow(name: host.name, address: address, platform: host.platform.map(Platform.init)) {}
-            .tag(ListItem.nearby(host.name))
+        return ComputerRow(name: host.name, address: address, platform: host.platform.map(Platform.init)) {
+            if host.needsNewerClient {
+                Label("Needs a newer DesktopArc", systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .tag(ListItem.nearby(host.name))
     }
 
     private var shownComputers: [Computer] {
