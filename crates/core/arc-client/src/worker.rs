@@ -53,6 +53,7 @@ pub(crate) enum Request {
     HostDisplay(u32),
     Input(InputEvent),
     KeyboardProfile(keymap::KeyboardProfile),
+    KeyCombination(Vec<u16>),
     SecureAttention,
     Keyframe(u32),
     Disconnect,
@@ -243,6 +244,10 @@ impl Worker {
             Request::KeyboardProfile(profile) => {
                 self.keyboard.set_profile(profile.clone());
                 self.chosen_profile = Some(profile);
+            }
+            Request::KeyCombination(usages) => {
+                let actions = self.keyboard.combination(&usages);
+                self.send_key_actions(actions)?;
             }
             Request::SecureAttention => self.send_control(Body::SecureAttention(SecureAttention {}))?,
             Request::Keyframe(display) => {

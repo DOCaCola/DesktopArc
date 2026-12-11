@@ -11,6 +11,7 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] Input records for keys, pointer, buttons, wheel, release all, and Ctrl+Alt+Del
 - [x] Device fingerprint and the macOS key code table for the client's settings and key events
 - [x] Keyboard profile per session, with the default for the host's platform until the client sets one
+- [x] Send keys menu and `send_key_combination`
 - [x] `arc-probe`, a command-line client that signs in, saves video samples, and checks cursor shapes
 - [x] `uniffi-bindgen` for the Swift and Kotlin bindings
 - [x] Build with Rust 1.100.1 for Windows and Apple targets, clippy and rustfmt clean

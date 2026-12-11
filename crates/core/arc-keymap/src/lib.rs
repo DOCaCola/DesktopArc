@@ -9,6 +9,7 @@
 
 pub mod macos;
 pub mod profile;
+pub mod send_keys;
 pub mod usage;
 pub mod windows;
 

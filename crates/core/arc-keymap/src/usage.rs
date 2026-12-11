@@ -4,17 +4,24 @@
 
 pub const A: u16 = 0x04;
 pub const C: u16 = 0x06;
+pub const D: u16 = 0x07;
+pub const E: u16 = 0x08;
 pub const F: u16 = 0x09;
 pub const L: u16 = 0x0F;
 pub const P: u16 = 0x13;
 pub const Q: u16 = 0x14;
+pub const R: u16 = 0x15;
 pub const S: u16 = 0x16;
 pub const T: u16 = 0x17;
 pub const V: u16 = 0x19;
+pub const W: u16 = 0x1A;
 pub const X: u16 = 0x1B;
 pub const Y: u16 = 0x1C;
 pub const Z: u16 = 0x1D;
 pub const DIGIT_1: u16 = 0x1E;
+pub const DIGIT_3: u16 = 0x20;
+pub const DIGIT_4: u16 = 0x21;
+pub const DIGIT_5: u16 = 0x22;
 pub const DIGIT_0: u16 = 0x27;
 pub const ENTER: u16 = 0x28;
 pub const ESCAPE: u16 = 0x29;
