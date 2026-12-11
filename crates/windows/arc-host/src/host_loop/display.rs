@@ -40,6 +40,9 @@ const LOCAL_RESTORE_NOTICE: &str =
 const VIRTUAL_DISPLAY_REMOVED_NOTICE: &str =
     "Another program on the host removed the virtual display, so the session shows a host monitor.";
 
+const HOST_MONITOR_REMOVED_NOTICE: &str =
+    "A host monitor was turned off or disconnected, so the session shows the remaining monitors.";
+
 impl HostLoop {
     /// VDD's device node when virtual displays are installed and turned on
     /// in the settings, or the reason the host offers none.
@@ -384,9 +387,11 @@ impl HostLoop {
         self.begin_restore(after);
     }
 
-    /// The agent lost a display it streams or starts. Without its virtual display the
-    /// session moves to the host monitors, and in host displays mode the
-    /// other displays stream on.
+    /// The agent lost a display it streams or starts. Without its virtual
+    /// display the session moves to the host monitors. In host displays mode
+    /// the remaining monitors start again as displays 0 to n-1, and without
+    /// any the primary monitor streams. The clients learn of it from the
+    /// notice in the display status.
     pub(super) fn display_lost(&mut self, display_id: u32) {
         let Some(session) = self.session.as_mut() else {
             return;
@@ -396,10 +401,19 @@ impl HostLoop {
             self.leave_virtual_displays(VIRTUAL_DISPLAY_REMOVED_NOTICE);
             return;
         }
-        session.flow = Flow::Streaming;
-        session.targets.retain(|target| target.display != display_id);
-        session.streamed.retain(|streamed| streamed.display != display_id);
-        self.send_display_status();
+        session.notice = HOST_MONITOR_REMOVED_NOTICE.into();
+        let host_monitor_indexes = session
+            .targets
+            .iter()
+            .filter(|target| target.display != display_id)
+            .filter_map(|target| self.monitors.iter().find(|monitor| monitor.device_name == target.device_name))
+            .map(|monitor| monitor.index)
+            .collect();
+        self.start_host_displays(&DisplayRequest {
+            mode: DisplayMode::HostDisplays as i32,
+            host_monitor_indexes,
+            ..Default::default()
+        });
     }
 
     /// Starts capture and encoding of the targets with the best codec that
