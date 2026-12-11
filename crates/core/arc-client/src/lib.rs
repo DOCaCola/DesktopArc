@@ -188,6 +188,7 @@ pub struct HostIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct HostMonitorInfo {
     pub index: u32,
+    /// Name from the monitor's EDID, empty for monitors without one.
     pub name: String,
     pub width: u32,
     pub height: u32,

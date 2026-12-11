@@ -93,6 +93,8 @@ message HostMonitor {
   uint32 index = 1;
   // GDI device name such as \\.\DISPLAY1, used by the agent and never shown.
   string device_name = 2;
+  // Name from the monitor's EDID. Empty for monitors without one, which
+  // clients label by their position, for example "Display 2".
   string friendly_name = 3;
   uint32 width_px = 4;
   uint32 height_px = 5;
