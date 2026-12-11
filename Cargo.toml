@@ -94,6 +94,7 @@ turn-client-proto = "0.8"
 turn-client-rustls = "0.2"
 url = "2"
 tracing-appender = "0.2"
+vigem-client = { version = "0.1.4", features = ["unstable_xtarget_notification"] }
 oslog = { version = "0.2", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # uniffi-bindgen-cs 0.12 generates C# for UniFFI 0.32, design document 04.

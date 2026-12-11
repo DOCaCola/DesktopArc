@@ -41,6 +41,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] The display offer names why the host offers no virtual displays, a missing driver, the setting `virtual_displays`, or a driver lookup that failed, and the error for a virtual display request names the same reason. Untested on a Windows host
 - [x] Host setting `keep_virtual_displays`, on by default, reported in the display offer. Off restores the monitors after every session even when the display request asks to keep them. Untested on a Windows host
 - [x] Up to four virtual displays per request at the requested positions, the first one primary, with `max_virtual_displays` of 4 in the display offer. A request for more is refused. Untested on a Windows host
+- [x] Virtual game controllers through an installed ViGEmBus driver, design document 11. The hello offers game controllers when the driver answers, each arrival from the client that owns input plugs in a wired Xbox 360 controller and gets a `GamepadStatus`, states apply in sequence order, and the grip motors a game sets go back as `GamepadFeedback` on every change and every 100 ms while they run. The controllers go when input leaves the client or the session ends. Untested on a Windows host
 
 ## Decisions made while writing
 

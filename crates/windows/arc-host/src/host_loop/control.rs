@@ -19,8 +19,8 @@ use arc_proto::v1::user_command::Body as UserCommand;
 use arc_proto::v1::{
     AgentError, AgentReady, ClipboardMessage, ControlMessage, DisplayMode, DisplayOffer, EncoderStatistics, ErrorCode,
     ErrorReport, HostLogTail, HostStatistics, InputRecords, LocalRestoreShortcut, ParticipantPointer, PauseCapture,
-    PresencePointer, RequestKeyframe, Role, SessionEndReason, SessionEndWarning, StartAudio, StartMicrophone,
-    StreamSettings, VideoPause, VirtualDisplayAbsence, clipboard_message,
+    PresencePointer, RequestKeyframe, Role, StartAudio, StartMicrophone, StreamSettings, VideoPause,
+    VirtualDisplayAbsence, clipboard_message,
 };
 use arc_session::bandwidth::{desired_kbps, per_display_kbps, session_target_kbps};
 use arc_session::signaling::{ByeReason, Signal};
@@ -233,8 +233,7 @@ impl HostLoop {
             Channel::Input | Channel::Pointer | Channel::Pen => self.input(id, channel, data),
             Channel::Clipboard => self.clipboard_from_client(id, data),
             Channel::Files => self.files_from_client(id, data),
-            // The hello does not offer game controllers yet, so clients send no states.
-            Channel::Gamepad => tracing::debug!("controller state on a host without virtual controllers"),
+            Channel::Gamepad => self.gamepad_from_client(id, data),
             Channel::Presence => self.relay_pointer(id, data),
             Channel::Cursor | Channel::CursorPos => {
                 tracing::debug!(channel = channel.label(), "the client sent on a host channel")
@@ -347,14 +346,16 @@ impl HostLoop {
     }
 
     /// Input moved between clients, or a client took or gave it up. The
-    /// clipboard, file transfer, and the microphone follow input, design
-    /// documents 12, 13, and 16. Clipboard sharing restarts when input moves
-    /// between clients, so the host drops what the previous client offered.
+    /// clipboard, file transfer, the microphone, and game controllers follow
+    /// input, design documents 11, 12, 13, and 16. Clipboard sharing restarts
+    /// when input moves between clients, so the host drops what the previous
+    /// client offered. The next client announces its own controllers.
     pub(super) fn control_changed(&mut self, before: Option<ClientId>, after: Option<ClientId>) {
         if let Some(before) = before {
             self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(false)));
             self.microphone(before, false);
             self.user.send(UserCommand::CancelFiles("the client no longer owns input".into()));
+            self.remove_gamepads();
         }
         if after.is_some() {
             self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(true)));
@@ -402,13 +403,8 @@ impl HostLoop {
             HostAction::RemoveAccess => self.remove_access(id),
             HostAction::SendLogs => self.send_logs(id),
             HostAction::Microphone(on) => self.microphone(id, on),
-            // The hello does not offer game controllers yet, so sessions answer arrivals before they get here.
-            HostAction::GamepadArrived(arrived) => {
-                tracing::warn!(index = arrived.index, "controller arrived on a host without virtual controllers")
-            }
-            HostAction::GamepadRemoved(index) => {
-                tracing::warn!(index, "controller removed on a host without virtual controllers")
-            }
+            HostAction::GamepadArrived(arrived) => self.gamepad_arrived(id, arrived),
+            HostAction::GamepadRemoved(index) => self.gamepad_removed(index),
             HostAction::AskApproval(request) => self.ask_approval(id, request),
             HostAction::End(report) => {
                 let message = report.message.clone();
@@ -558,15 +554,7 @@ impl HostLoop {
             client.send(error_body(ErrorCode::InvalidMessage, format!("input records do not decode: {error}")));
             return;
         }
-        client.last_input = Instant::now();
-        if client.end_warning == Some(SessionEndReason::IdleTimeout) {
-            client.end_warning = None;
-            client.send(Body::SessionEndWarning(SessionEndWarning {
-                reason: SessionEndReason::IdleTimeout as i32,
-                seconds_left: 0,
-                withdrawn: true,
-            }));
-        }
+        client.input_arrived();
         let records = InputRecords { records: data };
         // Pen samples go with the pointer records, and the agent tells them apart by their record type.
         self.agent.send(if channel == Channel::Input { Command::Input(records) } else { Command::Pointer(records) });
