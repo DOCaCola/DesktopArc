@@ -103,6 +103,9 @@ When bandwidth runs short, the encoder lowers image quality, frame rate, or both
 | Smoothness | Keeps the frame rate and lowers quality. Game mode uses it ([11](11-keyboard-cursor-and-game-mode.md)) |
 | Sharpness | Keeps quality and lowers the frame rate first, down to 15 fps, for text and design work |
 
+- The Windows host turns the preference into a frame rate in its capture pacing. Balanced lowers the frame rate once a frame at the full rate would get fewer than 0.04 bits per pixel, and Sharpness below 0.1 bits per pixel. Both values are first guesses that spike S3 tunes.
+- The encoder keeps the frame rate it opened with, and its rate control gives each frame the bitrate divided by that rate. The host raises the encoder's bitrate by the ratio of the opened rate to the paced rate, so each paced frame gets its share of the target. A change of the preference during a session takes effect at once, without restarting the encoder.
+
 ## Frame rate limit
 
 - The setting Frame rate offers Match display, the refresh rate of the client screen and the default, or a limit of 30, 60, 90, 120, 144, or 240 fps up to that refresh rate. Rates above 144 fps follow in Phase 4 ([01](01-scope-and-requirements.md)).
