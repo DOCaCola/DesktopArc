@@ -11,10 +11,12 @@ The Windows helper that runs with the token of the user signed in at the console
 - [x] Cancelling the running transfers on command, and failing them when the session ends
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
 - [x] Receiving tested with arc-probe
+- [x] Send to entry in File Explorer that names the connected client while host-to-client transfers are allowed, removed when they no longer are, at session end, and when a helper starts after a crash
+- [x] `arc-user send`, which the entry starts, hands the chosen files to the helper on a request pipe for the signed-in user and SYSTEM, checks the helper's process ID, and shows a message box when the transfer cannot start
+- [x] Sending tested with arc-probe receiving a 30 MiB file, an empty file, and a subfolder, all with matching hashes. The message box path is untested
 
 ## Later
 
-- [ ] Send to entry in File Explorer that names the connected client, for sending host files to the client
 - [ ] Files on the clipboard, with the agent's virtual files for pasting
 - [ ] Entry in the host setup script once `installers/windows` exists
-- [ ] Test sending to a client
+- [ ] Test sending to the Mac client
