@@ -99,6 +99,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-broker-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "arc-capture-dxgi"
 version = "0.1.0"
 dependencies = [
