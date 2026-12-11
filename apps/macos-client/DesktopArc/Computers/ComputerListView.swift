@@ -711,6 +711,10 @@ private struct ComputerEditor: View {
                         HStack {
                             Text(entry.title)
                             Spacer()
+                            if let shortcut = entry.shortcut {
+                                Text("⌃⌥⌘\(shortcut)")
+                                    .foregroundStyle(.secondary)
+                            }
                             Button("Edit…") { editedSendKeys = EditedSendKeys(entry: entry) }
                             Button("Remove", systemImage: "minus.circle") {
                                 keyboard.customSendKeys?.removeAll { $0.id == entry.id }
@@ -776,7 +780,8 @@ private struct ComputerEditor: View {
             }
         }
         .sheet(item: $editedSendKeys) { edited in
-            CustomSendKeysEditor(entry: edited.entry, host: host) { entry in
+            let otherEntries = (keyboard.customSendKeys ?? []).filter { $0.id != edited.entry?.id }
+            CustomSendKeysEditor(entry: edited.entry, host: host, takenShortcuts: Set(otherEntries.compactMap(\.shortcut))) { entry in
                 var entries = keyboard.customSendKeys ?? []
                 if let index = entries.firstIndex(where: { $0.id == entry.id }) {
                     entries[index] = entry

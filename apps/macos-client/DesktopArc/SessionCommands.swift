@@ -98,6 +98,7 @@ private struct SessionMenu: View {
                 Section("Custom") {
                     ForEach(customEntries) { entry in
                         Button(entry.title) { session?.send(entry) }
+                            .keyboardShortcut(entry.shortcut.map { KeyboardShortcut(KeyEquivalent(Character($0)), modifiers: appShortcutModifiers) })
                     }
                 }
             }

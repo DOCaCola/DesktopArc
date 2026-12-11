@@ -68,7 +68,7 @@ The session window has a Send keys menu in its toolbar and in the menu bar. Its 
 
 - An entry sends key records with fixed HID usages. It presses the keys in order and releases them in reverse, bypassing key remapping, the layout switch, and shortcut conversions, so it does the same thing in every profile.
 - Ctrl+Alt+Del travels as a secure attention request, and the Windows service answers it with `SendSAS` ([04](04-architecture.md)). Spike S4 checks whether Windows accepts an injected Win+L or the agent has to call `LockWorkStation`.
-- Users add their own entries per computer, as a key combination or a sequence of combinations, and can bind any entry to a client shortcut.
+- Users add their own entries per computer, as a key combination or a sequence of combinations, and can bind each of them to a client shortcut. The Mac client offers Control, Option, and Command with a digit from 1 to 8, which follows the setting for app shortcuts during sessions. An entry of the built-in menu gets a shortcut as a user entry with the same keys.
 - The host reports Caps Lock, Num Lock, and Scroll Lock whenever they change, and the menu shows their state. The Clear key on full-size Apple keypads carries the HID usage of Num Lock, and the Mac client sends it as Num Lock.
 
 ## Cursor
