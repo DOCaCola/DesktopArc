@@ -19,6 +19,10 @@ pub fn certified_key(key: Arc<dyn DeviceKey>, host_name: &str) -> Result<Arc<Cer
     let remote = RemoteDeviceKey { public_key: encode_public_key(key.verifying_key()), key: key.clone() };
     let key_pair = rcgen::KeyPair::from_remote(Box::new(remote)).map_err(certificate_error)?;
     let mut params = rcgen::CertificateParams::new(vec![host_name.to_string()]).map_err(certificate_error)?;
+    // rcgen picks no serial number without its crypto backend. The first 16
+    // bytes of the fingerprint give every key its own serial that stays the
+    // same across restarts.
+    params.serial_number = Some(rcgen::SerialNumber::from_slice(&key.fingerprint().as_bytes()[..16]));
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, format!("DesktopArc host {}", key.fingerprint().short_id()));

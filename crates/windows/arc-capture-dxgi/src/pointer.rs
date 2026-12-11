@@ -17,7 +17,8 @@ pub struct CursorImage {
     pub height: u32,
     pub hotspot_x: i32,
     pub hotspot_y: i32,
-    /// Width times height pixels in A, R, G, B order.
+    /// Width times height pixels in A, R, G, B order with premultiplied
+    /// alpha, as Desktop Duplication delivers color shapes.
     pub argb: Vec<u8>,
     /// One bit per pixel, most significant bit first, rows padded to whole
     /// bytes. Empty when no pixel inverts.

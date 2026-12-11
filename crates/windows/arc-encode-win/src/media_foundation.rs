@@ -103,6 +103,8 @@ pub fn hardware_encoders(adapter: LUID, codec: Codec) -> Result<Vec<String>, Enc
 pub struct MediaFoundationEncoder {
     name: String,
     codec: Codec,
+    /// Encoded width and height.
+    size: (u32, u32),
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
     codec_api: ICodecAPI,
@@ -130,18 +132,21 @@ impl MediaFoundationEncoder {
             .into_iter()
             .find(|(found, _)| found == name)
             .ok_or_else(|| EncodeError::Missing(name.to_string()))?;
+        let step = |step: &'static str| move |source| EncodeError::Step { step, source };
         unsafe {
-            let transform: IMFTransform = activate.ActivateObject()?;
+            let transform: IMFTransform = activate.ActivateObject().map_err(step("activating the encoder"))?;
             let attributes = transform.GetAttributes()?;
-            attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1).map_err(step("unlocking the asynchronous encoder"))?;
             attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
 
             let mut token = 0u32;
             let mut manager: Option<IMFDXGIDeviceManager> = None;
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
             let manager = manager.expect("MFCreateDXGIDeviceManager succeeded without a manager");
-            manager.ResetDevice(device, token)?;
-            transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+            manager.ResetDevice(device, token).map_err(step("handing the D3D11 device to Media Foundation"))?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+                .map_err(step("handing the device manager to the encoder"))?;
 
             let output_type = media_type(subtype(codec), settings)?;
             output_type.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate_kbps * 1000)?;
@@ -150,38 +155,60 @@ impl MediaFoundationEncoder {
                 _ => eAVEncH264VProfile_Main.0 as u32,
             };
             output_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
-            transform.SetOutputType(0, &output_type, 0)?;
-            transform.SetInputType(0, &media_type(MFVideoFormat_NV12, settings)?, 0)?;
+            transform.SetOutputType(0, &output_type, 0).map_err(step("setting the output type"))?;
+            transform
+                .SetInputType(0, &media_type(MFVideoFormat_NV12, settings)?, 0)
+                .map_err(step("setting the NV12 input type"))?;
 
             let codec_api: ICodecAPI = transform.cast()?;
-            codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true))?;
-            codec_api.SetValue(
-                &CODECAPI_AVEncCommonRateControlMode,
-                &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
-            )?;
-            codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(settings.bitrate_kbps * 1000))?;
-            codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32))?;
-            codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(settings.frame_rate.max(1) * GOP_SECONDS))?;
+            codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true)).map_err(step("low latency mode"))?;
+            codec_api
+                .SetValue(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+                )
+                .map_err(step("constant bitrate mode"))?;
+            codec_api
+                .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(settings.bitrate_kbps * 1000))
+                .map_err(step("the bitrate"))?;
+            // Not every encoder takes these two. NVIDIA's refuse the B-frame
+            // count and produce no B-frames in low latency mode anyway.
+            set_optional(&codec_api, &CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32), "B-frame count");
+            set_optional(
+                &codec_api,
+                &CODECAPI_AVEncMPVGOPSize,
+                &VARIANT::from(settings.frame_rate.max(1) * GOP_SECONDS),
+                "GOP size",
+            );
 
             let stream_info = transform.GetOutputStreamInfo(0)?;
             let provides_samples = stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
 
             transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
-            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(step("starting the stream"))?;
+            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(step("starting the stream"))?;
 
             let events: IMFMediaEventGenerator = transform.cast()?;
-            let converter = Nv12Converter::new(device, context, settings.width, settings.height, settings.frame_rate)?;
+            let (width, height) = settings.coded_size();
+            let converter = Nv12Converter::new(
+                device,
+                context,
+                (settings.width, settings.height),
+                (width, height),
+                settings.frame_rate,
+            )
+            .map_err(step("creating the NV12 converter"))?;
             Ok(MediaFoundationEncoder {
                 name: name.to_string(),
                 codec,
+                size: (width, height),
                 transform,
                 events,
                 codec_api,
                 _manager: manager,
                 converter,
                 provides_samples,
-                output_size: stream_info.cbSize.max(settings.width * settings.height),
+                output_size: stream_info.cbSize.max(width * height),
                 frame_duration: 10_000_000 / settings.frame_rate.max(1) as i64,
                 input_requests: 0,
                 in_flight: std::collections::VecDeque::new(),
@@ -254,11 +281,12 @@ impl MediaFoundationEncoder {
 }
 
 fn media_type(subtype: GUID, settings: &EncoderSettings) -> windows::core::Result<IMFMediaType> {
+    let (width, height) = settings.coded_size();
     unsafe {
         let media_type = MFCreateMediaType()?;
         media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         media_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-        media_type.SetUINT64(&MF_MT_FRAME_SIZE, ((settings.width as u64) << 32) | settings.height as u64)?;
+        media_type.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)?;
         media_type.SetUINT64(&MF_MT_FRAME_RATE, ((settings.frame_rate.max(1) as u64) << 32) | 1)?;
         media_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
@@ -266,6 +294,13 @@ fn media_type(subtype: GUID, settings: &EncoderSettings) -> windows::core::Resul
         media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
         media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
         Ok(media_type)
+    }
+}
+
+/// Sets an encoder property that the encoder may refuse, which leaves its default.
+fn set_optional(codec_api: &ICodecAPI, property: &GUID, value: &VARIANT, name: &str) {
+    if let Err(error) = unsafe { codec_api.SetValue(property, value) } {
+        tracing::info!(property = name, %error, "the encoder keeps its default");
     }
 }
 
@@ -288,6 +323,10 @@ impl VideoEncoder for MediaFoundationEncoder {
 
     fn codec(&self) -> Codec {
         self.codec
+    }
+
+    fn size(&self) -> (u32, u32) {
+        self.size
     }
 
     fn encode(

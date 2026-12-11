@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Connects to a host through arc-client, signs in with a host account,
-//! streams one monitor for a while, and writes the received video to a file.
+//! Connects to a host through arc-client, signs in with a host account or
+//! as a paired device, streams one monitor for a while, and writes the
+//! received video to a file.
 //!
 //! The password comes from the `ARC_PASSWORD` environment variable, so it
 //! stays out of the command line and the shell history.
@@ -17,6 +18,7 @@ use anyhow::{Context, bail};
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
     ClientConfig, ClientSession, CursorImage, CursorPlacement, SessionDelegate, SessionState, StreamedDisplayInfo,
+    device_fingerprint,
 };
 use clap::Parser;
 use crossbeam_channel::{RecvTimeoutError, Sender};
@@ -30,9 +32,10 @@ struct Args {
     host: String,
     #[arg(long, default_value_t = arc_proto::DEFAULT_SIGNALING_PORT)]
     port: u16,
-    /// Account on the host. The password comes from ARC_PASSWORD.
+    /// Account on the host, whose password comes from ARC_PASSWORD. Without
+    /// it the probe signs in as a paired device.
     #[arg(long)]
-    user: String,
+    user: Option<String>,
     /// Index of the host monitor to stream.
     #[arg(long, default_value_t = 0)]
     monitor: u32,
@@ -67,14 +70,20 @@ impl SessionDelegate for Printer {
     }
 
     fn on_cursor_image(&self, image: CursorImage) {
+        // A color channel above its alpha only occurs with straight alpha.
+        let straight =
+            image.argb.chunks_exact(4).filter(|pixel| pixel[1..].iter().any(|&channel| channel > pixel[0])).count();
+        let translucent = image.argb.chunks_exact(4).filter(|pixel| pixel[0] > 0 && pixel[0] < 255).count();
         println!(
-            "cursor shape {:016x}: {}x{}, hotspot {},{}, inverting {}",
+            "cursor shape {:016x}: {}x{}, hotspot {},{}, inverting {}, translucent pixels {}, with a channel above alpha {}",
             image.hash,
             image.width,
             image.height,
             image.hotspot_x,
             image.hotspot_y,
-            !image.inversion_mask.is_empty()
+            !image.inversion_mask.is_empty(),
+            translucent,
+            straight
         );
     }
 
@@ -129,7 +138,12 @@ unsafe extern "C" fn on_video(
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
     let args = Args::parse();
-    let password = std::env::var("ARC_PASSWORD").context("set ARC_PASSWORD to the account's password")?;
+    let password = match &args.user {
+        Some(_) => std::env::var("ARC_PASSWORD").context("set ARC_PASSWORD to the account's password")?,
+        None => String::new(),
+    };
+    let key_path = args.key.to_string_lossy().into_owned();
+    println!("device fingerprint {}", device_fingerprint(key_path.clone())?);
     let file = args.output.as_deref().map(File::create).transpose().context("the output file cannot be created")?;
     let _ = VIDEO.set(Mutex::new(VideoStats { file, ..Default::default() }));
 
@@ -137,7 +151,7 @@ fn main() -> anyhow::Result<()> {
     let config = ClientConfig {
         host: args.host.clone(),
         port: args.port,
-        key_path: args.key.to_string_lossy().into_owned(),
+        key_path,
         device_name: "arc-probe".into(),
         pinned_fingerprint: args.pin.clone(),
         hevc: !args.h264_only,
@@ -167,7 +181,10 @@ fn main() -> anyhow::Result<()> {
                     println!("first use, fingerprint {}", host.fingerprint_display);
                     println!("pin with --pin {}", host.fingerprint);
                 }
-                session.sign_in(args.user.clone(), password.clone(), false);
+                match &args.user {
+                    Some(user) => session.sign_in(user.clone(), password.clone(), false),
+                    None => session.sign_in_paired_device(),
+                }
             }
             SessionState::SignInFailed { message, retry_after_seconds } => {
                 session.disconnect();
@@ -229,10 +246,11 @@ fn main() -> anyhow::Result<()> {
         stats.frames as f64 / seconds.max(0.001),
         stats.bytes as f64 * 8.0 / 1000.0 / seconds.max(0.001)
     );
+    outcome?;
     if stats.frames == 0 {
         bail!("no video arrived");
     }
-    outcome
+    Ok(())
 }
 
 /// Moves the pointer from a quarter to three quarters of the width along the middle.

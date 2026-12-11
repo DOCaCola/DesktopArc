@@ -24,6 +24,8 @@ pub use convert::Nv12Converter;
 pub enum EncodeError {
     #[error("Windows call failed: {0}")]
     Windows(#[from] windows::core::Error),
+    #[error("{step} failed: {source}")]
+    Step { step: &'static str, source: windows::core::Error },
     #[error("OpenH264 failed: {0}")]
     OpenH264(String),
     #[error("no encoder named {0}")]
@@ -43,16 +45,28 @@ pub struct EncodedFrame {
 /// Settings an encoder opens with.
 #[derive(Clone, Debug)]
 pub struct EncoderSettings {
+    /// Size of the captured frames.
     pub width: u32,
     pub height: u32,
     pub frame_rate: u32,
     pub bitrate_kbps: u32,
 }
 
+impl EncoderSettings {
+    /// Size of the encoded video. 4:2:0 chroma covers blocks of 2x2 pixels,
+    /// so a display with an odd width or height loses its last column or row.
+    pub fn coded_size(&self) -> (u32, u32) {
+        (self.width & !1, self.height & !1)
+    }
+}
+
 pub trait VideoEncoder {
     fn name(&self) -> &str;
 
     fn codec(&self) -> Codec;
+
+    /// Width and height of the encoded video, from [`EncoderSettings::coded_size`].
+    fn size(&self) -> (u32, u32);
 
     /// Encodes a BGRA texture from the capture device. Returns every access
     /// unit that became ready, which is usually the one for this frame.

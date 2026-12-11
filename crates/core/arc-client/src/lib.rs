@@ -19,15 +19,32 @@ mod signaling;
 pub mod video;
 mod worker;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use arc_identity::DeviceKey;
 use crossbeam_channel::Sender;
 
 use crate::input::InputEvent;
 use crate::worker::Request;
 
 uniffi::setup_scaffolding!();
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum ClientError {
+    #[error("{message}")]
+    DeviceKey { message: String },
+}
+
+/// Hex fingerprint of this device's key, which creates the key on first use.
+/// Hosts list paired devices by it, so the client shows it in its settings.
+#[uniffi::export]
+pub fn device_fingerprint(key_path: String) -> Result<String, ClientError> {
+    let key = key::load_or_create(Path::new(&key_path))
+        .map_err(|error| ClientError::DeviceKey { message: format!("{error:#}") })?;
+    Ok(key.fingerprint().to_hex())
+}
 
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct ClientConfig {
@@ -146,7 +163,7 @@ pub struct CursorImage {
     pub height: u32,
     pub hotspot_x: i32,
     pub hotspot_y: i32,
-    /// Width times height pixels, 4 bytes each, in A, R, G, B order.
+    /// Width times height pixels, 4 bytes each, in A, R, G, B order with premultiplied alpha.
     pub argb: Vec<u8>,
     /// One bit per pixel, most significant bit first, rows padded to whole
     /// bytes. Set bits invert the screen. Empty when nothing inverts.
