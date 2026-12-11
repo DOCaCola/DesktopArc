@@ -736,10 +736,16 @@ impl HostLoop {
         }));
         let display_error = error.code == ErrorCode::DisplayUnavailable as i32;
         let stream_error = display_error || error.code == ErrorCode::EncoderFailed as i32;
+        let virtual_mode =
+            self.session.as_ref().is_some_and(|session| session.mode == DisplayMode::VirtualDisplaysOnly);
         match self.take_flow() {
             Some(Flow::SavingTopology(..)) if display_error => {}
             Some(Flow::ApplyingTopology) if display_error => self.begin_restore(super::AfterRestore::Nothing),
+            // A virtual display that goes away before its stream starts ends
+            // virtual displays only mode as it does while streaming.
+            Some(Flow::StartingStreams(_)) if display_error && virtual_mode => self.display_lost(error.display),
             Some(Flow::StartingStreams(started)) if stream_error => self.stream_failed(error.display, started),
+            Some(Flow::Streaming) if display_error => self.display_lost(error.display),
             Some(flow) => self.set_flow(flow),
             None => {}
         }
