@@ -33,8 +33,15 @@ final class DisplayArrangementView: NSView {
         arrange()
     }
 
+    /// Takes back a view that showed in a window of its own.
+    func reclaim(_ view: VideoView) {
+        addSubview(view)
+        arrange()
+    }
+
+    /// Arranges the views this view holds. Views in windows of their own stay as they are.
     private func arrange() {
-        for (position, view) in videoViews.enumerated() {
+        for (position, view) in videoViews.enumerated() where view.superview === self {
             view.isHidden = position > 0 && position >= arrangement.count
         }
         guard arrangement.count > 1 else {
@@ -47,7 +54,7 @@ final class DisplayArrangementView: NSView {
             x: bounds.midX - union.width * scale / 2,
             y: bounds.midY - union.height * scale / 2
         )
-        for (rect, view) in zip(arrangement, videoViews) {
+        for (rect, view) in zip(arrangement, videoViews) where view.superview === self {
             view.frame = backingAlignedRect(
                 CGRect(
                     x: origin.x + (rect.minX - union.minX) * scale,

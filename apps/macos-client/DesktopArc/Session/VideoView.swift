@@ -87,9 +87,14 @@ final class VideoView: NSView {
     }
     /// Clicks with one of these modifiers held reach the host as another button.
     var clickMappings: [ClickMapping] = []
-    /// The window's first video view sends the keyboard. Views of further
-    /// host displays send only the mouse.
-    var handlesKeyboard = true
+    /// The window's first video view sends the keyboard, and so does a view
+    /// in a window of its own. Further views in the same window send only the mouse.
+    var handlesKeyboard = true {
+        didSet {
+            updateKeyMonitor()
+            updateSystemShortcutTap()
+        }
+    }
     /// The pointer stays in place and hidden on the Mac, and its motion
     /// reaches the host as relative counts, for games that turn the view
     /// with the mouse.

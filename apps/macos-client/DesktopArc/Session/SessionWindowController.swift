@@ -16,6 +16,8 @@ final class SessionMenuState {
     var virtualDisplayOffer: VirtualDisplayOffer?
     /// The session shows a virtual display.
     var showsVirtualDisplay = false
+    /// Host displays after the first show in windows of their own.
+    var hasDisplayWindows = false
     var display: DisplaySettings
     var isStreaming = false
     /// Known once the host answered.
@@ -166,6 +168,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var pendingResize: Task<Void, Never>?
     /// The size of the last virtual display request.
     private var virtualDisplaySize: VirtualDisplaySize?
+    /// Windows of the host displays after the first, while they show in windows of their own.
+    private var displayWindows: [DisplayWindowController] = []
 
     init(computer: Computer, isSaved: Bool, computers: ComputerStore, nearby: NearbyComputers) {
         self.computer = computer
@@ -424,11 +428,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 )
             }
             streamedDisplays = displays.map(\.display)
-            arrangementView.arrangement = menuState.shownMonitors.compactMap { index in
-                menuState.monitors.first { $0.index == index }.map {
-                    CGRect(x: Int($0.x), y: Int($0.y), width: Int($0.width), height: Int($0.height))
-                }
-            }
+            placeDisplays(count: displays.count)
             updateSoundOutput()
             // Input reaches the host only while video runs.
             for (position, view) in arrangementView.videoViews.enumerated() {
@@ -481,6 +481,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             endDisplaySleepActivity()
             stopClipboard()
             stopSoundOutput()
+            closeDisplayWindows()
             for view in arrangementView.videoViews {
                 view.session = nil
             }
@@ -1093,6 +1094,54 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         useHostDisplays([monitors[(position + 1) % monitors.count].index])
     }
 
+    /// Shows the streamed displays in this window the way the host arranges
+    /// its monitors, or the first here and each further one in a window of
+    /// its own, as the settings choose.
+    private func placeDisplays(count: Int) {
+        let separate = UserDefaults.standard.bool(forKey: AppSettings.displaysInSeparateWindows) && count > 1
+        arrangementView.arrangement = separate ? [] : menuState.shownMonitors.compactMap { index in
+            menuState.monitors.first { $0.index == index }.map {
+                CGRect(x: Int($0.x), y: Int($0.y), width: Int($0.width), height: Int($0.height))
+            }
+        }
+        let windowCount = separate ? count - 1 : 0
+        guard displayWindows.count != windowCount else { return }
+        closeDisplayWindows()
+        for position in arrangementView.videoViews.indices.dropFirst().prefix(windowCount) {
+            displayWindows.append(DisplayWindowController(
+                videoView: arrangementView.videoViews[position],
+                title: "\(computer.name) – Display \(position + 1)"
+            ))
+        }
+        menuState.hasDisplayWindows = !displayWindows.isEmpty
+    }
+
+    private func closeDisplayWindows() {
+        for controller in displayWindows {
+            controller.close()
+            controller.videoView.handlesKeyboard = false
+            arrangementView.reclaim(controller.videoView)
+        }
+        displayWindows = []
+        menuState.hasDisplayWindows = false
+    }
+
+    /// Puts this window and the display windows in full screen, each on
+    /// its own Mac screen as far as there are screens, or takes them all out of it.
+    func toggleFullScreenOnAllScreens() {
+        let windows = [window!] + displayWindows.map { $0.window! }
+        let entering = !windows.contains { $0.styleMask.contains(.fullScreen) } && !menuState.isFullScreen
+        for (window, screen) in zip(windows, NSScreen.screens) {
+            if entering {
+                window.setFrame(screen.visibleFrame, display: false)
+            }
+            let isFullScreen = window === self.window ? menuState.isFullScreen : window.styleMask.contains(.fullScreen)
+            if isFullScreen != entering {
+                window.toggleFullScreen(nil)
+            }
+        }
+    }
+
     @objc private func displayPopUpChanged(_ sender: NSPopUpButton) {
         let tag = sender.selectedTag()
         switch tag {
@@ -1386,6 +1435,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     func windowWillClose(_ notification: Notification) {
         wakeRetry?.cancel()
         pendingResize?.cancel()
+        closeDisplayWindows()
         if let session {
             // No frame reaches the decoder once this returns.
             arc_client_set_video_sink(session.id(), nil, nil)

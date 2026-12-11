@@ -66,6 +66,9 @@ enum AppSettings {
     static let syncFolder = "syncFolder"
     /// Crash reports from macOS are kept for diagnostic logs.
     static let keepsCrashReports = "keepsCrashReports"
+    /// A session that streams several host displays shows each after the
+    /// first in a window of its own.
+    static let displaysInSeparateWindows = "displaysInSeparateWindows"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -88,6 +91,7 @@ enum AppSettings {
             syncLocation: SyncLocation.off.rawValue,
             syncFolder: "",
             keepsCrashReports: false,
+            displaysInSeparateWindows: false,
         ])
     }
 }
@@ -155,6 +159,7 @@ private struct GeneralSettings: View {
     @AppStorage(AppSettings.startsObserving) private var startsObserving = false
     @AppStorage(AppSettings.presentsWithoutVerticalSync) private var presentsWithoutVerticalSync = false
     @AppStorage(AppSettings.keepsCrashReports) private var keepsCrashReports = false
+    @AppStorage(AppSettings.displaysInSeparateWindows) private var displaysInSeparateWindows = false
 
     var body: some View {
         Form {
@@ -168,6 +173,10 @@ private struct GeneralSettings: View {
             Section("Video") {
                 Toggle("Show frames without waiting for the display refresh", isOn: $presentsWithoutVerticalSync)
                 Text("Lowers latency by up to one refresh interval, mostly in full screen, and the picture may tear. Applies to new sessions.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Toggle("Show each remote display in its own window", isOn: $displaysInSeparateWindows)
+                Text("Applies when a session shows all displays of a remote computer. Session > Full Screen on All Mac Screens then puts each window in full screen on its own screen.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
