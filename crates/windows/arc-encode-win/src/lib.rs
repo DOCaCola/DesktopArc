@@ -3,18 +3,23 @@
 //! Video encoders on Windows hosts, design documents 02 and 04.
 //!
 //! The design's order of preference is NVENC, AMF, Intel VPL, a hardware
-//! encoder through Media Foundation, and OpenH264. This crate implements the
-//! last two. Hardware Media Foundation encoders run on the capture device,
+//! encoder through Media Foundation, and OpenH264. This crate implements
+//! NVENC for HEVC 4:4:4, which the Media Foundation encoders do not take,
+//! and the last two for 4:2:0. Hardware encoders run on the capture device,
 //! so frames stay in GPU memory from capture to bitstream. All encoders
 //! produce Annex B access units.
 
 mod convert;
 mod media_foundation;
+mod nvenc;
+#[rustfmt::skip]
+#[allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code, unused_imports, clippy::all)]
+mod nvenc_sys;
 mod software;
 
 use std::path::{Path, PathBuf};
 
-use arc_proto::v1::{Codec, CodecCapability};
+use arc_proto::v1::{ChromaFormat, Codec, CodecCapability};
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 
@@ -28,6 +33,10 @@ pub enum EncodeError {
     Step { step: &'static str, source: windows::core::Error },
     #[error("OpenH264 failed: {0}")]
     OpenH264(String),
+    #[error("NVENC is unavailable: {0}")]
+    NvencUnavailable(String),
+    #[error("NVENC failed while {step} with status {status}")]
+    Nvenc { step: &'static str, status: i32 },
     #[error("no encoder named {0}")]
     Missing(String),
 }
@@ -52,6 +61,8 @@ pub struct EncoderSettings {
     pub bitrate_kbps: u32,
     /// 8 codes NV12 and 10 codes P010, with Main 10 profiles.
     pub bit_depth: u32,
+    /// 4:4:4 codes AYUV with the HEVC Range Extensions profile, 8-bit only.
+    pub chroma: ChromaFormat,
     /// The frames are FP16 scRGB from a display in HDR mode, which the
     /// encoder codes with PQ and BT.2020. Otherwise the frames are BGRA and
     /// the encoder codes BT.709.
@@ -60,7 +71,8 @@ pub struct EncoderSettings {
 
 impl EncoderSettings {
     /// Size of the encoded video. 4:2:0 chroma covers blocks of 2x2 pixels,
-    /// so a display with an odd width or height loses its last column or row.
+    /// so a display with an odd width or height loses its last column or
+    /// row. 4:4:4 streams keep the same size, so a display codes the same in every format.
     pub fn coded_size(&self) -> (u32, u32) {
         (self.width & !1, self.height & !1)
     }
@@ -82,6 +94,10 @@ pub enum FrameKind {
 /// encoders in constant bitrate mode ignore a quantizer per frame, so a
 /// refinement raises the bitrate for one frame, and its size follows the link's speed.
 pub const REFINEMENT_BITRATE_FACTOR: u32 = 16;
+
+/// GOP length in seconds. Keyframes come on request, so the GOP only bounds
+/// recovery when a request gets lost.
+const GOP_SECONDS: u32 = 600;
 
 pub trait VideoEncoder {
     fn name(&self) -> &str;
@@ -105,6 +121,7 @@ pub trait VideoEncoder {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Backend {
+    Nvenc,
     MediaFoundation,
     OpenH264(PathBuf),
 }
@@ -113,8 +130,9 @@ enum Backend {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub codec: Codec,
-    /// 8 or 10, always with 4:2:0 chroma.
+    /// 8 or 10.
     pub bit_depth: u32,
+    pub chroma: ChromaFormat,
     pub name: String,
     backend: Backend,
 }
@@ -123,7 +141,7 @@ impl Candidate {
     pub fn capability(&self) -> CodecCapability {
         CodecCapability {
             codec: self.codec as i32,
-            chroma: arc_proto::v1::ChromaFormat::ChromaFormat420 as i32,
+            chroma: self.chroma as i32,
             bit_depth: self.bit_depth,
             max_width: 0,
             max_height: 0,
@@ -138,17 +156,30 @@ pub fn startup() -> Result<(), EncodeError> {
     media_foundation::startup()
 }
 
-/// Lists the encoders on an adapter: hardware AV1, HEVC, and H.264 encoders
-/// through Media Foundation, then OpenH264 when Cisco's binary is installed.
-/// AV1 and HEVC encoders that take P010 input also count as 10-bit encoders.
+/// Lists the encoders on an adapter: NVENC for HEVC 4:4:4 8-bit on NVIDIA
+/// GPUs that code it, hardware AV1, HEVC, and H.264 encoders through Media
+/// Foundation, then OpenH264 when Cisco's binary is installed. AV1 and HEVC
+/// encoders that take P010 input also count as 10-bit encoders.
 pub fn probe(adapter: LUID, openh264: Option<&Path>) -> Vec<Candidate> {
     let mut candidates = Vec::new();
+    match nvenc::hevc_444_encoder(adapter) {
+        Ok(Some(name)) => candidates.push(Candidate {
+            codec: Codec::Hevc,
+            bit_depth: 8,
+            chroma: ChromaFormat::ChromaFormat444,
+            name,
+            backend: Backend::Nvenc,
+        }),
+        Ok(None) => {}
+        Err(error) => tracing::info!(%error, "NVENC offers no HEVC 4:4:4"),
+    }
     for (codec, bit_depth) in [(Codec::Av1, 8), (Codec::Av1, 10), (Codec::Hevc, 8), (Codec::Hevc, 10), (Codec::H264, 8)]
     {
         match media_foundation::hardware_encoders(adapter, codec, bit_depth) {
             Ok(names) => candidates.extend(names.into_iter().map(|name| Candidate {
                 codec,
                 bit_depth,
+                chroma: ChromaFormat::ChromaFormat420,
                 name,
                 backend: Backend::MediaFoundation,
             })),
@@ -159,6 +190,7 @@ pub fn probe(adapter: LUID, openh264: Option<&Path>) -> Vec<Candidate> {
         candidates.push(Candidate {
             codec: Codec::H264,
             bit_depth: 8,
+            chroma: ChromaFormat::ChromaFormat420,
             name: "OpenH264".into(),
             backend: Backend::OpenH264(path.to_path_buf()),
         });
@@ -175,6 +207,7 @@ pub fn open(
     settings: &EncoderSettings,
 ) -> Result<Box<dyn VideoEncoder>, EncodeError> {
     match &candidate.backend {
+        Backend::Nvenc => Ok(Box::new(nvenc::NvencEncoder::open(&candidate.name, device, context, settings)?)),
         Backend::MediaFoundation => Ok(Box::new(media_foundation::MediaFoundationEncoder::open(
             adapter,
             candidate.codec,
