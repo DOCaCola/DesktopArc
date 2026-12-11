@@ -386,6 +386,15 @@ private struct ComputerEditor: View {
                     }
                     Button("Add Key Mapping…") { editedMapping = EditedMapping(mapping: nil) }
                 }
+                Section("Mouse") {
+                    ForEach(ClickModifier.allCases, id: \.self) { modifier in
+                        Picker("\(modifier.title)-click", selection: clickButton(for: modifier)) {
+                            Text("Click with \(modifier.title)").tag(UInt16?.none)
+                            Text("Right click").tag(UInt16?.some(2))
+                            Text("Middle click").tag(UInt16?.some(3))
+                        }
+                    }
+                }
             }
             .formStyle(.grouped)
             HStack {
@@ -421,6 +430,21 @@ private struct ComputerEditor: View {
         Binding(
             get: { computer.isFavorite == true },
             set: { computer.isFavorite = $0 }
+        )
+    }
+
+    /// The button a click with the modifier sends, nil for a click with the modifier held.
+    private func clickButton(for modifier: ClickModifier) -> Binding<UInt16?> {
+        Binding(
+            get: { keyboard.clickMappings?.first { $0.modifier == modifier }?.button },
+            set: { button in
+                var mappings = keyboard.clickMappings ?? []
+                mappings.removeAll { $0.modifier == modifier }
+                if let button {
+                    mappings.append(ClickMapping(modifier: modifier, button: button))
+                }
+                keyboard.clickMappings = mappings
+            }
         )
     }
 

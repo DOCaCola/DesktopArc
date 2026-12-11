@@ -45,6 +45,29 @@ struct KeyMapping: Codable, Hashable, Identifiable {
     var to: [UInt16]
 }
 
+/// A modifier that turns a click into another button.
+enum ClickModifier: String, Codable, CaseIterable {
+    case control
+    case option
+    case command
+
+    var title: String {
+        switch self {
+        case .control: "Control"
+        case .option: "Option"
+        case .command: "Command"
+        }
+    }
+}
+
+/// A click with a modifier held, which the host gets as another button
+/// without the modifier.
+struct ClickMapping: Codable, Hashable {
+    var modifier: ClickModifier
+    /// 2 for the right button, 3 for the middle button, as in button records.
+    var button: UInt16
+}
+
 /// Keyboard settings of a computer, applied as the session's keyboard profile.
 struct KeyboardSettings: Codable, Hashable {
     /// Places the keys beside the space bar where this platform's keyboards
@@ -53,6 +76,8 @@ struct KeyboardSettings: Codable, Hashable {
     /// Converts Mac shortcuts such as Command+C for Windows hosts. Applies with the Mac layout.
     var convertsShortcuts = true
     var mappings: [KeyMapping] = []
+    /// Nil for settings saved before click mappings existed, which have none.
+    var clickMappings: [ClickMapping]?
 
     func layout(host: HostPlatform) -> Platform {
         layout ?? Platform(defaultKeyboardProfile(host: host).layout)
