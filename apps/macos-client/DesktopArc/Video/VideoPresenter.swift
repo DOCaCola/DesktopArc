@@ -3,6 +3,7 @@
 import CoreVideo
 import Metal
 import QuartzCore
+import Synchronization
 
 /// Shows decoded frames in a Metal layer. Each frame is copied into a
 /// drawable of the video's size, and Core Animation scales the layer to the
@@ -11,12 +12,41 @@ import QuartzCore
 /// The decoder presents from its own thread. With vertical sync off the
 /// frame reaches the screen without waiting for the next refresh, which
 /// saves up to one refresh interval and may tear.
+///
+/// Frames of an HDR stream carry the PQ or HLG transfer function, which
+/// turns on extended dynamic range for the layer with the matching BT.2100
+/// color space, so highlights use the headroom of the Mac's screen.
 final class VideoPresenter: Sendable {
+    private enum DynamicRange {
+        case standard
+        case perceptualQuantizer
+        case hybridLogGamma
+
+        init(of pixelBuffer: CVPixelBuffer) {
+            let transfer = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) as? String
+            self = if transfer == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String {
+                .perceptualQuantizer
+            } else if transfer == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String {
+                .hybridLogGamma
+            } else {
+                .standard
+            }
+        }
+    }
+
+    /// What decides the layer's color space, changed from the main thread
+    /// and the decoder's thread.
+    private struct ColorState {
+        var matchesColors = true
+        var range = DynamicRange.standard
+    }
+
     /// The view sets up the layer on the main thread, and the decoder's thread
     /// takes drawables from it, which Core Animation allows from any thread.
     nonisolated(unsafe) let layer: CAMetalLayer
     private let queue: MTLCommandQueue
     nonisolated(unsafe) private let textureCache: CVMetalTextureCache
+    private let colorState = Mutex(ColorState())
 
     init() {
         let device = MTLCreateSystemDefaultDevice()!
@@ -42,10 +72,26 @@ final class VideoPresenter: Sendable {
 
     /// On, Core Animation converts the frames from Rec. 709 to the color
     /// space of the Mac's screen. Off, the screen shows the host's pixel
-    /// values unchanged, for a host that manages color for this screen itself.
+    /// values unchanged, for a host that manages color for this screen
+    /// itself. HDR frames always show in their BT.2100 color space.
     var matchesColors: Bool {
-        get { layer.colorspace != nil }
-        set { layer.colorspace = newValue ? CGColorSpace(name: CGColorSpace.itur_709) : nil }
+        get { colorState.withLock(\.matchesColors) }
+        set {
+            colorState.withLock { state in
+                state.matchesColors = newValue
+                applyColorSpace(state)
+            }
+        }
+    }
+
+    private func applyColorSpace(_ state: ColorState) {
+        let name: CFString? = switch state.range {
+        case .standard: state.matchesColors ? CGColorSpace.itur_709 : nil
+        case .perceptualQuantizer: CGColorSpace.itur_2100_PQ
+        case .hybridLogGamma: CGColorSpace.itur_2100_HLG
+        }
+        layer.colorspace = name.flatMap(CGColorSpace.init(name:))
+        layer.wantsExtendedDynamicRangeContent = state.range != .standard
     }
 
     /// Shows a frame that the decoder made Metal compatible, in BGRA or in
@@ -63,6 +109,13 @@ final class VideoPresenter: Sendable {
             : .bgra8Unorm
         if layer.pixelFormat != pixelFormat {
             layer.pixelFormat = pixelFormat
+        }
+        let range = DynamicRange(of: pixelBuffer)
+        colorState.withLock { state in
+            if state.range != range {
+                state.range = range
+                applyColorSpace(state)
+            }
         }
         var cvTexture: CVMetalTexture?
         CVMetalTextureCacheCreateTextureFromImage(
