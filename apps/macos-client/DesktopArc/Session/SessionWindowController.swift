@@ -296,6 +296,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         if isSaved {
             restoreFrame()
         }
+        followKeyboardSettings()
         connectToComputer()
     }
 
@@ -1778,6 +1779,16 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Applies the settings to the session and keeps them for the computer.
     /// The Session menu offers this once the host answered.
     func setKeyboard(_ settings: KeyboardSettings) {
+        guard menuState.hostPlatform != nil else { return }
+        applyKeyboard(settings)
+        if menuState.isSaved {
+            computers.storeKeyboardSettings(settings, of: computer.id)
+        } else {
+            computer.keyboard = settings
+        }
+    }
+
+    private func applyKeyboard(_ settings: KeyboardSettings) {
         guard let hostPlatform = menuState.hostPlatform else { return }
         menuState.keyboard = settings
         fillSendKeysMenu()
@@ -1785,10 +1796,20 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         setClickMappings(settings.clickMappings ?? [])
         updatePenInput()
         gameControllers.update()
-        if menuState.isSaved {
-            computers.storeKeyboardSettings(settings, of: computer.id)
-        } else {
-            computer.keyboard = settings
+    }
+
+    /// Applies keyboard settings that change outside the session while the
+    /// computer is saved, in its edit sheet, in the shared profile it uses,
+    /// or through sync. Follows them for the window's life.
+    private func followKeyboardSettings() {
+        let id = computer.id
+        let settings = withObservationTracking {
+            computers.computers.first { $0.id == id }.map(computers.keyboardSettings(for:))
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.followKeyboardSettings() }
+        }
+        if let settings, menuState.keyboard != nil, settings != menuState.keyboard {
+            applyKeyboard(settings)
         }
     }
 
