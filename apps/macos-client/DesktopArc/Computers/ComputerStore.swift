@@ -78,6 +78,9 @@ struct KeyboardSettings: Codable, Hashable {
     var mappings: [KeyMapping] = []
     /// Nil for settings saved before click mappings existed, which have none.
     var clickMappings: [ClickMapping]?
+    /// Option and Command reach the host only with the next key or click, or
+    /// as a tap when released on their own. Nil means true.
+    var delaysModifiers: Bool?
 
     func layout(host: HostPlatform) -> Platform {
         layout ?? Platform(defaultKeyboardProfile(host: host).layout)
@@ -87,6 +90,7 @@ struct KeyboardSettings: Codable, Hashable {
         KeyboardProfile(
             layout: layout(host: host).keyLayout,
             shortcutConversions: convertsShortcuts,
+            delaysModifiers: delaysModifiers ?? true,
             remaps: mappings.map { KeyRemap(from: $0.from, to: $0.to) }
         )
     }

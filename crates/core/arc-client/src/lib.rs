@@ -127,6 +127,10 @@ pub struct KeyboardProfile {
     /// Converts Mac shortcuts for a Windows host, for example Command+C to
     /// Ctrl+C. Applies while `layout` is the client's own layout.
     pub shortcut_conversions: bool,
+    /// Option and Command, as the host keys the layout sends for them, reach
+    /// the host only with the next key or click, or as a tap when released on
+    /// their own, so Mac shortcuts that macOS handles leave nothing on the host.
+    pub delays_modifiers: bool,
     pub remaps: Vec<KeyRemap>,
 }
 
@@ -140,6 +144,7 @@ impl From<KeyboardProfile> for keymap::KeyboardProfile {
                 .collect(),
             layout: profile.layout.into(),
             shortcut_conversions: profile.shortcut_conversions,
+            delays_modifiers: profile.delays_modifiers,
         }
     }
 }
@@ -163,13 +168,15 @@ impl From<keymap::KeyLayout> for KeyLayout {
 }
 
 /// The profile a session uses until the client sets one. It keeps the
-/// client's own layout and converts shortcuts when the host runs the other platform.
+/// client's own layout, converts shortcuts when the host runs the other
+/// platform, and delays modifiers on Macs.
 #[uniffi::export]
 pub fn default_keyboard_profile(host: HostPlatform) -> KeyboardProfile {
     let profile = keymap::KeyboardProfile::default_for(worker::client_platform(), host.into());
     KeyboardProfile {
         layout: profile.layout.into(),
         shortcut_conversions: profile.shortcut_conversions,
+        delays_modifiers: profile.delays_modifiers,
         remaps: Vec::new(),
     }
 }
