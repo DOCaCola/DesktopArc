@@ -310,6 +310,8 @@ pub enum SignInOption {
     HostAccount,
     /// A device the host paired at an earlier sign-in.
     PairedDevice,
+    /// The person signed in at the host allows the session in a dialog.
+    AttendedApproval,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -432,6 +434,10 @@ pub enum SignInFailure {
     /// Someone uses the host computer's own keyboard or mouse, and the host
     /// refuses new sessions meanwhile.
     ComputerInUse,
+    /// The person at the host declined the request, or did not answer within 60 seconds.
+    Declined,
+    /// No one is signed in at the host to ask, or the host's screen is locked.
+    NoOnePresent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -448,6 +454,9 @@ pub enum SessionState {
         message: String,
         retry_after_seconds: u32,
     },
+    /// The host shows the request of `ClientSession::sign_in_attended` to the
+    /// person signed in there, and the session waits for their answer.
+    AwaitingApproval,
     /// Signed in. The client requests a display next.
     SignedIn {
         account: String,
@@ -804,6 +813,15 @@ impl ClientSession {
     /// Signs in as a device the host paired before.
     pub fn sign_in_paired_device(&self) {
         self.request(Request::SignInPairedDevice);
+    }
+
+    /// Asks the person signed in at the host to allow the session, design
+    /// document 06. `requester_name` is the asking person's name, and
+    /// `control` asks to control the host rather than watch it. The state
+    /// turns to AwaitingApproval, and the person may allow less than asked,
+    /// which the role in SignedIn shows.
+    pub fn sign_in_attended(&self, requester_name: String, control: bool) {
+        self.request(Request::SignInAttended { requester_name, control });
     }
 
     /// Streams host monitors by their indexes in the signed-in state, each

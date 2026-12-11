@@ -176,6 +176,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var signInSheet: NSWindow?
     private var signInModel: SignInModel?
     private var automaticSignIn: AutomaticSignIn?
+    /// The sign-in methods the host's hello offers.
+    private var signInOptions: [SignInOption] = []
     /// Keeps the Mac's display awake while video runs.
     private var displaySleepActivity: NSObjectProtocol?
     /// The host stopped the video because the window is minimized or covered.
@@ -458,13 +460,17 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             if let signInModel {
                 signInModel.message = text
                 signInModel.isSigningIn = false
+                signInModel.isAwaitingAnswer = false
             } else {
                 automaticSignIn = nil
                 presentSignIn(message: text)
             }
+        case .awaitingApproval:
+            Self.logger.notice("The host asks the person signed in there")
+            signInModel?.isAwaitingAnswer = true
         case .signedIn(_, _, let monitors, let macAddresses, let virtualDisplay, let penInput):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
-            if let signInModel, menuState.isSaved {
+            if let signInModel, menuState.isSaved, !signInModel.isAsking {
                 storePassword(from: signInModel)
             }
             automaticSignIn = nil
@@ -600,6 +606,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .resumeExpired: "The session on \(name) can no longer resume. Sign in again."
         case .hostError: "\(name) could not check the sign-in (\(message))."
         case .computerInUse: "Someone is using the keyboard or mouse of \(name), which accepts new sessions only after they were idle for a while."
+        case .declined: "The person at \(name) declined the request or did not answer within a minute."
+        case .noOnePresent: "No one is signed in at \(name), or its screen is locked, so there is no one to ask."
         case .unspecified: message
         }
         return retryAfterSeconds > 0 ? "\(reason) Try again in \(retryAfterSeconds) seconds." : reason
@@ -1104,6 +1112,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// fingerprint of a new host before entering a password, because signing
     /// in accepts the host and pins its key.
     private func awaitSignIn(host: HostIdentity, options: [SignInOption]) {
+        signInOptions = options
         computer.pinnedFingerprint = host.fingerprint
         computer.hostID = host.shortId
         computer.platform = Platform(host.platform)
@@ -1191,13 +1200,19 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func presentSignIn(message: String?) {
         guard signInSheet == nil, let window else { return }
         showStatus("Signing in…")
-        let model = SignInModel(userName: computer.userName, savePassword: menuState.isSaved && hasSavedPassword)
+        let model = SignInModel(
+            userName: computer.userName,
+            savePassword: menuState.isSaved && hasSavedPassword,
+            offersAccount: signInOptions.contains(.hostAccount),
+            offersAsking: signInOptions.contains(.attendedApproval)
+        )
         model.message = message
         let view = SignInView(
             model: model,
             computerName: computer.name,
             canSavePassword: menuState.isSaved,
             onSignIn: { [weak self] in self?.signIn() },
+            onAsk: { [weak self] in self?.askToShareScreen() },
             onCancel: { [weak self] in self?.close() }
         )
         let sheet = NSWindow(contentViewController: NSHostingController(rootView: view))
@@ -1209,10 +1224,21 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func signIn() {
         guard let signInModel, let session else { return }
         signInModel.isSigningIn = true
+        signInModel.isAsking = false
         signInModel.message = nil
         computer.userName = signInModel.userName
         computer.isPaired = signInModel.pairDevice
         session.signIn(userName: signInModel.userName, password: signInModel.password, pairDevice: signInModel.pairDevice)
+    }
+
+    /// Asks the person signed in at the host to allow the session, in the
+    /// name of this Mac's user. The host may allow watching only.
+    private func askToShareScreen() {
+        guard let signInModel, let session else { return }
+        signInModel.isSigningIn = true
+        signInModel.isAsking = true
+        signInModel.message = nil
+        session.signInAttended(requesterName: NSFullUserName(), control: !signInModel.asksViewOnly)
     }
 
     private func dismissSignIn() {

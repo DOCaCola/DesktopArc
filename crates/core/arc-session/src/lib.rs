@@ -15,7 +15,9 @@ pub mod signaling;
 pub mod signin;
 pub mod version;
 
-pub use host::{HostAction, HostInfo, HostSession, SessionState, SignInKind, SignInServices};
+pub use host::{
+    ApprovalAnswer, ApprovalRequest, HostAction, HostInfo, HostSession, SessionState, SignInKind, SignInServices,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {

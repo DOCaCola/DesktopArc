@@ -35,11 +35,11 @@ use arc_proto::channel::Channel;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
-    BandwidthMode, ChromaFormat, ClientScreen, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition,
-    DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, ErrorCode, FocusLockKeys, HostAccountCredentials,
-    HostMonitor, HostStatistics, InputOwnership, LogRequest, MicrophoneState, PairedDeviceProof, Platform,
-    RemoveAccess, Role, SecureAttention, SessionEndReason, SignIn, SignInFailure as ProtoSignInFailure, SignInMethod,
-    StreamSettings, StreamedDisplay, VideoPause, cursor_message,
+    AttendedRequest, BandwidthMode, ChromaFormat, ClientScreen, Codec, CodecCapability, ControlMessage, CursorMessage,
+    CursorPosition, DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, ErrorCode, FocusLockKeys,
+    HostAccountCredentials, HostMonitor, HostStatistics, InputOwnership, LogRequest, MicrophoneState,
+    PairedDeviceProof, Platform, RemoveAccess, Role, SecureAttention, SessionEndReason, SignIn,
+    SignInFailure as ProtoSignInFailure, SignInMethod, StreamSettings, StreamedDisplay, VideoPause, cursor_message,
 };
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
@@ -116,6 +116,10 @@ pub(crate) enum Request {
         pair_device: bool,
     },
     SignInPairedDevice,
+    SignInAttended {
+        requester_name: String,
+        control: bool,
+    },
     Display(DisplayRequest),
     Input(InputEvent),
     KeyboardProfile(keymap::KeyboardProfile),
@@ -463,6 +467,11 @@ impl Worker {
                 let signature = arc_identity::sign_challenge(&self.key, &self.host_fingerprint, &self.challenge)?;
                 let proof = PairedDeviceProof { signature };
                 self.send_control(Body::SignIn(SignIn { method: Some(Method::PairedDevice(proof)) }))?;
+            }
+            Request::SignInAttended { requester_name, control } => {
+                let request = AttendedRequest { requester_name, control };
+                self.send_control(Body::SignIn(SignIn { method: Some(Method::Attended(request)) }))?;
+                self.delegate.on_state(SessionState::AwaitingApproval);
             }
             Request::Display(request) => {
                 self.send_control(Body::DisplayRequest(request.clone()))?;
@@ -1087,7 +1096,8 @@ fn sign_in_option(method: i32) -> Option<SignInOption> {
     match SignInMethod::try_from(method).ok()? {
         SignInMethod::HostAccount => Some(SignInOption::HostAccount),
         SignInMethod::PairedDevice => Some(SignInOption::PairedDevice),
-        SignInMethod::AttendedApproval | SignInMethod::Unspecified => None,
+        SignInMethod::AttendedApproval => Some(SignInOption::AttendedApproval),
+        SignInMethod::Unspecified => None,
     }
 }
 
@@ -1110,6 +1120,8 @@ fn sign_in_failure(failure: i32) -> SignInFailure {
         Ok(ProtoSignInFailure::ResumeExpired) => SignInFailure::ResumeExpired,
         Ok(ProtoSignInFailure::HostError) => SignInFailure::HostError,
         Ok(ProtoSignInFailure::ComputerInUse) => SignInFailure::ComputerInUse,
+        Ok(ProtoSignInFailure::Declined) => SignInFailure::Declined,
+        Ok(ProtoSignInFailure::NoOnePresent) => SignInFailure::NoOnePresent,
         Ok(ProtoSignInFailure::Unspecified) | Err(_) => SignInFailure::Unspecified,
     }
 }
