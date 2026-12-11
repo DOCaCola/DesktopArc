@@ -147,7 +147,7 @@ pub struct HostSession {
     host_fingerprint: Fingerprint,
     client_key: VerifyingKey,
     client_fingerprint: Fingerprint,
-    client_address: IpAddr,
+    client_address: Option<IpAddr>,
     challenge: [u8; 32],
     state: SessionState,
     client_hello: Option<Hello>,
@@ -169,7 +169,7 @@ impl HostSession {
         info: HostInfo,
         host_fingerprint: Fingerprint,
         client_key: VerifyingKey,
-        client_address: IpAddr,
+        client_address: Option<IpAddr>,
     ) -> HostSession {
         let mut challenge = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut challenge);

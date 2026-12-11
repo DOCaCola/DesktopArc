@@ -130,6 +130,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-broker-link"
+version = "0.1.0"
+dependencies = [
+ "arc-broker-proto",
+ "arc-identity",
+ "arc-proto",
+ "arc-transport",
+ "data-encoding",
+ "futures-util",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "arc-broker-proto"
 version = "0.1.0"
 dependencies = [
@@ -238,6 +261,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arc-audio",
+ "arc-broker-link",
+ "arc-broker-proto",
  "arc-discovery",
  "arc-display-vdd",
  "arc-files",
