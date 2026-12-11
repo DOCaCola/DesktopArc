@@ -4,8 +4,8 @@
 //!
 //! Hardware encoder MFTs are asynchronous. They ask for input and announce
 //! output through events. The encoder keeps one frame in flight with low
-//! latency mode, constant bitrate, no B-frames, and a long GOP, and it forces
-//! keyframes on request.
+//! latency mode, constant bitrate, no B-frames, and a long GOP. It forces
+//! keyframes on request and raises the bitrate for refinement frames.
 
 use std::mem::ManuallyDrop;
 
@@ -34,7 +34,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR};
 
 use crate::convert::Nv12Converter;
-use crate::{EncodeError, EncodedFrame, EncoderSettings, VideoEncoder};
+use crate::{EncodeError, EncodedFrame, EncoderSettings, FrameKind, REFINEMENT_BITRATE_FACTOR, VideoEncoder};
 
 /// GOP length in seconds. Keyframes come on request, so the GOP only bounds
 /// recovery when a request gets lost.
@@ -108,6 +108,7 @@ pub struct MediaFoundationEncoder {
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
     codec_api: ICodecAPI,
+    bitrate_kbps: u32,
     _manager: IMFDXGIDeviceManager,
     converter: Nv12Converter,
     provides_samples: bool,
@@ -205,6 +206,7 @@ impl MediaFoundationEncoder {
                 transform,
                 events,
                 codec_api,
+                bitrate_kbps: settings.bitrate_kbps,
                 _manager: manager,
                 converter,
                 provides_samples,
@@ -278,6 +280,12 @@ impl MediaFoundationEncoder {
             encode_end_us: arc_ipc_win::clock::now_micros(),
         }))
     }
+
+    /// The encoder applies a new bitrate from the next input frame on.
+    fn apply_bitrate(&self, kbps: u32) -> Result<(), EncodeError> {
+        unsafe { self.codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps * 1000))? };
+        Ok(())
+    }
 }
 
 fn media_type(subtype: GUID, settings: &EncoderSettings) -> windows::core::Result<IMFMediaType> {
@@ -333,12 +341,16 @@ impl VideoEncoder for MediaFoundationEncoder {
         &mut self,
         frame: &ID3D11Texture2D,
         capture_us: u64,
-        force_keyframe: bool,
+        kind: FrameKind,
     ) -> Result<Vec<EncodedFrame>, EncodeError> {
         let encode_start_us = arc_ipc_win::clock::now_micros();
         let mut outputs = Vec::new();
-        if force_keyframe {
-            unsafe { self.codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))? };
+        match kind {
+            FrameKind::Regular => {}
+            FrameKind::Keyframe => unsafe {
+                self.codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))?
+            },
+            FrameKind::Refinement => self.apply_bitrate(self.bitrate_kbps * REFINEMENT_BITRATE_FACTOR)?,
         }
         let nv12 = self.converter.convert(frame)?;
         while self.input_requests == 0 {
@@ -354,6 +366,9 @@ impl VideoEncoder for MediaFoundationEncoder {
         }
         self.input_requests -= 1;
         self.in_flight.push_back((capture_us, encode_start_us));
+        if kind == FrameKind::Refinement {
+            self.apply_bitrate(self.bitrate_kbps)?;
+        }
         // Wait for this frame's output. An encoder that asks for more input
         // first delivers the output with a later call.
         while outputs.is_empty() && self.input_requests == 0 {
@@ -363,7 +378,8 @@ impl VideoEncoder for MediaFoundationEncoder {
     }
 
     fn set_bitrate(&mut self, kbps: u32) -> Result<(), EncodeError> {
-        unsafe { self.codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps * 1000))? };
+        self.apply_bitrate(kbps)?;
+        self.bitrate_kbps = kbps;
         Ok(())
     }
 }

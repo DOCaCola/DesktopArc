@@ -131,7 +131,7 @@ flowchart LR
 6. The GPU encoder runs a low-latency preset with one frame in flight, no B-frames, and an infinite GOP. Loss recovery uses reference invalidation or long-term reference frames where the encoder supports them, and a keyframe otherwise.
 7. The encoded access unit and its capture timestamp go into the shared-memory ring.
 8. The service packetizes the frame into RTP, paces it, and sends it. Transport-wide congestion control feedback updates the bandwidth estimate, which the service hands to the encoder as its target bitrate.
-9. Once the screen stays unchanged for a short time, the agent encodes one refinement frame at a low quantizer so text turns sharp.
+9. Once the screen stays unchanged for a short time, the agent encodes the last picture again as one refinement frame so text turns sharp. Hardware encoders in constant bitrate mode ignore a quantizer set for a single frame, so the encoder raises its bitrate for that frame and restores it afterwards. A keyframe request while the screen stays unchanged encodes the last picture as a keyframe right away.
 
 ### Latency budget
 

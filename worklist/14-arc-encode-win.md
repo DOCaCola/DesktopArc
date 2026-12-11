@@ -10,20 +10,20 @@ Video encoders on Windows hosts. Design references are [02](../design/02-streami
 - [x] OpenH264 fallback that loads Cisco's binary, with CPU conversion to I420
 - [x] Encoder probe per adapter in the design's order of preference, and handover to the next encoder on failure
 - [x] Coded size rounded to even dimensions, with the color conversion and OpenH264 cropping odd-sized displays
+- [x] Refinement frames, encoded at 16 times the stream's bitrate for one frame
 
 ## Notes from the first end-to-end run
 
 - The NVIDIA Media Foundation encoders reject the B-frame count with E_INVALIDARG, so the encoder sets the B-frame count and GOP size as optional properties and logs a refusal.
 - Errors while opening a Media Foundation encoder name the step that failed.
 - Streams from the NVIDIA H.264 and HEVC encoders decode with ffmpeg and with VideoToolbox on a Mac. They use Main profile, no B-frames, BT.709 limited range, and start with an IDR frame.
-- Text looks soft on idle screens because the first frame of a quiet screen gets the constant bitrate's budget, which the refinement frame below addresses.
+- Text looked soft on idle screens because the only frame of a quiet screen got the constant bitrate's budget. The NVIDIA encoders accept a quantizer per frame through `MFSampleExtension_VideoEncodeQP` and `CODECAPI_AVEncVideoEncodeQP`, and through a lower `CODECAPI_AVEncVideoMaxQP`, but ignore all three in constant bitrate mode. A raised bitrate for one frame works. At 2 Mbps on a 1512 × 944 desktop the refinement frame took about 55 KB with H.264 and 62 KB with HEVC, and the frames after it returned to their former size.
 
 ## Later
 
 - [ ] Direct NVENC through the Video Codec SDK headers, which the design prefers over the Media Foundation path for NVIDIA GPUs
 - [ ] AMF and Intel VPL, Phase 2
 - [ ] Reference invalidation and long-term references for loss recovery
-- [ ] Refinement frame at a low quantizer for idle screens
 - [ ] Spike S2 measurements
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
 - [ ] Test
