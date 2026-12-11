@@ -140,6 +140,8 @@ Ctrl+Alt+Del through `SendSAS` requires the software SAS generation policy. The 
 
 Windows hosts and clients install and update through setup programs built with Inno Setup ([14](14-windows-installers.md)). Update manifests are signed with an offline key, and the updater verifies the manifest signature and every file hash before installing. The bundled VDD package is verified against a pinned hash. Authenticode signing of DesktopArc's Windows binaries depends on open questions 1 and 2 and Apple signing on open question 3 in the [README](README.md), and [10 Licensing](10-licensing.md) lists SignPath Foundation's conditions. Unsigned Windows builds trigger SmartScreen warnings on download and make antivirus detections of a remote access service more likely.
 
+The Mac client updates through Sparkle 2. Each release carries the address of its feed and the public EdDSA key of the offline release key. Sparkle rejects a feed without a valid signature, and it checks the signature of each archive and delta before it extracts the update. Update checks start only after the user agrees, which Sparkle asks on the second launch, and a setting adds the beta channel of the feed. An update the user installs during a session waits until the last session ends, and an automatic update installs when the app quits.
+
 ## Audit
 
 The host keeps a local log of connection attempts, sign-in results, role changes, and session start and end. Brokered mode mirrors connection events to the account's activity log.
