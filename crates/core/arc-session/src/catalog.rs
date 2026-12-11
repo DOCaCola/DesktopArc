@@ -14,6 +14,10 @@ pub const MAX_MODES: usize = 100;
 /// Refresh rate that VDD's global list adds to every resolution.
 pub const GLOBAL_REFRESH_HZ: u32 = 60;
 
+/// Sizes of each client screen in percent, so a window that shrinks finds a
+/// running mode close to its size.
+const SCREEN_FRACTIONS: [u32; 6] = [90, 80, 75, 66, 60, 50];
+
 /// Common sizes for resizing during the session.
 const COMMON_SIZES: [(u32, u32); 8] =
     [(1280, 720), (1600, 900), (1920, 1080), (1920, 1200), (2560, 1440), (2560, 1600), (3440, 1440), (3840, 2160)];
@@ -62,7 +66,7 @@ pub fn build(screens: &[ClientScreen], requested: &[VirtualDisplaySpec], saved: 
         catalog.add(screen.fullscreen_width_px, screen.fullscreen_height_px, hz(screen.refresh_mhz));
     }
     for screen in screens {
-        for percent in [75, 50] {
+        for percent in SCREEN_FRACTIONS {
             catalog.add(screen.width_px * percent / 100, screen.height_px * percent / 100, hz(screen.refresh_mhz));
         }
     }
