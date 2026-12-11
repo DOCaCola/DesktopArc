@@ -13,6 +13,7 @@
 //! state. Signing in accepts the host, and the client stores the hex
 //! fingerprint as the pin for later sessions.
 
+mod account;
 pub mod audio;
 mod clipboard;
 mod files;
@@ -26,6 +27,10 @@ mod signaling;
 pub mod video;
 mod worker;
 
+pub use account::{
+    AccountDelegate, AccountHost, AccountInfo, AccountStatus, BrokerAccount, BrokerConnectionMode, BrokerEnrollment,
+    BrokerSettings, EnrollmentCode, EnrollmentDelegate,
+};
 pub use clipboard::{ClipboardData, ClipboardOptions};
 pub use files::{FileOptions, FileTransferId, FileTransferUpdate, HostFileList, TransferDirection};
 pub use nearby::{NearbyBrowser, NearbyDelegate, NearbyHostInfo};
@@ -54,6 +59,8 @@ pub enum ClientError {
     DeviceKey { message: String },
     #[error("{message}")]
     Wake { message: String },
+    #[error("{message}")]
+    Broker { message: String },
 }
 
 /// Hex fingerprint of this device's key, which creates the key on first use.
@@ -977,7 +984,23 @@ impl ClientSession {
     pub fn connect(config: ClientConfig, delegate: Arc<dyn SessionDelegate>) -> Arc<ClientSession> {
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let (requests, receiver) = crossbeam_channel::unbounded();
-        worker::spawn(id, config, delegate, receiver);
+        worker::spawn(id, config, worker::SessionPath::Direct, delegate, receiver);
+        Arc::new(ClientSession { id, requests, next_file_request: AtomicU64::new(1) })
+    }
+
+    /// Starts a session with a host of the account through the broker, design
+    /// document 19. `config.host` and `config.port` stay unused.
+    #[uniffi::constructor]
+    pub fn connect_brokered(
+        config: ClientConfig,
+        account: Arc<BrokerAccount>,
+        host_device_id: String,
+        delegate: Arc<dyn SessionDelegate>,
+    ) -> Arc<ClientSession> {
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let (requests, receiver) = crossbeam_channel::unbounded();
+        let path = worker::SessionPath::Broker { account: account.shared.clone(), host: host_device_id };
+        worker::spawn(id, config, path, delegate, receiver);
         Arc::new(ClientSession { id, requests, next_file_request: AtomicU64::new(1) })
     }
 

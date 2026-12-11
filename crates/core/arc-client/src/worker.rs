@@ -56,6 +56,7 @@ use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_descript
 use arc_transport::{CandidatePolicy, ReceivedVideo, Route, Transport, TransportConfig, TransportEvent, VideoCodec};
 use crossbeam_channel::{Receiver, RecvTimeoutError, at, never, select, tick};
 
+use crate::account::{AccountShared, SessionIce};
 use crate::audio::{self, MicrophoneSender, SoundReceiver};
 use crate::clipboard::{Clipboard, ClipboardOptions, ClipboardRequest};
 use crate::files::{Files, FilesOutput, FilesRequest, HostFileList};
@@ -173,12 +174,26 @@ pub(crate) fn client_platform() -> keymap::Platform {
     if cfg!(target_os = "macos") { keymap::Platform::Mac } else { keymap::Platform::Windows }
 }
 
-pub(crate) fn spawn(id: u64, config: ClientConfig, delegate: Arc<dyn SessionDelegate>, requests: Receiver<Request>) {
+/// How a session reaches its host.
+pub(crate) enum SessionPath {
+    /// The host's signaling listener at the configuration's address.
+    Direct,
+    /// Signals through the account's broker link to the account's host with this device ID.
+    Broker { account: Arc<AccountShared>, host: String },
+}
+
+pub(crate) fn spawn(
+    id: u64,
+    config: ClientConfig,
+    path: SessionPath,
+    delegate: Arc<dyn SessionDelegate>,
+    requests: Receiver<Request>,
+) {
     std::thread::Builder::new()
         .name(format!("arc-client-{id}"))
         .spawn(move || {
             delegate.on_state(SessionState::Connecting);
-            let end = match Worker::connect(id, &config, delegate.clone(), requests) {
+            let end = match Worker::connect(id, &config, path, delegate.clone(), requests) {
                 Ok(mut worker) => worker.run_until_closed(),
                 Err(error) => error,
             };
@@ -194,6 +209,7 @@ struct Worker {
     requests: Receiver<Request>,
     key: SoftwareKey,
     config: ClientConfig,
+    path: SessionPath,
     first_use: bool,
     // Declared before the runtime, so the signaling task's handles drop while the runtime still runs.
     signaling: Signaling,
@@ -289,6 +305,7 @@ impl Worker {
     fn connect(
         id: u64,
         config: &ClientConfig,
+        path: SessionPath,
         delegate: Arc<dyn SessionDelegate>,
         requests: Receiver<Request>,
     ) -> anyhow::Result<Worker> {
@@ -299,7 +316,7 @@ impl Worker {
             .transpose()?;
         let key = crate::key::load_or_create(Path::new(&config.key_path))?;
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
-        let (signaling, transport) = open_link(&runtime, config, &key, pinned)?;
+        let (signaling, transport) = open_link(&runtime, config, &path, &key, pinned)?;
 
         // Until the host's hello arrives, keys pass through as if both ran the same platform.
         let client = client_platform();
@@ -314,6 +331,7 @@ impl Worker {
             requests,
             key,
             config: config.clone(),
+            path,
             first_use: pinned.is_none(),
             host_fingerprint: Fingerprint::of(&signaling.host_key),
             signaling,
@@ -429,7 +447,7 @@ impl Worker {
         let mut delays = RECONNECT_DELAYS.iter().copied().chain(std::iter::repeat(RECONNECT_DELAYS[3]));
         for attempt in 1.. {
             self.delegate.on_state(SessionState::Reconnecting { attempt, reason: reason.clone() });
-            match open_link(&self.runtime, &self.config, &self.key, Some(self.host_fingerprint)) {
+            match open_link(&self.runtime, &self.config, &self.path, &self.key, Some(self.host_fingerprint)) {
                 Ok((signaling, transport)) => {
                     self.signaling = signaling;
                     self.transport = transport;
@@ -831,11 +849,14 @@ impl Worker {
             TransportEvent::Audio(audio) => self.sound.receive(audio.contiguous, &audio.data),
             TransportEvent::Path(path) => self.route = path.route,
             TransportEvent::Closed => return Err(ConnectionLost("the connection closed".into()).into()),
+            TransportEvent::LocalCandidate(candidate) if self.signaling.trickle => {
+                self.signaling.send(Signal::Candidate { candidate })?
+            }
             // Hosts send these events, which concern outgoing media.
             TransportEvent::KeyframeRequest { .. }
             | TransportEvent::BitrateEstimate { .. }
             | TransportEvent::CaptureAdmission { .. }
-            // Direct-mode sessions have no STUN or TURN servers, so only the end of gathering arrives.
+            // Direct-mode sessions offer their host candidates in the offer and trickle none.
             | TransportEvent::LocalCandidate(_) => {}
         }
         Ok(())
@@ -1270,20 +1291,29 @@ fn mark_paused(paused_displays: &mut HashSet<u32>, display: u32, paused: bool) {
 }
 
 /// Opens the signaling connection and the transport, and sends the hello and
-/// the first offer with every data channel.
+/// the first offer with every data channel. Brokered sessions trickle the
+/// candidates that the transport finds after the offer.
 fn open_link(
     runtime: &tokio::runtime::Runtime,
     config: &ClientConfig,
+    path: &SessionPath,
     key: &SoftwareKey,
     pinned: Option<Fingerprint>,
 ) -> anyhow::Result<(Signaling, Transport)> {
-    let signaling = runtime.block_on(signaling::connect(&config.host, config.port, pinned))?;
+    let (signaling, ice) = match path {
+        SessionPath::Direct => {
+            let signaling = runtime.block_on(signaling::connect(&config.host, config.port, pinned))?;
+            let ice = SessionIce { servers: Vec::new(), policy: CandidatePolicy::All, proxy: None };
+            (signaling, ice)
+        }
+        SessionPath::Broker { account, host } => runtime.block_on(account.open_session(host, pinned))?,
+    };
     let transport = Transport::start(TransportConfig {
         ice_ports: 0..=0,
         initial_bitrate_kbps: INITIAL_BITRATE_KBPS,
-        ice_servers: Vec::new(),
-        candidate_policy: CandidatePolicy::All,
-        proxy: None,
+        ice_servers: ice.servers,
+        candidate_policy: ice.policy,
+        proxy: ice.proxy,
         port_mapping: false,
     })?;
     signaling.send(Signal::Hello {

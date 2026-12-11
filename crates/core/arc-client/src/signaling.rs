@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The TLS WebSocket to the host's signaling listener, design document 05.
+//! The TLS WebSocket to the host's signaling listener, design document 05,
+//! and the signals of brokered sessions, design document 19.
 //!
 //! The host's certificate is self-signed with its device key. The client
 //! takes the key from the certificate, compares its fingerprint with the pin
 //! when one exists, and checks the host's signatures over its session
-//! descriptions with the same key.
+//! descriptions with the same key. Brokered sessions take the host's key
+//! from the account's host list instead.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -36,15 +38,27 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An open signaling connection.
 pub(crate) struct Signaling {
-    /// The device key from the host's certificate.
+    /// The device key from the host's certificate or the account's host list.
     pub host_key: VerifyingKey,
     pub incoming: crossbeam_channel::Receiver<Signal>,
     outgoing: mpsc::UnboundedSender<Signal>,
     /// The task that moves signals, which ends after a bye went out or the host closed the connection.
     pub task: JoinHandle<()>,
+    /// Brokered sessions trickle their candidates as `candidate` signals.
+    pub trickle: bool,
 }
 
 impl Signaling {
+    pub fn new(
+        host_key: VerifyingKey,
+        incoming: crossbeam_channel::Receiver<Signal>,
+        outgoing: mpsc::UnboundedSender<Signal>,
+        task: JoinHandle<()>,
+        trickle: bool,
+    ) -> Signaling {
+        Signaling { host_key, incoming, outgoing, task, trickle }
+    }
+
     pub fn send(&self, signal: Signal) -> anyhow::Result<()> {
         self.outgoing.send(signal).map_err(|_| ConnectionLost("the signaling connection closed".into()).into())
     }
@@ -53,6 +67,17 @@ impl Signaling {
 #[derive(Debug, thiserror::Error)]
 #[error("the host's key does not match the key pinned for this host")]
 struct HostKeyMismatch;
+
+/// Ends a session whose host presented another key than the pinned one.
+pub(crate) fn host_key_changed(pinned: Fingerprint, presented: Fingerprint) -> SessionEnded {
+    let end = SessionEnd::HostKeyChanged {
+        pinned_fingerprint: pinned.to_hex(),
+        pinned_fingerprint_display: pinned.display_groups(),
+        presented_fingerprint: presented.to_hex(),
+        presented_fingerprint_display: presented.display_groups(),
+    };
+    SessionEnded { end, message: HostKeyMismatch.to_string() }
+}
 
 /// Accepts the host's self-signed certificate when its key matches the pin,
 /// or any key on first use, and keeps the fingerprint of the key the host
@@ -150,13 +175,7 @@ pub(crate) async fn connect(host: &str, port: u16, pinned: Option<Fingerprint>) 
     let tls = match (handshake, pinned, presented.get()) {
         (Ok(tls), _, _) => tls,
         (Err(_), Some(pinned), Some(&presented)) if presented != pinned => {
-            let end = SessionEnd::HostKeyChanged {
-                pinned_fingerprint: pinned.to_hex(),
-                pinned_fingerprint_display: pinned.display_groups(),
-                presented_fingerprint: presented.to_hex(),
-                presented_fingerprint_display: presented.display_groups(),
-            };
-            return Err(SessionEnded { end, message: HostKeyMismatch.to_string() }.into());
+            return Err(host_key_changed(pinned, presented).into());
         }
         (Err(error), _, _) => return Err(anyhow::Error::new(error).context("the TLS handshake failed")),
     };
@@ -174,7 +193,7 @@ pub(crate) async fn connect(host: &str, port: u16, pinned: Option<Fingerprint>) 
     let (incoming_tx, incoming) = crossbeam_channel::unbounded();
     let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(pump(socket, incoming_tx, outgoing_rx));
-    Ok(Signaling { host_key, incoming, outgoing, task })
+    Ok(Signaling::new(host_key, incoming, outgoing, task, false))
 }
 
 /// Moves signals in both directions until either ends. Dropping the sender
