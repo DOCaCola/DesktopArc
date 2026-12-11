@@ -35,4 +35,7 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [ ] Microphone track, Phase 2
 - [ ] Virtual display requests and display changes during a session
 - [x] Video settings (bandwidth mode, quality preference, frame rate limit) sent after every sign-in and at once during a session, and statistics per display through `on_statistics`, with the host's encoder figures and what reached the client. Tested with a fixed 4 Mbit/s and a 30 fps limit
+- [x] An end reason in the closed state for every session end, with both fingerprints when the host key changed. Tested with a wrong pin, a closed port, a busy host, and a disconnect
+- [x] `set_video_paused` for hidden windows, repeated after a reconnect. Tested with arc-probe, the host encoded no frames during the pause and resumed with a keyframe
+- [x] A lost ICE path or a closed transport reconnects with the resume token like a dropped signaling connection
 - [ ] ICE restart when the network changes during a session, so a reconnect is needed only when the host is unreachable

@@ -39,6 +39,23 @@ The first offer carries only data channels. Media tracks appear in a renegotiati
 
 The diagram shows a Windows host. On a Mac host, arc-hostd and the DesktopArc Agent take the roles of arc-host and arc-agent ([08 macOS host](08-macos-host.md)).
 
+## Ending a session
+
+Either side ends a session with a bye on the signaling connection. The bye carries a reason and a message for logs. The client app shows a text and a next step for each reason, and the message as a detail.
+
+| Reason | Sent when |
+| --- | --- |
+| `ended` | The user or the app on the sending side ended the session |
+| `busy` | The host serves another device |
+| `replaced` | A new connection from the same device took the session over |
+| `shutdown` | The host is shutting down |
+| `connection_lost` | The transport or the signaling connection to the peer broke |
+| `client_outdated` | The client's protocol major version is older than the host's |
+| `host_outdated` | The host's protocol major version is older than the client's |
+| `error` | Another failure, which the message describes |
+
+The client adds the ends it detects itself. These are a host that does not answer, a host key that differs from the pinned one, which the client reports with both fingerprints, and a connection that does not come back within the 60 second resume window.
+
 ## Brokered mode
 
 - The host keeps a WebSocket to the broker for presence and incoming connection requests.

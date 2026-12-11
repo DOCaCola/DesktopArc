@@ -14,11 +14,11 @@ use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::{
     AgentError, AgentReady, ClipboardMessage, ControlMessage, DisplayMode, DisplayOffer, EncoderStatistics, ErrorCode,
-    ErrorReport, HostStatistics, InputRecords, LocalRestoreShortcut, Role, StartAudio, StreamSettings,
-    clipboard_message,
+    ErrorReport, HostStatistics, InputRecords, LocalRestoreShortcut, PauseCapture, RequestKeyframe, Role, StartAudio,
+    StreamSettings, VideoPause, clipboard_message,
 };
 use arc_session::bandwidth::{desired_kbps, per_display_kbps, session_target_kbps};
-use arc_session::signaling::Signal;
+use arc_session::signaling::{ByeReason, Signal};
 use arc_session::{HostAction, SignInKind, SignInServices};
 use arc_transport::TransportEvent;
 use serde_json::json;
@@ -51,7 +51,9 @@ impl HostLoop {
     pub(super) fn signal(&mut self, signal: Signal) {
         match signal {
             Signal::Answer { sdp, signature } => self.answer(sdp, signature),
-            Signal::Bye { reason } => self.end_session(&format!("the client ended the session: {reason}")),
+            Signal::Bye { reason, message } => {
+                self.end_session(ByeReason::Ended, &format!("the client ended the session ({reason:?}): {message}"))
+            }
             Signal::Hello { .. } | Signal::Offer { .. } => tracing::warn!("unexpected signal during a session"),
         }
     }
@@ -59,13 +61,15 @@ impl HostLoop {
     pub(super) fn transport_event(&mut self, event: TransportEvent) {
         match event {
             TransportEvent::Connected => tracing::info!("peer connection established"),
-            TransportEvent::Disconnected => self.end_session("the connection to the client was lost"),
+            TransportEvent::Disconnected => {
+                self.end_session(ByeReason::ConnectionLost, "the connection to the client was lost")
+            }
             TransportEvent::ChannelOpen(channel) => tracing::debug!(channel = channel.label(), "data channel open"),
             TransportEvent::ChannelClosed(channel) => tracing::debug!(channel = channel.label(), "data channel closed"),
             TransportEvent::ChannelData(channel, data) => self.channel_data(channel, data),
             TransportEvent::KeyframeRequest { display: display_id } => {
                 tracing::debug!(display = display_id, "the client asked for a keyframe");
-                self.agent.send(Command::RequestKeyframe(arc_proto::v1::RequestKeyframe { display: display_id }));
+                self.agent.send(Command::RequestKeyframe(RequestKeyframe { display: display_id }));
             }
             TransportEvent::BitrateEstimate { kbps } => {
                 if let Some(session) = self.session.as_mut() {
@@ -74,18 +78,47 @@ impl HostLoop {
                 self.apply_bitrates();
             }
             TransportEvent::CaptureAdmission { paused } => {
-                let Some(session) = &self.session else {
+                let Some(session) = self.session.as_mut() else {
                     return;
                 };
-                for display in &session.streamed {
-                    self.agent
-                        .send(Command::PauseCapture(arc_proto::v1::PauseCapture { display: display.display, paused }));
-                }
+                session.admission_paused = paused;
+                self.apply_pauses();
             }
-            TransportEvent::Closed => self.end_session("the connection closed"),
+            TransportEvent::Closed => self.end_session(ByeReason::ConnectionLost, "the connection closed"),
             TransportEvent::Video(_) | TransportEvent::Audio(_) => {
                 tracing::debug!("the client sent media, which hosts ignore until the microphone arrives")
             }
+        }
+    }
+
+    /// Tells the agent which streamed displays capture. A display waits
+    /// while the client paused it or while the network queue stands.
+    pub(super) fn apply_pauses(&self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        for streamed in &session.streamed {
+            let paused = session.admission_paused || session.client_paused.contains(&streamed.display);
+            self.agent.send(Command::PauseCapture(PauseCapture { display: streamed.display, paused }));
+        }
+    }
+
+    /// The client hid or showed a display's window. A display that shows
+    /// again starts with a keyframe, because the client may have dropped
+    /// its decoder while the window was hidden.
+    fn video_pause(&mut self, pause: VideoPause) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if pause.paused {
+            session.client_paused.insert(pause.display);
+        } else {
+            session.client_paused.remove(&pause.display);
+        }
+        tracing::debug!(display = pause.display, paused = pause.paused, "the client paused or resumed video");
+        self.apply_pauses();
+        if !pause.paused {
+            self.agent.send(Command::RequestKeyframe(RequestKeyframe { display: pause.display }));
         }
     }
 
@@ -162,10 +195,12 @@ impl HostLoop {
             }
             HostAction::FocusLockKeys(keys) => self.agent.send(Command::FocusLockKeys(keys)),
             HostAction::FrameTimes(times) => tracing::trace!(display = times.display, "frame times"),
+            HostAction::VideoPause(pause) => self.video_pause(pause),
             HostAction::End(report) => {
-                let reason = report.message.clone();
+                let message = report.message.clone();
+                let reason = ByeReason::for_report(&report);
                 self.send_control(Body::Error(report));
-                self.end_session(&reason);
+                self.end_session(reason, &message);
             }
         }
     }

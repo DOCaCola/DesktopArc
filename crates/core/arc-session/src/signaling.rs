@@ -7,6 +7,7 @@
 //! that the DTLS handshake runs with the device it trusts.
 
 use arc_identity::{DeviceKey, PeerRole, VerifyingKey};
+use arc_proto::v1::{ErrorCode, ErrorReport};
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +31,44 @@ pub enum Signal {
         signature: String,
     },
     Bye {
-        reason: String,
+        reason: ByeReason,
+        /// Details for logs and for the user.
+        message: String,
     },
+}
+
+/// Why a side ends the session, so the other side can tell the user what
+/// to do next, design document 05.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ByeReason {
+    /// The user or the app on the sending side ended the session.
+    Ended,
+    /// The host serves another device.
+    Busy,
+    /// A new connection from the same device took the session over.
+    Replaced,
+    /// The host is shutting down.
+    Shutdown,
+    /// The connection to the peer broke.
+    ConnectionLost,
+    /// The client's protocol major version is older than the host's.
+    ClientOutdated,
+    /// The host's protocol major version is older than the client's.
+    HostOutdated,
+    /// Another failure, which the message describes.
+    Error,
+}
+
+impl ByeReason {
+    /// The reason for ending a session with this error report.
+    pub fn for_report(report: &ErrorReport) -> ByeReason {
+        match (report.code(), report.update_side.as_str()) {
+            (ErrorCode::VersionMismatch, "client") => ByeReason::ClientOutdated,
+            (ErrorCode::VersionMismatch, _) => ByeReason::HostOutdated,
+            _ => ByeReason::Error,
+        }
+    }
 }
 
 impl Signal {

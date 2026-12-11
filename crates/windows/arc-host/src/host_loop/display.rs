@@ -20,7 +20,7 @@ use arc_proto::v1::{
 use arc_session::bandwidth::{per_display_kbps, session_target_kbps};
 use arc_session::catalog;
 use arc_session::codec;
-use arc_session::signaling::{Signal, sign_description, verify_description};
+use arc_session::signaling::{ByeReason, Signal, sign_description, verify_description};
 use serde_json::json;
 
 use super::control::{MAX_VIRTUAL_HEIGHT, MAX_VIRTUAL_WIDTH, audio_kbps};
@@ -312,6 +312,7 @@ impl HostLoop {
                     displays: session.streamed.clone(),
                     notice: String::new(),
                 }));
+                self.apply_pauses();
                 false
             }
             _ => false,
@@ -390,7 +391,7 @@ impl HostLoop {
             return;
         };
         if verify_description(&session.client_key, PeerRole::Client, &sdp, &signature).is_err() {
-            self.end_session("the answer's signature does not match the client's device key");
+            self.end_session(ByeReason::Error, "the answer's signature does not match the client's device key");
             return;
         }
         if let Err(error) = session.transport.accept_answer(sdp) {
@@ -432,6 +433,7 @@ impl HostLoop {
             notice: std::mem::take(&mut session.notice),
         };
         session.send(Body::DisplayStatus(status));
+        self.apply_pauses();
         self.apply_bitrates();
     }
 

@@ -7,12 +7,13 @@
 //! when one exists, and checks the host's signatures over its session
 //! descriptions with the same key.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context;
 
-use crate::worker::ConnectionLost;
+use crate::SessionEnd;
+use crate::worker::{ConnectionLost, SessionEnded};
 use arc_identity::{Fingerprint, VerifyingKey};
 use arc_session::signaling::Signal;
 use futures_util::{SinkExt, StreamExt};
@@ -54,10 +55,12 @@ impl Signaling {
 struct HostKeyMismatch;
 
 /// Accepts the host's self-signed certificate when its key matches the pin,
-/// or any key on first use.
+/// or any key on first use, and keeps the fingerprint of the key the host
+/// presented.
 #[derive(Debug)]
 struct HostKeyVerifier {
     pinned: Option<Fingerprint>,
+    presented: Arc<OnceLock<Fingerprint>>,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
@@ -74,8 +77,9 @@ impl ServerCertVerifier for HostKeyVerifier {
             let error: Box<dyn std::error::Error + Send + Sync> = error.into();
             rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::from(error))))
         })?;
+        let presented = *self.presented.get_or_init(|| Fingerprint::of(&key));
         match self.pinned {
-            Some(pinned) if Fingerprint::of(&key) != pinned => {
+            Some(pinned) if presented != pinned => {
                 Err(rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(HostKeyMismatch)))))
             }
             _ => Ok(ServerCertVerified::assertion()),
@@ -119,14 +123,20 @@ fn certificate_key(der: &[u8]) -> anyhow::Result<VerifyingKey> {
 
 /// Opens the TLS WebSocket and starts the task that moves signals on the current runtime.
 pub(crate) async fn connect(host: &str, port: u16, pinned: Option<Fingerprint>) -> anyhow::Result<Signaling> {
+    let unreachable = |message: String| SessionEnded { end: SessionEnd::HostUnreachable, message };
     let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
         .await
-        .with_context(|| format!("{host} did not answer on port {port}"))?
-        .with_context(|| format!("no connection to {host} on port {port}"))?;
+        .map_err(|_| unreachable(format!("{host} did not answer on port {port}")))?
+        .map_err(|error| unreachable(format!("no connection to {host} on port {port}: {error}")))?;
     tcp.set_nodelay(true)?;
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let verifier = HostKeyVerifier { pinned, algorithms: provider.signature_verification_algorithms };
+    let presented = Arc::new(OnceLock::new());
+    let verifier = HostKeyVerifier {
+        pinned,
+        presented: presented.clone(),
+        algorithms: provider.signature_verification_algorithms,
+    };
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
@@ -134,10 +144,22 @@ pub(crate) async fn connect(host: &str, port: u16, pinned: Option<Fingerprint>) 
         .with_no_client_auth();
     let server_name =
         ServerName::try_from(host.to_string()).with_context(|| format!("{host} is no valid host name"))?;
-    let tls = timeout(CONNECT_TIMEOUT, TlsConnector::from(Arc::new(config)).connect(server_name, tcp))
+    let handshake = timeout(CONNECT_TIMEOUT, TlsConnector::from(Arc::new(config)).connect(server_name, tcp))
         .await
-        .context("the TLS handshake timed out")?
-        .context("the TLS handshake failed")?;
+        .context("the TLS handshake timed out")?;
+    let tls = match (handshake, pinned, presented.get()) {
+        (Ok(tls), _, _) => tls,
+        (Err(_), Some(pinned), Some(&presented)) if presented != pinned => {
+            let end = SessionEnd::HostKeyChanged {
+                pinned_fingerprint: pinned.to_hex(),
+                pinned_fingerprint_display: pinned.display_groups(),
+                presented_fingerprint: presented.to_hex(),
+                presented_fingerprint_display: presented.display_groups(),
+            };
+            return Err(SessionEnded { end, message: HostKeyMismatch.to_string() }.into());
+        }
+        (Err(error), _, _) => return Err(anyhow::Error::new(error).context("the TLS handshake failed")),
+    };
     let certificate =
         tls.get_ref().1.peer_certificates().and_then(|chain| chain.first()).context("the host sent no certificate")?;
     let host_key = certificate_key(certificate)?;
