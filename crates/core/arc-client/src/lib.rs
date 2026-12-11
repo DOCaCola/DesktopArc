@@ -52,6 +52,13 @@ pub fn device_fingerprint(key_path: String) -> Result<String, ClientError> {
     Ok(key.fingerprint().to_hex())
 }
 
+/// The protocol major version of this client. A nearby host with a higher
+/// `protocol_version` needs a newer client, design document 15.
+#[uniffi::export]
+pub fn protocol_major() -> u32 {
+    arc_proto::PROTOCOL_MAJOR
+}
+
 /// HID keyboard usage of a macOS virtual key code from `NSEvent.keyCode`.
 /// `iso_keyboard` swaps the two keys that ISO Apple keyboards report swapped, design document 05.
 #[uniffi::export]

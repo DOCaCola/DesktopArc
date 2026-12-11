@@ -2,16 +2,22 @@
 
 //! One-shot mDNS queries for hosts on the local network, design document 15.
 //!
-//! Each round sends a PTR query for `_desktoparc._tcp.local` from an
-//! ephemeral port on every interface. Responders answer queries from ports
-//! other than 5353 by unicast to the querier (RFC 6762 section 6.7), so the
-//! client needs no socket on port 5353 and no firewall rule. A follow-up query
-//! asks for the SRV, TXT, and address records that the first answers lacked.
+//! Each round sends a PTR query for `_desktoparc._tcp.local` on every
+//! interface, each from a socket and ephemeral port of its own. Responders
+//! answer queries from ports other than 5353 by unicast to the querier
+//! (RFC 6762 section 6.7), so the client needs no socket on port 5353 and no
+//! firewall rule. A follow-up query asks for the SRV, TXT, and address records
+//! that the first answers lacked.
+//!
+//! One socket per interface matters on computers with virtual machine
+//! bridges. mdns-sd on Windows hosts answers none of the copies when the same
+//! query from the same address and port arrives through two interfaces.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::Arc;
 use std::time::Duration;
 
 use if_addrs::{IfAddr, Interface};
@@ -19,6 +25,7 @@ use simple_dns::rdata::RData;
 use simple_dns::{CLASS, Name, Packet, PacketFlag, Question, TYPE};
 use socket2::SockRef;
 use tokio::net::UdpSocket;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::{DiscoveryError, HostOs};
@@ -87,16 +94,16 @@ impl OneShotBrowser {
     pub async fn query(&mut self) -> Result<Vec<NearbyEvent>, DiscoveryError> {
         let interfaces: Vec<Interface> =
             if_addrs::get_if_addrs()?.into_iter().filter(|interface| !interface.is_loopback()).collect();
-        let sockets = QuerySockets::bind().await?;
+        let sockets = QuerySockets::bind(&interfaces).await;
         let mut answers = Answers::default();
 
         let service = arc_proto::SERVICE_TYPE.trim_end_matches('.').to_string();
-        sockets.send(&query_packet(&[(service, TYPE::PTR)])?, &interfaces).await;
+        sockets.send(&query_packet(&[(service, TYPE::PTR)])?).await;
         sockets.collect(&mut answers, ANSWER_WAIT).await;
 
         let missing = answers.missing_questions();
         if !missing.is_empty() {
-            sockets.send(&query_packet(&missing)?, &interfaces).await;
+            sockets.send(&query_packet(&missing)?).await;
             sockets.collect(&mut answers, FOLLOW_UP_WAIT).await;
         }
         Ok(self.update(answers.hosts(&interfaces)))
@@ -146,58 +153,79 @@ fn query_packet(questions: &[(String, TYPE)]) -> Result<Vec<u8>, DiscoveryError>
     Ok(packet.build_bytes_vec()?)
 }
 
-/// One socket per address family on an ephemeral port. Answers arrive there
-/// by unicast.
-struct QuerySockets {
-    v4: UdpSocket,
-    v6: UdpSocket,
+/// One socket on an ephemeral port per IPv4 address and per interface with
+/// IPv6. Answers arrive there by unicast.
+struct QuerySockets(Vec<QuerySocket>);
+
+struct QuerySocket {
+    interface: String,
+    socket: Arc<UdpSocket>,
+    group: SocketAddr,
 }
 
 impl QuerySockets {
-    async fn bind() -> io::Result<QuerySockets> {
-        Ok(QuerySockets {
-            v4: UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?,
-            v6: UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await?,
-        })
-    }
-
-    /// Sends the query on every IPv4 address and once on every interface with IPv6.
-    async fn send(&self, packet: &[u8], interfaces: &[Interface]) {
+    /// Interfaces whose socket fails to open are left out of the round.
+    async fn bind(interfaces: &[Interface]) -> QuerySockets {
+        let mut sockets = Vec::new();
         let mut queried_v6 = HashSet::new();
         for interface in interfaces {
-            let result = match (&interface.addr, interface.index) {
-                (IfAddr::V4(address), _) => self.send_v4(packet, address.ip).await,
-                (IfAddr::V6(_), Some(index)) if queried_v6.insert(index) => self.send_v6(packet, index).await,
+            let opened = match (&interface.addr, interface.index) {
+                (IfAddr::V4(address), _) => bind_v4(address.ip).await,
+                (IfAddr::V6(_), Some(index)) if queried_v6.insert(index) => bind_v6(index).await,
                 (IfAddr::V6(_), _) => continue,
             };
-            if let Err(error) = result {
-                tracing::debug!(interface = %interface.name, %error, "mDNS query not sent");
+            match opened {
+                Ok((socket, group)) => {
+                    sockets.push(QuerySocket { interface: interface.name.clone(), socket: Arc::new(socket), group })
+                }
+                Err(error) => tracing::debug!(interface = %interface.name, %error, "no mDNS query socket"),
+            }
+        }
+        QuerySockets(sockets)
+    }
+
+    async fn send(&self, packet: &[u8]) {
+        for query in &self.0 {
+            if let Err(error) = query.socket.send_to(packet, query.group).await {
+                tracing::debug!(interface = %query.interface, %error, "mDNS query not sent");
             }
         }
     }
 
-    async fn send_v4(&self, packet: &[u8], interface: Ipv4Addr) -> io::Result<()> {
-        SockRef::from(&self.v4).set_multicast_if_v4(&interface)?;
-        self.v4.send_to(packet, (MDNS_IPV4, MDNS_PORT)).await?;
-        Ok(())
-    }
-
-    async fn send_v6(&self, packet: &[u8], index: u32) -> io::Result<()> {
-        SockRef::from(&self.v6).set_multicast_if_v6(index)?;
-        self.v6.send_to(packet, SocketAddrV6::new(MDNS_IPV6, MDNS_PORT, 0, index)).await?;
-        Ok(())
-    }
-
     async fn collect(&self, answers: &mut Answers, wait: Duration) {
         let deadline = Instant::now() + wait;
-        let mut v4_buffer = vec![0; PACKET_SIZE];
-        let mut v6_buffer = vec![0; PACKET_SIZE];
-        loop {
-            tokio::select! {
-                () = tokio::time::sleep_until(deadline) => return,
-                Ok(length) = self.v4.recv(&mut v4_buffer) => answers.add(&v4_buffer[..length]),
-                Ok(length) = self.v6.recv(&mut v6_buffer) => answers.add(&v6_buffer[..length]),
-            }
+        let mut receivers = JoinSet::new();
+        for query in &self.0 {
+            receivers.spawn(receive_until(query.socket.clone(), deadline));
+        }
+        while let Some(packets) = receivers.join_next().await {
+            packets.expect("the receive task does not panic").iter().for_each(|packet| answers.add(packet));
+        }
+    }
+}
+
+async fn bind_v4(interface: Ipv4Addr) -> io::Result<(UdpSocket, SocketAddr)> {
+    let socket = UdpSocket::bind((interface, 0)).await?;
+    SockRef::from(&socket).set_multicast_if_v4(&interface)?;
+    Ok((socket, SocketAddrV4::new(MDNS_IPV4, MDNS_PORT).into()))
+}
+
+async fn bind_v6(index: u32) -> io::Result<(UdpSocket, SocketAddr)> {
+    let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await?;
+    SockRef::from(&socket).set_multicast_if_v6(index)?;
+    Ok((socket, SocketAddrV6::new(MDNS_IPV6, MDNS_PORT, 0, index).into()))
+}
+
+/// The packets that reach the socket before the deadline.
+async fn receive_until(socket: Arc<UdpSocket>, deadline: Instant) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    let mut buffer = vec![0; PACKET_SIZE];
+    loop {
+        match tokio::time::timeout_at(deadline, socket.recv(&mut buffer)).await {
+            Err(_elapsed) => return packets,
+            Ok(Ok(length)) => packets.push(buffer[..length].to_vec()),
+            // Windows reports an ICMP error for an earlier datagram on the next receive.
+            Ok(Err(error)) => tracing::debug!(%error, "mDNS answer not received"),
         }
     }
 }
