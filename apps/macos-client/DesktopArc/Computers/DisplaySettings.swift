@@ -58,6 +58,14 @@ enum VirtualResolution: Codable, Hashable {
     var isPreset: Bool {
         if case .preset = self { true } else { false }
     }
+
+    /// The size follows the Mac's window or screens.
+    var isMatched: Bool {
+        switch self {
+        case .matchWindow, .matchScreen, .matchAllScreens: true
+        case .preset, .fixed: false
+        }
+    }
 }
 
 /// Virtual displays that a session showed, saved under a name, design document 03.
@@ -85,6 +93,10 @@ struct DisplaySettings: Codable, Hashable {
     var resolution = VirtualResolution.matchWindow
     /// The host's scale for text and apps in percent, nil for the scale the host suggests.
     var scalePercent: Int?
+    /// A size that follows the Mac counts the Mac screen's pixels, and the
+    /// host's scale grows by the screen's backing scale, so the host draws
+    /// with Retina sharpness. Off, the size counts points. Nil means on.
+    var usesRetinaResolution: Bool?
     /// The virtual display's refresh rate in hertz, nil for the rate of the Mac screen the window is on.
     var refreshRate: Int?
     /// The host keeps the virtual display and its monitors dark after the
@@ -133,6 +145,9 @@ struct DisplaySettingsPickers: View {
             }
         }
         .disabled(settings.mode != .virtualDisplay)
+        Toggle("Retina Resolution", isOn: usesRetinaResolution)
+            .disabled(settings.mode != .virtualDisplay || !settings.resolution.isMatched)
+            .help("A virtual display that matches the window or a screen gets this Mac's full pixel resolution in HiDPI mode, with the desktop scale doubled on a Retina screen. Turned off, it gets one pixel per point, which looks less sharp and needs less bandwidth.")
         Picker("Desktop Scale", selection: $settings.scalePercent) {
             Text("Suggested by the Host").tag(Int?.none)
             Divider()
@@ -158,6 +173,13 @@ struct DisplaySettingsPickers: View {
         Binding(
             get: { settings.keepsVirtualDisplay ?? false },
             set: { settings.keepsVirtualDisplay = $0 }
+        )
+    }
+
+    private var usesRetinaResolution: Binding<Bool> {
+        Binding(
+            get: { settings.usesRetinaResolution ?? true },
+            set: { settings.usesRetinaResolution = $0 }
         )
     }
 
