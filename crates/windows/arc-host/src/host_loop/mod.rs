@@ -140,6 +140,8 @@ pub struct HostLoop {
     config: HostConfig,
     key: Arc<dyn DeviceKey>,
     host_fingerprint: Fingerprint,
+    /// Random for each start of the service, so resuming clients notice a restart.
+    instance_id: u64,
     device_name: String,
     agent: AgentCommands,
     media: Arc<MediaSink>,
@@ -175,6 +177,7 @@ impl HostLoop {
             paired: PairedDeviceStore::load(&paths.paired_devices)?,
             audit: AuditLog::open(&paths.audit_log)?,
             host_fingerprint: key.fingerprint(),
+            instance_id: rand::random(),
             paths,
             config,
             key,
@@ -296,6 +299,7 @@ impl HostLoop {
             encoders: self.agent_ready.as_ref().map(|ready| ready.encoders.clone()).unwrap_or_default(),
             sign_in_methods: self.config.sign_in_methods(),
             max_displays: 1,
+            instance_id: self.instance_id,
         };
         let host = HostSession::new(info, self.host_fingerprint, client_key, connection.peer.ip());
         Ok(Session {

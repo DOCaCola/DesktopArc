@@ -123,6 +123,9 @@ message Hello {
   // Host only.
   repeated SignInMethod sign_in_methods = 8;
   uint32 max_displays = 9;
+  // Host only. Random for each start of the host service, so a client that
+  // resumes can tell that the host restarted.
+  uint64 instance_id = 10;
 }
 
 message SignIn {
@@ -312,6 +315,9 @@ enum ErrorCode {
   ERROR_CODE_INVALID_MESSAGE = 7;
 }
 
+// A paired device removes its own pairing. The host ends the session after it.
+message RemoveAccess {}
+
 message ErrorReport {
   ErrorCode code = 1;
   string message = 2;
@@ -340,6 +346,7 @@ message ControlMessage {
     VideoPause video_pause = 17;
     HostStatistics statistics = 18;
     ErrorReport error = 19;
+    RemoveAccess remove_access = 20;
   }
 }
 

@@ -56,6 +56,8 @@ pub enum ByeReason {
     ClientOutdated,
     /// The host's protocol major version is older than the client's.
     HostOutdated,
+    /// The client removed its own pairing.
+    AccessRemoved,
     /// Another failure, which the message describes.
     Error,
 }

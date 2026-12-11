@@ -27,6 +27,8 @@ pub struct HostInfo {
     pub encoders: Vec<CodecCapability>,
     pub sign_in_methods: Vec<SignInMethod>,
     pub max_displays: u32,
+    /// Random for each start of the host, design document 05.
+    pub instance_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +83,8 @@ pub enum HostAction {
     FrameTimes(FrameTimes),
     /// The client hides or shows a display's video, design document 13.
     VideoPause(VideoPause),
+    /// The client removes its own pairing, and the session ends.
+    RemoveAccess,
     /// End the session after sending this report.
     End(ErrorReport),
 }
@@ -203,6 +207,7 @@ impl HostSession {
             codecs: self.info.encoders.clone(),
             sign_in_methods: self.info.sign_in_methods.iter().map(|method| *method as i32).collect(),
             max_displays: self.info.max_displays,
+            instance_id: self.info.instance_id,
         };
         vec![
             HostAction::Send(Body::Hello(host_hello)),
@@ -354,6 +359,7 @@ impl HostSession {
             Body::FocusLockKeys(keys) if self.may_control() => vec![HostAction::FocusLockKeys(keys)],
             Body::FrameTimes(times) => vec![HostAction::FrameTimes(times)],
             Body::VideoPause(pause) => vec![HostAction::VideoPause(pause)],
+            Body::RemoveAccess(_) => vec![HostAction::RemoveAccess],
             Body::SecureAttention(_) | Body::FocusLockKeys(_) => vec![HostAction::Send(Body::Error(ErrorReport {
                 code: ErrorCode::NotPermitted as i32,
                 message: "this session does not own input".into(),

@@ -62,6 +62,11 @@ impl ResumeTokens {
         self.entries.values().any(|entry| entry.valid_until.is_some_and(|until| now <= until))
     }
 
+    /// Drops every token of a device, for a device whose access ends.
+    pub fn revoke_device(&mut self, device: Fingerprint) {
+        self.entries.retain(|_, entry| entry.grant.device != device);
+    }
+
     pub fn purge(&mut self, now: Instant) {
         self.entries.retain(|_, entry| entry.valid_until.is_none_or(|until| now <= until));
     }

@@ -52,9 +52,10 @@ Either side ends a session with a bye on the signaling connection. The bye carri
 | `connection_lost` | The transport or the signaling connection to the peer broke |
 | `client_outdated` | The client's protocol major version is older than the host's |
 | `host_outdated` | The host's protocol major version is older than the client's |
+| `access_removed` | The client removed its own pairing, after which the host also drops the device's resume tokens |
 | `error` | Another failure, which the message describes |
 
-The client adds the ends it detects itself. These are a host that does not answer, a host key that differs from the pinned one, which the client reports with both fingerprints, and a connection that does not come back within the 60 second resume window.
+The client adds the ends it detects itself. These are a host that does not answer, a host key that differs from the pinned one, which the client reports with both fingerprints, and a connection that does not come back within the 60 second resume window. The host's hello carries an instance ID that is random for each start of the host service. A client that reconnects to resume and finds a new ID ends the session as a host restart, because the restarted host no longer knows the resume token.
 
 ## Brokered mode
 

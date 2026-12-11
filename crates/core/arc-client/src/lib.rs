@@ -248,6 +248,8 @@ pub struct ClientConfig {
     pub hevc: bool,
     /// Clipboard sharing from the start of the session. `ClientSession::set_clipboard_options` changes it.
     pub clipboard: ClipboardOptions,
+    /// The session starts view-only. `ClientSession::set_observing` changes it.
+    pub start_observing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -383,6 +385,10 @@ pub enum SessionEnd {
     ClientOutdated,
     /// The host's protocol version is older than this client's.
     HostOutdated,
+    /// The host restarted while the session waited to resume, so a new sign-in is needed.
+    HostRestarted,
+    /// This device removed its own pairing with `ClientSession::remove_my_access`.
+    AccessRemoved,
     /// Another failure, which the reason describes.
     Failed,
 }
@@ -512,6 +518,10 @@ pub trait SessionDelegate: Send + Sync {
     /// The host pastes formats of the client's last types-only offer. The
     /// client reads them and answers with `ClientSession::provide_clipboard`.
     fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>);
+    /// Whether this client owns the host's keyboard, mouse, and clipboard,
+    /// sent after sign-in and after every change. Input from a client that
+    /// observes stays on the client.
+    fn on_input_ownership(&self, owns_input: bool);
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -672,6 +682,20 @@ impl ClientSession {
     /// a reconnect, design document 13.
     pub fn set_video_paused(&self, display: u32, paused: bool) {
         self.request(Request::VideoPause { display, paused });
+    }
+
+    /// Switches between controlling the host and watching it. A client
+    /// that observes sends no input and gets no clipboard, design document
+    /// 02. `on_input_ownership` reports the host's answer.
+    pub fn set_observing(&self, observing: bool) {
+        self.request(Request::Observe(observing));
+    }
+
+    /// Deletes this device's pairing on the host. The host ends the session
+    /// with `SessionEnd::AccessRemoved`, and the next connection needs a
+    /// host account. Works only while connected.
+    pub fn remove_my_access(&self) {
+        self.request(Request::RemoveAccess);
     }
 
     pub fn disconnect(&self) {

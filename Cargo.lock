@@ -198,6 +198,7 @@ dependencies = [
  "crossbeam-channel",
  "data-encoding",
  "futures-util",
+ "rand 0.8.8",
  "rustls",
  "serde",
  "serde_json",
