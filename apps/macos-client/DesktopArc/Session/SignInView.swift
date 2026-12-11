@@ -7,6 +7,7 @@ import SwiftUI
 final class SignInModel {
     var userName: String
     var password = ""
+    var pairDevice = false
     var message: String?
     var isSigningIn = false
 
@@ -31,6 +32,7 @@ struct SignInView: View {
             Form {
                 TextField("User name", text: $model.userName)
                 SecureField("Password", text: $model.password)
+                Toggle("Remember this Mac", isOn: $model.pairDevice)
             }
             .disabled(model.isSigningIn)
             if let message = model.message {

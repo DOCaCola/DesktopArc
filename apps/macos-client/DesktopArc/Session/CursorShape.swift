@@ -4,10 +4,14 @@ import AppKit
 
 /// A host cursor shape in ARGB with an optional inversion mask.
 struct CursorShape: Sendable {
+    /// Stable for the same pixels, size, and hotspot, so the host sends a
+    /// shape's pixels once and its hash afterwards.
+    let hash: UInt64
     let width: Int
     let height: Int
     let hotspot: CGPoint
-    /// Width times height pixels, 4 bytes each, in A, R, G, B order.
+    /// Width times height pixels, 4 bytes each, in A, R, G, B order with
+    /// premultiplied alpha.
     let argb: [UInt8]
     /// One bit per pixel, most significant bit first, rows padded to whole
     /// bytes. Set bits invert the screen. Empty when nothing inverts.
@@ -26,7 +30,7 @@ struct CursorShape: Sendable {
             hasAlpha: true,
             isPlanar: false,
             colorSpaceName: .deviceRGB,
-            bitmapFormat: .alphaNonpremultiplied,
+            bitmapFormat: [],
             bytesPerRow: width * 4,
             bitsPerPixel: 32
         )!

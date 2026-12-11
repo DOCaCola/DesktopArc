@@ -65,15 +65,11 @@ struct ComputerListView: View {
     }
 
     private func newComputer() -> Computer {
-        Computer(name: "", address: "", port: defaultPort, userName: "")
+        Computer(name: "", address: "", port: defaultPort, userName: "", pinnedFingerprint: nil, isPaired: false)
     }
 
     private func connect(to computer: Computer) {
-        windows.connect(to: computer) { userName in
-            var signedIn = computer
-            signedIn.userName = userName
-            computers.save(signedIn)
-        }
+        windows.connect(to: computer) { computers.save($0) }
     }
 }
 

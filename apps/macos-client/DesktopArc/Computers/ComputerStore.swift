@@ -12,6 +12,10 @@ struct Computer: Identifiable, Codable, Hashable {
     var port: UInt16
     /// User name of the last successful sign-in.
     var userName: String
+    /// Hex fingerprint of the host key, pinned at the first successful sign-in.
+    var pinnedFingerprint: String?
+    /// The host remembers this Mac and lets it sign in without a password.
+    var isPaired: Bool
 }
 
 /// Saved computers, kept in the user defaults.

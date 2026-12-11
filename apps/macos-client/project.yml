@@ -47,4 +47,4 @@ targets:
         CODE_SIGN_IDENTITY: "-"
         CODE_SIGN_STYLE: Manual
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        OTHER_LDFLAGS: "-liconv"
+        OTHER_LDFLAGS: "-liconv -framework Security"
