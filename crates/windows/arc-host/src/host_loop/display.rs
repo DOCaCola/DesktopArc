@@ -408,6 +408,9 @@ impl HostLoop {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        for target in &targets {
+            tracing::info!(display = target.display, device = %target.device_name, "streaming a display");
+        }
         session.targets = targets;
         let encoders = self.agent_ready.as_ref().map(|ready| ready.encoders.as_slice()).unwrap_or_default();
         match start_command(encoders, session, &self.config.openh264_path) {
@@ -518,6 +521,8 @@ impl HostLoop {
                 hdr: started.hdr,
             })
             .collect();
+        // The agent reports the displays as they start, and clients get them in display order.
+        session.streamed.sort_by_key(|streamed| streamed.display);
         session.flow = Flow::Streaming;
         let notice = std::mem::take(&mut session.notice);
         let mut watchers = Vec::new();

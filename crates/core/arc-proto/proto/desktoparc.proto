@@ -309,6 +309,7 @@ message StreamedDisplay {
 
 message DisplayStatus {
   DisplayMode mode = 1;
+  // In display number order, 0 to n-1.
   repeated StreamedDisplay displays = 2;
   // Set when the session moved to host displays mode, for example after the local restore shortcut.
   string notice = 3;
