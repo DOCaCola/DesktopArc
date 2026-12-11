@@ -9,9 +9,9 @@ use arc_identity::{Fingerprint, VerifyingKey};
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
-    ClockReply, CodecCapability, ControlMessage, DisplayRequest, ErrorCode, ErrorReport, FocusLockKeys, FrameTimes,
-    GamepadArrived, GamepadKind, GamepadStatus, Hello, InputOwnership, Platform, Role, SignIn, SignInChallenge,
-    SignInFailure, SignInMethod, SignInResult, StreamSettings, VideoPause,
+    ClockReply, Codec, CodecCapability, ControlMessage, DisplayRequest, ErrorCode, ErrorReport, FocusLockKeys,
+    FrameTimes, GamepadArrived, GamepadKind, GamepadStatus, Hello, InputOwnership, Platform, Role, SignIn,
+    SignInChallenge, SignInFailure, SignInMethod, SignInResult, StreamSettings, VideoPause,
 };
 use rand::RngCore;
 
@@ -38,6 +38,8 @@ pub struct HostInfo {
     pub pen_input: bool,
     /// The host creates virtual game controllers, design document 11.
     pub gamepad_input: bool,
+    /// The host ignores the codec its clients prefer.
+    pub host_chooses_codec: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +202,14 @@ impl HostSession {
         self.client_hello.as_ref()
     }
 
+    /// The codec the client prefers, unless the host picks codecs itself.
+    pub fn preferred_codec(&self) -> Option<Codec> {
+        self.client_hello
+            .as_ref()
+            .map(Hello::preferred_codec)
+            .filter(|codec| *codec != Codec::Unspecified && !self.info.host_chooses_codec)
+    }
+
     pub fn client_fingerprint(&self) -> Fingerprint {
         self.client_fingerprint
     }
@@ -291,6 +301,8 @@ impl HostSession {
             pen_input: self.info.pen_input,
             gamepad_input: self.info.gamepad_input,
             audio_channels: 0,
+            preferred_codec: Codec::Unspecified as i32,
+            host_chooses_codec: self.info.host_chooses_codec,
         };
         vec![
             HostAction::Send(Body::Hello(host_hello)),

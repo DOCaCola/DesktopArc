@@ -270,6 +270,8 @@ struct Worker {
     host_pen_input: bool,
     /// The host's hello offered virtual game controllers.
     host_gamepad_input: bool,
+    /// The host's hello said that it picks codecs itself.
+    host_chooses_codec: bool,
     gamepads: Gamepads,
     /// Ticks every `gamepad::REPEAT_PERIOD` while `gamepad_ticking` is set.
     gamepad_ticks: Receiver<Instant>,
@@ -369,6 +371,7 @@ impl Worker {
             host_instance: None,
             host_pen_input: false,
             host_gamepad_input: false,
+            host_chooses_codec: false,
             gamepads: Gamepads::default(),
             gamepad_ticks: never(),
             gamepad_ticking: false,
@@ -874,6 +877,7 @@ impl Worker {
             screens: self.config.screens.iter().map(client_screen).collect(),
             codecs,
             audio_channels: audio::speaker_channels(self.config.speakers) as u32,
+            preferred_codec: preferred_codec(self.config.codec) as i32,
             ..Default::default()
         }))
     }
@@ -1004,6 +1008,7 @@ impl Worker {
                 self.sign_in_options = hello.sign_in_methods.into_iter().filter_map(sign_in_option).collect();
                 self.host_pen_input = hello.pen_input;
                 self.host_gamepad_input = hello.gamepad_input;
+                self.host_chooses_codec = hello.host_chooses_codec;
             }
             Body::SignInChallenge(_) if self.resuming => {
                 let token = self.resume_token.clone().expect("a resuming session has a resume token");
@@ -1059,6 +1064,7 @@ impl Worker {
                         virtual_display,
                         pen_input: self.host_pen_input,
                         gamepad_input: self.host_gamepad_input,
+                        host_chooses_codec: self.host_chooses_codec,
                     });
                 }
             },
@@ -1405,16 +1411,10 @@ fn virtual_display_offer(offer: &DisplayOffer) -> Option<VirtualDisplayOffer> {
 }
 
 /// The decoders the hello offers, in the client's order of preference. The
-/// chosen color format comes first and 4:2:0 8-bit follows it, and within
-/// each format the codecs follow the codec preference. Only formats the
-/// client decodes are offered.
+/// chosen color format comes first and 4:2:0 8-bit follows it. Only formats
+/// the client decodes are offered.
 fn offered_decoders(config: &ClientConfig) -> Vec<DecoderFormat> {
-    let codecs: &[VideoCodecKind] = match config.codec {
-        CodecPreference::Automatic => &[VideoCodecKind::Av1, VideoCodecKind::Hevc, VideoCodecKind::H264],
-        CodecPreference::H264 => &[VideoCodecKind::H264],
-        CodecPreference::Hevc => &[VideoCodecKind::Hevc],
-        CodecPreference::Av1 => &[VideoCodecKind::Av1],
-    };
+    let codecs = [VideoCodecKind::Av1, VideoCodecKind::Hevc, VideoCodecKind::H264];
     let mut formats = vec![config.color_format];
     if config.color_format != ColorFormat::Yuv420Bit8 {
         formats.push(ColorFormat::Yuv420Bit8);
@@ -1424,6 +1424,15 @@ fn offered_decoders(config: &ClientConfig) -> Vec<DecoderFormat> {
         .flat_map(|format| codecs.iter().map(move |&codec| DecoderFormat { codec, format }))
         .filter(|decoder| config.decoders.contains(decoder))
         .collect()
+}
+
+fn preferred_codec(preference: CodecPreference) -> Codec {
+    match preference {
+        CodecPreference::Automatic => Codec::Unspecified,
+        CodecPreference::H264 => Codec::H264,
+        CodecPreference::Hevc => Codec::Hevc,
+        CodecPreference::Av1 => Codec::Av1,
+    }
 }
 
 fn codec_capability(decoder: DecoderFormat) -> CodecCapability {

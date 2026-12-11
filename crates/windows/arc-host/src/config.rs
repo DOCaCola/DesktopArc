@@ -36,6 +36,9 @@ pub struct HostConfig {
     pub clipboard_sync_sensitive: bool,
     /// Offers virtual displays only mode when VDD is installed.
     pub virtual_displays: bool,
+    /// Clients pick the video codec among the codecs this host encodes. Off
+    /// picks AV1, HEVC, and H.264 in that order for every client.
+    pub clients_choose_codec: bool,
     /// Virtual keys of the local restore shortcut, Ctrl+Alt+Shift+F12 by default.
     pub restore_shortcut: Vec<u32>,
     /// Cisco's OpenH264 binary. Empty when it is not installed.
@@ -106,6 +109,7 @@ impl Default for HostConfig {
             clipboard_max_format_bytes: 32 * 1024 * 1024,
             clipboard_sync_sensitive: false,
             virtual_displays: true,
+            clients_choose_codec: true,
             restore_shortcut: vec![0x11, 0x12, 0x10, 0x7B],
             openh264_path: String::new(),
             microphone_endpoint_id: String::new(),

@@ -530,6 +530,7 @@ impl HostLoop {
             mac_addresses: crate::discovery::wake_mac_addresses(),
             pen_input: true,
             gamepad_input: false,
+            host_chooses_codec: !self.config.clients_choose_codec,
         };
         let host = HostSession::new(info, self.host_fingerprint, client_key, connection.origin.address());
         let id = self.next_client;

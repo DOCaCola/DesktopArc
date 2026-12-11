@@ -15,6 +15,7 @@ Session state, signaling messages, capability negotiation, the sign-in protocol,
 - [x] Codec choice per display from host encoders and client decoders
 - [x] AV1 first in the codec preference, then HEVC, then H.264
 - [x] Color formats in the client's order, then the codec preference within each format, so a client asking for 4:4:4 gets HEVC 4:4:4 before AV1 4:2:0
+- [x] The client's preferred codec from its hello first within each color format, then the codec preference. `HostInfo::host_chooses_codec` ignores it and goes into the host's hello
 - [x] Sign-in with host account credentials through an authenticator interface, paired-device challenges, and rate limiting per client key and source address with a cool-down
 - [x] A failure reason in every failed sign-in result, with one answer for every account state that the operating system reports whatever the password
 - [x] Paired device store

@@ -10,11 +10,13 @@ const PREFERENCE: [Codec; 3] = [Codec::Av1, Codec::Hevc, Codec::H264];
 /// Picks the codec and color format for a display from the intersection of
 /// host encoders and client decoders. The color formats follow the client's
 /// order, because the client offers the format its user chose first, and the
-/// codecs within one format follow the host's preference. Returns the host
-/// encoder's capability.
+/// codecs within one format start with the client's preferred codec and
+/// follow the host's preference after it. Returns the host encoder's
+/// capability.
 pub fn choose(
     host_encoders: &[CodecCapability],
     client_decoders: &[CodecCapability],
+    preferred: Option<Codec>,
     width: u32,
     height: u32,
 ) -> Option<CodecCapability> {
@@ -27,7 +29,7 @@ pub fn choose(
         }
     }
     formats.into_iter().find_map(|(chroma, bit_depth)| {
-        PREFERENCE.iter().find_map(|&codec| {
+        preferred.into_iter().chain(PREFERENCE).find_map(|codec| {
             let matches = |capability: &&CodecCapability| {
                 capability.codec == codec as i32
                     && capability.chroma == chroma
@@ -67,8 +69,23 @@ mod tests {
             capability(Codec::Av1, ChromaFormat::ChromaFormat420, 8),
             capability(Codec::Hevc, ChromaFormat::ChromaFormat420, 8),
         ];
-        let chosen = choose(&host, &client, 1920, 1080).unwrap();
+        let chosen = choose(&host, &client, None, 1920, 1080).unwrap();
         assert_eq!((chosen.codec, chosen.chroma), (Codec::Hevc as i32, ChromaFormat::ChromaFormat444 as i32));
+    }
+
+    #[test]
+    fn the_preferred_codec_comes_first_within_a_format() {
+        let host = [
+            capability(Codec::Av1, ChromaFormat::ChromaFormat420, 8),
+            capability(Codec::H264, ChromaFormat::ChromaFormat420, 8),
+        ];
+        let client = [
+            capability(Codec::Av1, ChromaFormat::ChromaFormat420, 8),
+            capability(Codec::Hevc, ChromaFormat::ChromaFormat420, 8),
+            capability(Codec::H264, ChromaFormat::ChromaFormat420, 8),
+        ];
+        assert_eq!(choose(&host, &client, Some(Codec::H264), 1920, 1080).unwrap().codec, Codec::H264 as i32);
+        assert_eq!(choose(&host, &client, Some(Codec::Hevc), 1920, 1080).unwrap().codec, Codec::Av1 as i32);
     }
 
     #[test]
@@ -82,7 +99,7 @@ mod tests {
             capability(Codec::H264, ChromaFormat::ChromaFormat420, 8),
             capability(Codec::Hevc, ChromaFormat::ChromaFormat420, 8),
         ];
-        let chosen = choose(&host, &client, 1920, 1080).unwrap();
+        let chosen = choose(&host, &client, None, 1920, 1080).unwrap();
         assert_eq!((chosen.codec, chosen.bit_depth), (Codec::Hevc as i32, 8));
     }
 
@@ -95,6 +112,6 @@ mod tests {
             capability(Codec::Av1, ChromaFormat::ChromaFormat420, 8),
             capability(Codec::H264, ChromaFormat::ChromaFormat420, 8),
         ];
-        assert_eq!(choose(&host, &client, 5120, 1440).unwrap().codec, Codec::H264 as i32);
+        assert_eq!(choose(&host, &client, None, 5120, 1440).unwrap().codec, Codec::H264 as i32);
     }
 }

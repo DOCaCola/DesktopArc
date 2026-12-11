@@ -158,6 +158,7 @@ impl TestHost {
             mac_addresses: Vec::new(),
             pen_input: false,
             gamepad_input: false,
+            host_chooses_codec: false,
         };
         let host_fingerprint = Fingerprint::of(self.key.verifying_key());
         self.session = Some(HostSession::new(info, host_fingerprint, client_key, None));

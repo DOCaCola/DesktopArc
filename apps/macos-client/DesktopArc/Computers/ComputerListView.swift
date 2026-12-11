@@ -727,7 +727,7 @@ private struct ComputerEditor: View {
                                 .disabled(!codec.isAvailable)
                         }
                     }
-                    .help("Applies when a session connects. AV1 needs a Mac that decodes it in hardware, from the M3 on.")
+                    .help("Applies when a session connects. Hosts that cannot encode the codec, or that pick codecs themselves, stream another one. AV1 needs a Mac that decodes it in hardware, from the M3 on.")
                     Picker("Color", selection: colorFormat) {
                         ForEach(ColorFormatSetting.allCases, id: \.self) { format in
                             Text(format.title).tag(format)
