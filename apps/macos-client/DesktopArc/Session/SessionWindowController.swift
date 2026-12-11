@@ -12,6 +12,11 @@ final class SessionMenuState {
     var monitors: [HostMonitorInfo] = []
     /// The host monitors the session asked for, in the order of display numbers.
     var shownMonitors: [UInt32] = []
+    /// What the host can do with virtual displays, nil while it offers none.
+    var virtualDisplayOffer: VirtualDisplayOffer?
+    /// The session shows a virtual display.
+    var showsVirtualDisplay = false
+    var display: DisplaySettings
     var isStreaming = false
     /// Known once the host answered.
     var hostPlatform: HostPlatform?
@@ -48,11 +53,12 @@ final class SessionMenuState {
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
-    init(isSaved: Bool, stream: StreamSettings, clipboard: ClipboardSettings, sound: SoundSettings) {
+    init(isSaved: Bool, stream: StreamSettings, clipboard: ClipboardSettings, sound: SoundSettings, display: DisplaySettings) {
         self.isSaved = isSaved
         self.stream = stream
         self.clipboard = clipboard
         self.sound = sound
+        self.display = display
     }
 
     /// The key layout the session applies, known once the host answered.
@@ -155,6 +161,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var wakeRetry: Task<Void, Never>?
     private static let wakeTimeout = Duration.seconds(120)
     private static let wakeRetryDelay = Duration.seconds(3)
+    /// A virtual display follows the window once its size stayed the same this long.
+    private static let resizeDelay = Duration.milliseconds(500)
+    private var pendingResize: Task<Void, Never>?
+    /// The size of the last virtual display request.
+    private var virtualDisplaySize: VirtualDisplaySize?
 
     init(computer: Computer, isSaved: Bool, computers: ComputerStore, nearby: NearbyComputers) {
         self.computer = computer
@@ -164,7 +175,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             isSaved: isSaved,
             stream: computer.stream ?? StreamSettings(),
             clipboard: computer.clipboard ?? ClipboardSettings(),
-            sound: computer.sound ?? SoundSettings()
+            sound: computer.sound ?? SoundSettings(),
+            display: computer.display ?? DisplaySettings()
         )
         let videoViews = (0..<Self.maxDisplays).map { _ in VideoView() }
         for view in videoViews.dropFirst() {
@@ -279,6 +291,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         showStatus(connectingStatus)
         wakeButton.isHidden = true
         self.address = address
+        virtualDisplaySize = nil
         stopClipboard()
         let keyPath: String
         do {
@@ -295,7 +308,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             pinnedFingerprint: computer.pinnedFingerprint,
             codec: (menuState.stream.codec ?? .automatic).preference,
             clipboard: menuState.clipboard.options,
-            startObserving: menuState.isObserving
+            startObserving: menuState.isObserving,
+            screens: Self.clientScreens(first: window?.screen ?? NSScreen.main)
         )
         let hostClipboard = HostClipboard()
         let session = ClientSession.connect(
@@ -383,7 +397,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 automaticSignIn = nil
                 presentSignIn(message: text)
             }
-        case .signedIn(_, _, let monitors, let macAddresses):
+        case .signedIn(_, _, let monitors, let macAddresses, let virtualDisplay):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
             if let signInModel, menuState.isSaved {
                 storePassword(from: signInModel)
@@ -395,6 +409,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             computer.addMACAddresses(macAddresses)
             menuState.isPaired = computer.isPaired
             saveSignIn()
+            menuState.virtualDisplayOffer = virtualDisplay
             showMonitors(monitors)
         case .streaming(let displays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
@@ -459,6 +474,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             wakeButton.isHidden = !(end == .hostUnreachable && computer.canWake)
             displayPopUp.isEnabled = false
             menuState.isStreaming = false
+            menuState.showsVirtualDisplay = false
             updateStatisticsOverlay()
             menuState.monitors = []
             isVideoPaused = false
@@ -954,7 +970,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         signInModel = nil
     }
 
-    /// Lists the host's monitors and streams the primary one.
+    /// Lists the host's monitors and streams a virtual display when the
+    /// settings ask for one and the host offers it, else the primary monitor.
     private func showMonitors(_ monitors: [HostMonitorInfo]) {
         menuState.monitors = monitors
         displayPopUp.removeAllItems()
@@ -967,35 +984,142 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             displayPopUp.addItem(withTitle: "All Displays")
             displayPopUp.lastItem?.tag = Self.allDisplaysTag
         }
-        displayPopUp.isEnabled = monitors.count > 1
+        if menuState.virtualDisplayOffer != nil {
+            displayPopUp.menu?.addItem(.separator())
+            displayPopUp.addItem(withTitle: "Virtual Display")
+            displayPopUp.lastItem?.tag = Self.virtualDisplayTag
+        }
+        displayPopUp.isEnabled = displayPopUp.numberOfItems > 1
+        showStatus("Starting the stream…")
+        if menuState.display.mode == .virtualDisplay, menuState.virtualDisplayOffer != nil {
+            requestVirtualDisplay()
+            return
+        }
         guard let monitor = monitors.first(where: \.primary) ?? monitors.first else {
             showStatus("\(computer.name) has no active display.")
             return
         }
-        showStatus("Starting the stream…")
         selectDisplays([monitor.index])
     }
 
-    /// The tag of All Displays in the toolbar's display menu.
+    /// The tags of All Displays and Virtual Display in the toolbar's display menu.
     private static let allDisplaysTag = -1
+    private static let virtualDisplayTag = -2
 
     /// Streams these host monitors, each in its own part of the window.
     func selectDisplays(_ monitorIndexes: [UInt32]) {
         menuState.shownMonitors = monitorIndexes
+        menuState.showsVirtualDisplay = false
+        virtualDisplaySize = nil
         displayPopUp.selectItem(withTag: monitorIndexes.count > 1 ? Self.allDisplaysTag : Int(monitorIndexes[0]))
         session?.requestHostDisplays(monitorIndexes: monitorIndexes)
+    }
+
+    /// Streams one virtual display of the size the settings choose, while
+    /// the host's monitors stay dark. The host turns them back on when the
+    /// session ends or streams them again.
+    private func requestVirtualDisplay() {
+        guard let size = currentVirtualDisplaySize(), size != virtualDisplaySize else { return }
+        Self.logger.notice("Virtual display \(size.width) × \(size.height) at \(size.scalePercent)%, \(size.refreshMhz) mHz")
+        menuState.shownMonitors = []
+        menuState.showsVirtualDisplay = true
+        virtualDisplaySize = size
+        displayPopUp.selectItem(withTag: Self.virtualDisplayTag)
+        session?.requestVirtualDisplay(size: size)
+    }
+
+    /// The virtual display for the window's screen and the settings, in
+    /// pixels of that screen. Design document 04 sizes it by the video area.
+    private func currentVirtualDisplaySize() -> VirtualDisplaySize? {
+        guard let offer = menuState.virtualDisplayOffer, let screen = window?.screen else { return nil }
+        let scale = screen.backingScaleFactor
+        let pixels: CGSize = switch menuState.display.resolution {
+        case .matchWindow:
+            CGSize(width: arrangementView.bounds.width * scale, height: arrangementView.bounds.height * scale)
+        case .matchScreen:
+            CGSize(width: screen.frame.width * scale, height: (screen.frame.height - screen.safeAreaInsets.top) * scale)
+        case .fixed(let width, let height):
+            CGSize(width: width, height: height)
+        }
+        // The host rounds odd sizes down to even ones.
+        return VirtualDisplaySize(
+            width: UInt32(pixels.width) & ~1,
+            height: UInt32(pixels.height) & ~1,
+            refreshMhz: UInt32(screen.maximumFramesPerSecond * 1000),
+            scalePercent: UInt32(menuState.display.scalePercent ?? Int(offer.defaultScalePercent))
+        )
+    }
+
+    /// Applies display settings from the Session menu at once and keeps them for the computer.
+    func setDisplay(_ settings: DisplaySettings) {
+        menuState.display = settings
+        computer.display = settings
+        if menuState.isSaved {
+            computers.update(computer.id) { $0.display = settings }
+        }
+        guard menuState.isStreaming || menuState.showsVirtualDisplay else { return }
+        if settings.mode == .virtualDisplay {
+            requestVirtualDisplay()
+        } else if menuState.showsVirtualDisplay {
+            showMonitors(menuState.monitors)
+        }
+    }
+
+    /// The Mac's screens for the host's mode list, the window's screen first.
+    private static func clientScreens(first: NSScreen?) -> [ClientScreenInfo] {
+        let screens = NSScreen.screens
+        let ordered = first.map { first in [first] + screens.filter { $0 != first } } ?? screens
+        // Positions count down from the top of the main screen, as on the host.
+        let top = screens[0].frame.maxY
+        return ordered.map { screen in
+            let scale = screen.backingScaleFactor
+            return ClientScreenInfo(
+                width: UInt32(screen.frame.width * scale),
+                height: UInt32(screen.frame.height * scale),
+                scalePercent: UInt32(scale * 100),
+                refreshMhz: UInt32(screen.maximumFramesPerSecond * 1000),
+                x: Int32(screen.frame.minX * scale),
+                y: Int32((top - screen.frame.maxY) * scale),
+                fullscreenWidth: UInt32(screen.frame.width * scale),
+                fullscreenHeight: UInt32((screen.frame.height - screen.safeAreaInsets.top) * scale)
+            )
+        }
     }
 
     /// Streams the host monitor after the shown one, or the first after the last.
     func showNextDisplay() {
         let monitors = menuState.monitors
         let position = monitors.firstIndex { $0.index == menuState.shownMonitors.first } ?? -1
-        selectDisplays([monitors[(position + 1) % monitors.count].index])
+        useHostDisplays([monitors[(position + 1) % monitors.count].index])
     }
 
     @objc private func displayPopUpChanged(_ sender: NSPopUpButton) {
         let tag = sender.selectedTag()
-        selectDisplays(tag == Self.allDisplaysTag ? menuState.allMonitorIndexes : [UInt32(tag)])
+        switch tag {
+        case Self.virtualDisplayTag:
+            var display = menuState.display
+            display.mode = .virtualDisplay
+            setDisplay(display)
+        case Self.allDisplaysTag:
+            useHostDisplays(menuState.allMonitorIndexes)
+        default:
+            useHostDisplays([UInt32(tag)])
+        }
+    }
+
+    /// Streams host monitors, which also ends a virtual display and keeps
+    /// host displays as the computer's mode.
+    func useHostDisplays(_ monitorIndexes: [UInt32]) {
+        if menuState.display.mode == .virtualDisplay {
+            var display = menuState.display
+            display.mode = .hostDisplays
+            menuState.display = display
+            computer.display = display
+            if menuState.isSaved {
+                computers.update(computer.id) { $0.display = display }
+            }
+        }
+        selectDisplays(monitorIndexes)
     }
 
     /// Sends a Send keys entry, which bypasses the keyboard profile.
@@ -1199,6 +1323,24 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     func windowDidChangeScreen(_ notification: Notification) {
         applyVideoSettings()
+        // Another screen may have another scale or refresh rate.
+        if menuState.showsVirtualDisplay {
+            requestVirtualDisplay()
+        }
+    }
+
+    /// A virtual display that matches the window follows its size once the resize settles.
+    func windowDidResize(_ notification: Notification) {
+        guard menuState.showsVirtualDisplay, menuState.display.resolution == .matchWindow else { return }
+        pendingResize?.cancel()
+        pendingResize = Task { [weak self] in
+            do {
+                try await Task.sleep(for: Self.resizeDelay)
+            } catch {
+                return
+            }
+            self?.requestVirtualDisplay()
+        }
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -1243,6 +1385,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     func windowWillClose(_ notification: Notification) {
         wakeRetry?.cancel()
+        pendingResize?.cancel()
         if let session {
             // No frame reaches the decoder once this returns.
             arc_client_set_video_sink(session.id(), nil, nil)
