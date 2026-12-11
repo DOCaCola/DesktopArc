@@ -39,7 +39,7 @@ use arc_session::resume::{RESUME_WINDOW, ResumeTokens};
 use arc_session::signaling::{ByeReason, Signal, decode_device_key, sign_description, verify_description};
 use arc_session::signin::RateLimiter;
 use arc_session::{HostInfo, HostSession, SessionState};
-use arc_transport::{MediaOffer, PathStatistics, Transport, TransportConfig, TransportEvent};
+use arc_transport::{CandidatePolicy, MediaOffer, PathStatistics, Transport, TransportConfig, TransportEvent};
 use crossbeam_channel::{Receiver, Select};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
@@ -499,6 +499,9 @@ impl HostLoop {
         let transport = Transport::start(TransportConfig {
             ice_ports: self.config.ice_ports(),
             initial_bitrate_kbps: INITIAL_BITRATE_KBPS,
+            ice_servers: Vec::new(),
+            candidate_policy: CandidatePolicy::All,
+            proxy: None,
         })?;
         let answer = transport.accept_offer(connection.offer_sdp.clone())?;
         let signature = sign_description(&*self.key, PeerRole::Host, &answer)?;

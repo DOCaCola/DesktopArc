@@ -2,10 +2,11 @@
 
 //! The WebRTC peer connection of a session, design documents 02, 04, and 05.
 //!
-//! str0m performs no I/O, so this crate binds the UDP sockets, gathers host
-//! candidates, and runs str0m on its own thread. The thread follows str0m's
-//! rule that every mutation is followed by draining `poll_output` until it
-//! returns a timeout. Callers talk to the thread through [`Transport`].
+//! str0m performs no I/O, so this crate binds the UDP sockets, gathers host,
+//! server-reflexive, and relayed candidates, and runs str0m on its own
+//! thread. The thread follows str0m's rule that every mutation is followed by
+//! draining `poll_output` until it returns a timeout. Callers talk to the
+//! thread through [`Transport`].
 //!
 //! Hosts answer the client's first offer and add media tracks in a
 //! renegotiation. Clients create the first offer with every data channel,
@@ -13,6 +14,8 @@
 
 mod admission;
 mod engine;
+mod proxy;
+mod relay;
 mod sockets;
 
 use std::net::SocketAddr;
@@ -38,6 +41,10 @@ pub enum TransportError {
     NoPendingOffer,
     #[error("the transport has stopped")]
     Stopped,
+    #[error("{0} is no STUN or TURN server address")]
+    InvalidServer(String),
+    #[error("{0} is no HTTP proxy address")]
+    InvalidProxy(String),
 }
 
 /// Video codecs the transport packetizes.
@@ -57,6 +64,37 @@ pub struct TransportConfig {
     pub ice_ports: RangeInclusive<u16>,
     /// Start value of the bandwidth estimate.
     pub initial_bitrate_kbps: u32,
+    /// STUN and TURN servers that the broker named, design document 19.
+    /// Direct-mode sessions pass none and offer their host candidates only.
+    pub ice_servers: Vec<IceServer>,
+    pub candidate_policy: CandidatePolicy,
+    /// HTTP proxy such as `http://user:password@proxy.example.com:8080` for
+    /// TURN over TCP and TLS. UDP never goes through it.
+    pub proxy: Option<String>,
+}
+
+/// A STUN or TURN server, design document 19.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IceServer {
+    /// `stun:`, `turn:`, or `turns:` address after RFC 7064 and RFC 7065,
+    /// such as `turn:turn.example.com:3478?transport=udp`.
+    pub url: String,
+    /// TURN credentials, empty for STUN servers.
+    pub username: String,
+    pub credential: String,
+}
+
+/// The local candidates a session offers, after the connection modes of
+/// design document 19.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CandidatePolicy {
+    /// Host, server-reflexive, and relayed candidates.
+    #[default]
+    All,
+    /// Host and server-reflexive candidates.
+    DirectOnly,
+    /// Relayed candidates.
+    RelayOnly,
 }
 
 /// One encoded access unit in Annex B, or one AV1 temporal unit.
@@ -107,21 +145,49 @@ pub struct ReceivedAudio {
 }
 
 pub(crate) enum Command {
-    CreateChannelOffer { reply: Sender<Result<String, TransportError>> },
-    AcceptOffer { sdp: String, reply: Sender<Result<String, TransportError>> },
-    AddMedia { displays: Vec<u32>, audio: bool, reply: Sender<Result<MediaOffer, TransportError>> },
-    AcceptAnswer { sdp: String, reply: Sender<Result<(), TransportError>> },
-    Send { channel: Channel, data: Vec<u8> },
+    CreateChannelOffer {
+        reply: Sender<Result<String, TransportError>>,
+    },
+    AcceptOffer {
+        sdp: String,
+        reply: Sender<Result<String, TransportError>>,
+    },
+    AddMedia {
+        displays: Vec<u32>,
+        audio: bool,
+        reply: Sender<Result<MediaOffer, TransportError>>,
+    },
+    AcceptAnswer {
+        sdp: String,
+        reply: Sender<Result<(), TransportError>>,
+    },
+    Send {
+        channel: Channel,
+        data: Vec<u8>,
+    },
     WriteVideo(VideoFrame),
     WriteAudio(AudioPacket),
-    RequestKeyframe { mid: String },
-    SetDesiredBitrate { desired_kbps: u32 },
+    RequestKeyframe {
+        mid: String,
+    },
+    SetDesiredBitrate {
+        desired_kbps: u32,
+    },
+    AddRemoteCandidate {
+        candidate: Option<String>,
+    },
+    /// A server the gatherer resolved or connected to.
+    Gathered(relay::Gathered),
     Close,
 }
 
 /// What the transport reports to the session.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransportEvent {
+    /// A candidate found after the session description, as an SDP
+    /// `candidate:` attribute value, for the signaling to trickle. None marks
+    /// the end of gathering.
+    LocalCandidate(Option<String>),
     Connected,
     /// ICE lost the path to the peer.
     Disconnected,
@@ -210,7 +276,8 @@ impl Transport {
         let local_addresses = sockets.addresses();
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
-        let engine = engine::Engine::new(&config, sockets, event_tx)?;
+        let servers = relay::start_gathering(&config, &command_tx)?;
+        let engine = engine::Engine::new(&config, sockets, servers, event_tx)?;
         let thread = std::thread::Builder::new().name("arc-transport".into()).spawn(move || engine.run(command_rx))?;
         Ok(Transport { commands: command_tx, events: event_rx, local_addresses, thread: Some(thread) })
     }
@@ -245,6 +312,12 @@ impl Transport {
 
     pub fn accept_answer(&self, sdp: String) -> Result<(), TransportError> {
         self.request(|reply| Command::AcceptAnswer { sdp, reply })
+    }
+
+    /// Adds a candidate that the peer trickled, an SDP `candidate:` attribute
+    /// value, or None at the end of the peer's candidates.
+    pub fn add_remote_candidate(&self, candidate: Option<String>) -> Result<(), TransportError> {
+        self.commands.send(Command::AddRemoteCandidate { candidate }).map_err(|_| TransportError::Stopped)
     }
 
     pub fn send(&self, channel: Channel, data: Vec<u8>) -> Result<(), TransportError> {
