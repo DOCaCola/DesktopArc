@@ -16,11 +16,17 @@ struct SoundSettings: Codable, Hashable {
     var syncDelayMs: Int?
     /// A smaller sound buffer for networks with little jitter. Nil means off.
     var lowLatency: Bool?
+    /// The host's sound output that the host captures. Nil follows the
+    /// host's default output.
+    var hostOutputID: String?
+    /// The name of that output, shown while the host does not list it.
+    var hostOutputName: String?
 
     var audioSettings: AudioSettings {
         AudioSettings(
             enabled: playsOnMac,
             highQuality: highQuality,
+            endpointId: hostOutputID,
             syncDelayMs: UInt32(syncDelayMs ?? 0),
             lowLatency: lowLatency ?? false
         )
@@ -34,11 +40,23 @@ struct SoundSettingsPickers: View {
     private static let syncDelays = [0, 20, 40, 60, 80, 100, 150, 200, 300, 500]
 
     @Binding var settings: SoundSettings
+    /// The host's sound outputs, nil while no session reported them.
+    var hostOutputs: [HostAudioEndpoint]?
 
     var body: some View {
         Toggle("Play Sound on This Mac", isOn: $settings.playsOnMac)
         Toggle("High Quality Sound", isOn: $settings.highQuality)
             .disabled(!settings.playsOnMac)
+        Picker("Remote Sound Output", selection: hostOutput) {
+            Text(defaultOutputTitle).tag(String?.none)
+            ForEach(hostOutputs ?? [], id: \.id) { output in
+                Text(output.name).tag(String?.some(output.id))
+            }
+            if let id = settings.hostOutputID, hostOutputs?.contains(where: { $0.id == id }) != true {
+                Text(missingOutputTitle).tag(String?.some(id))
+            }
+        }
+        .disabled(!settings.playsOnMac)
         Picker("Volume", selection: $settings.volume) {
             ForEach(volumeChoices, id: \.self) { volume in
                 Text(volume.formatted(.percent.precision(.fractionLength(0)))).tag(volume)
@@ -72,5 +90,31 @@ struct SoundSettingsPickers: View {
 
     private var syncDelay: Binding<Int> {
         Binding(get: { settings.syncDelayMs ?? 0 }, set: { settings.syncDelayMs = $0 })
+    }
+
+    private var defaultOutputTitle: String {
+        guard let output = hostOutputs?.first(where: \.isDefault) else { return "Default Output" }
+        return "Default Output (\(output.name))"
+    }
+
+    /// The chosen output while the host does not list it. The host keeps
+    /// trying it, and the sound stays silent until it returns.
+    private var missingOutputTitle: String {
+        let name = settings.hostOutputName ?? "Chosen Output"
+        return hostOutputs == nil ? name : "\(name) (Unavailable)"
+    }
+
+    private var hostOutput: Binding<String?> {
+        Binding(
+            get: { settings.hostOutputID },
+            set: { id in
+                settings.hostOutputID = id
+                if let output = hostOutputs?.first(where: { $0.id == id }) {
+                    settings.hostOutputName = output.name
+                } else if id == nil {
+                    settings.hostOutputName = nil
+                }
+            }
+        )
     }
 }
