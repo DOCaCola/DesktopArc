@@ -379,6 +379,29 @@ pub struct StreamedDisplayInfo {
     pub encoder: String,
 }
 
+/// Why the host refused a sign-in, design document 06. Locked, disabled,
+/// and unknown accounts count as wrong credentials, so clients learn nothing
+/// about the host's accounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SignInFailure {
+    /// A reason this client does not know. The message describes it.
+    Unspecified,
+    WrongCredentials,
+    /// The password is right, but it expired or has to be changed at the host first.
+    PasswordChangeRequired,
+    /// Accounts without a password cannot sign in from another device.
+    EmptyPassword,
+    /// Repeated failures locked the method until `retry_after_seconds` pass.
+    TooManyAttempts,
+    /// The host turned this sign-in method off.
+    MethodDisabled,
+    /// The host has no pairing for this device, or the device proof failed.
+    NotPaired,
+    ResumeExpired,
+    /// The host could not check the sign-in.
+    HostError,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SessionState {
     Connecting,
@@ -389,6 +412,7 @@ pub enum SessionState {
     },
     /// The sign-in was refused. Another attempt is possible after `retry_after_seconds`.
     SignInFailed {
+        failure: SignInFailure,
         message: String,
         retry_after_seconds: u32,
     },

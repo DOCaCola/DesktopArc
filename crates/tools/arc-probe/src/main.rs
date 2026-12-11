@@ -398,9 +398,11 @@ fn main() -> anyhow::Result<()> {
                     None => session.sign_in_paired_device(),
                 }
             }
-            SessionState::SignInFailed { message, retry_after_seconds } => {
+            SessionState::SignInFailed { failure, message, retry_after_seconds } => {
                 session.disconnect();
-                break Err(anyhow::anyhow!("sign-in failed: {message} (retry after {retry_after_seconds} s)"));
+                break Err(anyhow::anyhow!(
+                    "sign-in failed, {failure:?}: {message} (retry after {retry_after_seconds} s)"
+                ));
             }
             SessionState::SignedIn { account, role, monitors, mac_addresses, virtual_display } => {
                 println!("signed in as {account} ({role:?}), Wake-on-LAN addresses {mac_addresses:?}");
