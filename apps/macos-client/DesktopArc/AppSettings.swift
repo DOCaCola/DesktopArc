@@ -32,6 +32,8 @@ enum AppSettings {
     static let panning = "panning"
     /// The computer list shows DesktopArc hosts on the local network.
     static let showsNearbyComputers = "showsNearbyComputers"
+    /// Factor for the wheel motion a pinch sends, from 0.5 to 2.
+    static let pinchSensitivity = "pinchSensitivity"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -39,22 +41,47 @@ enum AppSettings {
             systemShortcutsInSessions: false,
             panning: PanningMode.continuous.rawValue,
             showsNearbyComputers: true,
+            pinchSensitivity: 1.0,
         ])
     }
 }
 
 struct SettingsView: View {
-    @AppStorage(AppSettings.appShortcutsInSessions) private var appShortcutsInSessions = true
-    @AppStorage(AppSettings.systemShortcutsInSessions) private var systemShortcutsInSessions = false
-    @AppStorage(AppSettings.panning) private var panning = PanningMode.continuous
+    var body: some View {
+        TabView {
+            Tab("General", systemImage: "gearshape") {
+                GeneralSettings()
+            }
+            Tab("Keyboard and Mouse", systemImage: "keyboard") {
+                KeyboardAndMouseSettings()
+            }
+            Tab("Zoom and Panning", systemImage: "plus.magnifyingglass") {
+                ZoomSettings()
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 500)
+    }
+}
+
+private struct GeneralSettings: View {
     @AppStorage(AppSettings.showsNearbyComputers) private var showsNearbyComputers = true
 
     var body: some View {
         Form {
-            Section("Computers") {
-                Toggle("Show computers on the local network", isOn: $showsNearbyComputers)
-            }
-            Section("Keyboard") {
+            Toggle("Show computers on the local network", isOn: $showsNearbyComputers)
+        }
+    }
+}
+
+private struct KeyboardAndMouseSettings: View {
+    @AppStorage(AppSettings.appShortcutsInSessions) private var appShortcutsInSessions = true
+    @AppStorage(AppSettings.systemShortcutsInSessions) private var systemShortcutsInSessions = false
+    @AppStorage(AppSettings.pinchSensitivity) private var pinchSensitivity = 1.0
+
+    var body: some View {
+        Form {
+            Section {
                 Toggle("Use DesktopArc shortcuts during sessions", isOn: $appShortcutsInSessions)
                 Text("Shortcuts with Control-Option-Command, such as Control-Option-Command-0 for Actual Size, control DesktopArc. All other keys go to the remote computer.")
                     .font(.callout)
@@ -69,15 +96,32 @@ struct SettingsView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            Section("Zoom") {
-                Picker("Pan a zoomed session", selection: $panning) {
-                    ForEach(PanningMode.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
-                    }
+            Section {
+                Slider(value: $pinchSensitivity, in: 0.5...2) {
+                    Text("Pinch sensitivity")
+                } minimumValueLabel: {
+                    Text("Low")
+                } maximumValueLabel: {
+                    Text("High")
+                }
+                Text("A pinch on the trackpad zooms apps on the remote computer as Ctrl with the mouse wheel does.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct ZoomSettings: View {
+    @AppStorage(AppSettings.panning) private var panning = PanningMode.continuous
+
+    var body: some View {
+        Form {
+            Picker("Pan a zoomed session", selection: $panning) {
+                ForEach(PanningMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
                 }
             }
         }
-        .formStyle(.grouped)
-        .frame(width: 460)
     }
 }
