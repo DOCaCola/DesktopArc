@@ -28,9 +28,10 @@ mod worker;
 
 pub use clipboard::{ClipboardData, ClipboardOptions};
 pub use files::{FileOptions, FileTransferId, FileTransferUpdate, HostFileList, TransferDirection};
+pub use key::{FileKey, KeyStoreError, PlatformKey};
 pub use nearby::{NearbyBrowser, NearbyDelegate, NearbyHostInfo};
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,12 +57,11 @@ pub enum ClientError {
     Wake { message: String },
 }
 
-/// Hex fingerprint of this device's key, which creates the key on first use.
-/// Hosts list paired devices by it, so the client shows it in its settings.
+/// Hex fingerprint of this device's key. Hosts list paired devices by it, so
+/// the client shows it in its settings.
 #[uniffi::export]
-pub fn device_fingerprint(key_path: String) -> Result<String, ClientError> {
-    let key = key::load_or_create(Path::new(&key_path))
-        .map_err(|error| ClientError::DeviceKey { message: format!("{error:#}") })?;
+pub fn device_fingerprint(key: Arc<dyn PlatformKey>) -> Result<String, ClientError> {
+    let key = key::StoredKey::new(key).map_err(|error| ClientError::DeviceKey { message: error.to_string() })?;
     Ok(key.fingerprint().to_hex())
 }
 
@@ -254,14 +254,15 @@ pub fn remap_target_keys() -> Vec<u16> {
     names::remap_target_keys()
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct ClientConfig {
     /// Host name or IP address.
     pub host: String,
     /// Signaling port, 40400 by default.
     pub port: u16,
-    /// File with this device's private key, created on first use.
-    pub key_path: String,
+    /// This device's key, which signs the session's descriptions and the
+    /// paired-device sign-in.
+    pub device_key: Arc<dyn PlatformKey>,
     pub device_name: String,
     /// Hex fingerprint of the host key from an earlier session. A host with
     /// another key fails the TLS handshake.

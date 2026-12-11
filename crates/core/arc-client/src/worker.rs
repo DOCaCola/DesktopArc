@@ -30,14 +30,14 @@
 //! channel, at most one per `PRESENCE_PERIOD`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use arc_audio::MultistreamLayout;
 use arc_clipboard::{MIME_FILE_LIST, SyncAction};
-use arc_identity::{DeviceKey, Fingerprint, PeerRole, SoftwareKey};
+use arc_identity::{DeviceKey, Fingerprint, PeerRole};
 use arc_keymap::profile::{self as keymap, KeyAction};
 use arc_proto::Message;
 use arc_proto::channel::Channel;
@@ -61,6 +61,7 @@ use crate::clipboard::{Clipboard, ClipboardOptions, ClipboardRequest};
 use crate::files::{Files, FilesOutput, FilesRequest, HostFileList};
 use crate::gamepad::{self, Gamepads};
 use crate::input::{InputEncoder, InputEvent};
+use crate::key::StoredKey;
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
@@ -192,7 +193,7 @@ struct Worker {
     id: u64,
     delegate: Arc<dyn SessionDelegate>,
     requests: Receiver<Request>,
-    key: SoftwareKey,
+    key: StoredKey,
     config: ClientConfig,
     first_use: bool,
     // Declared before the runtime, so the signaling task's handles drop while the runtime still runs.
@@ -297,7 +298,7 @@ impl Worker {
             .as_deref()
             .map(|hex| Fingerprint::from_hex(hex).context("the pinned fingerprint is no valid fingerprint"))
             .transpose()?;
-        let key = crate::key::load_or_create(Path::new(&config.key_path))?;
+        let key = StoredKey::new(config.device_key.clone())?;
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
         let (signaling, transport) = open_link(&runtime, config, &key, pinned)?;
 
@@ -1271,7 +1272,7 @@ fn mark_paused(paused_displays: &mut HashSet<u32>, display: u32, paused: bool) {
 fn open_link(
     runtime: &tokio::runtime::Runtime,
     config: &ClientConfig,
-    key: &SoftwareKey,
+    key: &StoredKey,
     pinned: Option<Fingerprint>,
 ) -> anyhow::Result<(Signaling, Transport)> {
     let signaling = runtime.block_on(signaling::connect(&config.host, config.port, pinned))?;

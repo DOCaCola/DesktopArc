@@ -10,6 +10,7 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] Video access units through a C callback declared in `include/arc_client.h`, with frames held back until a keyframe after loss
 - [x] Input records for keys, pointer, buttons, wheel, release all, and Ctrl+Alt+Del
 - [x] Device fingerprint and the macOS key code table for the client's settings and key events
+- [x] The device key through `ClientConfig.device_key`, a `PlatformKey` that the app implements with its platform's key store, and `FileKey` for arc-probe. The Mac client keeps its key in the Secure Enclave
 - [x] Keyboard profile per session, with the default for the host's platform until the client sets one
 - [x] Send keys menu and `send_key_combination`
 - [x] Host lock key states through the delegate, and the client's Caps Lock when the session window gains focus

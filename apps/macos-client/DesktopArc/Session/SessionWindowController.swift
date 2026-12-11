@@ -345,13 +345,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         window.initialFirstResponder = videoView
     }
 
-    private static func deviceKeyPath() throws -> String {
-        let directory = try FileManager.default
-            .url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appending(path: "DesktopArc", directoryHint: .isDirectory)
-        return directory.appending(path: "client-device-key").path(percentEncoded: false)
-    }
-
     /// Each saved computer's window opens where and as large as it was last time.
     private func restoreFrame() {
         window?.setFrameAutosaveName("Session \(computer.id.uuidString)")
@@ -363,9 +356,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         self.address = address
         virtualDisplaySize = nil
         stopClipboard()
-        let keyPath: String
+        let deviceKey: SecureEnclaveKey
         do {
-            keyPath = try Self.deviceKeyPath()
+            deviceKey = try SecureEnclaveKey.load()
         } catch {
             showStatus(error.localizedDescription)
             return
@@ -374,7 +367,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         let config = ClientConfig(
             host: address,
             port: computer.port,
-            keyPath: keyPath,
+            deviceKey: deviceKey,
             deviceName: Host.current().localizedName ?? "Mac",
             pinnedFingerprint: computer.pinnedFingerprint,
             codec: Self.codec(menuState.stream.codec ?? .automatic).preference,

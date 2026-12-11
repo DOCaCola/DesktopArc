@@ -24,7 +24,7 @@ use arc_client::audio::{arc_client_read_audio, arc_client_write_microphone};
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
     AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientSession, ClipboardData, ClipboardOptions,
-    CodecPreference, ColorFormat, CursorImage, CursorPlacement, DecoderFormat, FileOptions, FileTransferId,
+    CodecPreference, ColorFormat, CursorImage, CursorPlacement, DecoderFormat, FileKey, FileOptions, FileTransferId,
     FileTransferUpdate, GamepadFeedback, GamepadInfo, GamepadInput, GamepadKind, HostAudioEndpoint, HostFileList,
     HostMicrophoneCable, LockKeyState, ParticipantPlacement, QualityPreference, SessionDelegate,
     SessionEndWarningReason, SessionParticipant, SessionState, SpeakerLayout, StreamStatistics, StreamedDisplayInfo,
@@ -405,8 +405,8 @@ fn main() -> anyhow::Result<()> {
         Some(_) => std::env::var("ARC_PASSWORD").context("set ARC_PASSWORD to the account's password")?,
         None => String::new(),
     };
-    let key_path = args.key.to_string_lossy().into_owned();
-    println!("device fingerprint {}", device_fingerprint(key_path.clone())?);
+    let device_key = FileKey::load_or_create(&args.key)?;
+    println!("device fingerprint {}", device_fingerprint(device_key.clone())?);
     let file = args.output.as_deref().map(File::create).transpose().context("the output file cannot be created")?;
     let _ = VIDEO.set(Mutex::new(VideoStats { file, ..Default::default() }));
 
@@ -414,7 +414,7 @@ fn main() -> anyhow::Result<()> {
     let config = ClientConfig {
         host: args.host.clone(),
         port: args.port,
-        key_path,
+        device_key,
         device_name: "arc-probe".into(),
         pinned_fingerprint: args.pin.clone(),
         codec: args.codec,

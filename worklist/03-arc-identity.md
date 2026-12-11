@@ -14,6 +14,7 @@ Device keys behind a key store interface, fingerprints, DTLS fingerprint signatu
 ## Later
 
 - [ ] Tests with known vectors
-- [ ] macOS key store with the Secure Enclave, Phase 1 client and Phase 3 host
+- [x] macOS client key store with the Secure Enclave, through `PlatformKey` in the client core. Tested against the Windows host up to the paired-device sign-in, which needs the user to pair the new key
+- [ ] Mac host key store, Phase 3
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
 - [ ] Test

@@ -23,8 +23,10 @@ Every host and every client device generates an ECDSA P-256 key pair on first st
 | --- | --- |
 | Windows host | Microsoft Platform Crypto Provider when a TPM 2.0 exists, which supports P-256, and DPAPI in machine scope otherwise |
 | Windows client | The same providers in user scope |
-| macOS client | Secure Enclave, which supports P-256, with the key's data representation kept in the Keychain |
+| macOS client | Secure Enclave, which supports P-256, with the key's data representation kept by the app |
 | macOS host | System keychain. Spike S9 checks whether the root daemon can use a Secure Enclave key |
+
+The Mac client keeps the data representation of its Secure Enclave key in a file of its Application Support folder that only the user can read. Only the Secure Enclave of the same Mac can sign with it, so a copy of the file is useless elsewhere. The Keychain is the planned store once the app is signed with a stable identity, because the Keychain ties its items to the app's code signature, and ad hoc signed development builds get a new one with every build. Apps hand the key to the client core through the `PlatformKey` interface, and tools such as arc-probe use a key file.
 
 For each session both peers sign their DTLS certificate fingerprint with the device key and send the signature alongside the SDP. Each peer checks the signature against the key it knows for the other side.
 
