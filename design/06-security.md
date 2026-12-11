@@ -46,6 +46,20 @@ Failed attempts are rate limited per client key and per source address, and repe
 
 A failed sign-in tells the client why it failed, without revealing anything about the host's accounts. Wrong passwords, unknown user names, and locked, disabled, or restricted accounts all get the same answer, wrong credentials, because the operating system reports these account states whatever the password. An expired password or one that has to be changed first gets its own answer, because Windows reports it only after the password checked out. The other answers are an empty password, too many attempts with the time until the method unlocks, a disabled sign-in method, a device without a pairing or with a failed proof, an expired resume token, and an error on the host. The host log keeps the operating system's detail.
 
+## Session limits
+
+Three host settings limit sessions, and all three start turned off.
+
+| Setting | Effect |
+| --- | --- |
+| Idle timeout in minutes | Ends a session that sent no keyboard, mouse, or controller input for that long. Sessions that may not control the host, such as viewers, have none |
+| Time limit in minutes | Ends a session that long after its sign-in. A session that resumes after a dropped connection keeps the time of its first sign-in, because the resume token carries it |
+| Refusal while in use, in seconds | Refuses new sign-ins while someone used the host computer's own keyboard or mouse within that time. A session that resumes is not refused |
+
+- A minute before the idle timeout or the time limit ends a session, the host sends the client a warning with the reason and the seconds left. Input after an idle warning withdraws it. The session then ends with its own end reason, and the audit log records it.
+- The refusal answers with its own sign-in failure, computer in use, which does not count toward the rate limit. It comes before the credentials are checked, so it reveals nothing about the accounts.
+- On Windows hosts the agent reads the console session's last input time with `GetLastInputInfo` and reports new local input to the service at most once a second. Windows keeps one last input time for the session, so the agent ignores input within 250 ms after its own injection, and local input just before an injection goes unseen.
+
 ## Authorization
 
 Each session carries a role of owner, controller, or viewer. Share-link grants follow screen-relay's model with a scope of watch or control, a lifetime, and an optional single-connection limit, and revoking a grant ends its connections. ([screen-relay remote access](https://screen-relay.dev/docs/remote-access)) One client owns input at a time.

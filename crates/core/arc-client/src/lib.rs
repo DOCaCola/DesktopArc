@@ -405,6 +405,9 @@ pub enum SignInFailure {
     ResumeExpired,
     /// The host could not check the sign-in.
     HostError,
+    /// Someone uses the host computer's own keyboard or mouse, and the host
+    /// refuses new sessions meanwhile.
+    ComputerInUse,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -487,6 +490,10 @@ pub enum SessionEnd {
     HostRestarted,
     /// This device removed its own pairing with `ClientSession::remove_my_access`.
     AccessRemoved,
+    /// The session sent no input for the host's idle timeout.
+    IdleTimeout,
+    /// The session reached the host's time limit.
+    TimeLimit,
     /// Another failure, which the reason describes.
     Failed,
 }

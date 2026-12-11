@@ -58,6 +58,10 @@ pub enum ByeReason {
     HostOutdated,
     /// The client removed its own pairing.
     AccessRemoved,
+    /// The session sent no input for the host's idle timeout.
+    IdleTimeout,
+    /// The session reached the host's time limit.
+    TimeLimit,
     /// Another failure, which the message describes.
     Error,
 }

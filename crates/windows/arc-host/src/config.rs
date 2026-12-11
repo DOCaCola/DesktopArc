@@ -4,6 +4,7 @@
 
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::time::Duration;
 
 use arc_proto::v1::{ClipboardSettings, SignInMethod};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,17 @@ pub struct HostConfig {
     /// for cables the agent does not recognize. Empty uses a VB-CABLE that
     /// the agent finds, design document 13.
     pub microphone_endpoint_id: String,
+    /// Ends a session after this many minutes without keyboard, mouse, or
+    /// controller input from it, with a warning a minute ahead. Sessions
+    /// that may not control the host have no idle timeout. 0 turns it off.
+    pub idle_timeout_minutes: u32,
+    /// Ends a session this many minutes after its sign-in, with a warning a
+    /// minute ahead. A resumed session keeps its first sign-in time. 0 turns
+    /// it off.
+    pub session_time_limit_minutes: u32,
+    /// Refuses new sessions while someone used this computer's own keyboard
+    /// or mouse within this many seconds. 0 turns the check off.
+    pub local_use_refusal_seconds: u32,
 }
 
 impl Default for HostConfig {
@@ -55,6 +67,9 @@ impl Default for HostConfig {
             restore_shortcut: vec![0x11, 0x12, 0x10, 0x7B],
             openh264_path: String::new(),
             microphone_endpoint_id: String::new(),
+            idle_timeout_minutes: 0,
+            session_time_limit_minutes: 0,
+            local_use_refusal_seconds: 0,
         }
     }
 }
@@ -107,4 +122,16 @@ impl HostConfig {
     pub fn microphone_endpoint(&self) -> Option<String> {
         (!self.microphone_endpoint_id.is_empty()).then(|| self.microphone_endpoint_id.clone())
     }
+
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        minutes(self.idle_timeout_minutes)
+    }
+
+    pub fn session_time_limit(&self) -> Option<Duration> {
+        minutes(self.session_time_limit_minutes)
+    }
+}
+
+fn minutes(value: u32) -> Option<Duration> {
+    (value > 0).then(|| Duration::from_secs(value as u64 * 60))
 }

@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arc_audio::{HOST_SOUND_HIGH_KBPS, HOST_SOUND_KBPS};
 use arc_ipc_win::clock;
@@ -18,7 +18,7 @@ use arc_proto::v1::control_message::Body;
 use arc_proto::v1::{
     AgentError, AgentReady, ClipboardMessage, ControlMessage, DisplayMode, DisplayOffer, EncoderStatistics, ErrorCode,
     ErrorReport, HostLogTail, HostStatistics, InputRecords, LocalRestoreShortcut, PauseCapture, RequestKeyframe, Role,
-    StartAudio, StartMicrophone, StreamSettings, VideoPause, clipboard_message,
+    SessionEndReason, SessionEndWarning, StartAudio, StartMicrophone, StreamSettings, VideoPause, clipboard_message,
 };
 use arc_session::bandwidth::{desired_kbps, per_display_kbps, session_target_kbps};
 use arc_session::signaling::{ByeReason, Signal};
@@ -179,6 +179,7 @@ impl HostLoop {
     }
 
     fn control_message(&mut self, message: ControlMessage) {
+        let computer_in_use = self.computer_in_use();
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -190,6 +191,7 @@ impl HostLoop {
             resume: &mut self.resume,
             now: Instant::now(),
             unix_time: audit::unix_time(),
+            computer_in_use,
         };
         let actions = session.host.handle(message, &mut services, clock::now_micros());
         let may_control = session.host.may_control();
@@ -341,7 +343,7 @@ impl HostLoop {
     /// Keyboard and pointer records reach the agent only from a session that
     /// may control the host, and only when every record decodes.
     fn input(&mut self, channel: Channel, data: Vec<u8>) {
-        let Some(session) = &self.session else {
+        let Some(session) = self.session.as_mut() else {
             return;
         };
         if !session.host.may_control() {
@@ -350,6 +352,15 @@ impl HostLoop {
         if let Err(error) = InputRecord::decode_all(&data) {
             self.send_error(ErrorCode::InvalidMessage, format!("input records do not decode: {error}"));
             return;
+        }
+        session.last_input = Instant::now();
+        if session.end_warning == Some(SessionEndReason::IdleTimeout) {
+            session.end_warning = None;
+            session.send(Body::SessionEndWarning(SessionEndWarning {
+                reason: SessionEndReason::IdleTimeout as i32,
+                seconds_left: 0,
+                withdrawn: true,
+            }));
         }
         let records = InputRecords { records: data };
         self.agent.send(if channel == Channel::Input { Command::Input(records) } else { Command::Pointer(records) });
@@ -504,6 +515,9 @@ impl HostLoop {
             Event::Error(error) => self.agent_error(error),
             Event::FrameDropped(display_id) => {
                 tracing::debug!(display = display_id, "the ring was full, the agent forces a keyframe")
+            }
+            Event::LocalInputAgeMs(age_ms) => {
+                self.last_local_input = Instant::now().checked_sub(Duration::from_millis(age_ms as u64))
             }
         }
     }
