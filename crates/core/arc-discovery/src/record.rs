@@ -14,6 +14,14 @@ impl HostOs {
             HostOs::Mac => "mac",
         }
     }
+
+    pub fn from_txt_value(value: &str) -> Option<HostOs> {
+        match value {
+            "win" => Some(HostOs::Windows),
+            "mac" => Some(HostOs::Mac),
+            _ => None,
+        }
+    }
 }
 
 /// The DNS-SD record of one host, design document 15.
@@ -40,8 +48,11 @@ impl ServiceRecord {
         ]
     }
 
-    /// Host name in the `.local` domain, built from the computer name with
-    /// every character outside letters, digits, and hyphens replaced.
+    /// Host name in the `.local` domain for the SRV record, built from the
+    /// computer name with every character outside letters, digits, and
+    /// hyphens replaced. The suffix `-desktoparc` keeps it apart from the
+    /// computer's own `.local` name, which the Windows DNS Client service
+    /// already answers for with the addresses of every adapter.
     pub fn mdns_host_name(&self) -> String {
         let label: String = self
             .computer_name
@@ -50,6 +61,6 @@ impl ServiceRecord {
             .collect();
         let label = label.trim_matches('-');
         let label = if label.is_empty() { "desktoparc-host" } else { label };
-        format!("{label}.local.")
+        format!("{label}-desktoparc.local.")
     }
 }

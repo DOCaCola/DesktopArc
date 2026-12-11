@@ -111,6 +111,7 @@ name = "arc-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-discovery",
  "arc-identity",
  "arc-keymap",
  "arc-proto",
@@ -140,8 +141,12 @@ name = "arc-discovery"
 version = "0.1.0"
 dependencies = [
  "arc-proto",
+ "if-addrs 0.13.4",
  "mdns-sd",
+ "simple-dns",
+ "socket2",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
@@ -2064,6 +2069,15 @@ checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "digest 0.10.7",
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "simple-dns"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8aea2b78df6bbe38fb98d2c8140ada65fb63a314246a0c38626140dd21c69ff7"
+dependencies = [
+ "bitflags",
 ]
 
 [[package]]
