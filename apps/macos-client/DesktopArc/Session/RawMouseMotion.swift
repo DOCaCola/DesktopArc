@@ -5,13 +5,17 @@ import GameController
 
 /// Reports the unaccelerated motion counts of every mouse that the
 /// GameController framework sees, in screen directions with y down.
-/// The framework reports motion only while the app is active.
+/// The framework reports motion only while the app is active. A mouse has
+/// one motion handler, so the app has one instance, which the view that
+/// captures the mouse receives from.
 @MainActor
 final class RawMouseMotion: NSObject {
+    static let shared = RawMouseMotion()
+
     /// Receives the counts while it is set.
     var onMotion: ((CGFloat, CGFloat) -> Void)?
 
-    override init() {
+    private override init() {
         super.init()
         for mouse in GCMouse.mice() {
             watch(mouse)

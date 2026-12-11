@@ -11,7 +11,7 @@ final class DisplayArrangementView: NSView {
     let videoViews: [VideoView]
     /// The host's monitor rectangles in pixels, one per streamed display.
     var arrangement: [CGRect] = [] {
-        didSet { needsLayout = true }
+        didSet { arrange() }
     }
 
     init(videoViews: [VideoView]) {
@@ -29,8 +29,11 @@ final class DisplayArrangementView: NSView {
 
     override var isFlipped: Bool { true }
 
-    override func layout() {
-        super.layout()
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        arrange()
+    }
+
+    private func arrange() {
         for (position, view) in videoViews.enumerated() {
             view.isHidden = position > 0 && position >= arrangement.count
         }
