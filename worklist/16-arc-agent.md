@@ -17,6 +17,11 @@ The session agent in the console session. Design references are [03](../design/0
 - [x] Lock key reports
 - [x] Local restore shortcut through a low-level keyboard hook that ignores injected keys
 - [x] Clipboard images, HTML, and RTF, written ahead of their Phase 2 slot
+- [x] Log of the app that asks for delayed clipboard data
+
+## Notes
+
+- Apps that watch the clipboard read delayed formats as soon as the agent places them. On the test host the Virtual Desktop streamer did, so an on-demand offer from a Mac was read at the sign-in instead of at the paste. The history and cloud markers only affect Windows clipboard history and cloud clipboard and would not have stopped it. `ExcludeClipboardContentFromMonitorProcessing` asks such apps to skip the content, but it would also hide ordinary copies from clipboard managers the user relies on, so the agent does not set it for on-demand offers.
 
 ## Later
 
