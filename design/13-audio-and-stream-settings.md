@@ -19,7 +19,7 @@ Both directions use Opus over WebRTC audio tracks with 10 ms frames ([05](05-con
 - The host sends the active render endpoints with their names and the current default after sign-in and whenever the list changes. The agent checks the list every 2 seconds.
 - When a chosen endpoint disappears, the session menu shows it as unavailable and sound stops until it returns or the user picks another endpoint.
 - Capturing a single app, or everything except one app, uses process loopback, which Microsoft documents for Windows 10 build 20348 and later. It follows in Phase 4 ([AUDIOCLIENT_ACTIVATION_TYPE](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ne-audioclientactivationparams-audioclient_activation_type)).
-- Opus encodes stereo at 128 kbps by default and 256 kbps in the high setting. Multichannel sound follows later.
+- Opus encodes stereo at 128 kbps by default and 256 kbps in the high setting. Surround sound is described below.
 - A host without any render endpoint has nothing to capture. A virtual audio cable from the microphone section below also provides a render endpoint, which answers open question 5 in the [README](README.md) for users who install one.
 
 ### Mac hosts
@@ -40,6 +40,16 @@ The setting Play sound on offers This computer, the remote computer, or both, pe
 - The session menu has volume and mute, and the client remembers both per computer.
 - A jitter buffer starts at 20 ms and grows with measured jitter up to 80 ms. A low-latency setting for networks with little jitter keeps it between 10 and 40 ms. Sound plays as soon as it arrives and never waits for video frames.
 - A sync delay from 0 to 500 ms, set per computer, holds sound back when the picture reaches the screen later than the sound.
+
+## Surround sound
+
+Host sound can carry 5.1 or 7.1 channels as Opus multistream packets on the same track and payload type as stereo.
+
+- The client's hello carries `audio_channels`, the most channels it plays, 2, 6, or 8. The macOS client takes them from the speakers set up for its output device in Audio MIDI Setup, which macOS reports as the device's preferred channel layout. Channels without a speaker position do not count, so a device with 8 unlabeled outputs plays stereo. The chosen output device counts while it is connected, else the system's default output.
+- The host sends as many channels as both its captured endpoint and the client have, rounded down to 2, 6, or 8 by the endpoint's channel mask, and downmixes on the host when the endpoint has more. It reorders WASAPI's channel order to the Vorbis order of Opus mapping family 1, which puts front left, center, and front right first, then the side pair for 7.1, the rear pair, and LFE last, and encodes with libopus's surround encoder at 320 kbps for 5.1 and 448 kbps for 7.1, or 448 and 576 kbps in the high setting.
+- The control message AudioFormat carries the stream count, the coupled stream count, and the channel mapping, and the host sends it before the first packet in a new layout. Packets before the first AudioFormat are plain stereo, which a multistream decoder with one coupled stream reads, so hosts without surround sound need no change.
+- The client decodes into the order front left, front right, center, LFE, rear left, rear right, side left, side right, as far as its layout goes, and the rear pair of 5.1 sound plays on the side pair of 7.1 speakers. The Mac client gives the engine this layout as a WAVE channel layout, and the engine's mixer maps it to the output device, downmixing to stereo when the user switches to a stereo device during the session.
+- A lost packet is concealed as one 10 ms frame.
 
 ## Microphone
 

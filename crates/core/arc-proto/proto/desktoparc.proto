@@ -132,6 +132,9 @@ message Hello {
   // Host only. The host creates virtual game controllers for the
   // controllers of the session that owns input, design document 11.
   bool gamepad_input = 12;
+  // Client only. The most sound channels the client plays, 2, 6, or 8,
+  // design document 13. 0 means 2.
+  uint32 audio_channels = 13;
 }
 
 message SignIn {
@@ -399,6 +402,18 @@ message AudioEndpoints {
   MicrophoneCable microphone_cable = 2;
 }
 
+// The Opus multistream layout of the host's sound packets, sent before the
+// first packet in a new layout, design document 13. Packets before the first
+// AudioFormat are plain stereo Opus. Channels follow the Vorbis order of
+// mapping family 1, and a host sends at most the client's audio_channels.
+message AudioFormat {
+  uint32 channels = 1;
+  uint32 streams = 2;
+  uint32 coupled_streams = 3;
+  // The stream channel that feeds each output channel, one byte per channel.
+  bytes mapping = 4;
+}
+
 // A client turns its microphone on or off. Its packets travel on the sound track.
 message MicrophoneState {
   bool on = 1;
@@ -511,6 +526,7 @@ message ControlMessage {
     GamepadArrived gamepad_arrived = 26;
     GamepadRemoved gamepad_removed = 27;
     GamepadStatus gamepad_status = 28;
+    AudioFormat audio_format = 29;
   }
 }
 

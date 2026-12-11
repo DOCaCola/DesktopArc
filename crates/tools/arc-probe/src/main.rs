@@ -27,7 +27,8 @@ use arc_client::{
     CodecPreference, ColorFormat, CursorImage, CursorPlacement, DecoderFormat, FileOptions, FileTransferId,
     FileTransferUpdate, GamepadFeedback, GamepadInfo, GamepadInput, GamepadKind, HostAudioEndpoint, HostFileList,
     HostMicrophoneCable, LockKeyState, QualityPreference, SessionDelegate, SessionEndWarningReason, SessionState,
-    StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplaySize, device_fingerprint,
+    SpeakerLayout, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplaySize,
+    device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_FILE_LIST, MIME_TEXT};
 use clap::Parser;
@@ -395,6 +396,7 @@ fn main() -> anyhow::Result<()> {
         codec: args.codec,
         color_format: args.color_format,
         decoders: probe_decoders(),
+        speakers: SpeakerLayout::Stereo,
         clipboard: ClipboardOptions {
             send_to_host: args.clipboard.is_some() || !args.copy.is_empty(),
             receive_from_host: true,
@@ -672,7 +674,7 @@ fn pull_sound(session_id: u64, mut file: File) -> (Arc<AtomicBool>, std::thread:
         let start = Instant::now();
         while !stopped.load(Ordering::Relaxed) {
             // The buffer holds 480 stereo frames.
-            let frames = unsafe { arc_client_read_audio(session_id, block.as_mut_ptr(), 480) };
+            let frames = unsafe { arc_client_read_audio(session_id, block.as_mut_ptr(), 480, 2) };
             blocks += 1;
             if frames > 0 {
                 blocks_with_sound += 1;

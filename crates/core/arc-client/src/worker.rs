@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use arc_audio::MultistreamLayout;
 use arc_clipboard::{MIME_FILE_LIST, SyncAction};
 use arc_identity::{DeviceKey, Fingerprint, PeerRole, SoftwareKey};
 use arc_keymap::profile::{self as keymap, KeyAction};
@@ -50,7 +51,7 @@ use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_descript
 use arc_transport::{ReceivedVideo, Route, Transport, TransportConfig, TransportEvent, VideoCodec};
 use crossbeam_channel::{Receiver, RecvTimeoutError, never, select, tick};
 
-use crate::audio::{MicrophoneSender, SoundReceiver};
+use crate::audio::{self, MicrophoneSender, SoundReceiver};
 use crate::clipboard::{Clipboard, ClipboardOptions, ClipboardRequest};
 use crate::files::{Files, FilesOutput, FilesRequest, HostFileList};
 use crate::gamepad::{self, Gamepads};
@@ -319,7 +320,7 @@ impl Worker {
             stream_settings: StreamSettings::default(),
             paused_displays: HashSet::new(),
             received: HashMap::new(),
-            sound: SoundReceiver::new(id)?,
+            sound: SoundReceiver::new(id, config.speakers)?,
             clipboard: Clipboard::new(config.clipboard.clone()),
             clipboard_change: 0,
             observing: config.start_observing,
@@ -783,6 +784,7 @@ impl Worker {
             app_version: env!("CARGO_PKG_VERSION").into(),
             screens: self.config.screens.iter().map(client_screen).collect(),
             codecs,
+            audio_channels: audio::speaker_channels(self.config.speakers) as u32,
             ..Default::default()
         }))
     }
@@ -1013,6 +1015,15 @@ impl Worker {
                 gamepad::gamepad_kind(status.emulated),
                 status.message,
             ),
+            Body::AudioFormat(format) => {
+                let layout = MultistreamLayout {
+                    channels: u8::try_from(format.channels).context("too many sound channels")?,
+                    streams: u8::try_from(format.streams).context("too many sound streams")?,
+                    coupled_streams: u8::try_from(format.coupled_streams).context("too many coupled sound streams")?,
+                    mapping: format.mapping,
+                };
+                self.sound.set_format(&layout)?;
+            }
             Body::AudioEndpoints(list) => self.delegate.on_host_audio_endpoints(
                 list.endpoints
                     .into_iter()

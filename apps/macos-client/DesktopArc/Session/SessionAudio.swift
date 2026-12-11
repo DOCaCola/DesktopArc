@@ -52,6 +52,54 @@ struct AudioDevice: Hashable {
         return AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr && size > 0
     }
 
+    /// The system's default output device.
+    static func defaultOutputID() -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var id = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id)
+        return status == noErr && id != kAudioObjectUnknown ? id : nil
+    }
+
+    /// The speakers set up for a device in Audio MIDI Setup, which macOS
+    /// reports as the device's preferred channel layout. Channels without a
+    /// speaker position do not count, and devices without a layout play stereo.
+    static func speakers(of id: AudioDeviceID) -> SpeakerLayout {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyPreferredChannelLayout,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr, size > 0 else { return .stereo }
+        let storage = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioChannelLayout>.alignment)
+        defer { storage.deallocate() }
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, storage) == noErr else { return .stereo }
+        let layout = storage.assumingMemoryBound(to: AudioChannelLayout.self)
+        let positioned: Int
+        if layout.pointee.mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions {
+            // The descriptions run past the end of the struct, one per channel.
+            let descriptions = UnsafeBufferPointer(
+                start: (storage + MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions)!)
+                    .assumingMemoryBound(to: AudioChannelDescription.self),
+                count: Int(layout.pointee.mNumberChannelDescriptions)
+            )
+            let unplaced: Set<AudioChannelLabel> = [kAudioChannelLabel_Unknown, kAudioChannelLabel_Unused]
+            positioned = descriptions.filter { !unplaced.contains($0.mChannelLabel) }.count
+        } else {
+            positioned = Int(AVAudioChannelLayout(layout: layout).channelCount)
+        }
+        return switch positioned {
+        case 8...: .surround71
+        case 6...: .surround51
+        default: .stereo
+        }
+    }
+
     private static func string(_ selector: AudioObjectPropertySelector, of id: AudioDeviceID) -> String? {
         var address = AudioObjectPropertyAddress(
             mSelector: selector,
@@ -79,14 +127,14 @@ struct SessionAudioRole: Equatable {
 /// Plays the host's sound of one session and records the microphone for
 /// it, design document 13. Both run in one engine, so the echo canceller
 /// knows the sound it has to remove. The engine pulls host sound from the
-/// core on its render thread, and the microphone tap passes mono at 48 kHz
-/// to the core. The engine uses the devices of the app's settings, and
-/// moves when the user picks another device or when the chosen device
+/// core on its render thread in the session's speaker layout, which the
+/// mixer maps to the output device, and the microphone tap passes mono at
+/// 48 kHz to the core. The engine uses the devices of the app's settings,
+/// and moves when the user picks another device or when the chosen device
 /// connects or goes away.
 @MainActor
 final class SessionAudio {
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "sound")
-    private static let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
     private static var devicesAddress = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDevices,
         mScope: kAudioObjectPropertyScopeGlobal,
@@ -94,6 +142,8 @@ final class SessionAudio {
     )
 
     private let sessionID: UInt64
+    /// Host sound as the core delivers it, in the session's speaker layout.
+    private let soundFormat: AVAudioFormat
     private var role: SessionAudioRole
     private var engine = AVAudioEngine()
     /// UID of the device the engine plays on, empty for the system's default output.
@@ -106,9 +156,17 @@ final class SessionAudio {
     private var settingsObserver: NSObjectProtocol?
     private var devicesListener: AudioObjectPropertyListenerBlock?
 
-    init(sessionID: UInt64, role: SessionAudioRole) {
+    init(sessionID: UInt64, role: SessionAudioRole, speakers: SpeakerLayout) {
         self.sessionID = sessionID
         self.role = role
+        let tag = switch speakers {
+        case .stereo: kAudioChannelLayoutTag_Stereo
+        // Front left, front right, center, LFE, rear left, rear right.
+        case .surround51: kAudioChannelLayoutTag_WAVE_5_1_A
+        // The same, followed by side left and side right.
+        case .surround71: kAudioChannelLayoutTag_WAVE_7_1
+        }
+        soundFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channelLayout: AVAudioChannelLayout(layoutTag: tag)!)
         startEngine()
         settingsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
@@ -122,6 +180,14 @@ final class SessionAudio {
         }
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.devicesAddress, .main, devicesListener)
         self.devicesListener = devicesListener
+    }
+
+    /// The speakers of the device that plays sound for the output setting,
+    /// the chosen device while it is connected, else the system's default output.
+    static func speakers() -> SpeakerLayout {
+        let chosen = chosenDevice(AppSettings.soundOutputDevice, among: AudioDevice.outputs())?.id
+        guard let device = chosen ?? AudioDevice.defaultOutputID() else { return .stereo }
+        return AudioDevice.speakers(of: device)
     }
 
     /// Starts the engine over when the role changes.
@@ -206,9 +272,10 @@ final class SessionAudio {
     }
 
     private func playHostSound() {
-        let source = AVAudioSourceNode(format: Self.format, renderBlock: hostSoundRenderBlock(SoundPull(sessionID: sessionID)))
+        let pull = SoundPull(sessionID: sessionID, channels: Int(soundFormat.channelCount))
+        let source = AVAudioSourceNode(format: soundFormat, renderBlock: hostSoundRenderBlock(pull))
         engine.attach(source)
-        engine.connect(source, to: engine.mainMixerNode, format: Self.format)
+        engine.connect(source, to: engine.mainMixerNode, format: soundFormat)
         engine.mainMixerNode.outputVolume = volume
     }
 
@@ -270,16 +337,19 @@ final class SessionAudio {
     }
 }
 
-/// Pulls interleaved stereo from the core and splits it into the engine's
-/// two channel buffers. The scratch buffer exists before the render thread
-/// runs, because the render thread must not allocate.
+/// Pulls interleaved frames from the core and splits them into the engine's
+/// channel buffers. The scratch buffer exists before the render thread runs,
+/// because the render thread must not allocate.
 private final class SoundPull: @unchecked Sendable {
     private static let scratchFrames = 1024
     private let sessionID: UInt64
-    private let scratch = UnsafeMutablePointer<Float>.allocate(capacity: scratchFrames * 2)
+    private let channels: Int
+    private let scratch: UnsafeMutablePointer<Float>
 
-    init(sessionID: UInt64) {
+    init(sessionID: UInt64, channels: Int) {
         self.sessionID = sessionID
+        self.channels = channels
+        scratch = UnsafeMutablePointer<Float>.allocate(capacity: Self.scratchFrames * channels)
     }
 
     deinit {
@@ -287,15 +357,15 @@ private final class SoundPull: @unchecked Sendable {
     }
 
     func render(frames: Int, into buffers: UnsafeMutableAudioBufferListPointer) {
-        let left = buffers[0].mData!.assumingMemoryBound(to: Float.self)
-        let right = buffers[1].mData!.assumingMemoryBound(to: Float.self)
         var done = 0
         while done < frames {
             let count = min(Self.scratchFrames, frames - done)
-            arc_client_read_audio(sessionID, scratch, count)
-            for frame in 0..<count {
-                left[done + frame] = scratch[2 * frame]
-                right[done + frame] = scratch[2 * frame + 1]
+            arc_client_read_audio(sessionID, scratch, count, channels)
+            for channel in 0..<channels {
+                let output = buffers[channel].mData!.assumingMemoryBound(to: Float.self)
+                for frame in 0..<count {
+                    output[done + frame] = scratch[channels * frame + channel]
+                }
             }
             done += count
         }

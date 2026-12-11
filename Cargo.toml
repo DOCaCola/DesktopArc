@@ -59,6 +59,7 @@ mdns-sd = "0.22"
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 openh264-sys2 = { version = "0.9", default-features = false }
 opus = "0.4"
+opusic-sys = "0.7"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 prost = "0.13"
 prost-build = "0.13"

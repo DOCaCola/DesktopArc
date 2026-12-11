@@ -176,6 +176,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var transfers: SessionTransfers?
     /// Plays the host's sound while video runs, and records the microphone while the session takes it.
     private var sessionAudio: SessionAudio?
+    /// The speakers of the current connection, which the hello told the host.
+    private var speakers = SpeakerLayout.stereo
     private var signInSheet: NSWindow?
     private var signInModel: SignInModel?
     private var automaticSignIn: AutomaticSignIn?
@@ -355,6 +357,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showStatus(error.localizedDescription)
             return
         }
+        speakers = SessionAudio.speakers()
         let config = ClientConfig(
             host: address,
             port: computer.port,
@@ -364,6 +367,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             codec: Self.codec(menuState.stream.codec ?? .automatic).preference,
             colorFormat: (menuState.stream.colorFormat ?? .yuv420).format,
             decoders: DecoderFormats.supported,
+            speakers: speakers,
             clipboard: menuState.clipboard.options,
             files: menuState.fileTransfer.options,
             startObserving: menuState.isObserving,
@@ -865,7 +869,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             stopSessionAudio()
             return
         }
-        let audio = sessionAudio ?? SessionAudio(sessionID: session.id(), role: role)
+        let audio = sessionAudio ?? SessionAudio(sessionID: session.id(), role: role, speakers: speakers)
         audio.setRole(role)
         audio.setVolume(menuState.sound.volume, muted: menuState.sound.isMuted)
         sessionAudio = audio

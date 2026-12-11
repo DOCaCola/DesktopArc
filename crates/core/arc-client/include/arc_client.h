@@ -29,13 +29,16 @@ typedef void (*ArcVideoCallback)(void *context, uint32_t display, uint32_t codec
 // the closed state. The callback must not call this function.
 void arc_client_set_video_sink(uint64_t session_id, ArcVideoCallback callback, void *context);
 
-// Fills frames stereo frames of out (2 * frames floats, interleaved, 48 kHz)
+// Fills frames frames of out (channels * frames floats, interleaved, 48 kHz)
 // with the session's host sound and the rest with silence, and returns the
-// number of frames that carry sound. Call it from the audio output's render
+// number of frames that carry sound. channels is the channel count of the
+// session's ClientConfig.speakers, 2, 6, or 8, in the order front left,
+// front right, center, LFE, rear left, rear right, side left, side right.
+// Call it from the audio output's render
 // callback. It takes no locks the session thread holds while decoding and
 // allocates nothing. Sound starts after a playout delay of 20 to 80 ms that
 // adapts to underruns. Unknown or ended sessions give silence.
-size_t arc_client_read_audio(uint64_t session_id, float *out, size_t frames);
+size_t arc_client_read_audio(uint64_t session_id, float *out, size_t frames, size_t channels);
 
 // Passes frames mono samples at 48 kHz from the client's microphone to the
 // session with this ID and returns the number it took. Call it from the

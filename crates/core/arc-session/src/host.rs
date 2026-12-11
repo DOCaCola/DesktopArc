@@ -275,6 +275,7 @@ impl HostSession {
             instance_id: self.info.instance_id,
             pen_input: self.info.pen_input,
             gamepad_input: self.info.gamepad_input,
+            audio_channels: 0,
         };
         vec![
             HostAction::Send(Body::Hello(host_hello)),

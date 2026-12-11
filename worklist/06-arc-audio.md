@@ -15,6 +15,7 @@ Opus encoding and decoding with 10 ms frames. Design reference is [13 Audio and 
 ## Later
 
 - [x] Microphone with in-band forward error correction, mono speech at 32 kbps with 10% expected loss
-- [ ] Multichannel sound
+- [x] Multichannel sound. `SurroundEncoder` encodes 2 to 8 channels in Vorbis order with libopus's surround encoder and reports its `MultistreamLayout`, and `MultistreamDecoder` decodes any layout, including plain stereo. Tested with 5.1 and 7.1 round trips
+- [x] Packet loss concealment of one 10 ms frame. Opus conceals as much as the output buffer holds, so the decoders asked for 120 ms per lost packet before
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
 - [x] Test the decoder with host sound through arc-client and arc-probe
