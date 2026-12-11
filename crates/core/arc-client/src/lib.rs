@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_identity::DeviceKey;
 use arc_keymap::profile as keymap;
+use arc_keymap::send_keys;
 use crossbeam_channel::Sender;
 
 use crate::input::InputEvent;
@@ -138,6 +139,50 @@ pub fn default_keyboard_profile(host: HostPlatform) -> KeyboardProfile {
         shortcut_conversions: profile.shortcut_conversions,
         remaps: Vec::new(),
     }
+}
+
+/// What an entry of the Send keys menu does.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SendKeysAction {
+    /// HID usages for `ClientSession::send_key_combination`.
+    Keys { usages: Vec<u16> },
+    /// Ctrl+Alt+Del, sent with `ClientSession::secure_attention`.
+    SecureAttention,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SendKeysEntry {
+    pub title: String,
+    pub action: SendKeysAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SendKeysGroup {
+    pub title: String,
+    pub entries: Vec<SendKeysEntry>,
+}
+
+/// The Send keys menu for a host's platform, groups and entries in display
+/// order with English titles, design document 11.
+#[uniffi::export]
+pub fn send_keys_menu(host: HostPlatform) -> Vec<SendKeysGroup> {
+    send_keys::menu(host.into())
+        .into_iter()
+        .map(|group| SendKeysGroup {
+            title: group.title,
+            entries: group
+                .entries
+                .into_iter()
+                .map(|entry| SendKeysEntry {
+                    title: entry.title,
+                    action: match entry.action {
+                        send_keys::SendKeysAction::Keys(usages) => SendKeysAction::Keys { usages },
+                        send_keys::SendKeysAction::SecureAttention => SendKeysAction::SecureAttention,
+                    },
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -341,6 +386,13 @@ impl ClientSession {
     /// the host keys they went down as.
     pub fn set_keyboard_profile(&self, profile: KeyboardProfile) {
         self.request(Request::KeyboardProfile(profile.into()));
+    }
+
+    /// Presses HID usages in order and releases them in reverse, past the
+    /// keyboard profile, for the Send keys menu and the user's own entries.
+    /// Modifiers the user holds come up for the combination and go down again after it.
+    pub fn send_key_combination(&self, usages: Vec<u16>) {
+        self.request(Request::KeyCombination(usages));
     }
 
     /// Moves the host pointer to a position from 0 to 65535 across and down the display.

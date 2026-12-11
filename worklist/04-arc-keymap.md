@@ -9,11 +9,12 @@ HID usage tables and the host-side translation to Windows scan codes. Design ref
 - [x] Modifier and lock key usages, and the modifier mask bits of input records
 - [x] Keyboard profiles with key remapping, the Mac and Windows layout switch, and shortcut conversions for a Mac client on a Windows host, applied in the client core
 - [x] Tests for remaps, the layout switch, Command shortcuts, Command taps, redo, quit, and Ctrl+Option+Delete
+- [x] Send keys menu per host platform, and key combinations that bypass the profile and keep held modifiers consistent
 
 ## Later
 
 - [ ] Shortcut conversions for a Windows client on a Mac host
-- [ ] Send keys entries
+- [ ] User-defined Send keys entries and sequences of combinations, stored per computer by the clients
 - [ ] Character layout of the client keyboard, Phase 2
 - [x] macOS virtual key code table for the Mac client and Mac host
 - [x] Tests that every usage in the table round-trips

@@ -140,6 +140,22 @@ impl Keyboard {
         Vec::new()
     }
 
+    /// Presses `keys` in order and releases them in reverse, past remaps, the
+    /// layout, and shortcut conversions, design document 11. Modifiers the
+    /// host holds for keys the user keeps down come up for the combination
+    /// and go down again after it, unless the combination uses them, which
+    /// leaves them down.
+    pub fn combination(&self, keys: &[u16]) -> Vec<KeyAction> {
+        let held: Vec<u16> = self.host_held().filter(|&key| is_modifier(key)).collect();
+        let lifted: Vec<u16> = held.iter().copied().filter(|key| !keys.contains(key)).collect();
+        let pressed: Vec<u16> = keys.iter().copied().filter(|key| !held.contains(key)).collect();
+        let mut actions: Vec<KeyAction> = lifted.iter().map(|&key| KeyAction::Up(key)).collect();
+        actions.extend(pressed.iter().map(|&key| KeyAction::Down(key)));
+        actions.extend(pressed.iter().rev().map(|&key| KeyAction::Up(key)));
+        actions.extend(lifted.iter().map(|&key| KeyAction::Down(key)));
+        actions
+    }
+
     fn converts(&self) -> bool {
         self.profile.shortcut_conversions
             && self.profile.layout == KeyLayout::of(self.client)
@@ -419,5 +435,24 @@ mod tests {
         let mut keyboard = Keyboard::new(Platform::Windows, Platform::Windows);
         let actions = run(&mut keyboard, &[(LEFT_GUI, true), (C, true), (C, false), (LEFT_GUI, false)]);
         assert_eq!(actions, [Down(LEFT_GUI), Down(C), Up(C), Up(LEFT_GUI)]);
+    }
+
+    #[test]
+    fn combinations_bypass_conversions_and_keep_held_modifiers() {
+        let mut keyboard = mac_on_windows();
+        keyboard.key(LEFT_SHIFT, true);
+        keyboard.key(LEFT_CTRL, true);
+        assert_eq!(
+            keyboard.combination(&[LEFT_GUI, LEFT_SHIFT, S]),
+            [Up(LEFT_CTRL), Down(LEFT_GUI), Down(S), Up(S), Up(LEFT_GUI), Down(LEFT_CTRL)]
+        );
+    }
+
+    #[test]
+    fn combinations_leave_pending_command_keys_alone() {
+        let mut keyboard = mac_on_windows();
+        keyboard.key(LEFT_GUI, true);
+        assert_eq!(keyboard.combination(&[LEFT_ALT, TAB]), [Down(LEFT_ALT), Down(TAB), Up(TAB), Up(LEFT_ALT)]);
+        assert_eq!(keyboard.key(LEFT_GUI, false), [Down(LEFT_GUI), Up(LEFT_GUI)]);
     }
 }
