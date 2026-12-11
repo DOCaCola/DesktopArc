@@ -23,11 +23,79 @@ struct ComputerListView: View {
     @Bindable var state: ComputerListState
 
     @State private var selection: Set<ListItem> = []
+    @State private var filter: ComputerFilter? = .all
     @State private var editedComputer: Computer?
     @State private var searchText = ""
     @AppStorage(AppSettings.showsNearbyComputers) private var showsNearbyComputers = true
+    @AppStorage("computerSort") private var sort = ComputerSort.name
 
     var body: some View {
+        NavigationSplitView {
+            sidebar
+        } detail: {
+            computerList
+        }
+        .onChange(of: showsNearbyComputers, initial: true) { _, shows in
+            if shows {
+                nearby.start()
+            } else {
+                nearby.stop()
+                if filter == .nearby {
+                    filter = .all
+                }
+            }
+        }
+        .onDisappear {
+            nearby.stop()
+        }
+        .onChange(of: tagTree) {
+            // A selected tag that no computer carries anymore leaves the sidebar.
+            if case .tag(let path) = filter, !Self.contains(path, in: tagTree) {
+                filter = .all
+            }
+        }
+        .sheet(item: $editedComputer) { computer in
+            ComputerEditor(computer: computer) { computers.save($0) }
+        }
+        .sheet(isPresented: $state.isConnectingToAddress) {
+            ConnectToAddressView(recentAddresses: computers.recentAddresses) { connect(to: $0) }
+        }
+        .frame(minWidth: 560, minHeight: 280)
+    }
+
+    private var sidebar: some View {
+        List(selection: $filter) {
+            Label("All Computers", systemImage: "desktopcomputer")
+                .tag(ComputerFilter.all)
+            Label("Favorites", systemImage: "star")
+                .tag(ComputerFilter.favorites)
+            Label("Recent", systemImage: "clock")
+                .tag(ComputerFilter.recent)
+            if showsNearbyComputers {
+                Label("Nearby", systemImage: "dot.radiowaves.left.and.right")
+                    .tag(ComputerFilter.nearby)
+            }
+            if !tagTree.isEmpty {
+                Section("Tags") {
+                    OutlineGroup(tagTree, children: \.children) { node in
+                        Label(node.name, systemImage: "tag")
+                            .tag(ComputerFilter.tag(node.path))
+                    }
+                }
+            }
+        }
+        .navigationSplitViewColumnWidth(min: 160, ideal: 180)
+    }
+
+    private var tagTree: [TagNode] {
+        TagNode.tree(of: computers.computers.flatMap { $0.tags ?? [] })
+    }
+
+    private static func contains(_ path: String, in nodes: [TagNode]) -> Bool {
+        nodes.contains { $0.path == path || contains(path, in: $0.children ?? []) }
+    }
+
+    private var computerList: some View {
         List(selection: $selection) {
             if let address = typedAddress {
                 Button {
@@ -65,6 +133,10 @@ struct ComputerListView: View {
                 Button("Add to Computers") { hosts.forEach(add) }
             }
             if !chosen.isEmpty {
+                let areFavorites = chosen.allSatisfy { $0.isFavorite == true }
+                Button(areFavorites ? "Remove from Favorites" : "Add to Favorites") {
+                    setFavorite(!areFavorites, for: chosen)
+                }
                 Button("Edit…") { editedComputer = chosen.first }
                     .disabled(items.count > 1)
                 Button("Duplicate") { chosen.forEach(computers.duplicate) }
@@ -84,9 +156,19 @@ struct ComputerListView: View {
                     Button("Add Computer…") { editedComputer = newComputer() }
                     Button("Connect to Address…") { state.isConnectingToAddress = true }
                 }
+            } else if shownComputers.isEmpty, shownNearbyHosts.isEmpty, typedAddress == nil {
+                ContentUnavailableView("No Matching Computers", systemImage: "line.3.horizontal.decrease.circle")
             }
         }
         .toolbar {
+            Menu("Sort By", systemImage: "arrow.up.arrow.down") {
+                Picker("Sort By", selection: $sort) {
+                    ForEach(ComputerSort.allCases, id: \.self) { order in
+                        Text(order.title).tag(order)
+                    }
+                }
+                .pickerStyle(.inline)
+            }
             Button("Connect to Address", systemImage: "bolt.horizontal") { state.isConnectingToAddress = true }
             Button("Add Computer", systemImage: "plus") { editedComputer = newComputer() }
             Button("Connect", systemImage: "play.fill") {
@@ -94,23 +176,6 @@ struct ComputerListView: View {
             }
             .disabled(selection.isEmpty)
         }
-        .onChange(of: showsNearbyComputers, initial: true) { _, shows in
-            if shows {
-                nearby.start()
-            } else {
-                nearby.stop()
-            }
-        }
-        .onDisappear {
-            nearby.stop()
-        }
-        .sheet(item: $editedComputer) { computer in
-            ComputerEditor(computer: computer) { computers.save($0) }
-        }
-        .sheet(isPresented: $state.isConnectingToAddress) {
-            ConnectToAddressView(recentAddresses: computers.recentAddresses) { connect(to: $0) }
-        }
-        .frame(minWidth: 360, minHeight: 280)
     }
 
     private func savedRow(_ computer: Computer) -> some View {
@@ -138,10 +203,13 @@ struct ComputerListView: View {
     }
 
     private var shownComputers: [Computer] {
-        guard !searchText.isEmpty else { return computers.computers }
-        return computers.computers.filter {
-            $0.name.localizedStandardContains(searchText) || $0.address.localizedStandardContains(searchText)
+        let filter = filter ?? .all
+        let filtered = computers.computers.filter { computer in
+            filter.includes(computer, nearby: nearby)
+                && (searchText.isEmpty || computer.name.localizedStandardContains(searchText)
+                    || computer.address.localizedStandardContains(searchText))
         }
+        return sort.sorted(filtered)
     }
 
     /// Nearby hosts that match no saved computer, which shows them itself.
@@ -151,6 +219,7 @@ struct ComputerListView: View {
     }
 
     private var shownNearbyHosts: [NearbyHostInfo] {
+        guard (filter ?? .all).includesUnsavedHosts else { return [] }
         guard !searchText.isEmpty else { return nearbyOnlyHosts }
         return nearbyOnlyHosts.filter { host in
             host.name.localizedStandardContains(searchText) || host.addresses.contains { $0.localizedStandardContains(searchText) }
@@ -194,6 +263,13 @@ struct ComputerListView: View {
 
     private func add(_ host: NearbyHostInfo) {
         computers.save(host.computer(saving: true))
+    }
+
+    private func setFavorite(_ isFavorite: Bool, for chosen: [Computer]) {
+        for var computer in chosen {
+            computer.isFavorite = isFavorite
+            computers.save(computer)
+        }
     }
 
     private func connect(to address: HostAddress) {
@@ -250,6 +326,8 @@ private struct ComputerEditor: View {
     let onSave: (Computer) -> Void
 
     @State private var keyboard: KeyboardSettings
+    /// Tags separated by commas, as the user types them.
+    @State private var tagsText: String
     /// The mapping in the editor sheet, a new one without an existing mapping.
     @State private var editedMapping: EditedMapping?
     @Environment(\.dismiss) private var dismiss
@@ -257,6 +335,7 @@ private struct ComputerEditor: View {
     init(computer: Computer, onSave: @escaping (Computer) -> Void) {
         _computer = State(initialValue: computer)
         _keyboard = State(initialValue: computer.keyboard ?? KeyboardSettings())
+        _tagsText = State(initialValue: (computer.tags ?? []).joined(separator: ", "))
         self.onSave = onSave
     }
 
@@ -271,6 +350,8 @@ private struct ComputerEditor: View {
                 TextField("Address", text: $computer.address, prompt: Text("IP address or host name"))
                 TextField("Port", value: $computer.port, format: .number.grouping(.never))
                 TextField("Name", text: $computer.name, prompt: Text("Same as the address"))
+                Toggle("Favorite", isOn: isFavorite)
+                TextField("Tags", text: $tagsText, prompt: Text("Home, Work/Servers"))
                 Section("Keyboard") {
                     Picker("Key layout", selection: $keyboard.layout) {
                         Text("Automatic").tag(Platform?.none)
@@ -326,10 +407,19 @@ private struct ComputerEditor: View {
         computer.address.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var isFavorite: Binding<Bool> {
+        Binding(
+            get: { computer.isFavorite == true },
+            set: { computer.isFavorite = $0 }
+        )
+    }
+
     private func save() {
         var saved = computer
         saved.address = address
         saved.keyboard = keyboard
+        let tags = TagNode.tags(parsing: tagsText)
+        saved.tags = tags.isEmpty ? nil : tags
         saved.name = computer.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if saved.name.isEmpty {
             saved.name = address

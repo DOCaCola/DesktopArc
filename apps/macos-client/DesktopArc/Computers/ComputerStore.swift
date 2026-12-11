@@ -87,6 +87,10 @@ struct Computer: Identifiable, Codable, Hashable {
     /// The host's platform, learned at the first sign-in.
     var platform: Platform?
     var lastConnected: Date?
+    /// Shown under Favorites in the sidebar. Nil means false.
+    var isFavorite: Bool?
+    /// Tags such as "Home" or "Work/Servers", where a slash nests a tag in another.
+    var tags: [String]?
 
     init(name: String, address: String, port: UInt16) {
         self.name = name
@@ -126,6 +130,14 @@ final class ComputerStore {
         } else {
             computers.append(computer)
         }
+        persist()
+    }
+
+    /// Changes a saved computer in place, so changes made elsewhere in the
+    /// meantime stay. A computer the user deleted stays deleted.
+    func update(_ id: Computer.ID, _ change: (inout Computer) -> Void) {
+        guard let index = computers.firstIndex(where: { $0.id == id }) else { return }
+        change(&computers[index])
         persist()
     }
 
