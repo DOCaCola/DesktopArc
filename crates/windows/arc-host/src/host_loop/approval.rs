@@ -47,15 +47,17 @@ impl HostLoop {
         let Some(client) = session.client_mut(id) else {
             return;
         };
-        client.participant_name = request.requester_name.clone();
-        tracing::info!(client = id, requester = request.requester_name, control = request.control, "attended request");
+        // A brokered client's requester is the account the broker signed in.
+        let requester_name = client.origin.account_name().unwrap_or(&request.requester_name).to_string();
+        client.participant_name = requester_name.clone();
+        tracing::info!(client = id, requester = requester_name, control = request.control, "attended request");
         self.audit.record(
             "approval_request",
             json!({
                 "device": client.fingerprint_hex(),
                 "device_name": request.device_name,
-                "peer": client.peer.to_string(),
-                "requester": request.requester_name,
+                "origin": client.origin.to_string(),
+                "requester": requester_name,
                 "control": request.control,
             }),
         );
@@ -79,7 +81,7 @@ impl HostLoop {
         let request_number = self.approval_requests;
         self.user.send(UserCommand::AskApproval(ApprovalPrompt {
             request: request_number,
-            requester_name: request.requester_name,
+            requester_name,
             device_name: request.device_name,
             fingerprint: request.fingerprint.display_groups(),
             control: request.control,
@@ -151,7 +153,7 @@ impl HostLoop {
         tracing::info!(client = id, outcome, "attended request answered");
         self.audit.record(
             "approval_answer",
-            json!({ "device": client.fingerprint_hex(), "peer": client.peer.to_string(), "answer": outcome }),
+            json!({ "device": client.fingerprint_hex(), "origin": client.origin.to_string(), "answer": outcome }),
         );
         let mut services = SignInServices {
             authenticator: &self.authenticator,

@@ -53,7 +53,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 
 ## Later
 
-- [ ] Broker connection, Phase 2
+- [x] Broker connection, design document 19. `arc-host enroll <url> [--token T]` and `arc-host leave` ask the running service over the admin pipe `DesktopArcHostAdmin`, which only SYSTEM and administrators can open. The service enrolls with its own key by device code or token, writes `broker_url`, `broker_device_id`, and `broker_account` to host.toml, and connects without a restart. The link through arc-broker-link answers the challenge, resumes running sessions, pings every 25 s, and reconnects with backoff from 1 to 60 s. Each `incoming` waits 20 s for the hello and the offer, checks that the hello carries the key the broker named, and reaches the host loop like a direct connection, with the relays and the candidate policy from both connection modes, trickled candidates both ways, and the account name as the requester of attended requests. Brokered sign-ins are rate limited by the client key only. The host reports its participants as presence, names only when `presence_names` is on. The proxy comes from `proxy_url` or from WinHTTP with automatic detection. Untested against a broker. WPAD runs at each link start only, the proxy bypass list is ignored, `leave` keeps the device record on the broker, enrollment is missing from the audit log, and the installer has no `/ENROLL=token` yet
 - [ ] Tray app with the session indicator and host settings
 - [ ] Transport in a restricted process, Phase 5
 - [ ] Organization policies, Phase 5

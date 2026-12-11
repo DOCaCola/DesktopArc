@@ -6,6 +6,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
 
+use arc_broker_proto::ConnectionMode;
 use arc_proto::v1::{ClipboardSettings, SignInMethod};
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +59,24 @@ pub struct HostConfig {
     pub file_transfer: FileTransferDirections,
     /// The largest transfer in bytes, 0 for no limit.
     pub file_transfer_max_bytes: u64,
+    /// The broker of the host's account, design document 19, with a
+    /// `#sha256=` pin for a self-signed certificate. Empty without an
+    /// account. `arc-host broker enroll` sets it.
+    pub broker_url: String,
+    /// The ID the broker gave the host at enrollment.
+    pub broker_device_id: String,
+    /// The account's email address, for the host settings.
+    pub broker_account: String,
+    /// The candidates brokered sessions use. Relay only never offers the
+    /// host's addresses.
+    pub connection_mode: ConnectionMode,
+    /// HTTP proxy for the broker and for TURN over TCP and TLS, such as
+    /// `http://proxy.example.com:8080`. Empty uses the WinHTTP settings
+    /// with automatic proxy detection.
+    pub proxy_url: String,
+    /// Presence tells the account's clients the names of the people in the
+    /// session. Off sends only their number.
+    pub presence_names: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +114,12 @@ impl Default for HostConfig {
             local_use_refusal_seconds: 0,
             file_transfer: FileTransferDirections::Both,
             file_transfer_max_bytes: 0,
+            broker_url: String::new(),
+            broker_device_id: String::new(),
+            broker_account: String::new(),
+            connection_mode: ConnectionMode::Automatic,
+            proxy_url: String::new(),
+            presence_names: true,
         }
     }
 }

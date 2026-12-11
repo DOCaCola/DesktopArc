@@ -10,6 +10,8 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 arc-audio.workspace = true
+arc-broker-link.workspace = true
+arc-broker-proto.workspace = true
 arc-discovery = { workspace = true, features = ["advertiser"] }
 arc-display-vdd.workspace = true
 arc-files.workspace = true
@@ -28,7 +30,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["signal", "io-util"] }
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 toml.workspace = true

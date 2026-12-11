@@ -16,7 +16,6 @@ mod display;
 mod files;
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,7 +38,7 @@ use arc_session::resume::{RESUME_WINDOW, ResumeTokens};
 use arc_session::signaling::{ByeReason, Signal, decode_device_key, sign_description, verify_description};
 use arc_session::signin::RateLimiter;
 use arc_session::{HostInfo, HostSession, SessionState};
-use arc_transport::{CandidatePolicy, MediaOffer, PathStatistics, Transport, TransportConfig, TransportEvent};
+use arc_transport::{MediaOffer, PathStatistics, Transport, TransportConfig, TransportEvent};
 use crossbeam_channel::{Receiver, Select};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
@@ -48,9 +47,10 @@ use self::approval::PendingApproval;
 use crate::agent::{AgentCommands, AgentNotice, MediaSink};
 use crate::audit::AuditLog;
 use crate::auth::WindowsAuthenticator;
+use crate::broker::BrokerHandle;
 use crate::config::HostConfig;
+use crate::connection::{IncomingConnection, Origin};
 use crate::displays;
-use crate::listener::IncomingConnection;
 use crate::paths::Paths;
 use crate::user_helper::{UserCommands, UserNotice};
 
@@ -121,7 +121,7 @@ struct Client {
     /// The person's name in the participant list, the account that signed
     /// in or the requester of an attended request.
     participant_name: String,
-    peer: SocketAddr,
+    origin: Origin,
     started: Instant,
     settings: StreamSettings,
     estimate_kbps: u32,
@@ -292,6 +292,8 @@ pub struct HostLoop {
     media: Arc<MediaSink>,
     /// Commands for the arc-user helper, and whether one runs.
     user: UserCommands,
+    /// Presence reports to the broker connection.
+    broker: BrokerHandle,
     /// The console session of the running arc-user helper.
     user_session: Option<u32>,
     /// Numbers the attended requests.
@@ -321,16 +323,23 @@ pub struct HostLoop {
     restore_at: Option<Instant>,
 }
 
+/// The host loop's ways to the agent, the arc-user helper, and the broker connection.
+pub struct Channels {
+    pub agent: AgentCommands,
+    pub media: Arc<MediaSink>,
+    pub user: UserCommands,
+    pub broker: BrokerHandle,
+}
+
 impl HostLoop {
     pub fn new(
         paths: Paths,
         config: HostConfig,
         key: Arc<dyn DeviceKey>,
         device_name: String,
-        agent: AgentCommands,
-        media: Arc<MediaSink>,
-        user: UserCommands,
+        channels: Channels,
     ) -> anyhow::Result<HostLoop> {
+        let Channels { agent, media, user, broker } = channels;
         Ok(HostLoop {
             paired: PairedDeviceStore::load(&paths.paired_devices)?,
             audit: AuditLog::open(&paths.audit_log)?,
@@ -343,6 +352,7 @@ impl HostLoop {
             agent,
             media,
             user,
+            broker,
             user_session: None,
             approval_requests: 0,
             agent_ready: None,
@@ -461,7 +471,7 @@ impl HostLoop {
         match self.start_client(&connection) {
             Ok(client) => {
                 tracing::info!(
-                    peer = %connection.peer,
+                    origin = %connection.origin,
                     device = %connection.device_name,
                     client = client.id,
                     joined = self.session.is_some(),
@@ -470,7 +480,7 @@ impl HostLoop {
                 self.audit.record(
                     "connection",
                     json!({
-                        "peer": connection.peer.to_string(),
+                        "origin": connection.origin.to_string(),
                         "device_name": connection.device_name,
                         "device": client.fingerprint_hex(),
                     }),
@@ -483,10 +493,10 @@ impl HostLoop {
 
     /// Turns a connection away with a bye and records it in the audit log.
     fn refuse(&mut self, connection: &IncomingConnection, reason: ByeReason, message: &str) {
-        tracing::warn!(peer = %connection.peer, ?reason, "connection refused: {message}");
+        tracing::warn!(origin = %connection.origin, ?reason, "connection refused: {message}");
         self.audit.record(
             "connection_refused",
-            json!({ "peer": connection.peer.to_string(), "device_name": connection.device_name, "reason": message }),
+            json!({ "origin": connection.origin.to_string(), "device_name": connection.device_name, "reason": message }),
         );
         let _ = connection.signals_out.send(Signal::Bye { reason, message: message.to_string() });
     }
@@ -499,10 +509,10 @@ impl HostLoop {
         let transport = Transport::start(TransportConfig {
             ice_ports: self.config.ice_ports(),
             initial_bitrate_kbps: INITIAL_BITRATE_KBPS,
-            ice_servers: Vec::new(),
-            candidate_policy: CandidatePolicy::All,
-            proxy: None,
-            port_mapping: false,
+            ice_servers: connection.ice.servers.clone(),
+            candidate_policy: connection.ice.policy,
+            proxy: connection.ice.proxy.clone(),
+            port_mapping: connection.ice.port_mapping,
         })?;
         let answer = transport.accept_offer(connection.offer_sdp.clone())?;
         let signature = sign_description(&*self.key, PeerRole::Host, &answer)?;
@@ -521,7 +531,7 @@ impl HostLoop {
             pen_input: true,
             gamepad_input: false,
         };
-        let host = HostSession::new(info, self.host_fingerprint, client_key, connection.peer.ip());
+        let host = HostSession::new(info, self.host_fingerprint, client_key, connection.origin.address());
         let id = self.next_client;
         self.next_client += 1;
         Ok(Client {
@@ -533,7 +543,7 @@ impl HostLoop {
             client_key,
             client_name: connection.device_name.clone(),
             participant_name: String::new(),
-            peer: connection.peer,
+            origin: connection.origin.clone(),
             started: Instant::now(),
             settings: StreamSettings::default(),
             estimate_kbps: INITIAL_BITRATE_KBPS,
@@ -602,13 +612,13 @@ impl HostLoop {
         if let Some(token) = client.host.resume_token() {
             self.resume.session_ended(token, Instant::now());
         }
-        tracing::info!(peer = %client.peer, client = client.id, ?reason, details = message, "client left");
+        tracing::info!(origin = %client.origin, client = client.id, ?reason, details = message, "client left");
         self.audit.record(
             "session_end",
             json!({
                 "device": client.fingerprint_hex(),
                 "device_name": client.client_name,
-                "peer": client.peer.to_string(),
+                "origin": client.origin.to_string(),
                 "reason": message,
                 "seconds": client.started.elapsed().as_secs(),
             }),
@@ -639,6 +649,7 @@ impl HostLoop {
             self.client_gone(client, reason, message);
         }
         self.media.clear();
+        self.broker.presence(Vec::new());
         tracing::info!(?reason, details = message, "session ended");
         if self.paths.display_restore.exists() && !keep {
             self.restore_at = Some(Instant::now() + RESTORE_DELAY);
@@ -743,7 +754,8 @@ impl HostLoop {
     }
 
     /// Tells every signed-in client who shares the session and who owns
-    /// input, design document 18.
+    /// input, design document 18, and the broker who uses the host, design
+    /// document 19.
     fn send_participants(&self) {
         let Some(session) = &self.session else {
             return;
@@ -758,6 +770,7 @@ impl HostLoop {
                 owns_input: client.host.may_control(),
             })
             .collect();
+        self.broker.presence(participants.iter().map(|participant| participant.name.clone()).collect());
         for client in session.signed_in_clients() {
             client.send(Body::Participants(Participants { participants: participants.clone(), your_id: client.id }));
         }

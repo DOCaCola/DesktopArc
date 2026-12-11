@@ -103,8 +103,13 @@ impl HostLoop {
 
     pub(super) fn transport_event(&mut self, id: ClientId, event: TransportEvent) {
         match event {
-            // Direct-mode sessions have no STUN or TURN servers, so only the end of gathering arrives.
-            TransportEvent::LocalCandidate(_) => {}
+            // Brokered sessions trickle the candidates of STUN and TURN
+            // servers. Direct-mode sessions get only the end of gathering.
+            TransportEvent::LocalCandidate(candidate) => {
+                if let Some(client) = self.session.as_ref().and_then(|session| session.client(id)) {
+                    let _ = client.signals_out.send(Signal::Candidate { candidate });
+                }
+            }
             TransportEvent::Connected => tracing::info!(client = id, "peer connection established"),
             TransportEvent::Disconnected => {
                 self.end_client(id, ByeReason::ConnectionLost, "the connection to the client was lost")
@@ -373,7 +378,7 @@ impl HostLoop {
                     json!({
                         "device": client.fingerprint_hex(),
                         "device_name": client.client_name,
-                        "peer": client.peer.to_string(),
+                        "origin": client.origin.to_string(),
                         "method": format!("{kind:?}"),
                         "reason": reason,
                     }),
@@ -430,7 +435,7 @@ impl HostLoop {
             json!({
                 "device": client.fingerprint_hex(),
                 "device_name": client.client_name,
-                "peer": client.peer.to_string(),
+                "origin": client.origin.to_string(),
                 "account": account,
                 "role": format!("{role:?}"),
                 "method": format!("{kind:?}"),

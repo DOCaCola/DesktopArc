@@ -8,11 +8,14 @@
 //! active console session. Setup calls the same binary to install and
 //! uninstall the service and its system changes, design document 14.
 
+mod admin;
 mod agent;
 mod audit;
 mod auth;
+mod broker;
 mod com;
 mod config;
+mod connection;
 mod discovery;
 mod displays;
 mod firewall;
@@ -22,6 +25,7 @@ mod keystore;
 mod listener;
 mod paths;
 mod process;
+mod proxy;
 mod runtime;
 mod service;
 mod user_helper;
@@ -73,6 +77,21 @@ enum Command {
     /// Turns VDD off so Windows brings the physical monitors back. The
     /// service restores the saved layout the next time it starts.
     RestoreDisplays,
+    /// Adds the host to an account on a broker, design document 19. Without
+    /// a token it shows a code to approve on the broker's page. Needs an
+    /// elevated console and the running service.
+    Enroll {
+        /// The broker, such as `https://broker.example.com`, with
+        /// `#sha256=<hex>` for a self-signed certificate.
+        url: String,
+        /// Enrollment token from the account's web page, for installations
+        /// without anyone present.
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Clears the account from the host settings. The device record stays on
+    /// the broker until it is removed on the account's web page.
+    Leave,
 }
 
 #[derive(Subcommand, Debug)]
@@ -128,6 +147,14 @@ fn main() -> anyhow::Result<()> {
             displays::turn_off_vdd()?;
             tracing::info!("VDD is off, the service restores the saved layout when it starts");
             Ok(())
+        }
+        Command::Enroll { url, token } => {
+            log_to_stderr();
+            admin::request(admin::AdminRequest::Enroll { broker: url, token })
+        }
+        Command::Leave => {
+            log_to_stderr();
+            admin::request(admin::AdminRequest::Leave)
         }
     }
 }

@@ -63,7 +63,8 @@ struct Record {
 }
 
 /// Rate limiting per client key and per source address. Five failures within
-/// 15 minutes lock sign-in for 5 minutes.
+/// 15 minutes lock sign-in for 5 minutes. Brokered sessions count by key
+/// only, because their signaling arrives from the broker's address.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     records: HashMap<LimitKey, Record>,
@@ -71,17 +72,16 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     /// Returns the remaining lock time when the client key or the address is locked.
-    pub fn locked(&self, device: Fingerprint, address: IpAddr, now: Instant) -> Option<Duration> {
-        [LimitKey::Device(device), LimitKey::Address(address)]
-            .iter()
-            .filter_map(|key| self.records.get(key)?.locked_until)
+    pub fn locked(&self, device: Fingerprint, address: Option<IpAddr>, now: Instant) -> Option<Duration> {
+        limit_keys(device, address)
+            .filter_map(|key| self.records.get(&key)?.locked_until)
             .filter(|until| *until > now)
             .map(|until| until - now)
             .max()
     }
 
-    pub fn failure(&mut self, device: Fingerprint, address: IpAddr, now: Instant) {
-        for key in [LimitKey::Device(device), LimitKey::Address(address)] {
+    pub fn failure(&mut self, device: Fingerprint, address: Option<IpAddr>, now: Instant) {
+        for key in limit_keys(device, address) {
             let record = self.records.entry(key).or_default();
             while record.failures.front().is_some_and(|time| now.duration_since(*time) > FAILURE_WINDOW) {
                 record.failures.pop_front();
@@ -108,4 +108,8 @@ impl RateLimiter {
             recent || locked
         });
     }
+}
+
+fn limit_keys(device: Fingerprint, address: Option<IpAddr>) -> impl Iterator<Item = LimitKey> {
+    std::iter::once(LimitKey::Device(device)).chain(address.map(LimitKey::Address))
 }

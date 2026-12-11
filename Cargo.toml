@@ -12,6 +12,7 @@ members = [
     "crates/core/arc-transport",
     "crates/core/arc-session",
     "crates/core/arc-broker-proto",
+    "crates/core/arc-broker-link",
     "crates/core/arc-client",
     "crates/windows/arc-ipc-win",
     "crates/windows/arc-display-vdd",
@@ -45,6 +46,7 @@ arc-discovery = { path = "crates/core/arc-discovery" }
 arc-transport = { path = "crates/core/arc-transport" }
 arc-session = { path = "crates/core/arc-session" }
 arc-broker-proto = { path = "crates/core/arc-broker-proto" }
+arc-broker-link = { path = "crates/core/arc-broker-link" }
 arc-client = { path = "crates/core/arc-client" }
 arc-ipc-win = { path = "crates/windows/arc-ipc-win" }
 arc-display-vdd = { path = "crates/windows/arc-display-vdd" }
@@ -118,6 +120,7 @@ features = [
     "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Multimedia",
+    "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
