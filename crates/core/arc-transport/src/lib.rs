@@ -30,6 +30,11 @@ use crossbeam_channel::{Receiver, Sender};
 
 pub use admission::SendBudget;
 
+/// The log filter for programs that run a transport, when `DESKTOPARC_LOG`
+/// is unset. The TURN client logs every poll of an allocation at the info
+/// level, about every 30 ms, so its messages start at warnings.
+pub const DEFAULT_LOG_FILTER: &str = "info,turn_client_proto=warn";
+
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
     #[error("no usable local address for ICE")]

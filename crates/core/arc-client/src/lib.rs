@@ -88,14 +88,10 @@ pub fn protocol_major() -> u32 {
 #[uniffi::export]
 pub fn start_logging() {
     use tracing_subscriber::EnvFilter;
-    use tracing_subscriber::filter::LevelFilter;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let filter = EnvFilter::builder()
-        .with_default_directive(LevelFilter::INFO.into())
-        .with_env_var("DESKTOPARC_LOG")
-        .from_env_lossy();
+    let filter = EnvFilter::try_from_env("DESKTOPARC_LOG").unwrap_or_else(|_| arc_transport::DEFAULT_LOG_FILTER.into());
     let registry = tracing_subscriber::registry().with(filter);
     #[cfg(target_os = "macos")]
     registry.with(logging::SystemLog::new("org.desktoparc.client", "core")).init();
