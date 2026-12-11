@@ -280,6 +280,30 @@ pub struct ClientConfig {
     pub screens: Vec<ClientScreenInfo>,
 }
 
+/// One sample of a pen in range of the tablet, design document 17.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PenSample {
+    pub display: u32,
+    /// 0 to 65535 across the display.
+    pub x: u16,
+    /// 0 to 65535 down the display.
+    pub y: u16,
+    /// 0 to 1024, 0 while the pen hovers.
+    pub pressure: u16,
+    /// Degrees from -90 to 90, positive toward the right.
+    pub tilt_x: i8,
+    /// Degrees from -90 to 90, positive toward the user.
+    pub tilt_y: i8,
+    /// Clockwise degrees from 0 to 359.
+    pub rotation: u16,
+    /// The tip or the eraser touches the tablet.
+    pub touching: bool,
+    /// A barrel button is down.
+    pub barrel: bool,
+    /// The eraser end points at the tablet.
+    pub inverted: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SignInOption {
     /// User name and password of an account on the host.
@@ -434,6 +458,9 @@ pub enum SessionState {
         mac_addresses: Vec<String>,
         /// None when the host has no virtual display driver or has it turned off.
         virtual_display: Option<VirtualDisplayOffer>,
+        /// The host injects pen input from `ClientSession::send_pen`. Clients
+        /// send pens to other hosts as a mouse.
+        pen_input: bool,
     },
     /// Video runs for these displays. Sent again when a display changes, for
     /// example when the host switched encoders.
@@ -856,6 +883,18 @@ impl ClientSession {
     /// Buttons are 1 left, 2 right, 3 middle, 4 back, and 5 forward.
     pub fn send_button(&self, display: u32, button: u16, down: bool, x: u16, y: u16) {
         self.request(Request::Input(InputEvent::Button { display, button, down, x, y }));
+    }
+
+    /// A pen moved, pressed, or changed its buttons while in range of the
+    /// tablet, design document 17. Only for hosts whose signed-in state
+    /// sets `pen_input`.
+    pub fn send_pen(&self, sample: PenSample) {
+        self.request(Request::Input(InputEvent::Pen(sample)));
+    }
+
+    /// The pen left the range of the tablet.
+    pub fn send_pen_leave(&self, display: u32) {
+        self.request(Request::Input(InputEvent::PenLeave { display }));
     }
 
     /// Scrolls by `delta` in units of 1/120 notch. Axis 0 is vertical with

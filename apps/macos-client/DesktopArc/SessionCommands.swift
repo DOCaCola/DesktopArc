@@ -174,6 +174,8 @@ private struct SessionMenu: View {
         .disabled(!isStreaming || state?.ownsInput != true)
         Toggle("Capture Mouse When Games Ask", isOn: capturesMouseAutomatically)
             .disabled(state?.keyboard == nil)
+        Toggle("Send Pen as Mouse", isOn: sendsPenAsMouse)
+            .disabled(state?.keyboard == nil || state?.hostTakesPen != true)
         Toggle("Full Screen", isOn: Binding(
             get: { state?.isFullScreen ?? false },
             set: { _ in session?.toggleFullScreen() }
@@ -242,6 +244,17 @@ private struct SessionMenu: View {
             set: { captures in
                 guard let session, var keyboard = session.menuState.keyboard else { return }
                 keyboard.capturesMouseAutomatically = captures
+                session.setKeyboard(keyboard)
+            }
+        )
+    }
+
+    private var sendsPenAsMouse: Binding<Bool> {
+        Binding(
+            get: { state?.keyboard?.sendsPenAsMouse ?? false },
+            set: { sendsPenAsMouse in
+                guard let session, var keyboard = session.menuState.keyboard else { return }
+                keyboard.sendsPenAsMouse = sendsPenAsMouse
                 session.setKeyboard(keyboard)
             }
         )

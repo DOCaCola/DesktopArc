@@ -58,3 +58,4 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [ ] Test file transfer against the Windows host in both directions, with arc-probe `--send` and `--receive-folder`
 - [ ] Files on the clipboard as offers that wait for requests, design document 16
 - [x] `on_session_end_warning` with the host's idle timeout and time limit warnings and their withdrawal, `SessionEnd::IdleTimeout` and `TimeLimit`, and `SignInFailure::ComputerInUse`. The Mac client counts down in a banner. Untested against a host with the limits turned on
+- [x] Pen input, design document 17. `send_pen` with a `PenSample` and `send_pen_leave` on the `pen` channel, and `pen_input` from the host's hello in the signed-in state. The Mac client turns tablet events into pen samples and has a per-computer Send Pen as Mouse setting. Untested without a tablet and a host that injects pens

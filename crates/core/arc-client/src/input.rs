@@ -3,7 +3,9 @@
 //! Input records from client events, design document 05.
 
 use arc_proto::channel::Channel;
-use arc_proto::input::{InputKind, InputRecord, RECORD_LEN};
+use arc_proto::input::{InputKind, InputRecord, RECORD_LEN, pen};
+
+use crate::PenSample;
 
 /// HID usages of the eight modifier keys, Left Ctrl to Right GUI, whose
 /// order matches the bits of the Modifiers field.
@@ -42,19 +44,27 @@ pub(crate) enum InputEvent {
     Text {
         scalar: u32,
     },
+    /// A pen in range of the tablet, design document 17.
+    Pen(PenSample),
+    PenLeave {
+        display: u32,
+    },
     ReleaseAll,
 }
 
 /// Builds records with the held modifiers and buttons and a sequence number
 /// per channel. Pointer moves go on the unreliable pointer channel, every
-/// other record on the reliable input channel. Relative moves carry running
-/// totals per capture epoch, so the host recovers the motion of lost records.
+/// other record on the reliable input channel, and pens on the pen channel,
+/// whose records carry the pen's state in place of the mouse buttons.
+/// Relative moves carry running totals per capture epoch, so the host
+/// recovers the motion of lost records.
 #[derive(Default)]
 pub(crate) struct InputEncoder {
     modifiers: u16,
     buttons: u16,
     input_sequence: u32,
     pointer_sequence: u32,
+    pen_sequence: u32,
     /// Counts captures. A relative move after an absolute one starts the next.
     capture_epoch: u16,
     /// Running X and Y totals of the current capture, wrapping at 16 bits.
@@ -109,6 +119,27 @@ impl InputEncoder {
             InputEvent::Text { scalar } => {
                 (Channel::Input, InputRecord { value: scalar as i32, ..blank(InputKind::Text) })
             }
+            InputEvent::Pen(sample) => {
+                let bits = [
+                    (sample.touching, pen::TOUCHING),
+                    (sample.barrel, pen::BARREL),
+                    (sample.inverted, pen::INVERTED),
+                    (sample.inverted && sample.touching, pen::ERASING),
+                ];
+                let record = InputRecord {
+                    display: sample.display as u8,
+                    code: sample.pressure.min(pen::MAX_PRESSURE),
+                    value: pen::pack_value(sample.tilt_x, sample.tilt_y, sample.rotation),
+                    x: sample.x,
+                    y: sample.y,
+                    ..blank(InputKind::Pen)
+                };
+                let state = bits.into_iter().filter(|(set, _)| *set).fold(0, |state, (_, bit)| state | bit);
+                (Channel::Pen, InputRecord { buttons: state, ..record })
+            }
+            InputEvent::PenLeave { display } => {
+                (Channel::Pen, InputRecord { display: display as u8, ..blank(InputKind::PenLeave) })
+            }
             InputEvent::ReleaseAll => {
                 self.modifiers = 0;
                 self.buttons = 0;
@@ -116,8 +147,14 @@ impl InputEncoder {
             }
         };
         record.modifiers = self.modifiers;
-        record.buttons = self.buttons;
-        let sequence = if channel == Channel::Pointer { &mut self.pointer_sequence } else { &mut self.input_sequence };
+        if channel != Channel::Pen {
+            record.buttons = self.buttons;
+        }
+        let sequence = match channel {
+            Channel::Pointer => &mut self.pointer_sequence,
+            Channel::Pen => &mut self.pen_sequence,
+            _ => &mut self.input_sequence,
+        };
         *sequence = sequence.wrapping_add(1);
         record.sequence = *sequence;
         (channel, record.encode())
@@ -180,5 +217,35 @@ mod tests {
         let (_, bytes) = encoder.encode(InputEvent::RelativeMove { display: 0, dx: 1, dy: 1 });
         let record = decode(bytes);
         assert_eq!((record.code, record.x, record.y), (2, 1, 1));
+    }
+
+    #[test]
+    fn pen_records_carry_the_pen_state_and_their_own_sequence() {
+        let mut encoder = InputEncoder::default();
+        encoder.encode(InputEvent::Button { display: 0, button: 1, down: true, x: 10, y: 20 });
+        let sample = PenSample {
+            display: 1,
+            x: 300,
+            y: 400,
+            pressure: 2000,
+            tilt_x: -30,
+            tilt_y: 45,
+            rotation: 270,
+            touching: true,
+            barrel: false,
+            inverted: true,
+        };
+        let (channel, bytes) = encoder.encode(InputEvent::Pen(sample));
+        let record = decode(bytes);
+        assert_eq!(channel, Channel::Pen);
+        assert_eq!((record.kind, record.display, record.x, record.y), (InputKind::Pen, 1, 300, 400));
+        assert_eq!(record.code, pen::MAX_PRESSURE);
+        assert_eq!(pen::unpack_value(record.value), (-30, 45, 270));
+        assert_eq!(record.buttons, pen::TOUCHING | pen::INVERTED | pen::ERASING);
+        assert_eq!(record.sequence, 1);
+
+        let (channel, bytes) = encoder.encode(InputEvent::PenLeave { display: 1 });
+        let record = decode(bytes);
+        assert_eq!((channel, record.kind, record.buttons, record.sequence), (Channel::Pen, InputKind::PenLeave, 0, 2));
     }
 }

@@ -103,6 +103,17 @@ final class VideoView: NSView {
     var onMouseCaptureChange: ((Bool) -> Void)?
     /// Display index of the shown host display in input records.
     var display: UInt32 = 0
+    /// Pens and tablets reach the host as pen samples while this is set, and
+    /// as a mouse otherwise, design document 17.
+    var sendsPen = false {
+        didSet {
+            if oldValue, !sendsPen {
+                session?.sendPenLeave(display: display)
+            }
+        }
+    }
+    /// The eraser end of the pen points at the tablet, from the last proximity event.
+    private var penInverted = false
     /// Size of the video in host pixels.
     var videoSize = CGSize.zero {
         didSet { layoutVideo() }
@@ -559,6 +570,12 @@ final class VideoView: NSView {
             return
         }
         let point = convert(event.locationInWindow, from: nil)
+        follow(point)
+        sendPointer(at: point)
+    }
+
+    /// Adds the point to the input trail and pans a zoomed video toward it.
+    private func follow(_ point: CGPoint) {
         if session != nil {
             inputTrail.add(point)
         }
@@ -581,7 +598,6 @@ final class VideoView: NSView {
                 }
             }
         }
-        sendPointer(at: point)
     }
 
     /// Moves a zoomed video one step while the pointer rests near an edge of
@@ -688,15 +704,76 @@ final class VideoView: NSView {
         }
     }
 
-    override func mouseMoved(with event: NSEvent) { movePointer(event) }
-    override func mouseDragged(with event: NSEvent) { movePointer(event) }
-    override func rightMouseDragged(with event: NSEvent) { movePointer(event) }
-    override func otherMouseDragged(with event: NSEvent) { movePointer(event) }
+    // MARK: - Pen
+
+    override func tabletProximity(with event: NSEvent) {
+        penInverted = event.pointingDeviceType == .eraser
+        if sendsPen, !event.isEnteringProximity {
+            session?.sendPenLeave(display: display)
+        }
+    }
+
+    override func tabletPoint(with event: NSEvent) {
+        _ = sendPen(event)
+    }
+
+    /// Sends a tablet event as a pen sample while the view sends pens, and
+    /// returns whether it took the event. Tablet drivers deliver pen motion
+    /// as mouse events with a tablet subtype, with tilt from -1 to 1 and the
+    /// rotation counterclockwise.
+    private func sendPen(_ event: NSEvent) -> Bool {
+        guard sendsPen, let session else { return false }
+        if event.type != .tabletPoint, event.subtype == .tabletProximity {
+            tabletProximity(with: event)
+            return true
+        }
+        guard event.type == .tabletPoint || event.subtype == .tabletPoint else { return false }
+        syncModifiers(event.modifierFlags, to: session)
+        let point = convert(event.locationInWindow, from: nil)
+        follow(point)
+        let position = hostPosition(at: point)
+        let buttons = event.buttonMask
+        let touching = buttons.contains(.penTip)
+        let counterclockwise = Double(event.rotation).truncatingRemainder(dividingBy: 360)
+        let clockwise = (360 - counterclockwise).truncatingRemainder(dividingBy: 360)
+        session.sendPen(sample: PenSample(
+            display: display,
+            x: position.x,
+            y: position.y,
+            pressure: touching ? UInt16((Double(event.pressure) * 1024).rounded()) : 0,
+            tiltX: Int8((event.tilt.x * 90).rounded()),
+            tiltY: Int8((event.tilt.y * 90).rounded()),
+            rotation: UInt16(clockwise),
+            touching: touching,
+            barrel: !buttons.isDisjoint(with: [.penLowerSide, .penUpperSide]),
+            inverted: penInverted
+        ))
+        return true
+    }
+
+    // MARK: - Mouse
+
+    override func mouseMoved(with event: NSEvent) {
+        if !sendPen(event) { movePointer(event) }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if !sendPen(event) { movePointer(event) }
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        if !sendPen(event) { movePointer(event) }
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        if !sendPen(event) { movePointer(event) }
+    }
 
     override func mouseDown(with event: NSEvent) {
         if handlesKeyboard {
             window?.makeFirstResponder(self)
         }
+        guard !sendPen(event) else { return }
         let modifiers = event.modifierFlags.intersection([.control, .option, .command, .shift])
         let mapping = clickMappings.first { Self.flag(of: $0.modifier) == modifiers }
         leftPress = mapping.map { ($0.button, Self.flag(of: $0.modifier)) } ?? (1, [])
@@ -704,6 +781,7 @@ final class VideoView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard !sendPen(event) else { return }
         sendButton(leftPress.button, down: false, event, hiding: leftPress.hiddenModifier)
         leftPress = (1, [])
     }
@@ -716,17 +794,22 @@ final class VideoView: NSView {
         }
     }
 
-    override func rightMouseDown(with event: NSEvent) { sendButton(2, down: true, event) }
-    override func rightMouseUp(with event: NSEvent) { sendButton(2, down: false, event) }
+    override func rightMouseDown(with event: NSEvent) {
+        if !sendPen(event) { sendButton(2, down: true, event) }
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        if !sendPen(event) { sendButton(2, down: false, event) }
+    }
 
     override func otherMouseDown(with event: NSEvent) {
-        if let button = Self.recordButton(forOtherMouseButton: event.buttonNumber) {
+        if !sendPen(event), let button = Self.recordButton(forOtherMouseButton: event.buttonNumber) {
             sendButton(button, down: true, event)
         }
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        if let button = Self.recordButton(forOtherMouseButton: event.buttonNumber) {
+        if !sendPen(event), let button = Self.recordButton(forOtherMouseButton: event.buttonNumber) {
             sendButton(button, down: false, event)
         }
     }

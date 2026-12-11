@@ -84,6 +84,9 @@ struct KeyboardSettings: Codable, Hashable {
     /// Captures the mouse while the host's foreground app asks for relative
     /// motion, as games do. Nil means false.
     var capturesMouseAutomatically: Bool?
+    /// Pens and tablets reach the host as a mouse, also when the host takes
+    /// pen input. Nil means false.
+    var sendsPenAsMouse: Bool?
 
     func layout(host: HostPlatform) -> Platform {
         layout ?? Platform(defaultKeyboardProfile(host: host).layout)

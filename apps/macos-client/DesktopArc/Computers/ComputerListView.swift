@@ -706,6 +706,8 @@ private struct ComputerEditor: View {
                     }
                     Toggle("Capture the mouse when a game asks for it", isOn: capturesMouseAutomatically)
                         .help("Games that turn the view with the mouse then get its motion. Control-Option-Command-G releases the mouse.")
+                    Toggle("Send pens and tablets as a mouse", isOn: sendsPenAsMouse)
+                        .help("Remote computers that take pen input otherwise receive the pressure, tilt, and eraser of the pen.")
                     Button("Restore Keyboard and Mouse Defaults") { keyboard = KeyboardSettings() }
                         .disabled(keyboard == KeyboardSettings())
                 }
@@ -770,6 +772,13 @@ private struct ComputerEditor: View {
         Binding(
             get: { keyboard.capturesMouseAutomatically ?? false },
             set: { keyboard.capturesMouseAutomatically = $0 }
+        )
+    }
+
+    private var sendsPenAsMouse: Binding<Bool> {
+        Binding(
+            get: { keyboard.sendsPenAsMouse ?? false },
+            set: { keyboard.sendsPenAsMouse = $0 }
         )
     }
 

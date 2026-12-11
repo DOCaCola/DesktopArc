@@ -29,6 +29,10 @@ pub enum InputKind {
     ReleaseAll = 7,
     Text = 8,
     RelativeMove = 9,
+    /// A pen in range of the tablet, hovering or touching, design document 17.
+    Pen = 10,
+    /// The pen left the range of the tablet.
+    PenLeave = 11,
 }
 
 impl TryFrom<u8> for InputKind {
@@ -45,6 +49,8 @@ impl TryFrom<u8> for InputKind {
             7 => InputKind::ReleaseAll,
             8 => InputKind::Text,
             9 => InputKind::RelativeMove,
+            10 => InputKind::Pen,
+            11 => InputKind::PenLeave,
             other => return Err(InputError::UnknownKind(other)),
         })
     }
@@ -67,6 +73,33 @@ pub mod wheel_axis {
 
 /// One wheel notch.
 pub const WHEEL_NOTCH: i32 = 120;
+
+/// Pen records, design document 17. The Code field holds the pressure, the
+/// Value field the tilt and rotation, and the Buttons field these bits.
+pub mod pen {
+    /// The tip touches the tablet.
+    pub const TOUCHING: u16 = 1 << 0;
+    /// A barrel button is down.
+    pub const BARREL: u16 = 1 << 1;
+    /// The eraser end points at the tablet.
+    pub const INVERTED: u16 = 1 << 2;
+    /// The eraser touches the tablet.
+    pub const ERASING: u16 = 1 << 3;
+    /// The pressure of the hardest press.
+    pub const MAX_PRESSURE: u16 = 1024;
+
+    /// Packs the tilt along X and Y in degrees from -90 to 90 and the
+    /// clockwise rotation in degrees from 0 to 359 into the Value field.
+    pub fn pack_value(tilt_x: i8, tilt_y: i8, rotation: u16) -> i32 {
+        i32::from_be_bytes([tilt_x as u8, tilt_y as u8, (rotation >> 8) as u8, rotation as u8])
+    }
+
+    /// The tilt along X and Y and the rotation from the Value field.
+    pub fn unpack_value(value: i32) -> (i8, i8, u16) {
+        let [tilt_x, tilt_y, rotation_high, rotation_low] = value.to_be_bytes();
+        (tilt_x as i8, tilt_y as i8, u16::from_be_bytes([rotation_high, rotation_low]))
+    }
+}
 
 /// Bits of the Modifiers field.
 pub mod modifier {

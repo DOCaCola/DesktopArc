@@ -26,6 +26,7 @@ The research behind these documents was checked on 3 December 2026, and for loca
 | [14 Windows installers](14-windows-installers.md) | Inno Setup programs for host and client, components, system changes, upgrades, silent installation, updates, signing |
 | [15 Local discovery](15-local-discovery.md) | mDNS and DNS-SD advertising, nearby computers, connections by IP address or host name, responder options, one-shot queries, Local Network privacy, firewall, security |
 | [16 File transfer](16-file-transfer.md) | Sending files and folders in both directions, dropping on the session window, files on the clipboard, the `files` channel with its send window and hashes, path checks, the arc-user helper, permissions |
+| [17 Pen input](17-pen-input.md) | Stylus and tablet input with pressure, tilt, rotation, barrel button, and eraser, the `pen` channel records, tablet events on the Mac, synthetic pen injection on Windows |
 
 ## Proposed decisions
 
@@ -54,6 +55,7 @@ The research behind these documents was checked on 3 December 2026, and for loca
 | D21 | Windows hosts and clients install through separate setup programs built with Inno Setup. The host setup needs administrator rights and leaves system changes to `arc-host install`, and the client setup installs per user by default | Decided | [14](14-windows-installers.md) |
 | D22 | Hosts advertise `_desktoparc._tcp` over mDNS and DNS-SD by default, with a setting to turn it off, and both clients list nearby computers and connect by IP address or host name. Windows hosts answer through the mdns-sd crate, Mac hosts register with the system's mDNSResponder, and both clients send one-shot queries from the same Rust code, so Windows needs no Bonjour installation and Macs keep a single mDNS responder | Proposed, spike S15 | [15](15-local-discovery.md) |
 | D23 | Files travel one transfer at a time on a single reliable `files` channel, paced by acknowledgments with an 8 MB send window and checked with a SHA-256 per file. The core's `arc-files` crate reads and writes files on both sides, and Windows hosts run it in the arc-user helper with the signed-in user's token | Proposed | [16](16-file-transfer.md) |
+| D24 | Pen samples use the 20-byte input records on a reliable `pen` channel, with pressure, tilt, and rotation packed into the code and value fields. Mac clients send tablet events as pen records to hosts whose hello offers pen input, and Windows hosts inject them through a synthetic pen device | Proposed | [17](17-pen-input.md) |
 
 ## Working assumptions
 

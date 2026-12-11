@@ -177,7 +177,7 @@ One peer connection with BUNDLE carries the whole session over a single UDP flow
 | `control` | Reliable, ordered | hello, sign-in, display requests, codec and color changes, input ownership, stream settings, game mode capture hints, lock key states, controller arrival and removal, statistics, host log requests from owners, errors |
 | `input` | Reliable, ordered | Key, button, wheel, text, and release-all records |
 | `pointer` | Unordered, no retransmissions | Absolute pointer motion records, and relative records with running totals in game mode |
-| `pen` | Reliable, ordered | Pen and touch samples from Windows clients, Phase 4 |
+| `pen` | Reliable, ordered | Pen samples from Mac and Windows clients and touch from Windows clients, Phase 4 ([17](17-pen-input.md)) |
 | `cursor` | Reliable, ordered | Cursor shapes and visibility |
 | `cursor-pos` | Unordered, no retransmissions | Host cursor position and visibility, with the sequence number of the last applied pointer record |
 | `clipboard` | Reliable, ordered | Clipboard offers, requests, and data chunks ([12](12-clipboard.md)) |
