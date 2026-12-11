@@ -15,6 +15,7 @@ mod nvenc;
 #[rustfmt::skip]
 #[allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code, unused_imports, clippy::all)]
 mod nvenc_sys;
+mod planar;
 mod software;
 
 use std::path::{Path, PathBuf};
@@ -61,7 +62,8 @@ pub struct EncoderSettings {
     pub bitrate_kbps: u32,
     /// 8 codes NV12 and 10 codes P010, with Main 10 profiles.
     pub bit_depth: u32,
-    /// 4:4:4 codes AYUV with the HEVC Range Extensions profile, 8-bit only.
+    /// 4:4:4 codes with the HEVC Range Extensions profile, from AYUV in
+    /// 8-bit and from planes in 10-bit.
     pub chroma: ChromaFormat,
     /// The frames are FP16 scRGB from a display in HDR mode, which the
     /// encoder codes with PQ and BT.2020. Otherwise the frames are BGRA and
@@ -156,21 +158,20 @@ pub fn startup() -> Result<(), EncodeError> {
     media_foundation::startup()
 }
 
-/// Lists the encoders on an adapter: NVENC for HEVC 4:4:4 8-bit on NVIDIA
-/// GPUs that code it, hardware AV1, HEVC, and H.264 encoders through Media
+/// Lists the encoders on an adapter: NVENC for HEVC 4:4:4 in 8 and 10 bits
+/// on NVIDIA GPUs that code it, hardware AV1, HEVC, and H.264 encoders through Media
 /// Foundation, then OpenH264 when Cisco's binary is installed. AV1 and HEVC
 /// encoders that take P010 input also count as 10-bit encoders.
 pub fn probe(adapter: LUID, openh264: Option<&Path>) -> Vec<Candidate> {
     let mut candidates = Vec::new();
-    match nvenc::hevc_444_encoder(adapter) {
-        Ok(Some(name)) => candidates.push(Candidate {
+    match nvenc::hevc_444_encoders(adapter) {
+        Ok(encoders) => candidates.extend(encoders.into_iter().map(|(bit_depth, name)| Candidate {
             codec: Codec::Hevc,
-            bit_depth: 8,
+            bit_depth,
             chroma: ChromaFormat::ChromaFormat444,
             name,
             backend: Backend::Nvenc,
-        }),
-        Ok(None) => {}
+        })),
         Err(error) => tracing::info!(%error, "NVENC offers no HEVC 4:4:4"),
     }
     for (codec, bit_depth) in [(Codec::Av1, 8), (Codec::Av1, 10), (Codec::Hevc, 8), (Codec::Hevc, 10), (Codec::H264, 8)]
