@@ -14,7 +14,7 @@ struct ComputerListView: View {
     let windows: SessionWindows
     @Bindable var state: ComputerListState
 
-    @State private var selection: Computer.ID?
+    @State private var selection: Set<Computer.ID> = []
     @State private var editedComputer: Computer?
     @State private var searchText = ""
 
@@ -30,11 +30,20 @@ struct ComputerListView: View {
                 .selectionDisabled()
             }
             ForEach(shownComputers) { computer in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(computer.name)
-                        .font(.headline)
-                    Text(verbatim: HostAddress(host: computer.address, port: computer.port).text)
-                        .foregroundStyle(.secondary)
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(computer.name)
+                            .font(.headline)
+                        Text(verbatim: HostAddress(host: computer.address, port: computer.port).text)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let lastConnected = computer.lastConnected {
+                        Text(lastConnected, format: .relative(presentation: .named))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .help("Last connected")
+                    }
                 }
                 .padding(.vertical, 4)
             }
@@ -46,16 +55,17 @@ struct ComputerListView: View {
             }
         }
         .contextMenu(forSelectionType: Computer.ID.self) { ids in
-            if let computer = computer(withID: ids.first) {
-                Button("Connect") { connect(to: computer) }
-                Button("Edit…") { editedComputer = computer }
+            let chosen = computers(withIDs: ids)
+            if !chosen.isEmpty {
+                Button("Connect") { chosen.forEach(connect) }
+                Button("Edit…") { editedComputer = chosen.first }
+                    .disabled(chosen.count > 1)
+                Button("Duplicate") { chosen.forEach(computers.duplicate) }
                 Divider()
-                Button("Delete", role: .destructive) { computers.remove(computer) }
+                Button("Delete", role: .destructive) { chosen.forEach(computers.remove) }
             }
         } primaryAction: { ids in
-            if let computer = computer(withID: ids.first) {
-                connect(to: computer)
-            }
+            computers(withIDs: ids).forEach(connect)
         }
         .overlay {
             if computers.computers.isEmpty, searchText.isEmpty {
@@ -73,11 +83,9 @@ struct ComputerListView: View {
             Button("Connect to Address", systemImage: "bolt.horizontal") { state.isConnectingToAddress = true }
             Button("Add Computer", systemImage: "plus") { editedComputer = newComputer() }
             Button("Connect", systemImage: "play.fill") {
-                if let computer = computer(withID: selection) {
-                    connect(to: computer)
-                }
+                computers(withIDs: selection).forEach(connect)
             }
-            .disabled(selection == nil)
+            .disabled(selection.isEmpty)
         }
         .sheet(item: $editedComputer) { computer in
             ComputerEditor(computer: computer) { computers.save($0) }
@@ -105,8 +113,9 @@ struct ComputerListView: View {
         return address
     }
 
-    private func computer(withID id: Computer.ID?) -> Computer? {
-        computers.computers.first { $0.id == id }
+    /// The computers with these identities, in list order.
+    private func computers(withIDs ids: Set<Computer.ID>) -> [Computer] {
+        computers.computers.filter { ids.contains($0.id) }
     }
 
     private func newComputer() -> Computer {
@@ -114,14 +123,14 @@ struct ComputerListView: View {
     }
 
     private func connect(to computer: Computer) {
-        windows.connect(to: computer, isSaved: true) { computers.save($0) }
+        windows.connect(to: computer, isSaved: true)
     }
 
     /// Connects without saving the computer, and remembers the address for the next connection.
     private func connect(to address: HostAddress) {
         computers.addRecentAddress(address)
         let computer = Computer(name: address.host, address: address.host, port: address.port)
-        windows.connect(to: computer, isSaved: false) { computers.save($0) }
+        windows.connect(to: computer, isSaved: false)
     }
 }
 

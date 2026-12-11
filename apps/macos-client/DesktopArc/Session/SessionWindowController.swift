@@ -75,9 +75,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Keeps the Mac's display awake while video runs.
     private var displaySleepActivity: NSObjectProtocol?
 
-    init(computer: Computer, isSaved: Bool, save: @escaping (Computer) -> Void) {
+    init(computer: Computer, isSaved: Bool, computers: ComputerStore) {
         self.computer = computer
-        self.save = save
+        save = { computers.save($0) }
         menuState = SessionMenuState(isSaved: isSaved)
         let videoView = VideoView()
         self.videoView = videoView
@@ -100,6 +100,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         configureContent(of: window)
         configureToolbar(of: window)
         window.center()
+        if isSaved {
+            restoreFrame()
+        }
         connect()
     }
 
@@ -135,6 +138,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         return directory.appending(path: "client-device-key").path(percentEncoded: false)
     }
 
+    /// Each saved computer's window opens where and as large as it was last time.
+    private func restoreFrame() {
+        window?.setFrameAutosaveName("Session \(computer.id.uuidString)")
+    }
+
     private func connect() {
         showStatus("Connecting to \(computer.name)…")
         let keyPath: String
@@ -161,7 +169,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         // sink before it lets go of the session.
         arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoder).toOpaque())
         self.session = session
-        videoView.session = session
     }
 
     // MARK: - Session events
@@ -195,6 +202,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             }
             automaticSignIn = nil
             dismissSignIn()
+            computer.lastConnected = .now
             if menuState.isSaved {
                 save(computer)
             }
@@ -213,6 +221,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             }
             videoView.display = display.display
             videoView.videoSize = CGSize(width: Int(display.width), height: Int(display.height))
+            // Input reaches the host only while video runs.
+            videoView.session = session
             window?.makeFirstResponder(videoView)
             if window?.isKeyWindow == true {
                 sendFocusCapsLock()
@@ -220,6 +230,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             if !notice.isEmpty {
                 showMessage(notice)
             }
+        case .reconnecting(let attempt, let reason):
+            Self.logger.notice("Reconnecting, attempt \(attempt): \(reason, privacy: .public)")
+            // The last frame stays visible under the message. The core
+            // resets the host's input when it reconnects.
+            menuState.isStreaming = false
+            videoView.session = nil
+            showStatus("Reconnecting to \(computer.name)…")
         case .closed(let reason):
             Self.logger.notice("Closed: \(reason, privacy: .public)")
             dismissSignIn()
@@ -261,6 +278,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     fileprivate func showLockKeys(_ state: LockKeyState) {
+        Self.logger.notice("Host lock keys: Caps \(state.capsLock), Num \(state.numLock), Scroll \(state.scrollLock)")
         menuState.lockKeys = state
         for item in sendKeysToolbarMenu.items {
             let isOn = (item.representedObject as? SendKeysAction).flatMap(state.isOn)
@@ -464,6 +482,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     func addToComputers() {
         menuState.isSaved = true
         save(computer)
+        restoreFrame()
     }
 
     private func showStatus(_ text: String) {
