@@ -23,18 +23,20 @@ pub enum Channel {
     Files,
     Pen,
     Gamepad,
+    Presence,
 }
 
 impl Channel {
     /// Every channel, in the order the transport writes queued messages
     /// when the send buffer frees up, so file chunks go last.
-    pub const ALL: [Channel; 9] = [
+    pub const ALL: [Channel; 10] = [
         Channel::Control,
         Channel::Input,
         Channel::Pointer,
         Channel::Gamepad,
         Channel::Cursor,
         Channel::CursorPos,
+        Channel::Presence,
         Channel::Clipboard,
         Channel::Pen,
         Channel::Files,
@@ -51,6 +53,7 @@ impl Channel {
             Channel::Files => "files",
             Channel::Pen => "pen",
             Channel::Gamepad => "gamepad",
+            Channel::Presence => "presence",
         }
     }
 
@@ -60,7 +63,7 @@ impl Channel {
 
     pub fn delivery(self) -> Delivery {
         match self {
-            Channel::Pointer | Channel::CursorPos | Channel::Gamepad => Delivery::Unreliable,
+            Channel::Pointer | Channel::CursorPos | Channel::Gamepad | Channel::Presence => Delivery::Unreliable,
             Channel::Control
             | Channel::Input
             | Channel::Cursor

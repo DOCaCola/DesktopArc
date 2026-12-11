@@ -700,6 +700,31 @@ pub struct CursorPlacement {
     pub visible: bool,
 }
 
+/// One client of a shared session, design document 18.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SessionParticipant {
+    pub id: u32,
+    /// The account's display name, or the requester's name for Ask to Share Screen.
+    pub name: String,
+    pub device_name: String,
+    pub role: AccessRole,
+    pub owns_input: bool,
+    /// The entry of this client.
+    pub is_you: bool,
+}
+
+/// The pointer of another client of a shared session over the video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ParticipantPlacement {
+    pub participant: u32,
+    pub display: u32,
+    /// 0 to 65535 across the display.
+    pub x: u32,
+    /// 0 to 65535 down the display.
+    pub y: u32,
+    pub visible: bool,
+}
+
 /// Lock key states of the host, for the Send keys menu, design document 11.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LockKeyState {
@@ -917,6 +942,13 @@ pub trait SessionDelegate: Send + Sync {
     /// session sends all-zero motors when the host's feedback stops for 250
     /// ms, when the controller disconnects, and when the session loses input.
     fn on_gamepad_feedback(&self, feedback: GamepadFeedback);
+    /// The clients of a shared session, design document 18, sent when
+    /// someone joins, leaves, or takes control. A session with this client
+    /// alone lists one participant or none.
+    fn on_participants(&self, participants: Vec<SessionParticipant>);
+    /// Another client's pointer moved over the video or left it. The pointer
+    /// of a participant that owns input or left the session is no longer shown.
+    fn on_participant_pointer(&self, pointer: ParticipantPlacement);
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -1025,8 +1057,16 @@ impl ClientSession {
     }
 
     /// Moves the host pointer to a position from 0 to 65535 across and down the display.
+    /// While another client of a shared session owns input, the position
+    /// goes to the other clients as this client's pointer instead.
     pub fn send_pointer(&self, display: u32, x: u16, y: u16) {
         self.request(Request::Input(InputEvent::Pointer { display, x, y }));
+    }
+
+    /// The pointer left the video of the display, which hides it for the
+    /// other clients of a shared session while this client does not own input.
+    pub fn pointer_left(&self, display: u32) {
+        self.request(Request::PointerLeft(display));
     }
 
     /// Moves the host pointer by unaccelerated mouse counts while the client

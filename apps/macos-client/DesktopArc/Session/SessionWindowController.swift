@@ -45,6 +45,8 @@ final class SessionMenuState {
     var isObserving = UserDefaults.standard.bool(forKey: AppSettings.startsObserving)
     /// The host takes this session's input, reported after sign-in and on every change.
     var ownsInput = false
+    /// The clients of a shared session, design document 18, including this one.
+    var participants: [SessionParticipant] = []
     /// What the host's foreground app does with the cursor, reported after
     /// sign-in and on every change.
     var captureHint: CaptureHint?
@@ -102,6 +104,16 @@ final class SessionMenuState {
     /// and the computer's settings send files.
     var canSendFiles: Bool {
         isStreaming && ownsInput && fileTransfer.direction.sendsToHost
+    }
+
+    /// Other people see the session too.
+    var isShared: Bool {
+        participants.count > 1
+    }
+
+    /// This Mac may take control from the person who has it.
+    var canTakeControl: Bool {
+        isStreaming && !ownsInput && participants.contains { $0.isYou && $0.role != .viewer }
     }
 }
 
@@ -572,6 +584,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             }
             session = nil
             menuState.ownsInput = false
+            menuState.participants = []
+            updatePeopleToolbarItem()
             gameControllers.update()
             window?.subtitle = ""
             if end == .accessRemoved {
@@ -638,6 +652,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     fileprivate func showInputOwnership(_ ownsInput: Bool) {
         menuState.ownsInput = ownsInput
         window?.subtitle = ownsInput ? "" : "View only"
+        for view in arrangementView.videoViews {
+            view.ownsInput = ownsInput
+        }
+        updatePeopleToolbarItem()
         if ownsInput {
             captureMouseIfGameAsks()
         } else {
@@ -977,6 +995,87 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         for view in arrangementView.videoViews {
             view.setCursorVisible(visible)
         }
+    }
+
+    fileprivate func setCursorPosition(_ position: CursorPlacement) {
+        for view in arrangementView.videoViews {
+            view.setCursorPosition(position)
+        }
+    }
+
+    /// Shows who joined, left, or took control of a shared session, and
+    /// passes the person with control and the people without it to the video views.
+    fileprivate func showParticipants(_ participants: [SessionParticipant]) {
+        let previous = menuState.participants
+        menuState.participants = participants
+        updatePeopleToolbarItem()
+        let others = participants.filter { !$0.isYou }
+        let controller = others.first { $0.ownsInput }
+        let pointing = Set(others.filter { !$0.ownsInput }.map(\.id))
+        for view in arrangementView.videoViews {
+            view.controller = controller
+            view.keepPartnerPointers(of: pointing)
+        }
+        // Someone else took control, so this Mac watches until it takes control again.
+        if controller != nil {
+            menuState.isObserving = true
+        }
+        if let notice = Self.participantNotice(previous: previous, current: participants) {
+            showOverlay(notice, fontSize: 15)
+        }
+    }
+
+    /// Who joined, left, or took control since the previous list. The first
+    /// list names the people already in the session.
+    private static func participantNotice(previous: [SessionParticipant], current: [SessionParticipant]) -> String? {
+        let others = current.filter { !$0.isYou }
+        guard !previous.isEmpty else {
+            return others.isEmpty ? nil : "Also in this session: \(others.map(\.name).joined(separator: ", "))"
+        }
+        let previousIDs = Set(previous.map(\.id))
+        let currentIDs = Set(current.map(\.id))
+        var lines = others.filter { !previousIDs.contains($0.id) }.map { "\($0.name) joined" }
+        lines += previous.filter { !currentIDs.contains($0.id) }.map { "\($0.name) left" }
+        let previousController = previous.first { $0.ownsInput }?.id
+        if let controller = others.first(where: { $0.ownsInput }), controller.id != previousController {
+            lines.append("\(controller.name) has control")
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    fileprivate func showPartnerPointer(_ pointer: ParticipantPlacement) {
+        guard let partner = menuState.participants.first(where: { $0.id == pointer.participant && !$0.isYou && !$0.ownsInput }) else {
+            return
+        }
+        for view in arrangementView.videoViews {
+            view.showPartnerPointer(pointer, name: partner.name)
+        }
+    }
+
+    /// Asks the host for control, which the person who has it loses.
+    @objc func takeControl() {
+        setObserving(false)
+    }
+
+    /// The toolbar lists the people while others share the session.
+    private func updatePeopleToolbarItem() {
+        guard let item = window?.toolbar?.items.first(where: { $0.itemIdentifier == .people }) as? NSMenuToolbarItem else {
+            return
+        }
+        item.isHidden = !menuState.isShared
+        let menu = NSMenu(title: "People")
+        menu.autoenablesItems = false
+        for participant in menuState.participants {
+            let entry = NSMenuItem(title: participant.title, action: nil, keyEquivalent: "")
+            entry.isEnabled = false
+            menu.addItem(entry)
+        }
+        menu.addItem(.separator())
+        let takeControl = NSMenuItem(title: "Take Control", action: #selector(takeControl), keyEquivalent: "")
+        takeControl.target = self
+        takeControl.isEnabled = menuState.canTakeControl
+        menu.addItem(takeControl)
+        item.menu = menu
     }
 
     fileprivate func showLockKeys(_ state: LockKeyState) {
@@ -1829,7 +1928,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, .display, .scaling, .sendKeys, .disconnect]
+        [.flexibleSpace, .people, .display, .scaling, .sendKeys, .disconnect]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -1862,6 +1961,14 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             item.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: "Send Keys")
             item.menu = sendKeysToolbarMenu
             item.showsIndicator = true
+            return item
+        case .people:
+            let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "People"
+            item.toolTip = "The people in this session and who has control"
+            item.image = NSImage(systemSymbolName: "person.2", accessibilityDescription: "People")
+            item.showsIndicator = true
+            item.isHidden = !menuState.isShared
             return item
         case .disconnect:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
@@ -1901,6 +2008,7 @@ private extension NSToolbarItem.Identifier {
     static let display = NSToolbarItem.Identifier("display")
     static let scaling = NSToolbarItem.Identifier("scaling")
     static let sendKeys = NSToolbarItem.Identifier("sendKeys")
+    static let people = NSToolbarItem.Identifier("people")
     static let disconnect = NSToolbarItem.Identifier("disconnect")
 }
 
@@ -1972,8 +2080,10 @@ private final class SessionEvents: SessionDelegate {
     }
 
     func onCursorPosition(position: CursorPlacement) {
-        let visible = position.visible
-        deliver { $0.setCursorVisible(visible) }
+        deliver {
+            $0.setCursorVisible(position.visible)
+            $0.setCursorPosition(position)
+        }
     }
 
     func onLockKeys(state: LockKeyState) {
@@ -2061,6 +2171,14 @@ private final class SessionEvents: SessionDelegate {
 
     func onGamepadFeedback(feedback: GamepadFeedback) {
         deliver { $0.applyGamepadFeedback(feedback) }
+    }
+
+    func onParticipants(participants: [SessionParticipant]) {
+        deliver { $0.showParticipants(participants) }
+    }
+
+    func onParticipantPointer(pointer: ParticipantPlacement) {
+        deliver { $0.showPartnerPointer(pointer) }
     }
 
     private func deliver(_ action: @escaping @MainActor (SessionWindowController) -> Void) {

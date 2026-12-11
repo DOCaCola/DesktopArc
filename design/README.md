@@ -27,6 +27,7 @@ The research behind these documents was checked on 3 December 2026, and for loca
 | [15 Local discovery](15-local-discovery.md) | mDNS and DNS-SD advertising, nearby computers, connections by IP address or host name, responder options, one-shot queries, Local Network privacy, firewall, security |
 | [16 File transfer](16-file-transfer.md) | Sending files and folders in both directions, dropping on the session window, files on the clipboard, the `files` channel with its send window and hashes, path checks, the arc-user helper, permissions |
 | [17 Pen input](17-pen-input.md) | Stylus and tablet input with pressure, tilt, rotation, barrel button, and eraser, the `pen` channel records, tablet events on the Mac, synthetic pen injection on Windows |
+| [18 Shared sessions](18-shared-sessions.md) | Several clients in one host session, joining, taking control, the participant list, the `presence` channel for the pointers of people without control |
 
 ## Proposed decisions
 

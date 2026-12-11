@@ -9,6 +9,20 @@ extension HostMonitorInfo {
     }
 }
 
+extension SessionParticipant {
+    /// The person and the device, as the People menus list them.
+    var title: String {
+        var title = deviceName.isEmpty ? name : "\(name) on \(deviceName)"
+        if isYou {
+            title += " (this Mac)"
+        }
+        if ownsInput {
+            title += ", has control"
+        }
+        return title
+    }
+}
+
 /// Modifiers of the app's shortcuts, which reach the app during sessions.
 private let appShortcutModifiers: EventModifiers = [.control, .option, .command]
 
@@ -200,6 +214,16 @@ private struct SessionMenu: View {
         ))
         .keyboardShortcut("o", modifiers: appShortcutModifiers)
         .disabled(session == nil)
+        if let state, state.isShared {
+            Menu("People") {
+                ForEach(state.participants, id: \.id) { participant in
+                    Text(participant.title)
+                }
+                Divider()
+                Button("Take Control") { session?.takeControl() }
+                    .disabled(!state.canTakeControl)
+            }
+        }
         Divider()
         Button("Add to Computers") { session?.addToComputers() }
             .disabled(!isStreaming || state?.isSaved != false)

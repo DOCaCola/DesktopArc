@@ -24,6 +24,10 @@
 //! Game controllers go to hosts that create virtual ones while the client
 //! owns input, design document 11. A 100 ms tick repeats their states and
 //! stops motors whose feedback ended.
+//!
+//! In a session shared with other clients, design document 18, pointer
+//! moves of a client without input go to the others on the presence
+//! channel, at most one per `PRESENCE_PERIOD`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,13 +47,14 @@ use arc_proto::v1::{
     AttendedRequest, BandwidthMode, ChromaFormat, ClientScreen, Codec, CodecCapability, ControlMessage, CursorMessage,
     CursorPosition, DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, ErrorCode, FocusLockKeys,
     HostAccountCredentials, HostMonitor, HostStatistics, InputOwnership, LogRequest, MicrophoneState,
-    PairedDeviceProof, Platform, RemoveAccess, Role, SecureAttention, SessionEndReason, SignIn,
-    SignInFailure as ProtoSignInFailure, SignInMethod, StreamSettings, StreamedDisplay, VideoPause, cursor_message,
+    PairedDeviceProof, ParticipantPointer, Platform, PresencePointer, RemoveAccess, Role, SecureAttention,
+    SessionEndReason, SignIn, SignInFailure as ProtoSignInFailure, SignInMethod, StreamSettings, StreamedDisplay,
+    VideoPause, cursor_message,
 };
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
 use arc_transport::{ReceivedVideo, Route, Transport, TransportConfig, TransportEvent, VideoCodec};
-use crossbeam_channel::{Receiver, RecvTimeoutError, never, select, tick};
+use crossbeam_channel::{Receiver, RecvTimeoutError, at, never, select, tick};
 
 use crate::audio::{self, MicrophoneSender, SoundReceiver};
 use crate::clipboard::{Clipboard, ClipboardOptions, ClipboardRequest};
@@ -61,9 +66,10 @@ use crate::video::{self, Frame};
 use crate::{
     AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientScreenInfo, CodecPreference, ColorFormat,
     CursorImage, CursorPlacement, DecoderFormat, GamepadFeedback, GamepadInfo, GamepadInput, HostAudioEndpoint,
-    HostIdentity, HostMicrophoneCable, HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute, QualityPreference,
-    SessionDelegate, SessionEnd, SessionEndWarningReason, SessionState, SignInFailure, SignInOption, StreamStatistics,
-    StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplayOffer,
+    HostIdentity, HostMicrophoneCable, HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute, ParticipantPlacement,
+    QualityPreference, SessionDelegate, SessionEnd, SessionEndWarningReason, SessionParticipant, SessionState,
+    SignInFailure, SignInOption, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings,
+    VirtualDisplayOffer,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -81,6 +87,9 @@ const RECONNECT_DELAYS: [Duration; 4] =
 
 /// How often the session encodes and sends what the microphone recorded.
 const MICROPHONE_PERIOD: Duration = Duration::from_millis(10);
+
+/// Least time between two pointer positions for the other clients of a shared session.
+const PRESENCE_PERIOD: Duration = Duration::from_millis(33);
 
 /// Marks errors after which the session can resume on a new connection.
 #[derive(Debug, thiserror::Error)]
@@ -150,6 +159,7 @@ pub(crate) enum Request {
         paused: bool,
     },
     Microphone(bool),
+    PointerLeft(u32),
     Files(FilesRequest),
     GamepadConnected(GamepadInfo),
     GamepadDisconnected(u32),
@@ -250,6 +260,14 @@ struct Worker {
     gamepad_ticking: bool,
     /// The addresses the media flows between, from the transport.
     route: Option<Route>,
+    /// The host's last participant list names other clients.
+    shared: bool,
+    /// When this client last sent its pointer to the other clients.
+    presence_sent_at: Option<Instant>,
+    /// A pointer position that waits for the presence period to pass.
+    pending_presence: Option<PresencePointer>,
+    /// Fires when the pending position may go.
+    presence_due: Receiver<Instant>,
 }
 
 /// Frames, bytes, and keyframe requests of one display since a point in time.
@@ -337,6 +355,10 @@ impl Worker {
             gamepad_ticks: never(),
             gamepad_ticking: false,
             route: None,
+            shared: false,
+            presence_sent_at: None,
+            pending_presence: None,
+            presence_due: never(),
         })
     }
 
@@ -364,6 +386,7 @@ impl Worker {
         loop {
             let microphone_ticks = self.microphone_ticks.clone();
             let gamepad_ticks = self.gamepad_ticks.clone();
+            let presence_due = self.presence_due.clone();
             let step = select! {
                 recv(requests) -> request => match request {
                     Ok(request) => self.request(request),
@@ -379,6 +402,7 @@ impl Worker {
                 },
                 recv(microphone_ticks) -> _ => self.send_microphone(),
                 recv(gamepad_ticks) -> now => self.gamepad_tick(now.expect("tick channels stay open")),
+                recv(presence_due) -> now => self.send_pending_presence(now.expect("timer channels stay open")),
                 recv(file_messages) -> output => self.files_output(output.expect("the file transfer thread runs while the session does")),
             };
             match step {
@@ -500,6 +524,13 @@ impl Worker {
                 self.send_control(Body::DisplayRequest(request.clone()))?;
                 self.requested_display = Some(request);
             }
+            Request::Input(InputEvent::Pointer { display, x, y }) if !self.owns_input => {
+                self.share_pointer(PresencePointer { display, x: x.into(), y: y.into(), visible: true })?
+            }
+            Request::PointerLeft(display) if !self.owns_input => {
+                self.share_pointer(PresencePointer { display, x: 0, y: 0, visible: false })?
+            }
+            Request::PointerLeft(_) => {}
             // Keys and clicks of a client that does not own input stay on the client.
             Request::Input(_) | Request::KeyCombination(_) | Request::SecureAttention | Request::FocusCapsLock(_)
                 if !self.owns_input => {}
@@ -682,6 +713,40 @@ impl Worker {
             self.gamepad_ticking = ticking;
             self.gamepad_ticks = if ticking { tick(gamepad::REPEAT_PERIOD) } else { never() };
         }
+    }
+
+    /// Sends the pointer of a client without input to the other clients of
+    /// a shared session. A position within the presence period of the last
+    /// one waits for the period to pass, and a newer position replaces it.
+    /// A pointer that leaves the video goes at once.
+    fn share_pointer(&mut self, pointer: PresencePointer) -> anyhow::Result<()> {
+        if !self.shared {
+            return Ok(());
+        }
+        let now = Instant::now();
+        match self.presence_sent_at {
+            Some(sent) if pointer.visible && now < sent + PRESENCE_PERIOD => {
+                if self.pending_presence.replace(pointer).is_none() {
+                    self.presence_due = at(sent + PRESENCE_PERIOD);
+                }
+                Ok(())
+            }
+            _ => self.send_presence(pointer, now),
+        }
+    }
+
+    fn send_pending_presence(&mut self, now: Instant) -> anyhow::Result<()> {
+        let pointer = self.pending_presence.take().expect("the timer runs while a position waits");
+        self.send_presence(pointer, now)
+    }
+
+    fn send_presence(&mut self, pointer: PresencePointer, now: Instant) -> anyhow::Result<()> {
+        self.pending_presence = None;
+        self.presence_due = never();
+        self.presence_sent_at = Some(now);
+        self.transport
+            .send(Channel::Presence, pointer.encode_to_vec())
+            .map_err(|error| ConnectionLost(error.to_string()).into())
     }
 
     /// Sends a message of the file transfer thread, unless it belongs to a
@@ -880,6 +945,17 @@ impl Worker {
             Channel::Input | Channel::Pointer | Channel::Pen => {
                 tracing::debug!(channel = channel.label(), "the host sent on a client channel")
             }
+            Channel::Presence => {
+                let pointer = ParticipantPointer::decode(data)
+                    .context("a participant's pointer from the host does not decode")?;
+                self.delegate.on_participant_pointer(ParticipantPlacement {
+                    participant: pointer.participant,
+                    display: pointer.display,
+                    x: pointer.x,
+                    y: pointer.y,
+                    visible: pointer.visible,
+                });
+            }
         }
         Ok(())
     }
@@ -989,6 +1065,23 @@ impl Worker {
                 self.delegate.on_input_ownership(ownership.owns_input);
             }
             Body::Statistics(statistics) => self.statistics(statistics),
+            Body::Participants(list) => {
+                self.shared = list.participants.len() > 1;
+                let you = list.your_id;
+                let participants = list
+                    .participants
+                    .into_iter()
+                    .map(|participant| SessionParticipant {
+                        id: participant.id,
+                        name: participant.name,
+                        device_name: participant.device_name,
+                        role: access_role(participant.role),
+                        owns_input: participant.owns_input,
+                        is_you: participant.id == you,
+                    })
+                    .collect();
+                self.delegate.on_participants(participants);
+            }
             Body::CaptureHint(hint) => self.delegate.on_capture_hint(CaptureHint {
                 capture: hint.capture,
                 cursor_confined: hint.cursor_confined,

@@ -419,6 +419,26 @@ message MicrophoneState {
   bool on = 1;
 }
 
+// One client of a shared session, design document 18.
+message Participant {
+  uint32 id = 1;
+  // The display name of the account that signed in, or the requester's name
+  // for Ask to Share Screen.
+  string name = 2;
+  // The device name from the client's hello.
+  string device_name = 3;
+  Role role = 4;
+  bool owns_input = 5;
+}
+
+// The clients of the session, sent to every client when someone joins,
+// leaves, or takes control.
+message Participants {
+  repeated Participant participants = 1;
+  // The entry of the client that receives the list.
+  uint32 your_id = 2;
+}
+
 enum SessionEndReason {
   SESSION_END_REASON_UNSPECIFIED = 0;
   // The session sent no input for the host's idle timeout.
@@ -527,6 +547,7 @@ message ControlMessage {
     GamepadRemoved gamepad_removed = 27;
     GamepadStatus gamepad_status = 28;
     AudioFormat audio_format = 29;
+    Participants participants = 30;
   }
 }
 
@@ -570,6 +591,29 @@ message CursorPosition {
   // Windows stopped drawing the cursor because of touch or pen input.
   bool suppressed = 5;
   uint32 last_pointer_sequence = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Presence channel, design document 18
+// ---------------------------------------------------------------------------
+
+// The pointer of a client without input over the video, at most 30 per second.
+message PresencePointer {
+  uint32 display = 1;
+  // 0 to 65535 across and down the display.
+  uint32 x = 2;
+  uint32 y = 3;
+  // False when the pointer left the video.
+  bool visible = 4;
+}
+
+// A PresencePointer of another client, relayed by the host.
+message ParticipantPointer {
+  uint32 participant = 1;
+  uint32 display = 2;
+  uint32 x = 3;
+  uint32 y = 4;
+  bool visible = 5;
 }
 
 // ---------------------------------------------------------------------------
