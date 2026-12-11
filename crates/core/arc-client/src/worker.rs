@@ -1102,12 +1102,16 @@ impl Worker {
                 };
                 self.delegate.on_session_end_warning(reason, warning.seconds_left, warning.withdrawn);
             }
-            Body::GamepadStatus(status) => self.delegate.on_gamepad_status(
-                status.index,
-                status.attached,
-                gamepad::gamepad_kind(status.emulated),
-                status.message,
-            ),
+            Body::GamepadStatus(status) => {
+                if let Some(status) = self.gamepads.status(status) {
+                    self.delegate.on_gamepad_status(
+                        status.index,
+                        status.attached,
+                        gamepad::gamepad_kind(status.emulated),
+                        status.message,
+                    );
+                }
+            }
             Body::AudioFormat(format) => {
                 let layout = MultistreamLayout {
                     channels: u8::try_from(format.channels).context("too many sound channels")?,

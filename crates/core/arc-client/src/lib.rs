@@ -940,6 +940,8 @@ pub trait SessionDelegate: Send + Sync {
     fn on_session_end_warning(&self, reason: SessionEndWarningReason, seconds_left: u32, withdrawn: bool);
     /// The host created a virtual controller for the client's controller
     /// at `index`, emulating `emulated`, or could not, which `message` explains.
+    /// The host answers again each time input returns to the session, and
+    /// only an answer that differs from the last for the controller arrives here.
     fn on_gamepad_status(&self, index: u32, attached: bool, emulated: GamepadKind, message: String);
     /// A game on the host set the rumble or the light of a controller. The
     /// session sends all-zero motors when the host's feedback stops for 250
