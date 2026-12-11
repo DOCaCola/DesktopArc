@@ -578,6 +578,8 @@ fn main() -> anyhow::Result<()> {
     let mut resume_at: Option<Instant> = None;
     let mut first_display = 0;
     let mut leaving = false;
+    // A failed sign-in, reported once the session has closed and said goodbye to the host.
+    let mut sign_in_failure: Option<anyhow::Error> = None;
     // Grows while the person at the host decides on an attended request.
     let mut step_timeout = STEP_TIMEOUT;
     let outcome = loop {
@@ -631,10 +633,12 @@ fn main() -> anyhow::Result<()> {
                 step_timeout = Duration::from_secs(70);
             }
             SessionState::SignInFailed { failure, message, retry_after_seconds } => {
-                session.disconnect();
-                break Err(anyhow::anyhow!(
+                sign_in_failure = Some(anyhow::anyhow!(
                     "sign-in failed, {failure:?}: {message} (retry after {retry_after_seconds} s)"
                 ));
+                leaving = true;
+                stop_at = Some(Instant::now() + Duration::from_secs(5));
+                session.disconnect();
             }
             SessionState::SignedIn {
                 account,
@@ -726,7 +730,7 @@ fn main() -> anyhow::Result<()> {
             SessionState::Reconnecting { attempt, reason } => println!("reconnecting, attempt {attempt}: {reason}"),
             SessionState::Closed { end, reason } => {
                 println!("closed ({end:?}): {reason}");
-                break Ok(());
+                break sign_in_failure.map_or(Ok(()), Err);
             }
         }
     };
