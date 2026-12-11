@@ -10,6 +10,7 @@ HID usage tables and the host-side translation to Windows scan codes. Design ref
 - [x] Keyboard profiles with key remapping, the Mac and Windows layout switch, and shortcut conversions for a Mac client on a Windows host, applied in the client core
 - [x] Tests for remaps, the layout switch, Command shortcuts, Command taps, redo, quit, and Ctrl+Option+Delete
 - [x] Send keys menu per host platform, and key combinations that bypass the profile and keep held modifiers consistent
+- [x] Key names per host platform and the list of remap target keys for the remapping editors
 
 ## Later
 
