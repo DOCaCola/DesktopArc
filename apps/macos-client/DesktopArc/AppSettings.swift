@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import Sparkle
 import SwiftUI
 
 /// How a zoomed video that is larger than its window follows the pointer.
@@ -81,6 +82,8 @@ enum AppSettings {
     static let accountConnectionMode = "accountConnectionMode"
     /// HTTP proxy for the broker and for relays over TCP, empty for the system's proxy.
     static let accountProxy = "accountProxy"
+    /// Update checks offer beta versions too.
+    static let includesBetaUpdates = "includesBetaUpdates"
 
     /// The folder that receives files from remote computers.
     static var fileReceiveFolderURL: URL {
@@ -116,6 +119,7 @@ enum AppSettings {
             isSignedInToAccount: false,
             accountConnectionMode: AccountConnectionMode.automatic.rawValue,
             accountProxy: "",
+            includesBetaUpdates: false,
         ])
     }
 }
@@ -151,11 +155,12 @@ struct SettingsView: View {
     let computers: ComputerStore
     let sync: ComputerSync
     let account: AccountModel
+    let updates: AppUpdates
 
     var body: some View {
         TabView {
             Tab("General", systemImage: "gearshape") {
-                GeneralSettings()
+                GeneralSettings(updates: updates)
             }
             Tab("Account", systemImage: "person.crop.circle") {
                 AccountSettings(account: account)
@@ -185,6 +190,7 @@ struct SettingsView: View {
 }
 
 private struct GeneralSettings: View {
+    let updates: AppUpdates
     @AppStorage(AppSettings.showsNearbyComputers) private var showsNearbyComputers = true
     @AppStorage(AppSettings.sharesUniversalClipboard) private var sharesUniversalClipboard = false
     @AppStorage(AppSettings.startsObserving) private var startsObserving = false
@@ -243,6 +249,15 @@ private struct GeneralSettings: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            Section("Updates") {
+                if let updater = updates.updater {
+                    UpdateSettings(updates: updates, updater: updater)
+                } else {
+                    Text("This build of DesktopArc does not update itself, because it was built without the address and the key of a signed release feed.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -274,6 +289,37 @@ private struct GeneralSettings: View {
         case .denied:
             "Copies on the Mac stay on the Mac. Copies on remote computers still reach the Mac."
         }
+    }
+}
+
+/// The updater keeps the settings for automatic checks and installations in
+/// the user defaults itself.
+private struct UpdateSettings: View {
+    let updates: AppUpdates
+    let updater: SPUUpdater
+    @State private var checksAutomatically: Bool
+    @State private var installsAutomatically: Bool
+    @AppStorage(AppSettings.includesBetaUpdates) private var includesBetaUpdates = false
+
+    init(updates: AppUpdates, updater: SPUUpdater) {
+        self.updates = updates
+        self.updater = updater
+        _checksAutomatically = State(initialValue: updater.automaticallyChecksForUpdates)
+        _installsAutomatically = State(initialValue: updater.automaticallyDownloadsUpdates)
+    }
+
+    var body: some View {
+        Toggle("Check for updates automatically", isOn: $checksAutomatically)
+            .onChange(of: checksAutomatically) { updater.automaticallyChecksForUpdates = checksAutomatically }
+        Toggle("Download and install updates automatically", isOn: $installsAutomatically)
+            .onChange(of: installsAutomatically) { updater.automaticallyDownloadsUpdates = installsAutomatically }
+            .disabled(!checksAutomatically)
+        Toggle("Include beta versions", isOn: $includesBetaUpdates)
+        Button("Check Now") { updates.checkForUpdates() }
+            .disabled(!updates.canCheckForUpdates)
+        Text("Checks ask the DesktopArc release feed for a newer version and send the app's version with the request. DesktopArc installs only updates that carry the signature of the DesktopArc release key. A downloaded update installs when you quit DesktopArc, and an update you install from the update window waits until the last session ends. Beta versions come before each release, and turning them off keeps an installed beta until the next release.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
     }
 }
 

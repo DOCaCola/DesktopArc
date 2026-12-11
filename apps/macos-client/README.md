@@ -50,3 +50,30 @@ The app and the client core write to the unified log under the subsystem `org.de
 ```sh
 log show --info --last 10m --predicate 'subsystem == "org.desktoparc.client"'
 ```
+
+## Updates
+
+The app updates itself through Sparkle 2 when the build names a release feed and the public key that signs it, in the build settings `UPDATE_FEED_URL` and `UPDATE_PUBLIC_KEY`. Both are empty by default, and such builds say in Settings > General that they do not update themselves. Sparkle checks the EdDSA signature of the feed and of each archive and delta before it extracts an update. On the second launch it asks whether to check automatically, and Settings > General changes that answer, turns on automatic installation, and adds beta versions. An update installed from the update window during a session waits until the last session ends ([14 Windows installers](../../design/14-windows-installers.md) sets the same rule for Windows clients).
+
+Sparkle's tools come with the Swift package, in `SourcePackages/artifacts/sparkle/Sparkle/bin` of the derived data folder. A release follows these steps.
+
+1. Create the key pair once on the release Mac with `generate_keys`, which prints the public key and keeps the private key in the login keychain. `generate_keys -x release-key.txt` exports the private key for offline storage, as [06 Security](../../design/06-security.md) requires.
+2. Build with the feed and the key.
+
+   ```sh
+   xcodebuild -project DesktopArc.xcodeproj -scheme DesktopArc -configuration Release \
+       MARKETING_VERSION=0.2.0 CURRENT_PROJECT_VERSION=2 \
+       UPDATE_FEED_URL=https://example.org/desktoparc/appcast.xml UPDATE_PUBLIC_KEY=<public key> build
+   ```
+
+3. Sign the app with Developer ID and notarize it (open question 3 in the [design README](../../design/README.md)), then put it as a zip archive into the folder that keeps the earlier archives and `appcast.xml`.
+
+   ```sh
+   ditto -c -k --keepParent DesktopArc.app releases/DesktopArc-0.2.0.zip
+   generate_appcast --ed-key-file release-key.txt --download-url-prefix https://example.org/desktoparc/ releases
+   ```
+
+   `generate_appcast` adds the new version, creates deltas from earlier versions, and signs the archives and the feed. `--channel beta` puts the new version into the beta channel, which only Macs with beta versions turned on receive.
+4. Upload `appcast.xml`, the archive, and the deltas to the feed's address.
+
+A feed on `http://localhost` works for trying updates with two builds of different versions and a key made for the test.

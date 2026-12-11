@@ -17,6 +17,12 @@ struct DesktopArcApp: App {
             )
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                if appDelegate.updates.updater != nil {
+                    Button("Check for Updates…") { appDelegate.updates.checkForUpdates() }
+                        .disabled(!appDelegate.updates.canCheckForUpdates)
+                }
+            }
             CommandGroup(after: .newItem) {
                 ConnectToAddressCommand(state: appDelegate.computerList)
                 Menu("Open Recent") {
@@ -45,7 +51,12 @@ struct DesktopArcApp: App {
             }
         }
         Settings {
-            SettingsView(computers: appDelegate.computers, sync: appDelegate.sync, account: appDelegate.account)
+            SettingsView(
+                computers: appDelegate.computers,
+                sync: appDelegate.sync,
+                account: appDelegate.account,
+                updates: appDelegate.updates
+            )
         }
     }
 }
@@ -62,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let account = AccountModel()
     let fileTransfers = FileTransferList()
     let windows: SessionWindows
+    let updates: AppUpdates
     let computerList = ComputerListState()
 
     override init() {
@@ -72,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         computers = ComputerStore()
         sync = ComputerSync(store: computers)
         windows = SessionWindows(computers: computers, nearby: nearby, account: account, fileTransfers: fileTransfers)
+        updates = AppUpdates(windows: windows)
         super.init()
     }
 
