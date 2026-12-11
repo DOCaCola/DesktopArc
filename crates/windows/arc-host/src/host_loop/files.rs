@@ -10,10 +10,12 @@
 
 use arc_files::{ReceivePolicy, TransferEvent};
 use arc_proto::Message;
+use arc_proto::v1::agent_command::Body as AgentCommand;
 use arc_proto::v1::user_command::Body as UserCommand;
 use arc_proto::v1::user_event::Body as UserEvent;
 use arc_proto::v1::{
-    FileCancel, FileMessage, FileRefusal, FileTransferReport, FileTransferStage, UserFilePolicy, file_message,
+    ClipboardFiles, FileCancel, FileMessage, FileRefusal, FileTransferReport, FileTransferStage, UserFilePolicy,
+    file_message,
 };
 use serde_json::json;
 
@@ -52,6 +54,17 @@ impl HostLoop {
     /// Tells the helper which directions the session may transfer files in.
     pub(super) fn send_file_policy(&self) {
         self.user.send(UserCommand::FilePolicy(self.file_policy()));
+    }
+
+    /// The host user copied files. The helper lists them for the agent's
+    /// clipboard offer when the client may receive files and the host's
+    /// clipboard.
+    fn copied_files(&mut self, files: ClipboardFiles) {
+        let shared = self.config.clipboard_to_client && self.file_policy().may_send;
+        tracing::info!(copy = files.copy, files = files.paths.len(), shared, "copied files on the host");
+        if shared {
+            self.user.send(UserCommand::ShareFiles(files));
+        }
     }
 
     /// Files travel only for a signed-in client that owns input, in the
@@ -93,6 +106,8 @@ impl HostLoop {
                 }
             }
             UserNotice::Event(UserEvent::Report(report)) => self.transfer_report(report),
+            UserNotice::Event(UserEvent::SharedFiles(list)) => self.agent.send(AgentCommand::ClipboardFileList(list)),
+            UserNotice::Event(UserEvent::CopiedFiles(files)) => self.copied_files(files),
             UserNotice::Event(UserEvent::Ready(_)) => {}
         }
     }

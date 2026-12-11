@@ -916,6 +916,8 @@ message AgentCommand {
     bytes microphone_packet = 25;
     // The client changed the quality preference during a session.
     QualityPreference quality_preference = 26;
+    // The list of files the host user copied, for the agent's clipboard offer.
+    ClipboardFileList clipboard_file_list = 27;
   }
 }
 
@@ -1032,6 +1034,8 @@ message UserCommand {
     // The session ended. Partial files are deleted and the next session starts afresh.
     bool session_ended = 4;
     bool shutdown = 5;
+    // Files the host user copied, to share with the client.
+    ClipboardFiles share_files = 6;
   }
 }
 
@@ -1067,5 +1071,29 @@ message UserEvent {
     // One message for the client's files channel.
     bytes files = 2;
     FileTransferReport report = 3;
+    // The list of the shared files, for the agent's clipboard offer.
+    ClipboardFileList shared_files = 4;
+    // The host user copied files. The helper watches the clipboard for
+    // them, because the agent runs as SYSTEM and does not see the formats
+    // File Explorer puts there.
+    ClipboardFiles copied_files = 5;
   }
+}
+
+// Files the host user copied, design document 16. The helper reads their
+// paths from the clipboard, lists them, and serves them to the client.
+message ClipboardFiles {
+  // The clipboard sequence number of the copy. The agent offers the list
+  // only while the clipboard still holds this copy.
+  uint64 copy = 1;
+  repeated string paths = 2;
+}
+
+message ClipboardFileList {
+  uint64 copy = 1;
+  // An encoded FileList.
+  bytes list = 2;
+  // The names of the copied files and folders, one per line, offered as
+  // text when the copy has no text of its own.
+  string names = 3;
 }

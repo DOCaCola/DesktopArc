@@ -5,6 +5,11 @@
 //! Host copies become offers to the client. Client offers become delayed
 //! formats on the host's clipboard, whose data arrives in the background and
 //! completes a waiting paste through `WM_RENDERFORMAT`.
+//!
+//! Copied files reach the client as a file list, design document 16. The
+//! agent runs as SYSTEM and does not see the formats File Explorer puts on
+//! the clipboard, so the arc-user helper reads the paths and lists the
+//! files. The list comes back here and joins the copy's offer.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -12,17 +17,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_clipboard::{
-    ClipboardSettings, ClipboardSync, DEFAULT_MAX_FORMAT_BYTES, LocalContent, MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT,
-    SyncAction, html, text,
+    ClipboardSettings, ClipboardSync, DEFAULT_MAX_FORMAT_BYTES, LocalContent, MIME_FILE_LIST, MIME_HTML, MIME_PNG,
+    MIME_RTF, MIME_TEXT, SyncAction, html, text,
 };
+use arc_proto::v1::ClipboardFileList;
 use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::clipboard_message::Body as ClipboardBody;
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use windows::Win32::Foundation::{CloseHandle, GlobalFree};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetOpenClipboardWindow,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
+    GetOpenClipboardWindow, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Threading::{
@@ -141,6 +147,7 @@ impl Clipboard {
                 }
             }
             WindowCommand::Desktop { secure } => self.secure_desktop = secure,
+            WindowCommand::FileList(list) => self.offer_files(list),
         }
     }
 
@@ -174,6 +181,25 @@ impl Clipboard {
         let Some(content) = self.read_local() else {
             return;
         };
+        for action in self.sync.local_changed(content) {
+            self.apply(action);
+        }
+    }
+
+    /// The helper listed the files of a host copy. The copy is offered again
+    /// with the list while the clipboard still holds it, and with the files'
+    /// names as its text unless it has text.
+    fn offer_files(&mut self, list: ClipboardFileList) {
+        if self.secure_desktop || unsafe { GetClipboardSequenceNumber() } as u64 != list.copy {
+            return;
+        }
+        let Some(mut content) = self.read_local() else {
+            return;
+        };
+        if !content.formats.iter().any(|(mime, _)| mime == MIME_TEXT) {
+            content.formats.push((MIME_TEXT.to_string(), text::to_wire(&list.names).into_bytes()));
+        }
+        content.formats.push((MIME_FILE_LIST.to_string(), list.list));
         for action in self.sync.local_changed(content) {
             self.apply(action);
         }

@@ -14,9 +14,12 @@ The Windows helper that runs with the token of the user signed in at the console
 - [x] Send to entry in File Explorer that names the connected client while host-to-client transfers are allowed, removed when they no longer are, at session end, and when a helper starts after a crash
 - [x] `arc-user send`, which the entry starts, hands the chosen files to the helper on a request pipe for the signed-in user and SYSTEM, checks the helper's process ID, and shows a message box when the transfer cannot start
 - [x] Sending tested with arc-probe receiving a 30 MiB file, an empty file, and a subfolder, all with matching hashes. The message box path is untested
+- [x] Clipboard watcher on a message-only window that reads `CF_HDROP` and reports each copy once with its clipboard sequence number
+- [x] Host copies of files listed for the agent's clipboard offer and served to the client's requests, and no longer served once the client may not receive files
+- [x] Host copies tested with arc-probe `--paste-files` and `Set-Clipboard -Path` with a 30 MiB file and a subfolder, all with matching hashes
 
 ## Later
 
-- [ ] Files on the clipboard, with the agent's virtual files for pasting
+- [ ] Client copies of files pasted on the host, through the agent's virtual files
 - [ ] Entry in the host setup script once `installers/windows` exists
-- [ ] Test sending to the Mac client
+- [ ] Test sending and host copies of files with the Mac client
