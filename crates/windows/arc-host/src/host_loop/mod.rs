@@ -339,6 +339,8 @@ pub struct HostLoop {
     restoring: Option<AfterRestore>,
     /// Time of the restore after a session with virtual displays ended.
     restore_at: Option<Instant>,
+    /// What VDD runs with while the service has it on.
+    vdd: Option<displays::RunningVdd>,
     /// The connection to ViGEmBus once a client found it installed.
     gamepads: Option<Gamepads>,
     /// The motors games set on virtual controllers, from the driver's threads.
@@ -401,6 +403,7 @@ impl HostLoop {
             next_client: 1,
             restoring: None,
             restore_at: None,
+            vdd: None,
             gamepads: None,
             motors_sender,
             motors,
@@ -806,9 +809,7 @@ impl HostLoop {
                 }
             }
         }
-        if let Err(error) = displays::turn_off_vdd() {
-            tracing::warn!(%error, "VDD stays on");
-        }
+        self.turn_off_vdd();
     }
 
     fn send_to(&self, id: ClientId, body: Body) {

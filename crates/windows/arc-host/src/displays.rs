@@ -9,12 +9,38 @@ use std::path::Path;
 use arc_display_vdd::device::VddDevice;
 use arc_display_vdd::settings::{Mode, VddSettings};
 use arc_display_vdd::{DisplayError, SETTINGS_PATH};
-use arc_session::catalog::{GLOBAL_REFRESH_HZ, VddMode};
+use arc_proto::v1::VirtualDisplaySpec;
+use arc_session::catalog::{self, GLOBAL_REFRESH_HZ, VddMode};
+
+/// The monitor count and the mode catalog VDD runs with.
+pub struct RunningVdd {
+    monitor_count: u32,
+    modes: Vec<VddMode>,
+}
+
+impl RunningVdd {
+    /// The running adapter has a monitor and the mode for every display, so
+    /// the topology changes without restarting it.
+    pub fn serves(&self, specs: &[VirtualDisplaySpec]) -> bool {
+        specs.len() <= self.monitor_count as usize && specs.iter().all(|spec| self.modes.contains(&VddMode::of(spec)))
+    }
+
+    /// A single display at the largest running mode that fits within its
+    /// requested size, or `None` when the request has several displays or no
+    /// running mode fits.
+    pub fn fit(&self, specs: &[VirtualDisplaySpec]) -> Option<Vec<VirtualDisplaySpec>> {
+        let [spec] = specs else {
+            return None;
+        };
+        let mode = catalog::largest_fitting(&self.modes, spec)?;
+        Some(vec![VirtualDisplaySpec { width_px: mode.width, height_px: mode.height, ..*spec }])
+    }
+}
 
 /// Writes the session's mode catalog and turns the device on. A device that
 /// is already on goes off first, so VDD reads the new file when its adapter
 /// starts again.
-pub fn turn_on(device: &VddDevice, monitor_count: u32, modes: &[VddMode]) -> Result<(), DisplayError> {
+pub fn turn_on(device: &VddDevice, monitor_count: u32, modes: Vec<VddMode>) -> Result<RunningVdd, DisplayError> {
     let settings = VddSettings {
         monitor_count,
         gpu_friendly_name: "default".into(),
@@ -28,7 +54,8 @@ pub fn turn_on(device: &VddDevice, monitor_count: u32, modes: &[VddMode]) -> Res
     if !device.is_disabled()? {
         device.disable()?;
     }
-    device.enable()
+    device.enable()?;
+    Ok(RunningVdd { monitor_count, modes })
 }
 
 /// Turns the device off, which removes every virtual monitor.
