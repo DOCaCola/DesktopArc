@@ -86,6 +86,9 @@ message ClientScreen {
   // Size of a full-screen window, which leaves out the menu bar strip beside a notch.
   uint32 fullscreen_width_px = 7;
   uint32 fullscreen_height_px = 8;
+  // The brightest value the screen shows relative to SDR white, times 100.
+  // 100 for an SDR screen, 1600 for a screen with 16 times the headroom.
+  uint32 hdr_headroom_percent = 9;
 }
 
 // A monitor on the host, physical or virtual.

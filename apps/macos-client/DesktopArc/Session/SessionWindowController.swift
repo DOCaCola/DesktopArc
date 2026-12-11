@@ -1517,7 +1517,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 x: Int32(screen.frame.minX * scale),
                 y: Int32((top - screen.frame.maxY) * scale),
                 fullscreenWidth: UInt32(screen.frame.width * scale),
-                fullscreenHeight: UInt32((screen.frame.height - screen.safeAreaInsets.top) * scale)
+                fullscreenHeight: UInt32((screen.frame.height - screen.safeAreaInsets.top) * scale),
+                hdrHeadroomPercent: UInt32((screen.maximumPotentialExtendedDynamicRangeColorComponentValue * 100).rounded())
             )
         }
     }
