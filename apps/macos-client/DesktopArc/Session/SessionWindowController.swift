@@ -1163,6 +1163,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         computer.pinnedFingerprint = host.fingerprint
         computer.hostID = host.shortId
         computer.platform = Platform(host.platform)
+        if !menuState.isSaved {
+            // A computer reached by an address takes the name the host gives itself.
+            computer.name = host.name
+            window?.title = host.name
+        }
         menuState.hostPlatform = host.platform
         let keyboard = computers.keyboardSettings(for: computer)
         menuState.keyboard = keyboard
