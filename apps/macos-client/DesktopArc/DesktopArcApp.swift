@@ -29,6 +29,7 @@ struct DesktopArcApp: App {
             }
             CommandGroup(after: .importExport) {
                 Button("Import Computers…") { appDelegate.computers.importFromFile() }
+                ImportFromURLCommand(state: appDelegate.computerList)
                 Button("Export Computers…") { appDelegate.computers.exportToFile() }
                     .disabled(appDelegate.computers.computers.isEmpty)
             }
@@ -99,5 +100,18 @@ private struct ConnectToAddressCommand: View {
             state.isConnectingToAddress = true
         }
         .keyboardShortcut("k")
+    }
+}
+
+/// Opens the computer list with the Import from URL sheet.
+private struct ImportFromURLCommand: View {
+    let state: ComputerListState
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("Import Computers from URL…") {
+            openWindow(id: "computers")
+            state.isImportingFromURL = true
+        }
     }
 }
