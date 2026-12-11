@@ -15,6 +15,7 @@ use arc_proto::input::InputRecord;
 use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::control_message::Body;
+use arc_proto::v1::user_command::Body as UserCommand;
 use arc_proto::v1::{
     AgentError, AgentReady, ClipboardMessage, ControlMessage, DisplayMode, DisplayOffer, EncoderStatistics, ErrorCode,
     ErrorReport, HostLogTail, HostStatistics, InputRecords, LocalRestoreShortcut, PauseCapture, RequestKeyframe, Role,
@@ -171,7 +172,7 @@ impl HostLoop {
             },
             Channel::Input | Channel::Pointer => self.input(channel, data),
             Channel::Clipboard => self.clipboard_from_client(data),
-            Channel::Files => tracing::debug!(bytes = data.len(), "file transfer is not implemented on this host yet"),
+            Channel::Files => self.files_from_client(data),
             Channel::Pen => tracing::debug!(bytes = data.len(), "pen input is not implemented on this host yet"),
             Channel::Cursor | Channel::CursorPos => {
                 tracing::debug!(channel = channel.label(), "the client sent on a host channel")
@@ -202,10 +203,13 @@ impl HostLoop {
         // Clipboard sharing follows input ownership, design document 12.
         if may_control != could_control && self.session.is_some() {
             self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(may_control)));
+            // And file transfer, design document 16.
+            self.send_file_policy();
         }
         // So does the microphone, design document 13.
         if could_control && !may_control {
             self.microphone(false);
+            self.user.send(UserCommand::CancelFiles("the client no longer owns input".into()));
         }
     }
 

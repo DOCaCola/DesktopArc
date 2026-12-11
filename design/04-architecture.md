@@ -95,7 +95,7 @@ The Mac client links the core as an XCFramework built by Cargo. The Windows clie
 | --- | --- | --- |
 | arc-host service | LocalSystem in session 0 | Direct-mode listener, local network advertising, and broker connection, signaling, WebRTC transport and UDP sockets, authentication, policy, VDD settings and device state, agent supervision, `SendSAS`, audit log |
 | arc-agent | LocalSystem token in the active console session | Desktop tracking, display topology, capture, GPU color conversion, encoding, input injection, cursor, audio capture, clipboard |
-| arc-user helper, Phase 4 | The signed-in user's token | File transfer and other operations that must respect the user's file permissions |
+| arc-user helper | The token of the user signed in at the console, in the console session | File transfer and other operations that must respect the user's file permissions. The service starts it with `WTSQueryUserToken` and restarts it when another user signs in. Its pipes admit SYSTEM and that user |
 
 The service owns the WebRTC session so a connection survives events in the console session. Windows switches desktops for UAC prompts, the lock screen, and sign-in, and fast user switching moves the console to another session. The agent re-attaches or restarts in those cases while the peer connection, the authentication state, and the bandwidth estimate stay intact in the service. Encoded frames cross from the agent to the service through a shared-memory ring with an event for wake-ups. Copying a 200 KB access unit takes microseconds, which is small against a frame interval of 7 to 17 ms.
 
@@ -266,6 +266,7 @@ crates/
     arc-input-win      SendInput, synthetic pointer input, SAS requests
     arc-host           Windows service
     arc-agent          Windows session agent
+    arc-user           Windows helper with the signed-in user's token, file transfer
     arc-render-win     Windows client decoding and presentation, Phase 2
   macos/
     arc-hostd          Mac host launch daemon, Phase 3

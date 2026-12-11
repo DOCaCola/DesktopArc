@@ -5,6 +5,7 @@ Local IPC between arc-host and arc-agent. Design references are [04](../design/0
 ## Tasks
 
 - [x] Named pipes for commands and events, one per direction, with access for SYSTEM only
+- [x] Security descriptor for SYSTEM and one user account, for the pipes of the arc-user helper
 - [x] Length-prefixed protobuf framing on the pipes
 - [x] Shared-memory ring for encoded video and audio, single producer and single consumer, with a wake-up event and SYSTEM-only access
 - [x] Frame record header with kind, display, codec, flags, and timestamps

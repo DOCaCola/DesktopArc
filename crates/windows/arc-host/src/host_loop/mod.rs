@@ -10,6 +10,7 @@
 
 mod control;
 mod display;
+mod files;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -18,15 +19,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use arc_display_vdd::device::VddDevice;
+use arc_files::{FileTransfers, ReceivePolicy};
 use arc_identity::{DeviceKey, Fingerprint, PeerRole, VerifyingKey};
 use arc_proto::Message;
 use arc_proto::channel::Channel;
 use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::control_message::Body;
+use arc_proto::v1::user_command::Body as UserCommand;
 use arc_proto::v1::{
     AgentReady, AudioEndpoints, CaptureHint, ControlMessage, DisplayMode, DisplayRequest, ErrorCode, ErrorReport,
-    HostMonitor, LockKeys, SessionEndReason, SessionEndWarning, StreamSettings, StreamStarted, StreamTarget,
-    StreamedDisplay, VirtualDisplaySpec,
+    FileRefusal, HostMonitor, LockKeys, SessionEndReason, SessionEndWarning, StreamSettings, StreamStarted,
+    StreamTarget, StreamedDisplay, VirtualDisplaySpec,
 };
 use arc_session::paired::PairedDeviceStore;
 use arc_session::resume::{RESUME_WINDOW, ResumeTokens};
@@ -45,6 +48,7 @@ use crate::config::HostConfig;
 use crate::displays;
 use crate::listener::IncomingConnection;
 use crate::paths::Paths;
+use crate::user_helper::{UserCommands, UserNotice};
 
 /// Start value of the bandwidth estimate.
 const INITIAL_BITRATE_KBPS: u32 = 5_000;
@@ -131,6 +135,10 @@ struct Session {
     last_input: Instant,
     /// The end the client was last warned about.
     end_warning: Option<SessionEndReason>,
+    /// Answers file offers while no user helper runs.
+    file_refusals: FileTransfers,
+    /// Transfers the user helper runs, as (host sends, transfer number).
+    running_transfers: Vec<(bool, u64)>,
 }
 
 impl Session {
@@ -138,6 +146,12 @@ impl Session {
         let message = ControlMessage { body: Some(body) };
         if let Err(error) = self.transport.send(Channel::Control, message.encode_to_vec()) {
             tracing::debug!(%error, "control message not sent");
+        }
+    }
+
+    fn send_files(&self, data: Vec<u8>) {
+        if let Err(error) = self.transport.send(Channel::Files, data) {
+            tracing::debug!(%error, "files channel message not sent");
         }
     }
 
@@ -160,6 +174,9 @@ pub struct HostLoop {
     device_name: String,
     agent: AgentCommands,
     media: Arc<MediaSink>,
+    /// Commands for the arc-user helper, and whether one runs.
+    user: UserCommands,
+    user_ready: bool,
     agent_ready: Option<AgentReady>,
     agent_started_before: bool,
     monitors: Vec<HostMonitor>,
@@ -191,6 +208,7 @@ impl HostLoop {
         device_name: String,
         agent: AgentCommands,
         media: Arc<MediaSink>,
+        user: UserCommands,
     ) -> anyhow::Result<HostLoop> {
         Ok(HostLoop {
             paired: PairedDeviceStore::load(&paths.paired_devices)?,
@@ -203,6 +221,8 @@ impl HostLoop {
             device_name,
             agent,
             media,
+            user,
+            user_ready: false,
             agent_ready: None,
             agent_started_before: false,
             monitors: Vec::new(),
@@ -224,6 +244,7 @@ impl HostLoop {
         stop: &Receiver<()>,
         connections: &Receiver<IncomingConnection>,
         notices: &Receiver<AgentNotice>,
+        user_notices: &Receiver<UserNotice>,
     ) {
         let ticker = crossbeam_channel::tick(Duration::from_secs(1));
         loop {
@@ -241,6 +262,10 @@ impl HostLoop {
                 },
                 recv(notices) -> notice => match notice {
                     Ok(notice) => self.agent_notice(notice),
+                    Err(_) => break,
+                },
+                recv(user_notices) -> notice => match notice {
+                    Ok(notice) => self.user_notice(notice),
                     Err(_) => break,
                 },
                 recv(transport_events) -> event => match event {
@@ -352,6 +377,11 @@ impl HostLoop {
             microphone: false,
             last_input: Instant::now(),
             end_warning: None,
+            file_refusals: FileTransfers::new(ReceivePolicy::Refused {
+                reason: FileRefusal::NoDestination,
+                message: "nobody is signed in on the host".into(),
+            }),
+            running_transfers: Vec::new(),
         })
     }
 
@@ -374,6 +404,7 @@ impl HostLoop {
             }
             self.agent.send(Command::ResetInput(true));
             self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(false)));
+            self.user.send(UserCommand::SessionEnded(true));
         }
         self.media.detach();
         if let Some(token) = session.host.resume_token() {

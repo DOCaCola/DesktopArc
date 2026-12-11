@@ -820,3 +820,66 @@ message AgentEvent {
     uint32 local_input_age_ms = 18;
   }
 }
+
+// ---------------------------------------------------------------------------
+// IPC between arc-host and the arc-user helper on Windows hosts
+// ---------------------------------------------------------------------------
+
+// Whether the helper takes the files the client offers. The helper writes
+// them into the signed-in user's Downloads folder, in a DesktopArc folder.
+message UserFilePolicy {
+  bool allowed = 1;
+  // The largest transfer in bytes, 0 for no limit.
+  uint64 max_bytes = 2;
+  // Why offers are refused, when not allowed.
+  FileRefusal refusal = 3;
+  string message = 4;
+}
+
+message UserCommand {
+  oneof body {
+    UserFilePolicy file_policy = 1;
+    // One message from the client's files channel.
+    bytes files = 2;
+    // Ends every transfer with this message, as when the client loses input.
+    string cancel_files = 3;
+    // The session ended. Partial files are deleted and the next session starts afresh.
+    bool session_ended = 4;
+    bool shutdown = 5;
+  }
+}
+
+enum FileTransferStage {
+  FILE_TRANSFER_STAGE_UNSPECIFIED = 0;
+  FILE_TRANSFER_STAGE_STARTED = 1;
+  FILE_TRANSFER_STAGE_FINISHED = 2;
+  FILE_TRANSFER_STAGE_CANCELLED = 3;
+  FILE_TRANSFER_STAGE_FAILED = 4;
+}
+
+// A transfer's progress, for the audit log, without file names.
+message FileTransferReport {
+  // True for files the host sends to the client.
+  bool sending = 1;
+  uint64 transfer = 2;
+  FileTransferStage stage = 3;
+  // Items the sender chose, set when the transfer starts.
+  uint32 items = 4;
+  uint64 total_bytes = 5;
+  // Why the transfer failed or was cancelled.
+  string message = 6;
+}
+
+message UserReady {
+  uint32 session_id = 1;
+  uint32 process_id = 2;
+}
+
+message UserEvent {
+  oneof body {
+    UserReady ready = 1;
+    // One message for the client's files channel.
+    bytes files = 2;
+    FileTransferReport report = 3;
+  }
+}

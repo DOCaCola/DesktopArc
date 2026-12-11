@@ -46,6 +46,7 @@ The sender makes names portable before it offers them, because Mac names often h
 ## Host side
 
 - On Windows hosts the arc-user helper writes and reads files with the signed-in user's token, so transfers respect that user's permissions ([04](04-architecture.md)). The service passes chunks to it and never opens user files itself.
+- While no user is signed in at the console, no helper runs and the host refuses transfers with the reason that it has no destination.
 - Pasting files on the host uses `FileGroupDescriptorW` and `FileContents` from the agent, whose streams ask the client for the data while the pasting app reads it.
 - The Send to entry in File Explorer comes from the helper while a client is connected.
 

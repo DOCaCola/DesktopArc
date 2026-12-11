@@ -21,8 +21,10 @@ mod install;
 mod keystore;
 mod listener;
 mod paths;
+mod process;
 mod runtime;
 mod service;
+mod user_helper;
 
 use std::path::PathBuf;
 

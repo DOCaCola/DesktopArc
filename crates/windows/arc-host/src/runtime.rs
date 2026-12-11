@@ -17,6 +17,7 @@ use crate::config::HostConfig;
 use crate::discovery::Discovery;
 use crate::host_loop::HostLoop;
 use crate::paths::Paths;
+use crate::user_helper::UserSupervisor;
 use crate::{keystore, listener};
 
 /// Where the stop request comes from.
@@ -73,10 +74,21 @@ pub fn run(stop: Stop, session_changes: Receiver<()>) -> anyhow::Result<()> {
         microphone_endpoint: config.microphone_endpoint(),
     };
     let supervisor = Supervisor::start(settings, notice_tx, session_changes)?;
+    let (user_notice_tx, user_notice_rx) = crossbeam_channel::unbounded();
+    let user_supervisor = UserSupervisor::start(user_notice_tx)?;
 
-    let host = HostLoop::new(paths, config, key, device_name, supervisor.commands(), supervisor.media())?;
-    host.run(&stop, &connection_rx, &notice_rx);
+    let host = HostLoop::new(
+        paths,
+        config,
+        key,
+        device_name,
+        supervisor.commands(),
+        supervisor.media(),
+        user_supervisor.commands(),
+    )?;
+    host.run(&stop, &connection_rx, &notice_rx, &user_notice_rx);
 
+    user_supervisor.stop();
     supervisor.stop();
     if let Some(discovery) = discovery {
         discovery.stop();

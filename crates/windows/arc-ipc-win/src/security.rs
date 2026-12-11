@@ -37,6 +37,12 @@ impl SecurityDescriptor {
         SecurityDescriptor::from_sddl(SYSTEM_ONLY)
     }
 
+    /// Full access for SYSTEM and the account with this SID string, such as
+    /// `S-1-5-21-…`, for pipes to a process that runs with a user's token.
+    pub fn system_and_account(sid: &str) -> windows::core::Result<SecurityDescriptor> {
+        SecurityDescriptor::from_sddl(&format!("{SYSTEM_ONLY}(A;;GA;;;{sid})"))
+    }
+
     pub fn attributes(&self) -> *const SECURITY_ATTRIBUTES {
         &self.attributes
     }

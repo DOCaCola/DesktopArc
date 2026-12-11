@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use arc_proto::channel::{Channel, Delivery};
@@ -24,6 +24,12 @@ use crate::{
 /// How often str0m reports the connection's statistics.
 const STATISTICS_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Bytes the data channels may hold in str0m until the peer acknowledges
+/// them, summed over all channels. The limit caps the data channel throughput
+/// at about this much per round trip, 20 MB/s at 50 ms. It must exceed str0m's
+/// largest message, 256 KiB, or such a message would never be accepted.
+const SCTP_SEND_BUFFER: usize = 1024 * 1024;
+
 /// Owner of the `Rtc` instance on the transport thread.
 pub(crate) struct Engine {
     rtc: Rtc,
@@ -31,6 +37,9 @@ pub(crate) struct Engine {
     events: Sender<TransportEvent>,
     channels: HashMap<ChannelId, Channel>,
     channel_ids: HashMap<Channel, ChannelId>,
+    /// Messages of reliable channels that str0m's send buffer had no room
+    /// for, in the order they were sent.
+    outgoing: HashMap<Channel, VecDeque<Vec<u8>>>,
     display_mids: HashMap<u32, Mid>,
     audio_mid: Option<Mid>,
     /// Media the peer added, by the text form of its mid.
@@ -53,6 +62,7 @@ impl Engine {
             .enable_opus(true, false)
             .enable_bwe(Some(Bitrate::kbps(config.initial_bitrate_kbps as u64)))
             .set_stats_interval(Some(STATISTICS_INTERVAL))
+            .set_sctp_max_buffered_amount(SCTP_SEND_BUFFER)
             .build(now);
         for address in sockets.addresses() {
             let candidate = Candidate::host(address, "udp").map_err(rtc_error)?;
@@ -64,6 +74,7 @@ impl Engine {
             events,
             channels: HashMap::new(),
             channel_ids: HashMap::new(),
+            outgoing: HashMap::new(),
             display_mids: HashMap::new(),
             audio_mid: None,
             remote_mids: HashMap::new(),
@@ -80,6 +91,9 @@ impl Engine {
             return;
         }
         loop {
+            // Acknowledgements that arrived with the last input free room in
+            // the send buffer for queued messages.
+            self.flush_outgoing();
             // Every mutation is followed by a full drain, as str0m requires.
             let deadline = match self.drain() {
                 Ok(deadline) => deadline,
@@ -227,10 +241,35 @@ impl Engine {
             tracing::debug!(?channel, "channel not open, message dropped");
             return Ok(());
         };
-        if let Some(mut open) = self.rtc.channel(id) {
-            open.write(true, data).map_err(rtc_error)?;
+        let queue = self.outgoing.entry(channel).or_default();
+        // A message must not overtake the ones queued before it.
+        if queue.is_empty() && write_channel(&mut self.rtc, id, data)? {
+            return Ok(());
+        }
+        match channel.delivery() {
+            Delivery::Reliable => queue.push_back(data.to_vec()),
+            Delivery::Unreliable => tracing::trace!(?channel, "send buffer full, message dropped"),
         }
         Ok(())
+    }
+
+    /// Writes queued messages until the send buffer is full again. Channels
+    /// go in the order of [`Channel::ALL`], so control messages leave ahead of
+    /// clipboard data and file chunks. A message str0m rejects is dropped.
+    fn flush_outgoing(&mut self) {
+        for channel in Channel::ALL {
+            let (Some(queue), Some(&id)) = (self.outgoing.get_mut(&channel), self.channel_ids.get(&channel)) else {
+                continue;
+            };
+            while let Some(data) = queue.front() {
+                match write_channel(&mut self.rtc, id, data) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(error) => tracing::warn!(%error, ?channel, "queued message dropped"),
+                }
+                queue.pop_front();
+            }
+        }
     }
 
     fn write_video(&mut self, frame: VideoFrame) -> Result<(), TransportError> {
@@ -340,6 +379,7 @@ impl Engine {
             Event::ChannelClose(id) => {
                 if let Some(channel) = self.channels.remove(&id) {
                     self.channel_ids.remove(&channel);
+                    self.outgoing.remove(&channel);
                     self.emit(TransportEvent::ChannelClosed(channel));
                 }
             }
@@ -375,6 +415,13 @@ impl Engine {
 
 fn rtc_error(error: impl std::fmt::Display) -> TransportError {
     TransportError::Rtc(error.to_string())
+}
+
+/// Writes one message to an open data channel. Returns false when str0m's
+/// send buffer has no room for it.
+fn write_channel(rtc: &mut Rtc, id: ChannelId, data: &[u8]) -> Result<bool, TransportError> {
+    let mut open = rtc.channel(id).ok_or_else(|| TransportError::Rtc(format!("data channel {id:?} is gone")))?;
+    open.write(true, data).map_err(rtc_error)
 }
 
 fn path_statistics(stats: PeerStats) -> PathStatistics {
