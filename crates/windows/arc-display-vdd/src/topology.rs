@@ -194,9 +194,12 @@ fn set_scale_percent(adapter: LUID, source: u32, percent: u32) -> Result<(), Dis
 
 /// Active monitors. `vdd_fragment` is the VDD adapter's path fragment from
 /// [`crate::device::VddDevice::adapter_path_fragment`], which marks its monitors as virtual.
+/// Monitors that clone one desktop share its source and count once, under
+/// the name of the first one, since they show the same picture.
 pub fn monitors(vdd_fragment: Option<&str>) -> Result<Vec<Monitor>, DisplayError> {
     let configuration = query(QDC_ONLY_ACTIVE_PATHS)?;
     let mut monitors = Vec::new();
+    let mut sources = Vec::new();
     for path in &configuration.paths {
         let source = &path.sourceInfo;
         let target = &path.targetInfo;
@@ -204,9 +207,10 @@ pub fn monitors(vdd_fragment: Option<&str>) -> Result<Vec<Monitor>, DisplayError
         let Some(mode) = configuration.modes.get(mode_index) else {
             continue;
         };
-        if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+        if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE || sources.contains(&(source.adapterId, source.id)) {
             continue;
         }
+        sources.push((source.adapterId, source.id));
         let source_mode = unsafe { mode.Anonymous.sourceMode };
         let refresh = target.refreshRate;
         let refresh_mhz = if refresh.Denominator == 0 {
