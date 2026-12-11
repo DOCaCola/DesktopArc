@@ -9,6 +9,11 @@ extension NearbyHostInfo {
         addresses.first ?? hostName
     }
 
+    /// The host speaks a newer protocol version than this app.
+    var needsNewerClient: Bool {
+        (protocolVersion ?? 0) > protocolMajor()
+    }
+
     /// A computer for a session or for the computer list. Saved computers
     /// keep the `.local` host name, which still resolves after the host's
     /// address changes.
