@@ -187,7 +187,14 @@ impl HostLoop {
                 return;
             }
         };
-        let Some(spec) = virtual_spec(request, &self.lead_screens()) else {
+        if request.virtual_displays.len() > MAX_DISPLAYS as usize {
+            self.send_lead_error(
+                ErrorCode::InvalidMessage,
+                format!("this host creates at most {MAX_DISPLAYS} virtual displays"),
+            );
+            return;
+        }
+        let Some(specs) = virtual_specs(request, &self.lead_screens()) else {
             self.send_lead_error(
                 ErrorCode::InvalidMessage,
                 "the request names no display size and the client reported no screen",
@@ -202,17 +209,17 @@ impl HostLoop {
         self.agent.send(Command::StopStream(true));
         if self.paths.display_restore.exists() {
             // The saved topology from an earlier session still holds the physical layout.
-            self.apply_virtual(spec, device);
+            self.apply_virtual(specs, device);
         } else {
-            session.flow = Flow::SavingTopology(spec, device);
+            session.flow = Flow::SavingTopology(specs, device);
             self.agent.send(Command::SaveTopology(self.restore_file()));
         }
     }
 
     /// Writes the mode catalog, turns VDD on, and has the agent apply the topology.
-    fn apply_virtual(&mut self, spec: VirtualDisplaySpec, device: VddDevice) {
-        let modes = catalog::build(&self.lead_screens(), std::slice::from_ref(&spec), &[]);
-        if let Err(error) = displays::turn_on(&device, 1, &modes) {
+    fn apply_virtual(&mut self, specs: Vec<VirtualDisplaySpec>, device: VddDevice) {
+        let modes = catalog::build(&self.lead_screens(), &specs, &[]);
+        if let Err(error) = displays::turn_on(&device, specs.len() as u32, &modes) {
             tracing::error!(%error, "VDD did not turn on");
             self.send_lead_error(ErrorCode::DisplayUnavailable, format!("virtual displays failed to start: {error}"));
             self.begin_restore(AfterRestore::Nothing);
@@ -221,7 +228,7 @@ impl HostLoop {
         self.set_flow(Flow::ApplyingTopology);
         self.agent.send(Command::ApplyTopology(ApplyTopology {
             mode: DisplayMode::VirtualDisplaysOnly as i32,
-            virtual_displays: vec![spec],
+            virtual_displays: specs,
             vdd_instance_id: device.instance_id,
             restore_file: self.restore_file(),
         }));
@@ -229,7 +236,7 @@ impl HostLoop {
 
     pub(super) fn topology_saved(&mut self) {
         match self.take_flow() {
-            Some(Flow::SavingTopology(spec, device)) => self.apply_virtual(spec, device),
+            Some(Flow::SavingTopology(specs, device)) => self.apply_virtual(specs, device),
             Some(flow) => self.set_flow(flow),
             // The session ended while the agent saved, so undo the save soon.
             None => {
@@ -613,29 +620,34 @@ fn start_command(encoders: &[CodecCapability], session: &mut Session, openh264_p
     })
 }
 
-/// The virtual display for a request. Matched sizing takes the client's
-/// first screen, and fixed sizing takes the first requested display.
-fn virtual_spec(request: &DisplayRequest, screens: &[ClientScreen]) -> Option<VirtualDisplaySpec> {
+/// The virtual displays of a request. Matched sizing makes one display like
+/// the client's first screen, and fixed sizing takes the request's displays
+/// with their positions, the first of which becomes primary.
+fn virtual_specs(request: &DisplayRequest, screens: &[ClientScreen]) -> Option<Vec<VirtualDisplaySpec>> {
     let matched = request.sizing == VirtualDisplaySizing::Matched as i32 || request.virtual_displays.is_empty();
-    let spec = if matched {
+    let specs = if matched {
         let screen = screens.first()?;
-        VirtualDisplaySpec {
+        vec![VirtualDisplaySpec {
             width_px: screen.width_px,
             height_px: screen.height_px,
             refresh_mhz: screen.refresh_mhz,
             scale_percent: screen.scale_percent,
             x: 0,
             y: 0,
-        }
+        }]
     } else {
-        *request.virtual_displays.first()?
+        request.virtual_displays.clone()
     };
-    Some(VirtualDisplaySpec {
-        width_px: spec.width_px.min(MAX_VIRTUAL_WIDTH) & !1,
-        height_px: spec.height_px.min(MAX_VIRTUAL_HEIGHT) & !1,
-        refresh_mhz: if spec.refresh_mhz == 0 { DEFAULT_REFRESH_MHZ } else { spec.refresh_mhz },
-        scale_percent: spec.scale_percent.clamp(100, 300),
-        x: 0,
-        y: 0,
-    })
+    Some(
+        specs
+            .into_iter()
+            .map(|spec| VirtualDisplaySpec {
+                width_px: spec.width_px.min(MAX_VIRTUAL_WIDTH) & !1,
+                height_px: spec.height_px.min(MAX_VIRTUAL_HEIGHT) & !1,
+                refresh_mhz: if spec.refresh_mhz == 0 { DEFAULT_REFRESH_MHZ } else { spec.refresh_mhz },
+                scale_percent: spec.scale_percent.clamp(100, 300),
+                ..spec
+            })
+            .collect(),
+    )
 }

@@ -40,6 +40,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] Host setting `clients_choose_codec`, on by default. Off picks AV1, HEVC, and H.264 in that order for every client and tells clients in the hello. Untested on a Windows host
 - [x] The display offer names why the host offers no virtual displays, a missing driver, the setting `virtual_displays`, or a driver lookup that failed, and the error for a virtual display request names the same reason. Untested on a Windows host
 - [x] Host setting `keep_virtual_displays`, on by default, reported in the display offer. Off restores the monitors after every session even when the display request asks to keep them. Untested on a Windows host
+- [x] Up to four virtual displays per request at the requested positions, the first one primary, with `max_virtual_displays` of 4 in the display offer. A request for more is refused. Untested on a Windows host
 
 ## Decisions made while writing
 

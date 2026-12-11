@@ -28,7 +28,7 @@ use arc_session::{HostAction, SignInKind, SignInServices};
 use arc_transport::TransportEvent;
 use serde_json::json;
 
-use super::{Client, ClientId, Flow, HostLoop, Session, Standing, error_body};
+use super::{Client, ClientId, Flow, HostLoop, MAX_DISPLAYS, Session, Standing, error_body};
 use crate::agent::AgentNotice;
 use crate::audit;
 
@@ -454,7 +454,7 @@ impl HostLoop {
             Body::DisplayOffer(DisplayOffer {
                 modes,
                 monitors: self.monitors.clone(),
-                max_virtual_displays: u32::from(absence.is_none()),
+                max_virtual_displays: if absence.is_none() { MAX_DISPLAYS } else { 0 },
                 max_virtual_width: MAX_VIRTUAL_WIDTH,
                 max_virtual_height: MAX_VIRTUAL_HEIGHT,
                 default_scale_percent: 100,

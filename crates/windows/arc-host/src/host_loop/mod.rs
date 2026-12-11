@@ -90,7 +90,7 @@ enum AfterRestore {
 enum Flow {
     Idle,
     /// The agent saves the topology before VDD turns on.
-    SavingTopology(VirtualDisplaySpec, VddDevice),
+    SavingTopology(Vec<VirtualDisplaySpec>, VddDevice),
     /// The agent waits for VDD's monitors and applies the virtual topology.
     ApplyingTopology,
     /// The agent reports the monitors after the topology was restored.
