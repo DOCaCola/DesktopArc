@@ -40,6 +40,14 @@ final class VideoPresenter: Sendable {
         set { layer.displaySyncEnabled = newValue }
     }
 
+    /// On, Core Animation converts the frames from Rec. 709 to the color
+    /// space of the Mac's screen. Off, the screen shows the host's pixel
+    /// values unchanged, for a host that manages color for this screen itself.
+    var matchesColors: Bool {
+        get { layer.colorspace != nil }
+        set { layer.colorspace = newValue ? CGColorSpace(name: CGColorSpace.itur_709) : nil }
+    }
+
     /// Shows a BGRA frame that the decoder made Metal compatible.
     func present(_ pixelBuffer: CVPixelBuffer) {
         let width = CVPixelBufferGetWidth(pixelBuffer)

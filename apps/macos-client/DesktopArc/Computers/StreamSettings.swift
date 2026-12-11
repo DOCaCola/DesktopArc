@@ -119,6 +119,9 @@ struct StreamSettings: Codable, Hashable {
     var codec: CodecSetting?
     /// Nil means 4:2:0 8-bit. A change applies at the next connection.
     var colorFormat: ColorFormatSetting?
+    /// Shows the host's colors without converting them for the Mac's
+    /// screen. Nil means off. A change applies at once.
+    var colorPassthrough: Bool?
 
     /// The settings for a session on a screen with this refresh rate.
     func videoSettings(screenRate: Int) -> VideoSettings {
@@ -159,6 +162,15 @@ struct StreamSettingsPickers: View {
                 Text("\(rate) fps").tag(Int?.some(rate))
             }
         }
+        Toggle("Color Passthrough", isOn: colorPassthrough)
+            .help("Shows the remote computer's colors on this Mac's display without converting them. Use it when the remote computer manages color with this display's profile.")
+    }
+
+    private var colorPassthrough: Binding<Bool> {
+        Binding(
+            get: { settings.colorPassthrough ?? false },
+            set: { settings.colorPassthrough = $0 }
+        )
     }
 
     /// The usual choices, and the current one if it is another, for example from an imported file.
