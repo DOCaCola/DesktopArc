@@ -2,8 +2,8 @@
 
 import SwiftUI
 
-/// Which way clipboard content crosses between the Mac and a computer.
-enum ClipboardDirection: String, Codable, CaseIterable {
+/// Which way clipboard content or files cross between the Mac and a computer.
+enum SharingDirection: String, Codable, CaseIterable {
     case both
     case toHost
     case fromHost
@@ -25,7 +25,7 @@ enum ClipboardDirection: String, Codable, CaseIterable {
 /// The clipboard settings of a computer, design document 12. The host
 /// owner's settings can restrict them further.
 struct ClipboardSettings: Codable, Hashable {
-    var direction = ClipboardDirection.both
+    var direction = SharingDirection.both
     /// Content that password managers mark as sensitive crosses too.
     var syncsSensitive = false
     /// Formats above this size stay on their side.
@@ -50,7 +50,7 @@ struct ClipboardSettingsPickers: View {
 
     var body: some View {
         Picker("Clipboard Sharing", selection: $settings.direction) {
-            ForEach(ClipboardDirection.allCases, id: \.self) { direction in
+            ForEach(SharingDirection.allCases, id: \.self) { direction in
                 Text(direction.title).tag(direction)
             }
         }

@@ -112,6 +112,12 @@ private struct SessionMenu: View {
         }
         .disabled(session == nil)
         Divider()
+        Button("Send Files…") { session?.chooseFilesToSend() }
+            .keyboardShortcut("d", modifiers: appShortcutModifiers)
+            .disabled(state?.canSendFiles != true)
+        FileTransferSettingsPickers(settings: fileTransfer)
+            .disabled(session == nil)
+        Divider()
         Menu("Sound") {
             SoundSettingsPickers(settings: sound, hostOutputs: state?.hostAudioEndpoints)
             Divider()
@@ -271,6 +277,13 @@ private struct SessionMenu: View {
         Binding(
             get: { state?.clipboard ?? ClipboardSettings() },
             set: { session?.setClipboard($0) }
+        )
+    }
+
+    private var fileTransfer: Binding<FileTransferSettings> {
+        Binding(
+            get: { state?.fileTransfer ?? FileTransferSettings() },
+            set: { session?.setFileTransfer($0) }
         )
     }
 

@@ -531,6 +531,7 @@ private struct ComputerEditor: View {
     @State private var profileName = ""
     @State private var stream: StreamSettings
     @State private var clipboard: ClipboardSettings
+    @State private var fileTransfer: FileTransferSettings
     @State private var sound: SoundSettings
     @State private var display: DisplaySettings
     /// Tags separated by commas, as the user types them. With several
@@ -561,6 +562,7 @@ private struct ComputerEditor: View {
         _keyboardProfileID = State(initialValue: profile?.id)
         _stream = State(initialValue: computer.stream ?? StreamSettings())
         _clipboard = State(initialValue: computer.clipboard ?? ClipboardSettings())
+        _fileTransfer = State(initialValue: computer.fileTransfer ?? FileTransferSettings())
         _sound = State(initialValue: computer.sound ?? SoundSettings())
         _display = State(initialValue: computer.display ?? DisplaySettings())
         _tagsText = State(initialValue: edited.count > 1 ? "" : (computer.tags ?? []).joined(separator: ", "))
@@ -633,6 +635,12 @@ private struct ComputerEditor: View {
                 }
                 Section("Clipboard") {
                     ClipboardSettingsPickers(settings: $clipboard)
+                }
+                Section("File Transfer") {
+                    FileTransferSettingsPickers(settings: $fileTransfer)
+                    Text("Files cross while this Mac controls the remote computer. Send them with Session > Send Files… or by dropping them on the session window.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
                 Section("Sound") {
                     SoundSettingsPickers(settings: $sound)
@@ -815,6 +823,7 @@ private struct ComputerEditor: View {
         keyboard = keyboardProfiles.first { $0.id == keyboardProfileID }?.settings ?? template?.keyboard ?? KeyboardSettings()
         stream = template?.stream ?? StreamSettings()
         clipboard = template?.clipboard ?? ClipboardSettings()
+        fileTransfer = template?.fileTransfer ?? FileTransferSettings()
         sound = template?.sound ?? SoundSettings()
         display = template?.display ?? DisplaySettings()
         tagsText = (template?.tags ?? []).joined(separator: ", ")
@@ -828,6 +837,7 @@ private struct ComputerEditor: View {
         }
         computer.stream = stream
         computer.clipboard = clipboard
+        computer.fileTransfer = fileTransfer
         computer.sound = sound
         computer.display = display
     }

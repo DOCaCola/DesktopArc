@@ -16,6 +16,8 @@ protocol VideoWindowController: NSWindowController {
 final class SessionWindows: NSObject {
     @ObservationIgnored private let computers: ComputerStore
     @ObservationIgnored private let nearby: NearbyComputers
+    @ObservationIgnored let fileTransfers: FileTransferList
+    @ObservationIgnored private var fileTransfersWindow: FileTransfersWindowController?
     @ObservationIgnored private var controllers: [NSWindowController] = []
     /// The computers with an open session window, once for each window.
     private(set) var sessionComputerIDs: [Computer.ID] = []
@@ -28,9 +30,10 @@ final class SessionWindows: NSObject {
         keyVideoWindow as? SessionWindowController
     }
 
-    init(computers: ComputerStore, nearby: NearbyComputers) {
+    init(computers: ComputerStore, nearby: NearbyComputers, fileTransfers: FileTransferList) {
         self.computers = computers
         self.nearby = nearby
+        self.fileTransfers = fileTransfers
         super.init()
         NotificationCenter.default.addObserver(
             self,
@@ -65,9 +68,18 @@ final class SessionWindows: NSObject {
     }
 
     private func makeSession(computer: Computer, isSaved: Bool) -> SessionWindowController {
-        let controller = SessionWindowController(computer: computer, isSaved: isSaved, computers: computers, nearby: nearby)
+        let controller = SessionWindowController(
+            computer: computer,
+            isSaved: isSaved,
+            computers: computers,
+            nearby: nearby,
+            fileTransfers: fileTransfers
+        )
         controller.onClose = { [weak self, weak controller] in
             self?.windowClosed(controller)
+        }
+        controller.onShowFileTransfers = { [weak self] in
+            self?.showFileTransfers()
         }
         return controller
     }
@@ -98,6 +110,18 @@ final class SessionWindows: NSObject {
         }
         computers.addRecentAddress(address)
         connect(to: Computer(name: address.host, address: address.host, port: address.port), isSaved: false)
+    }
+
+    /// Brings the transfers window to the front without taking the keyboard
+    /// from the session window, or makes it key when no session window is key.
+    func showFileTransfers(makingKey: Bool = false) {
+        let controller = fileTransfersWindow ?? FileTransfersWindowController(list: fileTransfers)
+        fileTransfersWindow = controller
+        if makingKey {
+            controller.showWindow(nil)
+        } else {
+            controller.window?.orderFront(nil)
+        }
     }
 
     func openStreamCapture() {

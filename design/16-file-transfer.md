@@ -49,7 +49,7 @@ The receiver checks every path before it writes anything. It refuses absolute pa
 
 ## Permissions
 
-- Only the client that owns input transfers files, as with the clipboard ([06](06-security.md)). Viewers and observers send and receive none.
+- Only the client that owns input transfers files, as with the clipboard ([06](06-security.md)). Viewers and observers send and receive none. A side that sees the client lose input cancels the running transfers, and a lost connection fails them on both sides, since a resumed session starts with no transfers.
 - The host settings have file transfer directions of Off, Client to host, Host to client, or Both, with Both as the default, and a size limit per transfer.
 - The client settings have the same directions per computer, and the stricter setting wins.
 - The host's audit log records each transfer with its direction, the number of files, and the total size, without names or content.

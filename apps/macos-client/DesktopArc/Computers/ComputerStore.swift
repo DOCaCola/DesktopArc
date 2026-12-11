@@ -134,6 +134,8 @@ struct Computer: Identifiable, Codable, Hashable {
     var stream: StreamSettings?
     /// Computers without settings use the defaults of `ClipboardSettings`.
     var clipboard: ClipboardSettings?
+    /// Computers without settings use the defaults of `FileTransferSettings`.
+    var fileTransfer: FileTransferSettings?
     /// Computers without settings use the defaults of `SoundSettings`.
     var sound: SoundSettings?
     /// Computers without settings use the defaults of `DisplaySettings`.

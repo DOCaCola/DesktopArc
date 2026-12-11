@@ -33,6 +33,7 @@ final class SessionMenuState {
     var capturesSystemShortcuts = UserDefaults.standard.bool(forKey: AppSettings.systemShortcutsInSessions)
     var stream: StreamSettings
     var clipboard: ClipboardSettings
+    var fileTransfer: FileTransferSettings
     var sound: SoundSettings
     /// Refresh rate of the screen the window is on, for Match Display.
     var screenRate = 60
@@ -61,10 +62,18 @@ final class SessionMenuState {
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
-    init(isSaved: Bool, stream: StreamSettings, clipboard: ClipboardSettings, sound: SoundSettings, display: DisplaySettings) {
+    init(
+        isSaved: Bool,
+        stream: StreamSettings,
+        clipboard: ClipboardSettings,
+        fileTransfer: FileTransferSettings,
+        sound: SoundSettings,
+        display: DisplaySettings
+    ) {
         self.isSaved = isSaved
         self.stream = stream
         self.clipboard = clipboard
+        self.fileTransfer = fileTransfer
         self.sound = sound
         self.display = display
     }
@@ -83,6 +92,12 @@ final class SessionMenuState {
     /// The host reported its sound outputs without a cable for the microphone.
     var lacksMicrophoneCable: Bool {
         hostAudioEndpoints != nil && hostMicrophoneCable == nil
+    }
+
+    /// Files go to the host while video runs, this Mac controls the host,
+    /// and the computer's settings send files.
+    var canSendFiles: Bool {
+        isStreaming && ownsInput && fileTransfer.direction.sendsToHost
     }
 }
 
@@ -123,6 +138,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     static let maxDisplays = 4
 
     var onClose: (() -> Void)?
+    var onShowFileTransfers: (() -> Void)?
     let menuState: SessionMenuState
     /// Shows the first streamed display and takes the keyboard.
     let videoView: VideoView
@@ -150,6 +166,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private let sendKeysToolbarMenu = NSMenu(title: "Send Keys")
     private var session: ClientSession?
     private var clipboard: ClipboardSharing?
+    private let fileTransfers: FileTransferList
+    /// The transfers of the current connection attempt's session.
+    private var transfers: SessionTransfers?
     /// Plays the host's sound while video runs, and records the microphone while the session takes it.
     private var sessionAudio: SessionAudio?
     private var signInSheet: NSWindow?
@@ -182,14 +201,22 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Windows of the host displays after the first, while they show in windows of their own.
     private var displayWindows: [DisplayWindowController] = []
 
-    init(computer: Computer, isSaved: Bool, computers: ComputerStore, nearby: NearbyComputers) {
+    init(
+        computer: Computer,
+        isSaved: Bool,
+        computers: ComputerStore,
+        nearby: NearbyComputers,
+        fileTransfers: FileTransferList
+    ) {
         self.computer = computer
         self.computers = computers
         self.nearby = nearby
+        self.fileTransfers = fileTransfers
         menuState = SessionMenuState(
             isSaved: isSaved,
             stream: computer.stream ?? StreamSettings(),
             clipboard: computer.clipboard ?? ClipboardSettings(),
+            fileTransfer: computer.fileTransfer ?? FileTransferSettings(),
             sound: computer.sound ?? SoundSettings(),
             display: computer.display ?? DisplaySettings()
         )
@@ -239,7 +266,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     private func configureContent(of window: NSWindow) {
-        let content = NSView()
+        let content = SessionContentView()
+        content.acceptsFiles = { [weak self] in self?.menuState.canSendFiles == true }
+        content.onDropFiles = { [weak self] urls in self?.sendFiles(urls) }
         arrangementView.frame = content.bounds
         arrangementView.autoresizingMask = [.width, .height]
         content.addSubview(arrangementView)
@@ -323,19 +352,26 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             pinnedFingerprint: computer.pinnedFingerprint,
             codec: (menuState.stream.codec ?? .automatic).preference,
             clipboard: menuState.clipboard.options,
+            files: menuState.fileTransfer.options,
             startObserving: menuState.isObserving,
             screens: Self.clientScreens(first: window?.screen ?? NSScreen.main)
         )
         let hostClipboard = HostClipboard()
+        let transfers = SessionTransfers(computerName: computer.name, list: fileTransfers)
+        transfers.onUpdate = { [weak self] item, update in
+            self?.showFileTransfer(item, update)
+        }
         let session = ClientSession.connect(
             config: config,
-            delegate: SessionEvents(controller: self, hostClipboard: hostClipboard)
+            delegate: SessionEvents(controller: self, hostClipboard: hostClipboard, transfers: transfers)
         )
         Self.logger.notice("Session \(session.id()) connecting")
         // The decoders live as long as this controller, which removes the
         // sink before it lets go of the session.
         arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoders).toOpaque())
         self.session = session
+        transfers.session = session
+        self.transfers = transfers
         // Clipboard changes before the sign-in wait in the core until it completes.
         clipboard = ClipboardSharing(session: session, host: hostClipboard, settings: menuState.clipboard)
         // The core sends the settings after sign-in and after every resume.
@@ -917,6 +953,57 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     func getClipboard() {
         clipboard?.getFromHost()
+    }
+
+    /// Applies the settings to the session and keeps them for the computer.
+    func setFileTransfer(_ settings: FileTransferSettings) {
+        menuState.fileTransfer = settings
+        computer.fileTransfer = settings
+        session?.setFileOptions(options: settings.options)
+        if menuState.isSaved {
+            computers.update(computer.id) { $0.fileTransfer = settings }
+        }
+    }
+
+    /// Asks for files and folders and sends them to the host.
+    func chooseFilesToSend() {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Send"
+        panel.message = "Choose files and folders to send to \(computer.name). They arrive in the Downloads folder of the signed-in user."
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .OK else { return }
+            sendFiles(panel.urls)
+        }
+    }
+
+    private func sendFiles(_ urls: [URL]) {
+        session?.sendFiles(paths: urls.map { $0.path(percentEncoded: false) })
+    }
+
+    /// Tells the user about the transfers of this session while its window
+    /// is open. A transfer to the host brings up the transfers window, which
+    /// leaves the keyboard with the session.
+    private func showFileTransfer(_ item: FileTransferItem, _ update: FileTransferUpdate) {
+        switch (update, item.isIncoming) {
+        case (.started, false):
+            onShowFileTransfers?()
+        case (.started, true):
+            showOverlay("Receiving \(item.title)", fontSize: 15)
+        case (.finished, true):
+            showOverlay("\(item.title) arrived in \(AppSettings.fileReceiveFolderURL.lastPathComponent)", fontSize: 15)
+        case (.finished, false):
+            showOverlay("Sent \(item.title)", fontSize: 15)
+        case (.failed(let message), true):
+            showMessage("\(item.title) did not arrive, because \(message).")
+        case (.failed(let message), false):
+            showMessage("\(item.title) was not sent, because \(message).")
+        case (.progress, _), (.cancelled, _):
+            break
+        }
     }
 
     fileprivate func placeHostClipboard(_ offer: HostOffer) {
@@ -1517,6 +1604,23 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
+    /// Closing the window ends the session, which cancels its transfers, so
+    /// the user confirms that while transfers run.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard transfers?.hasRunning == true else { return true }
+        let alert = NSAlert()
+        alert.messageText = "End the session with \(computer.name)?"
+        alert.informativeText = "File transfers with \(computer.name) are still running, and ending the session cancels them."
+        alert.addButton(withTitle: "End Session")
+        alert.addButton(withTitle: "Keep Session")
+        alert.beginSheetModal(for: sender) { [weak self] response in
+            if response == .alertFirstButtonReturn {
+                self?.close()
+            }
+        }
+        return false
+    }
+
     func windowWillClose(_ notification: Notification) {
         wakeRetry?.cancel()
         pendingResize?.cancel()
@@ -1661,10 +1765,12 @@ private func receiveAccessUnit(
 private final class SessionEvents: SessionDelegate {
     private weak let controller: SessionWindowController?
     private let hostClipboard: HostClipboard
+    private let transfers: SessionTransfers
 
-    init(controller: SessionWindowController, hostClipboard: HostClipboard) {
+    init(controller: SessionWindowController, hostClipboard: HostClipboard, transfers: SessionTransfers) {
         self.controller = controller
         self.hostClipboard = hostClipboard
+        self.transfers = transfers
     }
 
     func onState(state: SessionState) {
@@ -1743,6 +1849,16 @@ private final class SessionEvents: SessionDelegate {
 
     func onClipboardRead(sequence: UInt64, mimes: [String]) {
         deliver { $0.hostPastes(sequence: sequence, mimes: mimes) }
+    }
+
+    /// Transfers reach the app's list also after the window closed, since
+    /// the end of the session ends them.
+    func onFileTransfer(transfer: FileTransferId, update: FileTransferUpdate) {
+        DispatchQueue.main.async { [transfers] in
+            MainActor.assumeIsolated {
+                transfers.apply(update, to: transfer)
+            }
+        }
     }
 
     private func deliver(_ action: @escaping @MainActor (SessionWindowController) -> Void) {
