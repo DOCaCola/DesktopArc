@@ -24,8 +24,8 @@ use arc_proto::channel::Channel;
 use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::{
-    AgentReady, ControlMessage, DisplayMode, DisplayRequest, ErrorCode, ErrorReport, HostMonitor, StreamSettings,
-    StreamStarted, StreamTarget, StreamedDisplay, VirtualDisplaySpec,
+    AgentReady, CaptureHint, ControlMessage, DisplayMode, DisplayRequest, ErrorCode, ErrorReport, HostMonitor,
+    LockKeys, StreamSettings, StreamStarted, StreamTarget, StreamedDisplay, VirtualDisplaySpec,
 };
 use arc_session::paired::PairedDeviceStore;
 use arc_session::resume::{RESUME_WINDOW, ResumeTokens};
@@ -142,6 +142,10 @@ pub struct HostLoop {
     agent_ready: Option<AgentReady>,
     agent_started_before: bool,
     monitors: Vec<HostMonitor>,
+    /// The agent reports lock keys and capture hints when they change, so a
+    /// client that signs in later gets the last report.
+    lock_keys: Option<LockKeys>,
+    capture_hint: Option<CaptureHint>,
     authenticator: WindowsAuthenticator,
     paired: PairedDeviceStore,
     limiter: RateLimiter,
@@ -176,6 +180,8 @@ impl HostLoop {
             agent_ready: None,
             agent_started_before: false,
             monitors: Vec::new(),
+            lock_keys: None,
+            capture_hint: None,
             authenticator: WindowsAuthenticator,
             limiter: RateLimiter::default(),
             resume: ResumeTokens::default(),

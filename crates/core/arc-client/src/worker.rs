@@ -23,8 +23,8 @@ use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
     ChromaFormat, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition, DisplayMode, DisplayRequest,
-    DisplayStatus, HostAccountCredentials, HostMonitor, PairedDeviceProof, Platform, Role, SecureAttention, SignIn,
-    SignInMethod, StreamedDisplay, cursor_message,
+    DisplayStatus, FocusLockKeys, HostAccountCredentials, HostMonitor, PairedDeviceProof, Platform, Role,
+    SecureAttention, SignIn, SignInMethod, StreamedDisplay, cursor_message,
 };
 use arc_session::signaling::{Signal, encode_device_key, sign_description, verify_description};
 use arc_transport::{ReceivedVideo, Transport, TransportConfig, TransportEvent, VideoCodec};
@@ -34,7 +34,7 @@ use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
-    AccessRole, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo, HostPlatform,
+    AccessRole, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo, HostPlatform, LockKeyState,
     SessionDelegate, SessionState, SignInOption, StreamedDisplayInfo, VideoCodecKind,
 };
 
@@ -55,6 +55,7 @@ pub(crate) enum Request {
     KeyboardProfile(keymap::KeyboardProfile),
     KeyCombination(Vec<u16>),
     SecureAttention,
+    FocusCapsLock(bool),
     Keyframe(u32),
     Disconnect,
 }
@@ -250,6 +251,7 @@ impl Worker {
                 self.send_key_actions(actions)?;
             }
             Request::SecureAttention => self.send_control(Body::SecureAttention(SecureAttention {}))?,
+            Request::FocusCapsLock(caps_lock) => self.send_control(Body::FocusLockKeys(FocusLockKeys { caps_lock }))?,
             Request::Keyframe(display) => {
                 self.awaiting_keyframe.insert(display);
                 self.keyframe_requested_at.remove(&display);
@@ -427,6 +429,11 @@ impl Worker {
                 monitors: offer.monitors.into_iter().map(monitor_info).collect(),
             }),
             Body::DisplayStatus(status) => self.display_status(status),
+            Body::LockKeys(keys) => self.delegate.on_lock_keys(LockKeyState {
+                caps_lock: keys.caps_lock,
+                num_lock: keys.num_lock,
+                scroll_lock: keys.scroll_lock,
+            }),
             Body::Error(report) => self.delegate.on_error(report.message),
             other => tracing::debug!(?other, "control message not handled"),
         }

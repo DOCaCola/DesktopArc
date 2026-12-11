@@ -201,6 +201,12 @@ impl HostLoop {
             max_virtual_height: MAX_VIRTUAL_HEIGHT,
             default_scale_percent: 100,
         }));
+        if let Some(keys) = &self.lock_keys {
+            self.send_control(Body::LockKeys(*keys));
+        }
+        if let Some(hint) = &self.capture_hint {
+            self.send_control(Body::CaptureHint(*hint));
+        }
     }
 
     fn stream_settings(&mut self, settings: StreamSettings) {
@@ -387,8 +393,14 @@ impl HostLoop {
             Event::Cursor(message) => self.forward(Channel::Cursor, message.encode_to_vec()),
             Event::CursorPosition(position) => self.forward(Channel::CursorPos, position.encode_to_vec()),
             Event::Clipboard(message) => self.clipboard_to_client(message),
-            Event::CaptureHint(hint) => self.forward_control(Body::CaptureHint(hint)),
-            Event::LockKeys(keys) => self.forward_control(Body::LockKeys(keys)),
+            Event::CaptureHint(hint) => {
+                self.capture_hint = Some(hint);
+                self.forward_control(Body::CaptureHint(hint));
+            }
+            Event::LockKeys(keys) => {
+                self.lock_keys = Some(keys);
+                self.forward_control(Body::LockKeys(keys));
+            }
             Event::EncoderStatistics(statistics) => self.statistics(statistics),
             Event::LocalRestoreRequested(_) => self.local_restore(),
             Event::DesktopChanged(desktop) => {
