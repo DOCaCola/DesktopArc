@@ -23,6 +23,12 @@ pub enum AudioError {
 pub const HOST_SOUND_KBPS: u32 = 128;
 pub const HOST_SOUND_HIGH_KBPS: u32 = 256;
 
+/// Bitrate of the client's microphone, mono, design document 13.
+pub const MICROPHONE_KBPS: u32 = 32;
+/// Packet loss the microphone encoder plans for. In-band forward error
+/// correction then carries a coarse copy of each frame in the next packet.
+pub const MICROPHONE_EXPECTED_LOSS_PERCENT: i32 = 10;
+
 fn opus_channels(channels: u16) -> Result<opus::Channels, AudioError> {
     match channels {
         1 => Ok(opus::Channels::Mono),
@@ -44,6 +50,18 @@ impl OpusEncoder {
         let mut encoder = opus::Encoder::new(SAMPLE_RATE, opus_channels(channels)?, opus::Application::LowDelay)?;
         encoder.set_bitrate(opus::Bitrate::Bits(bitrate_kbps as i32 * 1000))?;
         Ok(OpusEncoder { encoder, channels: channels as usize, pending: Vec::new() })
+    }
+
+    /// A mono encoder for speech with in-band forward error correction, for
+    /// the microphone. Forward error correction needs the speech coder,
+    /// which the low-delay application of `new` leaves out.
+    pub fn microphone() -> Result<OpusEncoder, AudioError> {
+        let mut encoder = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip)?;
+        encoder.set_bitrate(opus::Bitrate::Bits(MICROPHONE_KBPS as i32 * 1000))?;
+        encoder.set_signal(opus::Signal::Voice)?;
+        encoder.set_inband_fec(true)?;
+        encoder.set_packet_loss_perc(MICROPHONE_EXPECTED_LOSS_PERCENT)?;
+        Ok(OpusEncoder { encoder, channels: 1, pending: Vec::new() })
     }
 
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), AudioError> {
@@ -99,5 +117,25 @@ pub fn to_stereo(samples: &[f32], source_channels: usize) -> Vec<f32> {
         2 => samples.to_vec(),
         1 => samples.iter().flat_map(|&sample| [sample, sample]).collect(),
         channels => samples.chunks_exact(channels).flat_map(|frame| [frame[0], frame[1]]).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn microphone_packets_decode_to_mono_frames() {
+        let mut encoder = OpusEncoder::microphone().unwrap();
+        let tone: Vec<f32> = (0..FRAME_SAMPLES * 3)
+            .map(|sample| (sample as f32 * 440.0 * std::f32::consts::TAU / SAMPLE_RATE as f32).sin() * 0.5)
+            .collect();
+        // Half a frame stays pending until the rest arrives.
+        let packets = encoder.push(&tone[..FRAME_SAMPLES * 5 / 2]).unwrap();
+        assert_eq!(packets.len(), 2);
+        let packets = encoder.push(&tone[FRAME_SAMPLES * 5 / 2..]).unwrap();
+        assert_eq!(packets.len(), 1);
+        let mut decoder = OpusDecoder::new(1).unwrap();
+        assert_eq!(decoder.decode(&packets[0]).unwrap().len(), FRAME_SAMPLES);
     }
 }
