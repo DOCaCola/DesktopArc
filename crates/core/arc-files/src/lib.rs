@@ -16,7 +16,7 @@ mod transfers;
 
 pub use incoming::ReceiveError;
 pub use outgoing::SendError;
-pub use transfers::{Direction, FileTransfers, ReceivePolicy, TransferEvent, TransferId};
+pub use transfers::{Direction, FileTransfers, ReceivePolicy, SharedFiles, TransferEvent, TransferId};
 
 /// Size of one data chunk on the files channel.
 pub const CHUNK_SIZE: usize = 64 * 1024;

@@ -36,6 +36,17 @@ impl Pair {
         }
     }
 
+    /// Delivers the receiver's messages, such as a request, and runs what follows.
+    fn run_from_receiver(&mut self, from_receiver: Vec<TransferEvent>) {
+        let to_sender = self.keep_receiver_events(from_receiver);
+        let mut answers = Vec::new();
+        for data in to_sender {
+            let events = self.sender.peer_message(&data).expect("decodes");
+            answers.extend(events);
+        }
+        self.run(answers);
+    }
+
     /// Hands the receiver a message and returns its answers.
     fn deliver_to_receiver(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
         let events = self.receiver.peer_message(data).expect("decodes");
@@ -202,6 +213,7 @@ fn an_offer_with_a_path_outside_the_folder_is_refused() {
                 directory: false,
             }],
             total_size: 1,
+            request: 0,
         })),
     };
     let events = receiver.peer_message(&offer.encode_to_vec()).unwrap();
@@ -296,4 +308,64 @@ fn a_lost_connection_fails_both_directions() {
     assert!(matches!(sender_lost.as_slice(), [TransferEvent::Failed { id, .. }] if *id == sending(1)));
     assert!(matches!(receiver_lost.as_slice(), [TransferEvent::Failed { id, .. }] if *id == receiving(1)));
     assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn requested_entries_of_shared_files_merge_into_the_requesters_folder() {
+    let source = tempfile::tempdir().unwrap();
+    let album = source.path().join("Album");
+    fs::create_dir(&album).unwrap();
+    fs::write(album.join("a.txt"), pattern(70_000)).unwrap();
+    fs::write(album.join("b.txt"), "second").unwrap();
+    fs::write(source.path().join("c.txt"), "third").unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut pair = Pair::new(tempfile::tempdir().unwrap().path());
+
+    let shared = pair.sender.share(&[album, source.path().join("c.txt")]).unwrap();
+    let paths: Vec<&str> = shared.list.entries.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(paths, ["Album", "Album/a.txt", "Album/b.txt", "c.txt"]);
+
+    let first = pair.receiver.request(1, shared.list.list, vec![2], cache.path().to_path_buf());
+    pair.run_from_receiver(first);
+    let second = pair.receiver.request(2, shared.list.list, vec![1, 3], cache.path().to_path_buf());
+    pair.run_from_receiver(second);
+
+    assert_eq!(fs::read_to_string(cache.path().join("Album/b.txt")).unwrap(), "second");
+    assert_eq!(fs::read(cache.path().join("Album/a.txt")).unwrap(), pattern(70_000));
+    assert_eq!(fs::read_to_string(cache.path().join("c.txt")).unwrap(), "third");
+    assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 2);
+    let requests: Vec<Option<u64>> = pair
+        .receiver_events
+        .iter()
+        .filter_map(|event| match event {
+            TransferEvent::Started { request, .. } => Some(*request),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests, [Some(1), Some(2)]);
+    assert_eq!(
+        finished_paths(&pair.receiver_events, receiving(2)),
+        [cache.path().join("Album"), cache.path().join("c.txt")]
+    );
+}
+
+#[test]
+fn a_request_for_a_replaced_list_is_unavailable() {
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("old.txt"), "old").unwrap();
+    fs::write(source.path().join("new.txt"), "new").unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut pair = Pair::new(tempfile::tempdir().unwrap().path());
+
+    let old = pair.sender.share(&[source.path().join("old.txt")]).unwrap();
+    pair.sender.share(&[source.path().join("new.txt")]).unwrap();
+    let request = pair.receiver.request(7, old.list.list, vec![0], cache.path().to_path_buf());
+    pair.run_from_receiver(request);
+
+    assert!(
+        matches!(pair.receiver_events.as_slice(), [TransferEvent::Unavailable { request: 7, .. }]),
+        "events {:?}",
+        pair.receiver_events
+    );
+    assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
 }

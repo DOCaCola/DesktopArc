@@ -12,11 +12,12 @@ Clipboard data travels as MIME types, and each side converts between them and it
 | `text/html` | `HTML Format`, the CF_HTML format with its header of offsets | `public.html` | 2 |
 | `text/rtf` | `Rich Text Format` | `public.rtf` | 2 |
 | `image/png` | `PNG` when an app offers it, otherwise `CF_DIBV5` or `CF_DIB` encoded to PNG with WIC | `public.png`, otherwise `public.tiff` converted with ImageIO | 2 |
-| Files | `CF_HDROP`, and virtual files through `FileGroupDescriptorW` and `FileContents` | File URLs and file promises | 4 |
+| Files as `application/x-desktoparc-file-list` | `CF_HDROP`, and virtual files through `FileGroupDescriptorW` and `FileContents` | File URLs | 4 |
 
 - Text converts line endings, CRLF on Windows and LF on macOS.
 - Images travel as PNG, which keeps alpha. Windows hosts and clients offer received images as `PNG` and `CF_DIBV5`, and Windows derives `CF_DIB` and `CF_BITMAP` from `CF_DIBV5` for older apps. Macs offer them as `public.png` and `public.tiff`, because some Mac apps read only TIFF. Color profiles embedded in the source image stay in the PNG.
 - The core converts CF_HTML to plain HTML and back, so both clients and both hosts share one implementation.
+- Files travel as a list of their entries, whose data follows on the files channel when an app reads them ([16](16-file-transfer.md)).
 
 Sources are Microsoft's [Clipboard formats](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats) and [HTML clipboard format](https://learn.microsoft.com/en-us/windows/win32/dataxchg/html-clipboard-format).
 

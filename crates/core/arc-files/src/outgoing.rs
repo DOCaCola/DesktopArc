@@ -8,6 +8,9 @@
 //! Symbolic links inside folders stay behind, so a link loop cannot make a
 //! transfer endless and no file outside the chosen folders travels. Links
 //! that the user chose themselves bring what they point to.
+//!
+//! Files on the clipboard are listed the same way, and each request for
+//! entries of the list becomes a transfer of its own.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -16,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_proto::v1::file_message::Body;
-use arc_proto::v1::{FileChunk, FileEntry, FileEntryDone, FileOffer};
+use arc_proto::v1::{FileChunk, FileEntry, FileEntryDone, FileList, FileOffer};
 use sha2::{Digest, Sha256};
 
 use crate::path::{PathError, check_name, numbered_name, portable_name};
@@ -38,6 +41,7 @@ pub enum SendError {
 }
 
 /// An entry and the local file or folder it comes from.
+#[derive(Clone)]
 struct Source {
     entry: FileEntry,
     path: PathBuf,
@@ -52,6 +56,8 @@ struct Reading {
 
 pub(crate) struct Outgoing {
     pub(crate) number: u64,
+    /// The receiver's request this transfer answers, 0 for files this side's user chose.
+    pub(crate) request: u64,
     sources: Vec<Source>,
     /// The symbolic links inside folders that stay behind, as paths of the transfer.
     pub(crate) skipped: Vec<String>,
@@ -67,27 +73,24 @@ pub(crate) struct Outgoing {
 impl Outgoing {
     /// Lists the files and folders at these paths, with the contents of the folders.
     pub(crate) fn new(number: u64, paths: &[PathBuf]) -> Result<Outgoing, SendError> {
-        let mut listing = Listing { sources: Vec::new(), skipped: Vec::new() };
-        let mut top_names = HashSet::new();
-        for path in paths {
-            let name = unique_name(path, &mut top_names)?;
-            listing.add(path, name, true)?;
-        }
-        if listing.sources.is_empty() {
-            return Err(SendError::Nothing);
-        }
-        let total = listing.sources.iter().map(|source| source.entry.size).sum();
-        Ok(Outgoing {
+        let listing = Listing::of(paths)?;
+        Ok(Outgoing::with(number, 0, listing.sources, listing.skipped))
+    }
+
+    fn with(number: u64, request: u64, sources: Vec<Source>, skipped: Vec<String>) -> Outgoing {
+        let total = sources.iter().map(|source| source.entry.size).sum();
+        Outgoing {
             number,
-            sources: listing.sources,
-            skipped: listing.skipped,
+            request,
+            sources,
+            skipped,
             total,
             accepted: false,
             next_entry: 0,
             reading: None,
             sent: 0,
             acknowledged: 0,
-        })
+        }
     }
 
     pub(crate) fn offer(&self) -> FileOffer {
@@ -95,16 +98,21 @@ impl Outgoing {
             transfer: self.number,
             entries: self.sources.iter().map(|source| source.entry.clone()).collect(),
             total_size: self.total,
+            request: self.request,
         }
     }
 
-    /// The names of the items the user chose, as the receiver sees them.
+    /// The first names of the entries' paths, which are the items the user
+    /// chose as the receiver sees them.
     pub(crate) fn top_names(&self) -> Vec<String> {
-        self.sources
-            .iter()
-            .filter(|source| !source.entry.path.contains('/'))
-            .map(|source| source.entry.path.clone())
-            .collect()
+        let mut names: Vec<String> = Vec::new();
+        for source in &self.sources {
+            let name = source.entry.path.split('/').next().expect("split yields a first part");
+            if names.last().is_none_or(|last| last != name) {
+                names.push(name.to_string());
+            }
+        }
+        names
     }
 
     pub(crate) fn total(&self) -> u64 {
@@ -162,6 +170,39 @@ impl Outgoing {
     }
 }
 
+/// Files on this side's clipboard, which the other side requests entries of.
+pub(crate) struct SharedList {
+    pub(crate) number: u64,
+    sources: Vec<Source>,
+    /// The symbolic links inside folders that stay behind, as paths of the list.
+    pub(crate) skipped: Vec<String>,
+}
+
+impl SharedList {
+    /// Lists the files and folders at these paths, with the contents of the folders.
+    pub(crate) fn new(number: u64, paths: &[PathBuf]) -> Result<SharedList, SendError> {
+        let listing = Listing::of(paths)?;
+        Ok(SharedList { number, sources: listing.sources, skipped: listing.skipped })
+    }
+
+    pub(crate) fn file_list(&self) -> FileList {
+        FileList {
+            list: self.number,
+            entries: self.sources.iter().map(|source| source.entry.clone()).collect(),
+            total_size: self.sources.iter().map(|source| source.entry.size).sum(),
+        }
+    }
+
+    /// A transfer of these entries, or nothing when the request names none or one the list lacks.
+    pub(crate) fn requested(&self, number: u64, request: u64, entries: &[u32]) -> Option<Outgoing> {
+        let sources: Option<Vec<Source>> =
+            entries.iter().map(|&index| self.sources.get(index as usize).cloned()).collect();
+        sources
+            .filter(|sources| !sources.is_empty())
+            .map(|sources| Outgoing::with(number, request, sources, Vec::new()))
+    }
+}
+
 /// The entries of a transfer while the sender lists them.
 struct Listing {
     sources: Vec<Source>,
@@ -169,6 +210,20 @@ struct Listing {
 }
 
 impl Listing {
+    /// Lists the files and folders at these paths, with the contents of the folders.
+    fn of(paths: &[PathBuf]) -> Result<Listing, SendError> {
+        let mut listing = Listing { sources: Vec::new(), skipped: Vec::new() };
+        let mut top_names = HashSet::new();
+        for path in paths {
+            let name = unique_name(path, &mut top_names)?;
+            listing.add(path, name, true)?;
+        }
+        if listing.sources.is_empty() {
+            return Err(SendError::Nothing);
+        }
+        Ok(listing)
+    }
+
     /// Adds an entry for the path, and for a folder its contents in name order.
     fn add(&mut self, path: &Path, relative: String, chosen: bool) -> Result<(), SendError> {
         let read_error = |error| SendError::Read { path: path.to_path_buf(), source: error };

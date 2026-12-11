@@ -35,7 +35,30 @@ sequenceDiagram
 - Chunks carry the entry index, the offset, and up to 64 KB of data. The sender keeps at most 8 MB unacknowledged, and the receiver acknowledges every 1 MB it wrote. This paces the transfer by what the receiver writes and what the network carries, without filling the transport's buffers.
 - After the last chunk of a file, the sender sends the file's SHA-256. The receiver writes each file to a partial file next to its destination, compares the hash, and renames it on success. A mismatch fails the transfer.
 - Either side cancels a running transfer. The receiver deletes its partial files, and files it finished stay.
-- Files on the clipboard use the same entries in an offer that waits for requests. The receiver asks for an entry when an app reads it, and only those entries travel.
+
+## Files on the clipboard
+
+Copied files cross as a list, and only the entries an app reads travel.
+
+```mermaid
+sequenceDiagram
+    participant S as Side that copied
+    participant T as Side that pastes
+    S->>T: clipboard offer with application/x-desktoparc-file-list
+    S-->>T: list 4 with its entries, on the clipboard channel
+    Note over T: An app pastes or reads a file
+    T->>S: request 9, list 4, entries 1 and 3
+    S->>T: offer 12 for request 9, the two entries
+    S-->>T: chunks and hashes as in any transfer
+    T->>S: complete 12
+```
+
+- The side whose user copied files lists them as a transfer would, with portable names and symbolic links inside folders left behind. The list has a number and travels encoded as the clipboard format `application/x-desktoparc-file-list`, next to the files' names as text. Each new list replaces the side's previous one.
+- The other side asks for entries by their index in the list, with a request number and a folder of its choice. The lister answers with an ordinary transfer whose offer names the request, or with an unavailable message when the list was replaced or names no such entry.
+- A requested transfer keeps the entries' paths in the requester's folder. Its top items keep their names, so requests for single files of one list land in one tree, and its files replace files of the same name there. The receiver creates the folders above each entry.
+- Requested transfers wait in line with the other transfers. Settings and permissions are those of file transfer, and the clipboard direction applies as well, so files cross on the clipboard only when both settings allow the direction.
+- Windows apps read the files as virtual files through `FileGroupDescriptorW` and `FileContents`, and the agent requests an entry when an app opens its stream.
+- The Finder pastes only file URLs. The Mac client puts one pasteboard item per copied item on the pasteboard and provides its file URL when an app reads it. A list within the clipboard size limit arrives in the background right after the copy. A larger one arrives when an app reads it, and the paste waits up to a minute for it. The files land in a folder of the client's caches, which the client empties when it starts and when the host's next offer replaces the list.
 
 ## Paths
 
@@ -66,5 +89,5 @@ The sender makes names portable before it offers them, because Mac names often h
 | `arc-client` | Core | Sending paths, receiving into a folder, progress and results for the app |
 | arc-host service and arc-user helper | Windows host | Accepting transfers, writing and reading with the user's token, the Send to entry, the host settings, the audit log |
 | arc-agent | Windows host | Virtual files for pasting |
-| Mac client | Client | Send Files…, dropping on the session window, the transfers window, file promises for pasting |
+| Mac client | Client | Send Files…, dropping on the session window, the transfers window, file URLs for pasting that it fetches on demand |
 

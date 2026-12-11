@@ -26,7 +26,7 @@ pub mod video;
 mod worker;
 
 pub use clipboard::{ClipboardData, ClipboardOptions};
-pub use files::{FileOptions, FileTransferId, FileTransferUpdate, TransferDirection};
+pub use files::{FileOptions, FileTransferId, FileTransferUpdate, HostFileList, TransferDirection};
 pub use nearby::{NearbyBrowser, NearbyDelegate, NearbyHostInfo};
 
 use std::path::{Path, PathBuf};
@@ -724,6 +724,10 @@ pub trait SessionDelegate: Send + Sync {
     fn on_clipboard_data(&self, sequence: u64, mime: String, data: Vec<u8>);
     /// The rest of the host's offer will not arrive, so waiting pastes end empty.
     fn on_clipboard_cancelled(&self, sequence: u64);
+    /// The host's offer holds files, design document 16. The list arrives
+    /// instead of `on_clipboard_data` for its format, and a paste on the
+    /// client fetches the files with `ClientSession::request_host_files`.
+    fn on_clipboard_files(&self, sequence: u64, files: HostFileList);
     /// The host pastes formats of the client's last types-only offer. The
     /// client reads them and answers with `ClientSession::provide_clipboard`.
     fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>);
@@ -755,6 +759,10 @@ pub trait SessionDelegate: Send + Sync {
     /// design document 16. Every transfer ends with one of Finished,
     /// Cancelled, or Failed, at the latest when the session closes.
     fn on_file_transfer(&self, transfer: FileTransferId, update: FileTransferUpdate);
+    /// A request of `ClientSession::request_host_files` brings no transfer,
+    /// because the host's files left its clipboard, the settings or input
+    /// ownership do not allow files from the host, or the connection was lost.
+    fn on_host_files_unavailable(&self, request: u64, message: String);
     /// The host ends the session in `seconds_left` seconds, sent about a
     /// minute ahead. Input withdraws an idle timeout, which arrives again
     /// with `withdrawn` set so the app hides the warning.
@@ -768,6 +776,7 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 pub struct ClientSession {
     id: u64,
     requests: Sender<Request>,
+    next_file_request: AtomicU64,
 }
 
 #[uniffi::export]
@@ -778,7 +787,7 @@ impl ClientSession {
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let (requests, receiver) = crossbeam_channel::unbounded();
         worker::spawn(id, config, delegate, receiver);
-        Arc::new(ClientSession { id, requests })
+        Arc::new(ClientSession { id, requests, next_file_request: AtomicU64::new(1) })
     }
 
     /// Identifies the session to `arc_client_set_video_sink`.
@@ -946,37 +955,41 @@ impl ClientSession {
 
     /// The client's clipboard changed, read in full. Text is UTF-8
     /// `text/plain`. The client skips changes it made itself when it placed
-    /// the host's formats, so they never echo back.
-    pub fn clipboard_changed(&self, formats: Vec<ClipboardData>, sensitive: bool) {
-        self.request(Request::Clipboard(ClipboardRequest::Changed { formats, sensitive }));
+    /// the host's formats, so they never echo back. `files` are the paths of
+    /// copied files and folders, which the host's apps paste while the
+    /// settings let files go to the host.
+    pub fn clipboard_changed(&self, formats: Vec<ClipboardData>, files: Vec<String>, sensitive: bool) {
+        self.clipboard(ClipboardRequest::Changed { formats, sensitive }, files);
     }
 
     /// The client's clipboard changed, and the client may read it only when
     /// the host pastes, as on a Mac whose pasteboard access asks the user.
-    /// The host's paste arrives as `on_clipboard_read`.
+    /// The host's paste arrives as `on_clipboard_read`. Copied files are the
+    /// MIME type `application/x-desktoparc-file-list`.
     pub fn clipboard_types_changed(&self, mimes: Vec<String>, sensitive: bool) {
-        self.request(Request::Clipboard(ClipboardRequest::TypesChanged { mimes, sensitive }));
+        self.clipboard(ClipboardRequest::TypesChanged { mimes, sensitive }, Vec::new());
     }
 
-    /// Answers `on_clipboard_read`. No formats tell the host that the content is gone.
-    pub fn provide_clipboard(&self, sequence: u64, formats: Vec<ClipboardData>) {
-        self.request(Request::Clipboard(ClipboardRequest::Read { sequence, formats }));
+    /// Answers `on_clipboard_read`, with the paths of copied files when the
+    /// host asked for them. No formats tell the host that the content is gone.
+    pub fn provide_clipboard(&self, sequence: u64, formats: Vec<ClipboardData>, files: Vec<String>) {
+        self.clipboard(ClipboardRequest::Read { sequence, formats }, files);
     }
 
     /// Sends the client's clipboard once, also when sending is off.
-    pub fn send_clipboard(&self, formats: Vec<ClipboardData>, sensitive: bool) {
-        self.request(Request::Clipboard(ClipboardRequest::Send { formats, sensitive }));
+    pub fn send_clipboard(&self, formats: Vec<ClipboardData>, files: Vec<String>, sensitive: bool) {
+        self.clipboard(ClipboardRequest::Send { formats, sensitive }, files);
     }
 
     /// Takes the host's latest clipboard once while receiving is off. It
     /// arrives as `on_clipboard_offer` when the host offered anything.
     pub fn get_host_clipboard(&self) {
-        self.request(Request::Clipboard(ClipboardRequest::GetHost));
+        self.clipboard(ClipboardRequest::GetHost, Vec::new());
     }
 
     /// A paste on the client needs a format of the host's offer before its data arrived.
     pub fn clipboard_format_needed(&self, sequence: u64, mime: String) {
-        self.request(Request::Clipboard(ClipboardRequest::FormatNeeded { sequence, mime }));
+        self.clipboard(ClipboardRequest::FormatNeeded { sequence, mime }, Vec::new());
     }
 
     /// Pauses a display's video while its window is minimized or covered,
@@ -1021,6 +1034,19 @@ impl ClientSession {
         self.request(Request::Files(FilesRequest::Options(options)));
     }
 
+    /// Fetches entries of the host's file list, by their index from 0, into
+    /// the folder, and returns the number of the request. The transfer
+    /// reports through `on_file_transfer` with this number in Started, and
+    /// keeps the entries' paths in the folder, where its files replace files
+    /// of the same name. A request that brings no transfer ends with
+    /// `on_host_files_unavailable`.
+    pub fn request_host_files(&self, list: u64, entries: Vec<u32>, folder: String) -> u64 {
+        let request = self.next_file_request.fetch_add(1, Ordering::Relaxed);
+        let folder = PathBuf::from(folder);
+        self.request(Request::Files(FilesRequest::Fetch { request, list, entries, folder }));
+        request
+    }
+
     /// Deletes this device's pairing on the host. The host ends the session
     /// with `SessionEnd::AccessRemoved`, and the next connection needs a
     /// host account. Works only while connected.
@@ -1050,5 +1076,10 @@ impl ClientSession {
     /// A session that already closed ignores requests.
     fn request(&self, request: Request) {
         let _ = self.requests.send(request);
+    }
+
+    fn clipboard(&self, request: ClipboardRequest, files: Vec<String>) {
+        let files = files.into_iter().map(PathBuf::from).collect();
+        self.request(Request::Clipboard { request, files });
     }
 }
