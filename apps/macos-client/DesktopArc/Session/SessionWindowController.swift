@@ -1163,7 +1163,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             videoView.inputTrail.roundTrip = .microseconds(statistics.roundTripUs)
         }
         if let route = statistics.route {
-            lines.append("\(route.localAddress) to \(route.remoteAddress) over \(route.protocol)")
+            var line = "\(route.localAddress) to \(route.remoteAddress) over \(route.protocol)"
+            if let relay = route.relay {
+                line += " through \(relay.server) over \(relay.protocol)"
+            }
+            lines.append(line)
         }
         lines.append("Keyframe requests \(statistics.keyframeRequests)")
         // Design document 13 warns after 2 seconds of congestion.

@@ -7,11 +7,13 @@
 //! thread never waits for DNS or a connection. The transport thread sends the
 //! STUN binding requests and runs the TURN clients. STUN and TURN over UDP
 //! use the sockets of the host candidates, so a server-reflexive address is
-//! the one that the peer's checks reach.
+//! the one that the peer's checks reach. Each TCP connection has a reader and
+//! a writer thread, so a stalled connection never holds up the transport
+//! thread.
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,7 +32,7 @@ use turn_client_rustls::TurnClientRustls;
 
 use crate::proxy::{self, HttpProxy};
 use crate::sockets::{HostSockets, Packet};
-use crate::{CandidatePolicy, Command, TransportConfig, TransportError};
+use crate::{CandidatePolicy, Command, RelayLeg, TransportConfig, TransportError};
 
 turn_client_proto::impl_client!(TurnClient, (Udp, TurnClientUdp), (Tcp, TurnClientTcp), (Tls, TurnClientRustls));
 
@@ -41,6 +43,15 @@ const STUN_SCHEDULE: [Duration; 3] = [Duration::from_millis(500), Duration::from
 
 /// Read size of the TCP connections to TURN servers.
 const STREAM_BUFFER: usize = 16 * 1024;
+
+/// Messages waiting for the writer of a TCP connection to a TURN server.
+/// When the connection carries less than the session sends, the queue fills
+/// and further datagrams are dropped, which congestion control sees as loss.
+const STREAM_QUEUE: usize = 256;
+
+/// How long one write to a TURN server's TCP connection may block before the
+/// writer gives the connection up.
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scheme {
@@ -111,10 +122,14 @@ pub(crate) enum Gathered {
         servers: Vec<SocketAddr>,
     },
     TurnUdp {
+        /// The server's URL as configured.
+        server: String,
         servers: Vec<SocketAddr>,
         credentials: TurnCredentials,
     },
     TurnStream {
+        /// The server's URL as configured.
+        server: String,
         stream: TcpStream,
         tls: Option<(ServerName<'static>, Arc<rustls::ClientConfig>)>,
         credentials: TurnCredentials,
@@ -167,14 +182,15 @@ fn gather(url: &ServerUrl, credentials: TurnCredentials, proxy: Option<&HttpProx
         Ok(servers)
     };
     let connect = || proxy::connect(&url.host, url.port, proxy).map_err(|error| error.to_string());
+    let server = url.to_string();
     Ok(match url.scheme {
         Scheme::Stun => Gathered::Stun { servers: resolve()? },
-        Scheme::TurnUdp => Gathered::TurnUdp { servers: resolve()?, credentials },
-        Scheme::TurnTcp => Gathered::TurnStream { stream: connect()?, tls: None, credentials },
+        Scheme::TurnUdp => Gathered::TurnUdp { server, servers: resolve()?, credentials },
+        Scheme::TurnTcp => Gathered::TurnStream { server, stream: connect()?, tls: None, credentials },
         Scheme::TurnTls => {
             let name = ServerName::try_from(url.host.clone()).map_err(|error| error.to_string())?;
             let tls = tls_config().map_err(|error| error.to_string())?;
-            Gathered::TurnStream { stream: connect()?, tls: Some((name, tls)), credentials }
+            Gathered::TurnStream { server, stream: connect()?, tls: Some((name, tls)), credentials }
         }
     })
 }
@@ -225,8 +241,10 @@ struct StunQuery {
 
 struct Relay {
     client: TurnClient,
-    /// The TCP connection of TURN over TCP and TLS.
-    stream: Option<TcpStream>,
+    /// The server's URL as configured.
+    server: String,
+    /// The writer queue of the TCP connection of TURN over TCP and TLS.
+    stream: Option<Sender<Vec<u8>>>,
     relayed: Option<SocketAddr>,
     /// Peers with a channel bound or on the way.
     peers: HashSet<SocketAddr>,
@@ -311,7 +329,7 @@ impl Relays {
                 self.settle();
                 self.poll_queries(sockets, now);
             }
-            Gathered::TurnUdp { servers, credentials } => {
+            Gathered::TurnUdp { server: url, servers, credentials } => {
                 let route =
                     servers.iter().find_map(|&server| route_source(server, sockets).map(|local| (local, server)));
                 let Some((local, server)) = route else {
@@ -320,9 +338,9 @@ impl Relays {
                     return;
                 };
                 let client = TurnClientUdp::allocate(local, server, TurnConfig::new(credentials));
-                self.add_relay(TurnClient::Udp(client), None, sockets, now);
+                self.add_relay(TurnClient::Udp(client), url, None, sockets, now);
             }
-            Gathered::TurnStream { stream, tls, credentials } => {
+            Gathered::TurnStream { server, stream, tls, credentials } => {
                 let (local, remote) = match (stream.local_addr(), stream.peer_addr()) {
                     (Ok(local), Ok(remote)) => (local, remote),
                     (Err(error), _) | (_, Err(error)) => {
@@ -336,12 +354,15 @@ impl Relays {
                     Some((name, tls)) => TurnClient::Tls(TurnClientRustls::allocate(local, remote, config, name, tls)),
                     None => TurnClient::Tcp(TurnClientTcp::allocate(local, remote, config)),
                 };
-                if let Err(error) = self.start_reader(&stream) {
-                    tracing::info!(%error, "TURN connection reader failed to start");
-                    self.settle();
-                    return;
-                }
-                self.add_relay(client, Some(stream), sockets, now);
+                let queue = match self.start_reader(&stream).and_then(|()| start_writer(stream)) {
+                    Ok(queue) => queue,
+                    Err(error) => {
+                        tracing::info!(%error, "TURN connection threads failed to start");
+                        self.settle();
+                        return;
+                    }
+                };
+                self.add_relay(client, server, Some(queue), sockets, now);
             }
             Gathered::Failed { server, error } => {
                 tracing::info!(%server, %error, "server unreachable for ICE candidates");
@@ -377,9 +398,36 @@ impl Relays {
         Ok(())
     }
 
-    fn add_relay(&mut self, client: TurnClient, stream: Option<TcpStream>, sockets: &HostSockets, now: Instant) {
-        self.relays.push(Relay { client, stream, relayed: None, peers: HashSet::new(), wake: None, settled: false });
+    fn add_relay(
+        &mut self,
+        client: TurnClient,
+        server: String,
+        stream: Option<Sender<Vec<u8>>>,
+        sockets: &HostSockets,
+        now: Instant,
+    ) {
+        self.relays.push(Relay {
+            client,
+            server,
+            stream,
+            relayed: None,
+            peers: HashSet::new(),
+            wake: None,
+            settled: false,
+        });
         self.drive(self.relays.len() - 1, sockets, now);
+    }
+
+    /// The TURN server leg of a route whose local candidate is the relayed
+    /// address `relayed`.
+    pub fn leg(&self, relayed: SocketAddr) -> Option<RelayLeg> {
+        let relay = self.relays.iter().find(|relay| relay.relayed == Some(relayed))?;
+        let protocol = match relay.client {
+            TurnClient::Udp(_) => "udp",
+            TurnClient::Tcp(_) => "tcp",
+            TurnClient::Tls(_) => "tls",
+        };
+        Some(RelayLeg { server: relay.server.clone(), protocol })
     }
 
     /// Sends due STUN requests and ends the queries whose time ran out.
@@ -577,7 +625,8 @@ impl Relays {
         }
     }
 
-    /// Removes the allocations on the servers when the transport ends.
+    /// Removes the allocations on the servers when the transport ends. The
+    /// writers of TCP connections send what is queued and then close them.
     pub fn close(&mut self, sockets: &HostSockets) {
         let now = Instant::now();
         let clock = self.clock(now);
@@ -587,24 +636,41 @@ impl Relays {
                     relay.write(transmit.from, transmit.to, transmit.data.as_ref(), sockets);
                 }
             }
-            if let Some(stream) = &relay.stream {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
+            relay.stream = None;
         }
     }
 }
 
 impl Relay {
-    fn write(&mut self, from: SocketAddr, to: SocketAddr, data: &[u8], sockets: &HostSockets) {
-        match &mut self.stream {
-            Some(stream) => {
-                if let Err(error) = stream.write_all(data) {
-                    tracing::debug!(%error, server = %to, "write to the TURN server failed");
+    fn write(&self, from: SocketAddr, to: SocketAddr, data: &[u8], sockets: &HostSockets) {
+        match &self.stream {
+            Some(queue) => {
+                if queue.try_send(data.to_vec()).is_err() {
+                    tracing::trace!(server = %to, "datagram for a full or closed TURN connection dropped");
                 }
             }
             None => sockets.send(from, to, data),
         }
     }
+}
+
+/// Starts the thread that writes queued messages to a TURN server's TCP
+/// connection. It shuts the connection down when the queue's sender is gone
+/// or a write fails, and the reader then reports the end.
+fn start_writer(stream: TcpStream) -> std::io::Result<Sender<Vec<u8>>> {
+    stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT))?;
+    let (queue, pending) = crossbeam_channel::bounded::<Vec<u8>>(STREAM_QUEUE);
+    std::thread::Builder::new().name("arc-turn-write".into()).spawn(move || {
+        let mut stream = stream;
+        for data in pending {
+            if let Err(error) = stream.write_all(&data) {
+                tracing::info!(%error, "write to the TURN server failed");
+                break;
+            }
+        }
+        let _ = stream.shutdown(Shutdown::Both);
+    })?;
+    Ok(queue)
 }
 
 /// The host socket that the system's routes use to reach the server.
