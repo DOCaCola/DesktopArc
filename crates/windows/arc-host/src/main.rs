@@ -177,6 +177,7 @@ fn log_to_file(paths: &Paths) -> WorkerGuard {
         .with_writer(writer)
         .with_ansi(false)
         .init();
+    log_panics();
     guard
 }
 
@@ -188,4 +189,13 @@ fn log_to_stderr() {
         )
         .with_writer(std::io::stderr)
         .init();
+}
+
+/// Logs a panic in any thread, which the service's missing console would lose.
+fn log_panics() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(thread = std::thread::current().name().unwrap_or("unnamed"), "{info}");
+        default_hook(info);
+    }));
 }
