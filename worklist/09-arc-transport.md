@@ -31,7 +31,7 @@ The WebRTC peer connection on str0m, with UDP sockets in the host's ICE port ran
 
 ## Later
 
-- [ ] Server-reflexive candidates, TURN client, and port mappings, Phase 2 and spike S10
+- [x] Server-reflexive candidates, TURN client, and port mappings, Phase 2 and spike S10. `TransportConfig` takes STUN and TURN servers, a candidate policy for all, direct-only, or relay-only candidates, and an HTTP proxy for TURN over TCP and TLS. TURN over UDP and TCP was tested with a local coturn and arc-probe's relay check, TURN over TLS is untested, and the statistics name the route `udp` for a relay reached over TCP. `port_mapping` asks the gateway for a mapping through PCP, NAT-PMP, and UPnP IGD in that order, offers it as a server-reflexive candidate, renews it at half the lease, and deletes it when the transport stops. Tested with a simulated router, the test network's router refuses all three
 - [ ] ICE restart on client network changes
 - [ ] Decision between str0m and libwebrtc in spike S3
 - [ ] Fuzz targets for each network parser
