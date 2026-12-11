@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use arc_broker::App;
-use arc_broker::config::{Config, Registration, RelayConfig};
+use arc_broker::config::Config;
 use arc_broker_proto::enroll::{
     AUTHORIZE_PATH, AuthorizeRequest, AuthorizeResponse, DeviceDescription, ENROLL_PATH, EnrollRequest, Enrolled,
     ErrorCode, ErrorResponse, TOKEN_PATH, TokenRequest,
@@ -38,17 +38,19 @@ async fn start() -> Broker {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let origin = format!("http://{address}");
-    let config = Config {
-        listen: address,
-        public_url: format!("{origin}/"),
-        tls: None,
-        database: directory.path().join("broker.sqlite"),
-        registration: Registration::Closed,
-        relays: Some(RelayConfig {
-            urls: vec!["turn:turn.example.com:3478?transport=udp".into()],
-            secret: "secret".into(),
-        }),
-    };
+    let config = Config::parse(&format!(
+        r#"
+listen = "{address}"
+public_url = "{origin}/"
+database = "{database}"
+
+[relays]
+urls = ["turn:turn.example.com:3478?transport=udp"]
+secret = "secret"
+"#,
+        database = directory.path().join("broker.sqlite").display(),
+    ))
+    .unwrap();
     let app = App::open(config).unwrap();
     let service = arc_broker::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
@@ -266,4 +268,10 @@ async fn connect_requests_are_rate_limited() {
             _ => assert_eq!(reason, ConnectFailure::UnknownHost),
         }
     }
+
+    // Leaving removes the device from the account.
+    send(&mut socket, &ToBroker::Leave).await;
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await.unwrap();
+    assert!(matches!(closed, Some(Ok(Message::Close(_))) | None));
+    assert!(store.devices(account.id).unwrap().is_empty());
 }

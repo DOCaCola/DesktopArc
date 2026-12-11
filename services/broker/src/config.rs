@@ -23,6 +23,9 @@ pub struct Config {
     #[serde(default)]
     pub registration: Registration,
     pub relays: Option<RelayConfig>,
+    /// The origin of `public_url`, computed at load.
+    #[serde(skip)]
+    origin: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -52,11 +55,19 @@ pub struct RelayConfig {
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Config> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        Config::parse(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
-    /// The public URL without a trailing slash, which devices sign as the origin.
+    pub fn parse(text: &str) -> anyhow::Result<Config> {
+        let mut config: Config = toml::from_str(text)?;
+        let url = url::Url::parse(&config.public_url).with_context(|| format!("public_url {}", config.public_url))?;
+        config.origin = url.origin().ascii_serialization();
+        Ok(config)
+    }
+
+    /// Scheme, host, and a port other than the scheme's default, as in
+    /// `https://broker.example.com`, which devices sign.
     pub fn origin(&self) -> &str {
-        self.public_url.trim_end_matches('/')
+        &self.origin
     }
 }

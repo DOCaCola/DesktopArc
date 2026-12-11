@@ -275,6 +275,9 @@ impl Hub {
             ToBroker::Connect { request_id, host, mode } => self.connect(device_id, request_id, &host, mode)?,
             ToBroker::Signal { session_id, signal } => self.signal(device_id, session_id, signal),
             ToBroker::Presence { users, user_count } => self.presence(device_id, users, user_count),
+            ToBroker::Leave => {
+                self.remove_device(device_id)?;
+            }
         }
         Ok(())
     }

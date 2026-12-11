@@ -94,6 +94,9 @@ pub enum ToBroker {
         users: Vec<String>,
         user_count: u32,
     },
+    /// The device leaves its account. The broker removes its record and
+    /// closes the connection, and the device enrolls again to come back.
+    Leave,
 }
 
 /// Messages from the broker to a device.
