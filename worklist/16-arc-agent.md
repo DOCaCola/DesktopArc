@@ -12,6 +12,7 @@ The session agent in the console session. Design references are [03](../design/0
 - [x] Cursor shapes sent once by hash, positions with the last applied pointer sequence
 - [x] Input injection on the input desktop
 - [x] WASAPI loopback on the default or a chosen endpoint, following default device changes, Opus into the ring
+- [x] List of the active render endpoints with friendly names and the default, checked every 2 s and reported on change
 - [x] Clipboard listener, delayed rendering, sensitive markers, pause on the secure desktop
 - [x] Capture hints for automatic game mode from the confined and hidden cursor
 - [x] Lock key reports

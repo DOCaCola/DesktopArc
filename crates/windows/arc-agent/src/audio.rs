@@ -13,12 +13,17 @@ use std::time::{Duration, Instant};
 
 use arc_audio::{HOST_SOUND_KBPS, OpusEncoder, SAMPLE_RATE};
 use arc_ipc_win::ring::{FrameRecord, RecordKind};
+use arc_proto::v1::agent_event::Body as Event;
+use arc_proto::v1::{AudioEndpoint, AudioEndpoints};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
-    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, IAudioCaptureClient,
+    IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
+};
 use windows::core::HSTRING;
 
 use crate::Shared;
@@ -31,6 +36,57 @@ const BUFFER_DURATION: i64 = 200_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// How often the agent looks for added, removed, or renamed render endpoints.
+const ENDPOINT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Reports the active render endpoints to the service once, and again
+/// whenever they change, so clients can offer them.
+pub fn watch_endpoints(shared: Arc<Shared>) -> std::io::Result<()> {
+    std::thread::Builder::new().name("audio-endpoints".into()).spawn(move || {
+        if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
+            tracing::warn!(%error, "COM did not start on the endpoint thread");
+            return;
+        }
+        let enumerator: IMMDeviceEnumerator = match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+            Ok(enumerator) => enumerator,
+            Err(error) => {
+                tracing::warn!(%error, "audio device enumerator unavailable, so clients get no endpoint list");
+                return;
+            }
+        };
+        let mut reported: Option<AudioEndpoints> = None;
+        loop {
+            match render_endpoints(&enumerator) {
+                Ok(endpoints) if reported.as_ref() != Some(&endpoints) => {
+                    shared.events.send(Event::AudioEndpoints(endpoints.clone()));
+                    reported = Some(endpoints);
+                }
+                Ok(_) => {}
+                Err(error) => tracing::debug!(%error, "render endpoints could not be listed"),
+            }
+            std::thread::sleep(ENDPOINT_CHECK_INTERVAL);
+        }
+    })?;
+    Ok(())
+}
+
+/// The active render endpoints with their friendly names. A host without
+/// any endpoint has no default either.
+fn render_endpoints(enumerator: &IMMDeviceEnumerator) -> windows::core::Result<AudioEndpoints> {
+    let default_id =
+        unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.and_then(|device| id_of(&device)).ok();
+    let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
+    let count = unsafe { collection.GetCount()? };
+    let mut endpoints = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let device = unsafe { collection.Item(index)? };
+        let id = id_of(&device)?;
+        let properties = unsafe { device.OpenPropertyStore(STGM_READ)? };
+        let name = unsafe { properties.GetValue(&PKEY_Device_FriendlyName)? }.to_string();
+        endpoints.push(AudioEndpoint { is_default: default_id.as_deref() == Some(id.as_str()), id, name });
+    }
+    Ok(AudioEndpoints { endpoints })
+}
 
 /// A running capture. Dropping it stops the capture thread.
 pub struct AudioCapture {

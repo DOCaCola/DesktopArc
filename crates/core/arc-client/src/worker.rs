@@ -44,8 +44,9 @@ use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
     AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, CodecPreference, CursorImage, CursorPlacement,
-    HostIdentity, HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute, QualityPreference, SessionDelegate,
-    SessionEnd, SessionState, SignInOption, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings,
+    HostAudioEndpoint, HostIdentity, HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute, QualityPreference,
+    SessionDelegate, SessionEnd, SessionState, SignInOption, StreamStatistics, StreamedDisplayInfo, VideoCodecKind,
+    VideoSettings,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -361,7 +362,7 @@ impl Worker {
                 }
                 Ok(Request::VideoSettings(settings)) => apply_video_settings(&mut self.stream_settings, settings),
                 Ok(Request::AudioSettings(settings)) => {
-                    apply_audio_settings(&mut self.stream_settings, settings);
+                    apply_audio_settings(&mut self.stream_settings, &settings);
                     self.sound.set_playout(settings.sync_delay_ms, settings.low_latency);
                 }
                 Ok(Request::Clipboard(request)) => {
@@ -455,7 +456,7 @@ impl Worker {
                 }
             }
             Request::AudioSettings(settings) => {
-                apply_audio_settings(&mut self.stream_settings, settings);
+                apply_audio_settings(&mut self.stream_settings, &settings);
                 self.sound.set_playout(settings.sync_delay_ms, settings.low_latency);
                 if self.resume_token.is_some() {
                     self.send_control(Body::StreamSettings(self.stream_settings.clone()))?;
@@ -761,6 +762,16 @@ impl Worker {
             Body::HostLog(tail) => {
                 self.delegate.on_host_log(tail.name, tail.size, String::from_utf8_lossy(&tail.text).into_owned())
             }
+            Body::AudioEndpoints(list) => self.delegate.on_host_audio_endpoints(
+                list.endpoints
+                    .into_iter()
+                    .map(|endpoint| HostAudioEndpoint {
+                        id: endpoint.id,
+                        name: endpoint.name,
+                        is_default: endpoint.is_default,
+                    })
+                    .collect(),
+            ),
             other => tracing::debug!(?other, "control message not handled"),
         }
         Ok(())
@@ -876,9 +887,11 @@ fn apply_video_settings(stream: &mut StreamSettings, settings: VideoSettings) {
 }
 
 /// Puts the client's sound settings into the stream settings for the host.
-fn apply_audio_settings(stream: &mut StreamSettings, settings: AudioSettings) {
+/// An empty endpoint identifier selects the host's default output.
+fn apply_audio_settings(stream: &mut StreamSettings, settings: &AudioSettings) {
     stream.audio_enabled = settings.enabled;
     stream.high_audio_quality = settings.high_quality;
+    stream.audio_endpoint_id = settings.endpoint_id.clone().unwrap_or_default();
 }
 
 fn mark_paused(paused_displays: &mut HashSet<u32>, display: u32, paused: bool) {

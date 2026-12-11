@@ -283,6 +283,9 @@ impl HostLoop {
         if let Some(hint) = &self.capture_hint {
             self.send_control(Body::CaptureHint(*hint));
         }
+        if let Some(endpoints) = &self.audio_endpoints {
+            self.send_control(Body::AudioEndpoints(endpoints.clone()));
+        }
     }
 
     fn stream_settings(&mut self, settings: StreamSettings) {
@@ -476,6 +479,10 @@ impl HostLoop {
             Event::LockKeys(keys) => {
                 self.lock_keys = Some(keys);
                 self.forward_control(Body::LockKeys(keys));
+            }
+            Event::AudioEndpoints(endpoints) => {
+                self.forward_control(Body::AudioEndpoints(endpoints.clone()));
+                self.audio_endpoints = Some(endpoints);
             }
             Event::EncoderStatistics(statistics) => self.statistics(statistics),
             Event::LocalRestoreRequested(_) => self.local_restore(),

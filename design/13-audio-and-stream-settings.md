@@ -16,6 +16,7 @@ Both directions use Opus over WebRTC audio tracks with 10 ms frames ([05](05-con
 ### Windows hosts
 
 - The agent captures a render endpoint with WASAPI loopback at 48 kHz. The host settings and the session menu offer Default device, which follows changes of the Windows default, or one specific endpoint by its ID.
+- The host sends the active render endpoints with their names and the current default after sign-in and whenever the list changes. The agent checks the list every 2 seconds.
 - When a chosen endpoint disappears, the session menu shows it as unavailable and sound stops until it returns or the user picks another endpoint.
 - Capturing a single app, or everything except one app, uses process loopback, which Microsoft documents for Windows 10 build 20348 and later. It follows in Phase 4 ([AUDIOCLIENT_ACTIVATION_TYPE](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ne-audioclientactivationparams-audioclient_activation_type)).
 - Opus encodes stereo at 128 kbps by default and 256 kbps in the high setting. Multichannel sound follows later.
