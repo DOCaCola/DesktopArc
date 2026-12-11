@@ -30,6 +30,13 @@ struct SessionCommands: Commands {
                     .keyboardShortcut("-", modifiers: appShortcutModifiers)
             }
             .disabled(videoView == nil)
+            let session = windows.keySession
+            Toggle("Show Statistics", isOn: Binding(
+                get: { session?.menuState.showsStatistics ?? false },
+                set: { session?.setShowsStatistics($0) }
+            ))
+            .keyboardShortcut("i", modifiers: appShortcutModifiers)
+            .disabled(session == nil)
             Divider()
         }
         CommandMenu("Session") {
@@ -66,6 +73,9 @@ private struct SessionMenu: View {
             }
         }
         .disabled(!isStreaming)
+        Divider()
+        StreamSettingsPickers(settings: stream, screenRate: state?.screenRate ?? 60)
+            .disabled(session == nil)
         Divider()
         Picker("Key Layout", selection: keyLayout) {
             Text("Mac (Control, Option, Command)").tag(Platform.mac)
@@ -118,6 +128,13 @@ private struct SessionMenu: View {
         Binding(
             get: { state?.capturesSystemShortcuts ?? false },
             set: { session?.setCapturesSystemShortcuts($0) }
+        )
+    }
+
+    private var stream: Binding<StreamSettings> {
+        Binding(
+            get: { state?.stream ?? StreamSettings() },
+            set: { session?.setStream($0) }
         )
     }
 }

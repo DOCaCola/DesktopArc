@@ -22,11 +22,17 @@ final class SessionMenuState {
     var lockKeys: LockKeyState?
     /// System shortcuts such as Command-Tab go to the host.
     var capturesSystemShortcuts = UserDefaults.standard.bool(forKey: AppSettings.systemShortcutsInSessions)
+    var stream: StreamSettings
+    /// Refresh rate of the screen the window is on, for Match Display.
+    var screenRate = 60
+    /// The statistics overlay shows over the video.
+    var showsStatistics = UserDefaults.standard.bool(forKey: AppSettings.showsStatistics)
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
-    init(isSaved: Bool) {
+    init(isSaved: Bool, stream: StreamSettings) {
         self.isSaved = isSaved
+        self.stream = stream
     }
 
     /// The key layout the session applies, known once the host answered.
@@ -85,6 +91,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var hostAnswered = false
     private let decoder: VideoDecoder
     private let statusLabel = NSTextField(labelWithString: "")
+    private let statisticsLabel = NSTextField(labelWithString: "")
+    private let statisticsOverlay = OverlayView()
+    /// Seconds in a row in which the network carried less than a fixed rate.
+    private var congestedSeconds = 0
     private let displayPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let sendKeysToolbarMenu = NSMenu(title: "Send Keys")
     private var session: ClientSession?
@@ -98,7 +108,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         self.computer = computer
         self.computers = computers
         self.nearby = nearby
-        menuState = SessionMenuState(isSaved: isSaved)
+        menuState = SessionMenuState(isSaved: isSaved, stream: computer.stream ?? StreamSettings())
         let videoView = VideoView()
         self.videoView = videoView
         decoder = VideoDecoder(
@@ -150,6 +160,27 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             statusLabel.centerYAnchor.constraint(equalTo: content.centerYAnchor),
             statusLabel.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, constant: -40),
         ])
+
+        statisticsLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        statisticsLabel.maximumNumberOfLines = 0
+        statisticsLabel.stringValue = "Waiting for statistics…"
+        statisticsLabel.translatesAutoresizingMaskIntoConstraints = false
+        statisticsOverlay.material = .hudWindow
+        statisticsOverlay.state = .active
+        statisticsOverlay.wantsLayer = true
+        statisticsOverlay.layer?.cornerRadius = 8
+        statisticsOverlay.translatesAutoresizingMaskIntoConstraints = false
+        statisticsOverlay.addSubview(statisticsLabel)
+        statisticsOverlay.isHidden = !menuState.showsStatistics
+        content.addSubview(statisticsOverlay)
+        NSLayoutConstraint.activate([
+            statisticsLabel.leadingAnchor.constraint(equalTo: statisticsOverlay.leadingAnchor, constant: 10),
+            statisticsLabel.trailingAnchor.constraint(equalTo: statisticsOverlay.trailingAnchor, constant: -10),
+            statisticsLabel.topAnchor.constraint(equalTo: statisticsOverlay.topAnchor, constant: 8),
+            statisticsLabel.bottomAnchor.constraint(equalTo: statisticsOverlay.bottomAnchor, constant: -8),
+            statisticsOverlay.leadingAnchor.constraint(equalTo: content.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            statisticsOverlay.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor, constant: 12),
+        ])
         window.contentView = content
         window.initialFirstResponder = videoView
     }
@@ -191,6 +222,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         // sink before it lets go of the session.
         arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoder).toOpaque())
         self.session = session
+        // The core sends the settings after sign-in and after every resume.
+        applyVideoSettings()
     }
 
     /// A saved computer that also advertises on the local network keeps its
@@ -324,6 +357,52 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             let isOn = (item.representedObject as? SendKeysAction).flatMap(state.isOn)
             item.state = isOn == true ? .on : .off
         }
+    }
+
+    /// Updates the overlay with the stream's last second.
+    fileprivate func showStatistics(_ statistics: StreamStatistics) {
+        let isFixed = if case .fixed = menuState.stream.bandwidth { true } else { false }
+        congestedSeconds = isFixed && statistics.estimateKbps < statistics.targetKbps ? congestedSeconds + 1 : 0
+        var lines = [
+            statistics.encoder,
+            String(format: "%.1f fps received, %u encoded", statistics.receivedFps, statistics.encodedFrames),
+            "Received \(Self.mbps(statistics.receivedKbps)), sent \(Self.mbps(statistics.sentKbps))",
+            "Target \(Self.mbps(statistics.targetKbps)), estimate \(Self.mbps(statistics.estimateKbps))",
+            String(format: "Encode %.1f ms median, %.1f ms at 95%%", Double(statistics.encodeP50Us) / 1000, Double(statistics.encodeP95Us) / 1000),
+            "Keyframe requests \(statistics.keyframeRequests)",
+        ]
+        // Design document 13 warns after 2 seconds of congestion.
+        if congestedSeconds > 2 {
+            lines.append("The network carries less than the fixed rate")
+        }
+        statisticsLabel.stringValue = lines.joined(separator: "\n")
+    }
+
+    private static func mbps(_ kbps: UInt32) -> String {
+        String(format: "%.1f Mbps", Double(kbps) / 1000)
+    }
+
+    func setShowsStatistics(_ shows: Bool) {
+        menuState.showsStatistics = shows
+        statisticsOverlay.isHidden = !shows
+        // The next session starts with the overlay as the user left it.
+        UserDefaults.standard.set(shows, forKey: AppSettings.showsStatistics)
+    }
+
+    /// Applies the settings to the session and keeps them for the computer.
+    func setStream(_ settings: StreamSettings) {
+        menuState.stream = settings
+        computer.stream = settings
+        applyVideoSettings()
+        if menuState.isSaved {
+            computers.update(computer.id) { $0.stream = settings }
+        }
+    }
+
+    /// Match Display follows the refresh rate of the screen the window is on.
+    private func applyVideoSettings() {
+        menuState.screenRate = (window?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 60
+        session?.setVideoSettings(settings: menuState.stream.videoSettings(screenRate: menuState.screenRate))
     }
 
     /// The host sets its Caps Lock to the Mac's, which may have changed while another window had focus.
@@ -587,6 +666,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         showNameOverlay()
     }
 
+    func windowDidChangeScreen(_ notification: Notification) {
+        applyVideoSettings()
+    }
+
     /// Shows the computer's name for a moment at the top of the screen, so
     /// the user sees which computer fills it.
     private func showNameOverlay() {
@@ -781,6 +864,10 @@ private final class SessionEvents: SessionDelegate {
 
     func onError(message: String) {
         deliver { $0.showMessage(message) }
+    }
+
+    func onStatistics(statistics: StreamStatistics) {
+        deliver { $0.showStatistics(statistics) }
     }
 
     private func deliver(_ action: @escaping @MainActor (SessionWindowController) -> Void) {

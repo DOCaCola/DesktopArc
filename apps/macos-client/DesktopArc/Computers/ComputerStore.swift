@@ -116,6 +116,8 @@ struct Computer: Identifiable, Codable, Hashable {
     var isFavorite: Bool?
     /// Tags such as "Home" or "Work/Servers", where a slash nests a tag in another.
     var tags: [String]?
+    /// Computers without settings use the defaults of `StreamSettings`.
+    var stream: StreamSettings?
 
     init(name: String, address: String, port: UInt16) {
         self.name = name
