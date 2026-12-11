@@ -17,7 +17,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] VDD session lifecycle and restore at service start
 - [x] Local network advertising on Private and Domain networks, following network changes
 - [x] Install and uninstall steps for the service, firewall rules, SAS policy, and VDD
-- [x] Audit log without content
+- [x] Audit log without content. Every change of the client that owns input is audited as `input_owner` with the devices before and after, so a session that starts view-only shows as input taken at sign-in and given up right after. Tested with arc-probe
 - [x] Last lock key report and capture hint for clients that sign in after the agent reported them
 - [x] Forwarding of the agent's render endpoint list, and the last list for clients that sign in later
 - [x] Microphone on and off for sessions that own input, into the cable the agent reports, which is the endpoint from the host settings or a VB-CABLE it found, stopped on losing input and at session end, audited as `microphone_on`. The refusal without a cable is tested from the Mac and with arc-probe, playback is not
