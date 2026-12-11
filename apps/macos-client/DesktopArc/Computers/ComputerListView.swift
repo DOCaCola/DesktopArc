@@ -586,6 +586,8 @@ private struct ComputerEditor: View {
                     }
                     Toggle("Convert Mac shortcuts such as Command+C on Windows hosts", isOn: $keyboard.convertsShortcuts)
                         .disabled(keyboard.layout == .windows)
+                    Toggle("Send Option and Command only with the next key or when released", isOn: delaysModifiers)
+                        .help("Shortcuts that macOS handles itself, such as Command-Tab, then leave no key down on the remote computer")
                 }
                 Section("Key Mappings") {
                     ForEach(keyboard.mappings) { mapping in
@@ -648,6 +650,13 @@ private struct ComputerEditor: View {
         Binding(
             get: { computer.isFavorite == true },
             set: { computer.isFavorite = $0 }
+        )
+    }
+
+    private var delaysModifiers: Binding<Bool> {
+        Binding(
+            get: { keyboard.delaysModifiers ?? true },
+            set: { keyboard.delaysModifiers = $0 }
         )
     }
 

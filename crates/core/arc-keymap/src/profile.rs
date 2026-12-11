@@ -14,6 +14,11 @@
 //! conversion table turns it into Ctrl or into the table's combination, any
 //! other key sends it as the Windows key, and a Command key released on its
 //! own taps the Windows key.
+//!
+//! With delayed modifiers, Alt and the Windows key wait in the same way for
+//! the next key or click, and go out as a tap when released on their own.
+//! A Mac shortcut that macOS handles itself, such as Command+Tab, then
+//! leaves no key on the host that opens the Start menu or a menu bar.
 
 use crate::{is_modifier, usage};
 
@@ -54,12 +59,22 @@ pub struct KeyboardProfile {
     pub layout: KeyLayout,
     /// Applies while the layout is the client's own, design document 11.
     pub shortcut_conversions: bool,
+    /// Alt and the Windows key reach the host only with the next key or
+    /// click, or as a tap when released on their own.
+    pub delays_modifiers: bool,
 }
 
 impl KeyboardProfile {
-    /// The client's own layout, with shortcut conversions when the host runs another platform.
+    /// The client's own layout, with shortcut conversions when the host runs
+    /// another platform, and delayed modifiers on Macs, whose own shortcuts
+    /// start with Option and Command.
     pub fn default_for(client: Platform, host: Platform) -> KeyboardProfile {
-        KeyboardProfile { remaps: Vec::new(), layout: KeyLayout::of(client), shortcut_conversions: client != host }
+        KeyboardProfile {
+            remaps: Vec::new(),
+            layout: KeyLayout::of(client),
+            shortcut_conversions: client != host,
+            delays_modifiers: client == Platform::Mac,
+        }
     }
 }
 
@@ -93,6 +108,8 @@ pub struct Keyboard {
     held: Vec<HeldKey>,
     /// Command keys whose Windows key the host has not received yet.
     pending_command: Vec<u16>,
+    /// Delayed Alt and Windows keys that the host has not received yet.
+    pending_modifiers: Vec<u16>,
     /// The host holds Ctrl in place of Command for a converted shortcut.
     command_as_ctrl: bool,
     /// A shortcut used the pending Command keys, so releasing them taps nothing.
@@ -107,6 +124,7 @@ impl Keyboard {
             profile: KeyboardProfile::default_for(client, host),
             held: Vec::new(),
             pending_command: Vec::new(),
+            pending_modifiers: Vec::new(),
             command_as_ctrl: false,
             command_used: false,
         }
@@ -121,6 +139,7 @@ impl Keyboard {
     pub fn release_all(&mut self) {
         self.held.clear();
         self.pending_command.clear();
+        self.pending_modifiers.clear();
         self.command_as_ctrl = false;
         self.command_used = false;
     }
@@ -132,12 +151,13 @@ impl Keyboard {
     /// A mouse button goes down. Command+click becomes Ctrl+click, which
     /// extends a selection on Windows as Command+click does on a Mac.
     pub fn button_down(&mut self) -> Vec<KeyAction> {
+        let mut actions = self.send_pending_modifiers();
         if !self.pending_command.is_empty() && !self.command_as_ctrl {
             self.command_used = true;
             self.command_as_ctrl = true;
-            return vec![KeyAction::Down(usage::LEFT_CTRL)];
+            actions.push(KeyAction::Down(usage::LEFT_CTRL));
         }
-        Vec::new()
+        actions
     }
 
     /// Presses `keys` in order and releases them in reverse, past remaps, the
@@ -183,6 +203,13 @@ impl Keyboard {
     }
 
     fn press_key(&mut self, key: u16, held: &mut HeldKey, actions: &mut Vec<KeyAction>) {
+        let converts_command = self.converts() && is_command(key);
+        if self.profile.delays_modifiers && (is_alt(key) || is_command(key)) && !converts_command {
+            self.pending_modifiers.push(key);
+            held.sent.push(key);
+            return;
+        }
+        actions.extend(self.send_pending_modifiers());
         if !self.converts() {
             actions.push(KeyAction::Down(key));
             held.sent.push(key);
@@ -241,18 +268,26 @@ impl Keyboard {
         let held = self.held.remove(index);
         let mut actions = Vec::new();
         for &key in held.sent.iter().rev() {
-            match self.pending_command.iter().position(|&pending| pending == key) {
-                Some(pending) => {
-                    self.pending_command.remove(pending);
-                    self.release_pending_command(key, &mut actions);
-                }
-                None => actions.push(KeyAction::Up(key)),
+            if let Some(pending) = self.pending_command.iter().position(|&pending| pending == key) {
+                self.pending_command.remove(pending);
+                self.release_pending_command(key, &mut actions);
+            } else if let Some(pending) = self.pending_modifiers.iter().position(|&pending| pending == key) {
+                // Released on its own, the modifier taps.
+                self.pending_modifiers.remove(pending);
+                actions.extend([KeyAction::Down(key), KeyAction::Up(key)]);
+            } else {
+                actions.push(KeyAction::Up(key));
             }
         }
         let still_held: Vec<u16> =
             held.lifted.into_iter().filter(|&key| self.host_held().any(|held| held == key)).collect();
         actions.extend(still_held.into_iter().map(KeyAction::Down));
         actions
+    }
+
+    /// The delayed modifiers go down before the key or click that follows them.
+    fn send_pending_modifiers(&mut self) -> Vec<KeyAction> {
+        self.pending_modifiers.drain(..).map(KeyAction::Down).collect()
     }
 
     /// A Command key the host never received comes up. Released on its own
@@ -282,12 +317,12 @@ impl Keyboard {
         }
     }
 
-    /// Keys the host holds down, without the pending Command keys.
+    /// Keys the host holds down, without the pending Command keys and delayed modifiers.
     fn host_held(&self) -> impl Iterator<Item = u16> + '_ {
         self.held
             .iter()
             .flat_map(|held| held.sent.iter().copied())
-            .filter(|key| !self.pending_command.contains(key))
+            .filter(|key| !self.pending_command.contains(key) && !self.pending_modifiers.contains(key))
             .chain(self.command_as_ctrl.then_some(usage::LEFT_CTRL))
     }
 
@@ -454,5 +489,52 @@ mod tests {
         keyboard.key(LEFT_GUI, true);
         assert_eq!(keyboard.combination(&[LEFT_ALT, TAB]), [Down(LEFT_ALT), Down(TAB), Up(TAB), Up(LEFT_ALT)]);
         assert_eq!(keyboard.key(LEFT_GUI, false), [Down(LEFT_GUI), Up(LEFT_GUI)]);
+    }
+
+    #[test]
+    fn option_waits_for_the_next_key() {
+        let mut keyboard = mac_on_windows();
+        let actions = run(&mut keyboard, &[(LEFT_ALT, true), (F, true), (F, false), (LEFT_ALT, false)]);
+        assert_eq!(actions, [Down(LEFT_ALT), Down(F), Up(F), Up(LEFT_ALT)]);
+        assert_eq!(keyboard.key(LEFT_ALT, true), []);
+    }
+
+    #[test]
+    fn option_alone_taps_alt() {
+        let mut keyboard = mac_on_windows();
+        assert_eq!(run(&mut keyboard, &[(LEFT_ALT, true), (LEFT_ALT, false)]), [Down(LEFT_ALT), Up(LEFT_ALT)]);
+    }
+
+    #[test]
+    fn option_click_sends_alt_before_the_click() {
+        let mut keyboard = mac_on_windows();
+        let mut actions = keyboard.key(LEFT_ALT, true);
+        actions.extend(keyboard.button_down());
+        actions.extend(keyboard.key(LEFT_ALT, false));
+        assert_eq!(actions, [Down(LEFT_ALT), Up(LEFT_ALT)]);
+    }
+
+    #[test]
+    fn a_shortcut_that_macos_handles_leaves_nothing_on_the_host() {
+        let mut keyboard = mac_on_windows();
+        keyboard.set_profile(KeyboardProfile {
+            layout: KeyLayout::Windows,
+            ..KeyboardProfile::default_for(Platform::Mac, Platform::Windows)
+        });
+        // Command goes down, macOS takes Tab for the app switcher, and the window loses focus.
+        assert_eq!(keyboard.key(LEFT_GUI, true), []);
+        keyboard.release_all();
+        assert_eq!(keyboard.key(LEFT_GUI, false), []);
+    }
+
+    #[test]
+    fn modifiers_go_out_at_once_without_the_delay() {
+        let mut keyboard = mac_on_windows();
+        keyboard.set_profile(KeyboardProfile {
+            delays_modifiers: false,
+            ..KeyboardProfile::default_for(Platform::Mac, Platform::Windows)
+        });
+        assert_eq!(keyboard.key(LEFT_ALT, true), [Down(LEFT_ALT)]);
+        assert_eq!(keyboard.key(LEFT_ALT, false), [Up(LEFT_ALT)]);
     }
 }
