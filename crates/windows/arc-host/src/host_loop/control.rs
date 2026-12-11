@@ -115,7 +115,7 @@ impl HostLoop {
         } else {
             session.client_paused.remove(&pause.display);
         }
-        tracing::debug!(display = pause.display, paused = pause.paused, "the client paused or resumed video");
+        tracing::info!(display = pause.display, paused = pause.paused, "the client paused or resumed video");
         self.apply_pauses();
         if !pause.paused {
             self.agent.send(Command::RequestKeyframe(RequestKeyframe { display: pause.display }));
