@@ -1,0 +1,17 @@
+[package]
+name = "arc-encode-win"
+description = "DesktopArc video encoders on Windows hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arc-ipc-win.workspace = true
+arc-proto.workspace = true
+openh264.workspace = true
+openh264-sys2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+windows.workspace = true

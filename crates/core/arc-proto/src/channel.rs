@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Data channel labels and delivery settings from design document 05.
+
+/// How a data channel delivers messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Reliable and ordered.
+    Reliable,
+    /// Unordered without retransmissions.
+    Unreliable,
+}
+
+/// A data channel of the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Channel {
+    Control,
+    Input,
+    Pointer,
+    Cursor,
+    CursorPos,
+    Clipboard,
+}
+
+impl Channel {
+    pub const ALL: [Channel; 6] =
+        [Channel::Control, Channel::Input, Channel::Pointer, Channel::Cursor, Channel::CursorPos, Channel::Clipboard];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Channel::Control => "control",
+            Channel::Input => "input",
+            Channel::Pointer => "pointer",
+            Channel::Cursor => "cursor",
+            Channel::CursorPos => "cursor-pos",
+            Channel::Clipboard => "clipboard",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Channel> {
+        Channel::ALL.into_iter().find(|channel| channel.label() == label)
+    }
+
+    pub fn delivery(self) -> Delivery {
+        match self {
+            Channel::Pointer | Channel::CursorPos => Delivery::Unreliable,
+            Channel::Control | Channel::Input | Channel::Cursor | Channel::Clipboard => Delivery::Reliable,
+        }
+    }
+}

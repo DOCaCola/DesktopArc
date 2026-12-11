@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! arc-host, the DesktopArc service of Windows hosts, design document 04.
+//!
+//! The service runs as LocalSystem in session 0. It owns the direct-mode
+//! listener, local network advertising, the WebRTC transport, sign-in, the
+//! VDD device, and the audit log, and it supervises one arc-agent in the
+//! active console session. Setup calls the same binary to install and
+//! uninstall the service and its system changes, design document 14.
+
+mod agent;
+mod audit;
+mod auth;
+mod com;
+mod config;
+mod discovery;
+mod displays;
+mod firewall;
+mod host_loop;
+mod install;
+mod keystore;
+mod listener;
+mod paths;
+mod runtime;
+mod service;
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use tracing_appender::non_blocking::WorkerGuard;
+
+use crate::install::{InstallOptions, VddPackage};
+use crate::paths::Paths;
+
+#[derive(Parser, Debug)]
+#[command(name = "arc-host", version, about = "DesktopArc host service")]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Runs as the Windows service. The service control manager starts this.
+    Run,
+    /// Runs the host in this console until Ctrl+C. Needs the SYSTEM account,
+    /// because the agent starts in the console session.
+    Console,
+    /// Installs the service, the firewall rules, the SAS policy, and optionally VDD.
+    Install {
+        /// Leaves VDD out and removes a VDD that DesktopArc installed before.
+        #[arg(long)]
+        no_vdd: bool,
+        /// Turns local network advertising off in the host settings.
+        #[arg(long)]
+        no_advertise: bool,
+        /// Directory of the bundled VDD driver package.
+        #[arg(long, required_unless_present = "no_vdd")]
+        vdd_package: Option<PathBuf>,
+        /// Pinned SHA-256 of the VDD driver package in hex.
+        #[arg(long, required_unless_present = "no_vdd")]
+        vdd_sha256: Option<String>,
+    },
+    /// Reverses every step of `install`.
+    Uninstall,
+    /// Adds or removes VDD after installation, for the host settings.
+    Vdd {
+        #[command(subcommand)]
+        action: VddAction,
+    },
+    /// Turns VDD off so Windows brings the physical monitors back. The
+    /// service restores the saved layout the next time it starts.
+    RestoreDisplays,
+}
+
+#[derive(Subcommand, Debug)]
+enum VddAction {
+    Add {
+        /// Directory of the VDD driver package.
+        #[arg(long)]
+        package: PathBuf,
+        /// Pinned SHA-256 of the package in hex.
+        #[arg(long)]
+        sha256: String,
+    },
+    Remove,
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let paths = Paths::locate()?;
+    match args.command {
+        Command::Run => {
+            paths.prepare()?;
+            let _log_guard = log_to_file(&paths);
+            service::dispatch()
+        }
+        Command::Console => {
+            paths.prepare()?;
+            log_to_stderr();
+            runtime::run(runtime::Stop::Console, crossbeam_channel::never())
+        }
+        Command::Install { no_vdd, no_advertise, vdd_package, vdd_sha256 } => {
+            log_to_stderr();
+            let vdd = match (no_vdd, vdd_package, vdd_sha256) {
+                (false, Some(directory), Some(sha256)) => Some(VddPackage { directory, sha256 }),
+                _ => None,
+            };
+            install::install(&paths, &InstallOptions { vdd, advertise: !no_advertise })
+        }
+        Command::Uninstall => {
+            log_to_stderr();
+            install::uninstall(&paths)
+        }
+        Command::Vdd { action } => {
+            log_to_stderr();
+            match action {
+                VddAction::Add { package, sha256 } => {
+                    install::add_vdd(&paths, &VddPackage { directory: package, sha256 })
+                }
+                VddAction::Remove => install::remove_vdd_command(&paths),
+            }
+        }
+        Command::RestoreDisplays => {
+            log_to_stderr();
+            displays::turn_off_vdd()?;
+            tracing::info!("VDD is off, the service restores the saved layout when it starts");
+            Ok(())
+        }
+    }
+}
+
+fn log_to_file(paths: &Paths) -> WorkerGuard {
+    let appender = tracing_appender::rolling::daily(&paths.logs, "arc-host.log");
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(writer)
+        .with_ansi(false)
+        .init();
+    guard
+}
+
+fn log_to_stderr() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(std::io::stderr)
+        .init();
+}

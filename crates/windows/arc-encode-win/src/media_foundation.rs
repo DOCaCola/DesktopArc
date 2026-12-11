@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Hardware H.264 and HEVC encoders through Media Foundation.
+//!
+//! Hardware encoder MFTs are asynchronous. They ask for input and announce
+//! output through events. The encoder keeps one frame in flight with low
+//! latency mode, constant bitrate, no B-frames, and a long GOP, and it forces
+//! keyframes on request.
+
+use std::mem::ManuallyDrop;
+
+use arc_proto::v1::Codec;
+use windows::Win32::Foundation::LUID;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Media::MediaFoundation::{
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFAttributes, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+    MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput, METransformNeedInput, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+    MFNominalRange_16_235, MFSTARTUP_FULL, MFSampleExtension_CleanPoint, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+    MFTEnum2, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
+    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{GUID, Interface, PWSTR};
+
+use crate::convert::Nv12Converter;
+use crate::{EncodeError, EncodedFrame, EncoderSettings, VideoEncoder};
+
+/// GOP length in seconds. Keyframes come on request, so the GOP only bounds
+/// recovery when a request gets lost.
+const GOP_SECONDS: u32 = 600;
+
+pub fn startup() -> Result<(), EncodeError> {
+    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
+    Ok(())
+}
+
+fn subtype(codec: Codec) -> GUID {
+    match codec {
+        Codec::Hevc => MFVideoFormat_HEVC,
+        _ => MFVideoFormat_H264,
+    }
+}
+
+/// Hardware encoders on one adapter for one codec, by friendly name.
+fn enumerate(adapter: LUID, codec: Codec) -> Result<Vec<(String, IMFActivate)>, EncodeError> {
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
+    let mut attributes: Option<IMFAttributes> = None;
+    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    unsafe {
+        MFCreateAttributes(&mut attributes, 1)?;
+        let attributes = attributes.expect("MFCreateAttributes succeeded without attributes");
+        let luid_bytes: [u8; 8] = std::mem::transmute(adapter);
+        attributes.SetBlob(&MFT_ENUM_ADAPTER_LUID, &luid_bytes)?;
+        MFTEnum2(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input),
+            Some(&output),
+            &attributes,
+            &mut list,
+            &mut count,
+        )?;
+    }
+    let mut encoders = Vec::new();
+    for index in 0..count as usize {
+        let activate = unsafe { std::ptr::read(list.add(index)) };
+        let Some(activate) = activate else { continue };
+        let name = friendly_name(&activate).unwrap_or_else(|| "Media Foundation encoder".into());
+        encoders.push((name, activate));
+    }
+    unsafe { CoTaskMemFree(Some(list as *const _)) };
+    Ok(encoders)
+}
+
+fn friendly_name(activate: &IMFActivate) -> Option<String> {
+    let mut text = PWSTR::null();
+    let mut len = 0u32;
+    unsafe {
+        activate.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut text, &mut len).ok()?;
+        let name = text.to_string().ok();
+        CoTaskMemFree(Some(text.0 as *const _));
+        name
+    }
+}
+
+pub fn hardware_encoders(adapter: LUID, codec: Codec) -> Result<Vec<String>, EncodeError> {
+    Ok(enumerate(adapter, codec)?.into_iter().map(|(name, _)| name).collect())
+}
+
+pub struct MediaFoundationEncoder {
+    name: String,
+    codec: Codec,
+    transform: IMFTransform,
+    events: IMFMediaEventGenerator,
+    codec_api: ICodecAPI,
+    _manager: IMFDXGIDeviceManager,
+    converter: Nv12Converter,
+    provides_samples: bool,
+    output_size: u32,
+    frame_duration: i64,
+    /// Input requests the encoder made that have not been filled.
+    input_requests: u32,
+    /// Capture and encode start times of frames inside the encoder.
+    in_flight: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl MediaFoundationEncoder {
+    pub fn open(
+        adapter: LUID,
+        codec: Codec,
+        name: &str,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        settings: &EncoderSettings,
+    ) -> Result<MediaFoundationEncoder, EncodeError> {
+        let (_, activate) = enumerate(adapter, codec)?
+            .into_iter()
+            .find(|(found, _)| found == name)
+            .ok_or_else(|| EncodeError::Missing(name.to_string()))?;
+        unsafe {
+            let transform: IMFTransform = activate.ActivateObject()?;
+            let attributes = transform.GetAttributes()?;
+            attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
+
+            let mut token = 0u32;
+            let mut manager: Option<IMFDXGIDeviceManager> = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.expect("MFCreateDXGIDeviceManager succeeded without a manager");
+            manager.ResetDevice(device, token)?;
+            transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+
+            let output_type = media_type(subtype(codec), settings)?;
+            output_type.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate_kbps * 1000)?;
+            let profile = match codec {
+                Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+                _ => eAVEncH264VProfile_Main.0 as u32,
+            };
+            output_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+            transform.SetOutputType(0, &output_type, 0)?;
+            transform.SetInputType(0, &media_type(MFVideoFormat_NV12, settings)?, 0)?;
+
+            let codec_api: ICodecAPI = transform.cast()?;
+            codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true))?;
+            codec_api.SetValue(
+                &CODECAPI_AVEncCommonRateControlMode,
+                &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+            )?;
+            codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(settings.bitrate_kbps * 1000))?;
+            codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32))?;
+            codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(settings.frame_rate.max(1) * GOP_SECONDS))?;
+
+            let stream_info = transform.GetOutputStreamInfo(0)?;
+            let provides_samples = stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+
+            transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
+            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+
+            let events: IMFMediaEventGenerator = transform.cast()?;
+            let converter = Nv12Converter::new(device, context, settings.width, settings.height, settings.frame_rate)?;
+            Ok(MediaFoundationEncoder {
+                name: name.to_string(),
+                codec,
+                transform,
+                events,
+                codec_api,
+                _manager: manager,
+                converter,
+                provides_samples,
+                output_size: stream_info.cbSize.max(settings.width * settings.height),
+                frame_duration: 10_000_000 / settings.frame_rate.max(1) as i64,
+                input_requests: 0,
+                in_flight: std::collections::VecDeque::new(),
+            })
+        }
+    }
+
+    /// Waits for the next event and handles it.
+    fn next_event(&mut self, outputs: &mut Vec<EncodedFrame>) -> Result<(), EncodeError> {
+        let event = unsafe { self.events.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
+        let kind = unsafe { event.GetType()? };
+        if kind == METransformNeedInput.0 as u32 {
+            self.input_requests += 1;
+        } else if kind == METransformHaveOutput.0 as u32 {
+            if let Some(frame) = self.collect_output()? {
+                outputs.push(frame);
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_output(&mut self) -> Result<Option<EncodedFrame>, EncodeError> {
+        let sample = if self.provides_samples {
+            None
+        } else {
+            unsafe {
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&MFCreateMemoryBuffer(self.output_size)?)?;
+                Some(sample)
+            }
+        };
+        let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: 0,
+            pSample: ManuallyDrop::new(sample),
+            dwStatus: 0,
+            pEvents: ManuallyDrop::new(None),
+        }];
+        let mut status = 0u32;
+        let result = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
+        let [buffer] = buffers;
+        let sample = ManuallyDrop::into_inner(buffer.pSample);
+        drop(ManuallyDrop::into_inner(buffer.pEvents));
+        match result {
+            Ok(()) => {}
+            Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                // The encoder changed its output type, for example after
+                // picking its own profile. Accept the type it offers.
+                unsafe {
+                    let offered = self.transform.GetOutputAvailableType(0, 0)?;
+                    self.transform.SetOutputType(0, &offered, 0)?;
+                }
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let Some(sample) = sample else {
+            return Ok(None);
+        };
+        let data = sample_bytes(&sample)?;
+        let keyframe = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+        let (capture_us, encode_start_us) = self.in_flight.pop_front().unwrap_or_default();
+        Ok(Some(EncodedFrame {
+            data,
+            keyframe,
+            capture_us,
+            encode_start_us,
+            encode_end_us: arc_ipc_win::clock::now_micros(),
+        }))
+    }
+}
+
+fn media_type(subtype: GUID, settings: &EncoderSettings) -> windows::core::Result<IMFMediaType> {
+    unsafe {
+        let media_type = MFCreateMediaType()?;
+        media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        media_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+        media_type.SetUINT64(&MF_MT_FRAME_SIZE, ((settings.width as u64) << 32) | settings.height as u64)?;
+        media_type.SetUINT64(&MF_MT_FRAME_RATE, ((settings.frame_rate.max(1) as u64) << 32) | 1)?;
+        media_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+        Ok(media_type)
+    }
+}
+
+fn sample_bytes(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        let mut data = std::ptr::null_mut();
+        let mut len = 0u32;
+        buffer.Lock(&mut data, None, Some(&mut len))?;
+        let bytes = std::slice::from_raw_parts(data, len as usize).to_vec();
+        buffer.Unlock()?;
+        Ok(bytes)
+    }
+}
+
+impl VideoEncoder for MediaFoundationEncoder {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    fn encode(
+        &mut self,
+        frame: &ID3D11Texture2D,
+        capture_us: u64,
+        force_keyframe: bool,
+    ) -> Result<Vec<EncodedFrame>, EncodeError> {
+        let encode_start_us = arc_ipc_win::clock::now_micros();
+        let mut outputs = Vec::new();
+        if force_keyframe {
+            unsafe { self.codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))? };
+        }
+        let nv12 = self.converter.convert(frame)?;
+        while self.input_requests == 0 {
+            self.next_event(&mut outputs)?;
+        }
+        unsafe {
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &nv12, 0, false)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(capture_us as i64 * 10)?;
+            sample.SetSampleDuration(self.frame_duration)?;
+            self.transform.ProcessInput(0, &sample, 0)?;
+        }
+        self.input_requests -= 1;
+        self.in_flight.push_back((capture_us, encode_start_us));
+        // Wait for this frame's output. An encoder that asks for more input
+        // first delivers the output with a later call.
+        while outputs.is_empty() && self.input_requests == 0 {
+            self.next_event(&mut outputs)?;
+        }
+        Ok(outputs)
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) -> Result<(), EncodeError> {
+        unsafe { self.codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps * 1000))? };
+        Ok(())
+    }
+}

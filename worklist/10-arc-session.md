@@ -1,0 +1,22 @@
+# 10 arc-session
+
+Session state, signaling messages, capability negotiation, the sign-in protocol, paired devices, and resume tokens. Design references are [05](../design/05-connectivity-and-protocol.md) and [06](../design/06-security.md).
+
+## Tasks
+
+- [x] Signaling messages over the TLS WebSocket, with the client's device key and signed DTLS fingerprints
+- [x] Session state machine from hello to streaming, with roles and input ownership
+- [x] Version check that ends a session on a major mismatch and names the side to update
+- [x] Codec choice per display from host encoders and client decoders
+- [x] Sign-in with host account credentials through an authenticator interface, paired-device challenges, and rate limiting per client key and source address with a cool-down
+- [x] Paired device store
+- [x] Resume tokens valid for 60 seconds
+- [x] Virtual display mode catalog from the client's screens
+
+## Later
+
+- [ ] Attended approval for support links, Phase 4
+- [ ] Brokered signaling, Phase 2
+- [ ] Optional PIN for paired devices
+- [x] Build with Rust 1.100.1, clippy and rustfmt clean
+- [ ] Test

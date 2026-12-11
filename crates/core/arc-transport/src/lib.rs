@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! The WebRTC peer connection of a session, design documents 02, 04, and 05.
+//!
+//! str0m performs no I/O, so this crate binds the UDP sockets, gathers host
+//! candidates, and runs str0m on its own thread. The thread follows str0m's
+//! rule that every mutation is followed by draining `poll_output` until it
+//! returns a timeout. Callers talk to the thread through [`Transport`].
+
+mod admission;
+mod engine;
+mod sockets;
+
+use std::net::SocketAddr;
+use std::ops::RangeInclusive;
+use std::thread::JoinHandle;
+
+use arc_proto::channel::Channel;
+use crossbeam_channel::{Receiver, Sender};
+
+pub use admission::SendBudget;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("no usable local address for ICE")]
+    NoAddress,
+    #[error("socket failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("WebRTC failed: {0}")]
+    Rtc(String),
+    #[error("no renegotiation is pending")]
+    NoPendingOffer,
+    #[error("the transport has stopped")]
+    Stopped,
+}
+
+/// Video codecs the transport packetizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+}
+
+#[derive(Clone, Debug)]
+pub struct TransportConfig {
+    /// UDP ports for the ICE sockets, 40401 to 40499 by default.
+    pub ice_ports: RangeInclusive<u16>,
+    /// Start value of the bandwidth estimate.
+    pub initial_bitrate_kbps: u32,
+}
+
+/// One encoded access unit in Annex B.
+#[derive(Debug)]
+pub struct VideoFrame {
+    pub display: u32,
+    pub codec: VideoCodec,
+    pub capture_us: u64,
+    pub data: Vec<u8>,
+}
+
+/// One 10 ms Opus packet.
+#[derive(Debug)]
+pub struct AudioPacket {
+    pub capture_us: u64,
+    pub data: Vec<u8>,
+}
+
+/// Offer of a renegotiation that adds media tracks.
+#[derive(Clone, Debug)]
+pub struct MediaOffer {
+    pub sdp: String,
+    /// Video track mid per display index.
+    pub video_mids: Vec<(u32, String)>,
+}
+
+pub(crate) enum Command {
+    AcceptOffer { sdp: String, reply: Sender<Result<String, TransportError>> },
+    AddMedia { displays: Vec<u32>, audio: bool, reply: Sender<Result<MediaOffer, TransportError>> },
+    AcceptAnswer { sdp: String, reply: Sender<Result<(), TransportError>> },
+    Send { channel: Channel, data: Vec<u8> },
+    WriteVideo(VideoFrame),
+    WriteAudio(AudioPacket),
+    SetDesiredBitrate { desired_kbps: u32 },
+    Close,
+}
+
+/// What the transport reports to the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportEvent {
+    Connected,
+    /// ICE lost the path to the client.
+    Disconnected,
+    ChannelOpen(Channel),
+    ChannelData(Channel, Vec<u8>),
+    ChannelClosed(Channel),
+    /// The client sent a PLI or FIR for a display's track.
+    KeyframeRequest {
+        display: u32,
+    },
+    /// New estimate from transport-wide congestion control.
+    BitrateEstimate {
+        kbps: u32,
+    },
+    /// The send budget ran out or recovered, so capture pauses or resumes.
+    CaptureAdmission {
+        paused: bool,
+    },
+    /// The run loop ended.
+    Closed,
+}
+
+/// Handle to the transport thread of one session.
+pub struct Transport {
+    commands: Sender<Command>,
+    events: Receiver<TransportEvent>,
+    local_addresses: Vec<SocketAddr>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Sender for media from other threads, such as the frame ring reader.
+#[derive(Clone)]
+pub struct MediaSender {
+    commands: Sender<Command>,
+}
+
+impl MediaSender {
+    pub fn write_video(&self, frame: VideoFrame) -> Result<(), TransportError> {
+        self.commands.send(Command::WriteVideo(frame)).map_err(|_| TransportError::Stopped)
+    }
+
+    pub fn write_audio(&self, packet: AudioPacket) -> Result<(), TransportError> {
+        self.commands.send(Command::WriteAudio(packet)).map_err(|_| TransportError::Stopped)
+    }
+}
+
+impl Transport {
+    /// Binds the ICE sockets and starts the run loop.
+    pub fn start(config: TransportConfig) -> Result<Transport, TransportError> {
+        let sockets = sockets::bind_host_sockets(&config.ice_ports)?;
+        let local_addresses = sockets.addresses();
+        let (command_tx, command_rx) = crossbeam_channel::unbounded();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let engine = engine::Engine::new(&config, sockets, event_tx)?;
+        let thread = std::thread::Builder::new().name("arc-transport".into()).spawn(move || engine.run(command_rx))?;
+        Ok(Transport { commands: command_tx, events: event_rx, local_addresses, thread: Some(thread) })
+    }
+
+    pub fn local_addresses(&self) -> &[SocketAddr] {
+        &self.local_addresses
+    }
+
+    pub fn events(&self) -> &Receiver<TransportEvent> {
+        &self.events
+    }
+
+    pub fn media_sender(&self) -> MediaSender {
+        MediaSender { commands: self.commands.clone() }
+    }
+
+    /// Accepts the client's first offer, which carries data channels only, and returns the answer.
+    pub fn accept_offer(&self, sdp: String) -> Result<String, TransportError> {
+        self.request(|reply| Command::AcceptOffer { sdp, reply })
+    }
+
+    /// Creates a renegotiation offer with one video track per display and an optional audio track.
+    pub fn add_media(&self, displays: Vec<u32>, audio: bool) -> Result<MediaOffer, TransportError> {
+        self.request(|reply| Command::AddMedia { displays, audio, reply })
+    }
+
+    pub fn accept_answer(&self, sdp: String) -> Result<(), TransportError> {
+        self.request(|reply| Command::AcceptAnswer { sdp, reply })
+    }
+
+    pub fn send(&self, channel: Channel, data: Vec<u8>) -> Result<(), TransportError> {
+        self.commands.send(Command::Send { channel, data }).map_err(|_| TransportError::Stopped)
+    }
+
+    /// Tells the bandwidth estimator the rate the encoders could use, which it
+    /// probes toward.
+    pub fn set_desired_bitrate(&self, desired_kbps: u32) -> Result<(), TransportError> {
+        self.commands.send(Command::SetDesiredBitrate { desired_kbps }).map_err(|_| TransportError::Stopped)
+    }
+
+    fn request<T>(
+        &self,
+        command: impl FnOnce(Sender<Result<T, TransportError>>) -> Command,
+    ) -> Result<T, TransportError> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.commands.send(command(reply_tx)).map_err(|_| TransportError::Stopped)?;
+        reply_rx.recv().map_err(|_| TransportError::Stopped)?
+    }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Close);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}

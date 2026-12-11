@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Messages on the direct-mode TLS WebSocket, design document 05.
+//!
+//! The client sends its device key in its hello. Both sides sign the DTLS
+//! fingerprint of every session description they send, so the peer can check
+//! that the DTLS handshake runs with the device it trusts.
+
+use arc_identity::{DeviceKey, PeerRole, VerifyingKey};
+use data_encoding::BASE64;
+use serde::{Deserialize, Serialize};
+
+use crate::SessionError;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Signal {
+    Hello {
+        /// Public device key as an uncompressed SEC1 point in base64.
+        device_key: String,
+        device_name: String,
+        protocol_major: u32,
+    },
+    Offer {
+        sdp: String,
+        signature: String,
+    },
+    Answer {
+        sdp: String,
+        signature: String,
+    },
+    Bye {
+        reason: String,
+    },
+}
+
+impl Signal {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("signals always serialize")
+    }
+
+    pub fn from_json(text: &str) -> Result<Signal, SessionError> {
+        serde_json::from_str(text).map_err(|error| SessionError::Signaling(error.to_string()))
+    }
+}
+
+/// Returns the DTLS fingerprint of a session description, the value of its
+/// `a=fingerprint:` line such as `sha-256 AB:CD:...`.
+pub fn dtls_fingerprint(sdp: &str) -> Option<&str> {
+    sdp.lines().find_map(|line| line.trim().strip_prefix("a=fingerprint:")).map(str::trim)
+}
+
+/// Signs the DTLS fingerprint of a session description this side sends.
+pub fn sign_description(key: &dyn DeviceKey, role: PeerRole, sdp: &str) -> Result<String, SessionError> {
+    let fingerprint = dtls_fingerprint(sdp).ok_or(SessionError::NoFingerprint)?;
+    let signature = arc_identity::sign_dtls_fingerprint(key, role, fingerprint)?;
+    Ok(BASE64.encode(&signature))
+}
+
+/// Checks the peer's signature over the DTLS fingerprint of its session description.
+pub fn verify_description(peer: &VerifyingKey, role: PeerRole, sdp: &str, signature: &str) -> Result<(), SessionError> {
+    let fingerprint = dtls_fingerprint(sdp).ok_or(SessionError::NoFingerprint)?;
+    let signature = BASE64.decode(signature.as_bytes()).map_err(|_| SessionError::BadSignature)?;
+    arc_identity::verify_dtls_fingerprint(peer, role, fingerprint, &signature).map_err(|_| SessionError::BadSignature)
+}
+
+pub fn encode_device_key(key: &VerifyingKey) -> String {
+    BASE64.encode(&arc_identity::encode_public_key(key))
+}
+
+pub fn decode_device_key(text: &str) -> Result<VerifyingKey, SessionError> {
+    let bytes = BASE64.decode(text.as_bytes()).map_err(|error| SessionError::Signaling(error.to_string()))?;
+    Ok(arc_identity::decode_public_key(&bytes)?)
+}

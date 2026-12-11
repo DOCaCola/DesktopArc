@@ -1,0 +1,26 @@
+[package]
+name = "arc-agent"
+description = "DesktopArc session agent in the console session of Windows hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-audio.workspace = true
+arc-capture-dxgi.workspace = true
+arc-clipboard.workspace = true
+arc-display-vdd.workspace = true
+arc-encode-win.workspace = true
+arc-input-win.workspace = true
+arc-ipc-win.workspace = true
+arc-proto.workspace = true
+arc-stats.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true

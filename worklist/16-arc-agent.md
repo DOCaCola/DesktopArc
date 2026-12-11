@@ -1,0 +1,26 @@
+# 16 arc-agent
+
+The session agent in the console session. Design references are [03](../design/03-virtual-display-driver.md), [04](../design/04-architecture.md), [11](../design/11-keyboard-cursor-and-game-mode.md), [12](../design/12-clipboard.md), and [13](../design/13-audio-and-stream-settings.md).
+
+## Tasks
+
+- [x] Startup with the pipe and ring names from the service, and a ready event with the monitor list
+- [x] Display topology for host displays and virtual displays only, and restore on request
+- [x] Capture and encode loop per streamed display with frame admission, the frame rate limit, keyframe requests, and bitrate changes
+- [x] Re-attachment to the input desktop on access loss
+- [x] Cursor shapes sent once by hash, positions with the last applied pointer sequence
+- [x] Input injection on the input desktop
+- [x] WASAPI loopback on the default or a chosen endpoint, following default device changes, Opus into the ring
+- [x] Clipboard listener, delayed rendering, sensitive markers, pause on the secure desktop
+- [x] Capture hints for automatic game mode from the confined and hidden cursor
+- [x] Lock key reports
+- [x] Local restore shortcut through a low-level keyboard hook that ignores injected keys
+- [x] Clipboard images, HTML, and RTF, written ahead of their Phase 2 slot
+
+## Later
+
+- [ ] Microphone playback into a virtual audio cable, Phase 2
+- [ ] Several displays at once, Phase 2
+- [ ] Full-screen window signal and per-app capture lists for game mode, Phase 2
+- [x] Build with Rust 1.100.1, clippy and rustfmt clean
+- [ ] Test

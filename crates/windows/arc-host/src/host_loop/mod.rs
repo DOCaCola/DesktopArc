@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! The host loop, one thread that owns the session and the display state.
+//!
+//! It waits on new signaling connections, the agent supervisor, the
+//! session's transport, the session's signaling connection, and a one-second
+//! ticker, so every change to the state happens on this thread. One session
+//! runs at a time. A second client gets a busy answer, and a new connection
+//! from the client of the running session replaces that session.
+
+mod control;
+mod display;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail};
+use arc_display_vdd::device::VddDevice;
+use arc_identity::{DeviceKey, Fingerprint, PeerRole, VerifyingKey};
+use arc_proto::Message;
+use arc_proto::channel::Channel;
+use arc_proto::v1::agent_command::Body as Command;
+use arc_proto::v1::control_message::Body;
+use arc_proto::v1::{
+    AgentReady, ControlMessage, DisplayMode, DisplayRequest, ErrorCode, ErrorReport, HostMonitor, StreamSettings,
+    StreamStarted, StreamTarget, StreamedDisplay, VirtualDisplaySpec,
+};
+use arc_session::paired::PairedDeviceStore;
+use arc_session::resume::{RESUME_WINDOW, ResumeTokens};
+use arc_session::signaling::{Signal, decode_device_key, sign_description, verify_description};
+use arc_session::signin::RateLimiter;
+use arc_session::{HostInfo, HostSession, SessionState};
+use arc_transport::{MediaOffer, Transport, TransportConfig};
+use crossbeam_channel::{Receiver, select};
+use serde_json::json;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::agent::{AgentCommands, AgentNotice, MediaSink};
+use crate::audit::AuditLog;
+use crate::auth::WindowsAuthenticator;
+use crate::config::HostConfig;
+use crate::displays;
+use crate::listener::IncomingConnection;
+use crate::paths::Paths;
+
+/// Start value of the bandwidth estimate.
+const INITIAL_BITRATE_KBPS: u32 = 5_000;
+
+/// Virtual displays outlive a dropped connection by the resume window, so a
+/// client that reconnects finds its displays as it left them.
+const RESTORE_DELAY: Duration = RESUME_WINDOW;
+
+/// Time the agent gets to restore the topology when the service stops.
+const SHUTDOWN_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What happens after the agent restored the saved topology.
+enum AfterRestore {
+    Nothing,
+    /// The session continues on host displays.
+    HostDisplays(DisplayRequest),
+}
+
+/// Where a session's display request stands.
+enum Flow {
+    Idle,
+    /// The agent saves the topology before VDD turns on.
+    SavingTopology(VirtualDisplaySpec, VddDevice),
+    /// The agent waits for VDD's monitors and applies the virtual topology.
+    ApplyingTopology,
+    /// The agent reports the monitors after the topology was restored.
+    ListingMonitors(DisplayRequest),
+    /// The agent opens capture and encoders for every target.
+    StartingStreams(Vec<StreamStarted>),
+    /// The client answers the offer that adds the video tracks.
+    Negotiating {
+        offer: MediaOffer,
+        started: Vec<StreamStarted>,
+    },
+    Streaming,
+}
+
+impl Flow {
+    /// A display change is under way, so a new request has to wait.
+    fn busy(&self) -> bool {
+        !matches!(self, Flow::Idle | Flow::Streaming)
+    }
+}
+
+struct Session {
+    host: HostSession,
+    transport: Transport,
+    signals_in: Receiver<Signal>,
+    signals_out: UnboundedSender<Signal>,
+    client_key: VerifyingKey,
+    client_name: String,
+    peer: SocketAddr,
+    started: Instant,
+    settings: StreamSettings,
+    estimate_kbps: u32,
+    /// Encoder target of each display.
+    display_kbps: u32,
+    request: Option<DisplayRequest>,
+    mode: DisplayMode,
+    flow: Flow,
+    targets: Vec<StreamTarget>,
+    /// Video track mid of every display that has a track.
+    mids: HashMap<u32, String>,
+    audio_negotiated: bool,
+    streamed: Vec<StreamedDisplay>,
+    /// Notice for the next display status.
+    notice: String,
+    statistics_at: HashMap<u32, Instant>,
+}
+
+impl Session {
+    fn send(&self, body: Body) {
+        let message = ControlMessage { body: Some(body) };
+        if let Err(error) = self.transport.send(Channel::Control, message.encode_to_vec()) {
+            tracing::debug!(%error, "control message not sent");
+        }
+    }
+
+    fn signed_in(&self) -> bool {
+        self.host.state() == SessionState::SignedIn
+    }
+
+    fn fingerprint_hex(&self) -> String {
+        self.host.client_fingerprint().to_hex()
+    }
+}
+
+pub struct HostLoop {
+    paths: Paths,
+    config: HostConfig,
+    key: Arc<dyn DeviceKey>,
+    host_fingerprint: Fingerprint,
+    device_name: String,
+    agent: AgentCommands,
+    media: Arc<MediaSink>,
+    agent_ready: Option<AgentReady>,
+    agent_started_before: bool,
+    monitors: Vec<HostMonitor>,
+    authenticator: WindowsAuthenticator,
+    paired: PairedDeviceStore,
+    limiter: RateLimiter,
+    resume: ResumeTokens,
+    audit: AuditLog,
+    session: Option<Session>,
+    /// Set while the agent restores the saved topology.
+    restoring: Option<AfterRestore>,
+    /// Time of the restore after a session with virtual displays ended.
+    restore_at: Option<Instant>,
+}
+
+impl HostLoop {
+    pub fn new(
+        paths: Paths,
+        config: HostConfig,
+        key: Arc<dyn DeviceKey>,
+        device_name: String,
+        agent: AgentCommands,
+        media: Arc<MediaSink>,
+    ) -> anyhow::Result<HostLoop> {
+        Ok(HostLoop {
+            paired: PairedDeviceStore::load(&paths.paired_devices)?,
+            audit: AuditLog::open(&paths.audit_log)?,
+            host_fingerprint: key.fingerprint(),
+            paths,
+            config,
+            key,
+            device_name,
+            agent,
+            media,
+            agent_ready: None,
+            agent_started_before: false,
+            monitors: Vec::new(),
+            authenticator: WindowsAuthenticator,
+            limiter: RateLimiter::default(),
+            resume: ResumeTokens::default(),
+            session: None,
+            restoring: None,
+            restore_at: None,
+        })
+    }
+
+    pub fn run(
+        mut self,
+        stop: &Receiver<()>,
+        connections: &Receiver<IncomingConnection>,
+        notices: &Receiver<AgentNotice>,
+    ) {
+        let ticker = crossbeam_channel::tick(Duration::from_secs(1));
+        loop {
+            let transport_events = self
+                .session
+                .as_ref()
+                .map_or_else(crossbeam_channel::never, |session| session.transport.events().clone());
+            let signals =
+                self.session.as_ref().map_or_else(crossbeam_channel::never, |session| session.signals_in.clone());
+            select! {
+                recv(stop) -> _ => break,
+                recv(connections) -> connection => match connection {
+                    Ok(connection) => self.connection(connection),
+                    Err(_) => break,
+                },
+                recv(notices) -> notice => match notice {
+                    Ok(notice) => self.agent_notice(notice),
+                    Err(_) => break,
+                },
+                recv(transport_events) -> event => match event {
+                    Ok(event) => self.transport_event(event),
+                    Err(_) => self.end_session("the transport stopped"),
+                },
+                recv(signals) -> signal => match signal {
+                    Ok(signal) => self.signal(signal),
+                    Err(_) => self.end_session("the client closed the signaling connection"),
+                },
+                recv(ticker) -> _ => self.tick(),
+            }
+        }
+        self.shutdown(notices);
+    }
+
+    fn connection(&mut self, connection: IncomingConnection) {
+        let fingerprint = decode_device_key(&connection.device_key).ok().map(|key| Fingerprint::of(&key));
+        if let Some(session) = &self.session {
+            if Some(session.host.client_fingerprint()) == fingerprint {
+                self.end_session("replaced by a new connection from the same device");
+            } else {
+                self.audit.record(
+                    "connection_refused",
+                    json!({ "peer": connection.peer.to_string(), "device_name": connection.device_name, "reason": "busy" }),
+                );
+                let _ = connection.signals_out.send(Signal::Bye { reason: "busy".into() });
+                return;
+            }
+        }
+        let peer = connection.peer;
+        let device_name = connection.device_name.clone();
+        let signals_out = connection.signals_out.clone();
+        match self.start_session(connection) {
+            Ok(session) => {
+                tracing::info!(%peer, device = %device_name, "session started");
+                self.audit.record(
+                    "connection",
+                    json!({ "peer": peer.to_string(), "device_name": device_name, "device": session.fingerprint_hex() }),
+                );
+                self.session = Some(session);
+            }
+            Err(error) => {
+                tracing::warn!(%peer, "connection refused: {error:#}");
+                self.audit.record(
+                    "connection_refused",
+                    json!({ "peer": peer.to_string(), "device_name": device_name, "reason": error.to_string() }),
+                );
+                let _ = signals_out.send(Signal::Bye { reason: error.to_string() });
+            }
+        }
+    }
+
+    /// Checks the client's signature over its offer, answers it, and starts
+    /// the transport. Sign-in follows on the control channel.
+    fn start_session(&mut self, connection: IncomingConnection) -> anyhow::Result<Session> {
+        if let Err(report) = arc_session::version::check(connection.protocol_major, 0) {
+            bail!("{} (update the {})", report.message, report.update_side);
+        }
+        let client_key = decode_device_key(&connection.device_key)?;
+        verify_description(&client_key, PeerRole::Client, &connection.offer_sdp, &connection.offer_signature)?;
+        let transport = Transport::start(TransportConfig {
+            ice_ports: self.config.ice_ports(),
+            initial_bitrate_kbps: INITIAL_BITRATE_KBPS,
+        })?;
+        let answer = transport.accept_offer(connection.offer_sdp)?;
+        let signature = sign_description(&*self.key, PeerRole::Host, &answer)?;
+        connection
+            .signals_out
+            .send(Signal::Answer { sdp: answer, signature })
+            .map_err(|_| anyhow!("the client left during the handshake"))?;
+        let info = HostInfo {
+            device_name: self.device_name.clone(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            encoders: self.agent_ready.as_ref().map(|ready| ready.encoders.clone()).unwrap_or_default(),
+            sign_in_methods: self.config.sign_in_methods(),
+            max_displays: 1,
+        };
+        let host = HostSession::new(info, self.host_fingerprint, client_key, connection.peer.ip());
+        Ok(Session {
+            host,
+            transport,
+            signals_in: connection.signals_in,
+            signals_out: connection.signals_out,
+            client_key,
+            client_name: connection.device_name,
+            peer: connection.peer,
+            started: Instant::now(),
+            settings: StreamSettings::default(),
+            estimate_kbps: INITIAL_BITRATE_KBPS,
+            display_kbps: 0,
+            request: None,
+            mode: DisplayMode::Unspecified,
+            flow: Flow::Idle,
+            targets: Vec::new(),
+            mids: HashMap::new(),
+            audio_negotiated: false,
+            streamed: Vec::new(),
+            notice: String::new(),
+            statistics_at: HashMap::new(),
+        })
+    }
+
+    /// Ends the running session. The agent stops streaming and sound,
+    /// releases held input, and stops sharing the clipboard. Virtual
+    /// displays go back to the saved topology after the resume window,
+    /// unless the client asked to keep them.
+    fn end_session(&mut self, reason: &str) {
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let was_signed_in = session.signed_in();
+        session.host.end();
+        if was_signed_in {
+            self.agent.send(Command::StopStream(true));
+            self.agent.send(Command::StopAudio(true));
+            self.agent.send(Command::ReleaseAllInput(true));
+            self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(false)));
+        }
+        self.media.detach();
+        if let Some(token) = session.host.resume_token() {
+            self.resume.session_ended(token, now);
+        }
+        tracing::info!(peer = %session.peer, reason, "session ended");
+        self.audit.record(
+            "session_end",
+            json!({
+                "device": session.fingerprint_hex(),
+                "device_name": session.client_name,
+                "peer": session.peer.to_string(),
+                "reason": reason,
+                "seconds": session.started.elapsed().as_secs(),
+            }),
+        );
+        let _ = session.signals_out.send(Signal::Bye { reason: reason.to_string() });
+        let keep = session.request.as_ref().is_some_and(|request| request.keep_after_disconnect);
+        if self.paths.display_restore.exists() && !keep {
+            self.restore_at = Some(now + RESTORE_DELAY);
+        }
+        if let Some(after) = &mut self.restoring {
+            *after = AfterRestore::Nothing;
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if self.session.is_none() && self.restore_at.is_some_and(|at| at <= now) {
+            self.restore_at = None;
+            self.begin_restore(AfterRestore::Nothing);
+        }
+        self.limiter.purge(now);
+        self.resume.purge(now);
+    }
+
+    /// Ends the session and puts the physical monitors back before the
+    /// supervisor stops the agent.
+    fn shutdown(&mut self, notices: &Receiver<AgentNotice>) {
+        self.end_session("the host is shutting down");
+        if self.paths.display_restore.exists() && self.agent_ready.is_some() {
+            self.restoring = None;
+            self.begin_restore(AfterRestore::Nothing);
+            let deadline = Instant::now() + SHUTDOWN_RESTORE_TIMEOUT;
+            loop {
+                match notices.recv_deadline(deadline) {
+                    Ok(AgentNotice::Event(arc_proto::v1::agent_event::Body::TopologyRestored(_))) => break,
+                    Ok(AgentNotice::Stopped) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+        if let Err(error) = displays::turn_off_vdd() {
+            tracing::warn!(%error, "VDD stays on");
+        }
+    }
+
+    fn send_control(&self, body: Body) {
+        if let Some(session) = &self.session {
+            session.send(body);
+        }
+    }
+
+    fn send_error(&self, code: ErrorCode, message: impl Into<String>) {
+        self.send_control(Body::Error(ErrorReport {
+            code: code as i32,
+            message: message.into(),
+            update_side: String::new(),
+        }));
+    }
+
+    /// Takes the session's flow and leaves it idle. `None` without a session.
+    fn take_flow(&mut self) -> Option<Flow> {
+        self.session.as_mut().map(|session| std::mem::replace(&mut session.flow, Flow::Idle))
+    }
+
+    fn set_flow(&mut self, flow: Flow) {
+        if let Some(session) = self.session.as_mut() {
+            session.flow = flow;
+        }
+    }
+}

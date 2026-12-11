@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Input injection on Windows hosts, design documents 05 and 11.
+//!
+//! Keys go in by scan code, so the host's keyboard layout decides the
+//! character. Pointer records carry positions relative to a streamed
+//! display, which the injector maps onto the virtual desktop. The injector
+//! remembers held keys and buttons so a session can release them when the
+//! client gives up input or disconnects.
+
+use std::collections::HashMap;
+
+use arc_keymap::windows::{WindowsKey, key_for_usage};
+use arc_proto::input::{InputKind, InputRecord, button, sequence_after, wheel_axis};
+use arc_proto::v1::LockKeys;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+
+/// Scan code of Caps Lock.
+const CAPS_LOCK_SCAN: u16 = 0x3A;
+
+/// `mouseData` values of the two extra buttons.
+const XBUTTON1: u32 = 1;
+const XBUTTON2: u32 = 2;
+
+#[derive(Debug, thiserror::Error)]
+pub enum InputError {
+    /// Windows blocks injection into another desktop, such as the secure
+    /// desktop after a switch. The caller re-attaches to the input desktop
+    /// and tries again.
+    #[error("SendInput injected {sent} of {expected} events")]
+    Blocked { sent: u32, expected: u32 },
+    #[error("Windows call failed: {0}")]
+    Windows(#[from] windows::core::Error),
+}
+
+/// Running totals of relative motion within one capture epoch.
+#[derive(Clone, Copy, Debug)]
+struct RelativeTotals {
+    epoch: u16,
+    x: u16,
+    y: u16,
+}
+
+/// Applies input records of one session.
+#[derive(Debug, Default)]
+pub struct Injector {
+    /// Desktop rectangle of each streamed display, by display index.
+    displays: HashMap<u8, RECT>,
+    held_keys: Vec<WindowsKey>,
+    held_buttons: Vec<u16>,
+    last_pointer_sequence: Option<u32>,
+    relative: Option<RelativeTotals>,
+    /// The last pointer record was relative motion, so the client captures
+    /// the mouse and button records leave the cursor where the game put it.
+    relative_mode: bool,
+}
+
+impl Injector {
+    pub fn new() -> Injector {
+        Injector::default()
+    }
+
+    /// Sets the desktop rectangle of each streamed display.
+    pub fn set_displays(&mut self, displays: Vec<(u8, RECT)>) {
+        self.displays = displays.into_iter().collect();
+    }
+
+    /// Sequence number of the last pointer record applied, which cursor
+    /// position updates carry back to the client.
+    pub fn last_pointer_sequence(&self) -> u32 {
+        self.last_pointer_sequence.unwrap_or(0)
+    }
+
+    /// Applies one record from the input or pointer channel.
+    pub fn apply(&mut self, record: &InputRecord) -> Result<(), InputError> {
+        match record.kind {
+            InputKind::KeyDown => self.key(record.code, true),
+            InputKind::KeyUp => self.key(record.code, false),
+            InputKind::PointerMove => {
+                if !self.accept_pointer_sequence(record.sequence) {
+                    return Ok(());
+                }
+                self.relative_mode = false;
+                self.move_to(record.display, record.x, record.y)
+            }
+            InputKind::RelativeMove => {
+                if !self.accept_pointer_sequence(record.sequence) {
+                    return Ok(());
+                }
+                self.relative_mode = true;
+                self.relative_move(record.code, record.x, record.y)
+            }
+            InputKind::ButtonDown => self.button(record, true),
+            InputKind::ButtonUp => self.button(record, false),
+            InputKind::Wheel => self.wheel(record.code, record.value),
+            InputKind::Text => self.text(record.value as u32),
+            InputKind::ReleaseAll => self.release_all(),
+        }
+    }
+
+    /// Releases every key and button this injector holds down. The lists
+    /// stay until the release went in, so a retry after a desktop switch
+    /// releases the same keys.
+    pub fn release_all(&mut self) -> Result<(), InputError> {
+        let mut inputs: Vec<INPUT> = self.held_keys.iter().rev().map(|&key| key_input(key, false)).collect();
+        for &code in &self.held_buttons {
+            if let Some((flags, data)) = button_flags(code, false) {
+                inputs.push(mouse_input(0, 0, data, flags));
+            }
+        }
+        send(&inputs)?;
+        self.held_keys.clear();
+        self.held_buttons.clear();
+        Ok(())
+    }
+
+    /// Clears the state of a session that ended, after releasing held input.
+    pub fn reset(&mut self) -> Result<(), InputError> {
+        let released = self.release_all();
+        self.last_pointer_sequence = None;
+        self.relative = None;
+        self.relative_mode = false;
+        released
+    }
+
+    /// Toggles Caps Lock when the host's state differs from the client's.
+    pub fn sync_caps_lock(&mut self, caps_lock: bool) -> Result<(), InputError> {
+        if lock_keys().caps_lock == caps_lock {
+            return Ok(());
+        }
+        let key = WindowsKey::Scan { code: CAPS_LOCK_SCAN, extended: false };
+        send(&[key_input(key, true), key_input(key, false)])
+    }
+
+    fn accept_pointer_sequence(&mut self, sequence: u32) -> bool {
+        if self.last_pointer_sequence.is_some_and(|last| !sequence_after(sequence, last)) {
+            return false;
+        }
+        self.last_pointer_sequence = Some(sequence);
+        true
+    }
+
+    fn key(&mut self, usage: u16, down: bool) -> Result<(), InputError> {
+        let Some(key) = key_for_usage(usage) else {
+            return Ok(());
+        };
+        if down && !self.held_keys.contains(&key) {
+            self.held_keys.push(key);
+        }
+        if !down {
+            self.held_keys.retain(|held| *held != key);
+        }
+        send(&[key_input(key, down)])
+    }
+
+    fn move_to(&mut self, display: u8, x: u16, y: u16) -> Result<(), InputError> {
+        let Some((dx, dy)) = self.virtual_desk_position(display, x, y) else {
+            return Ok(());
+        };
+        send(&[mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)])
+    }
+
+    /// Applies the difference between the record's totals and the last
+    /// applied totals of the same epoch. A record of a new epoch counts from
+    /// zero, so the motion of a lost record arrives with the next one.
+    fn relative_move(&mut self, epoch: u16, x: u16, y: u16) -> Result<(), InputError> {
+        let (last_x, last_y) = match self.relative {
+            Some(totals) if totals.epoch == epoch => (totals.x, totals.y),
+            _ => (0, 0),
+        };
+        self.relative = Some(RelativeTotals { epoch, x, y });
+        let dx = x.wrapping_sub(last_x) as i16 as i32;
+        let dy = y.wrapping_sub(last_y) as i16 as i32;
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        send(&[mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE)])
+    }
+
+    /// Button records carry their own position, so a click lands where the
+    /// client clicked even when the pointer record before it was lost.
+    fn button(&mut self, record: &InputRecord, down: bool) -> Result<(), InputError> {
+        let Some((flags, data)) = button_flags(record.code, down) else {
+            return Ok(());
+        };
+        let mut inputs = Vec::with_capacity(2);
+        if !self.relative_mode {
+            if let Some((dx, dy)) = self.virtual_desk_position(record.display, record.x, record.y) {
+                inputs.push(mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK));
+            }
+        }
+        inputs.push(mouse_input(0, 0, data, flags));
+        if down && !self.held_buttons.contains(&record.code) {
+            self.held_buttons.push(record.code);
+        }
+        if !down {
+            self.held_buttons.retain(|held| *held != record.code);
+        }
+        send(&inputs)
+    }
+
+    fn wheel(&mut self, axis: u16, delta: i32) -> Result<(), InputError> {
+        let flags = match axis {
+            wheel_axis::VERTICAL => MOUSEEVENTF_WHEEL,
+            wheel_axis::HORIZONTAL => MOUSEEVENTF_HWHEEL,
+            _ => return Ok(()),
+        };
+        send(&[mouse_input(0, 0, delta as u32, flags)])
+    }
+
+    /// Types one Unicode scalar, as a surrogate pair outside the basic plane.
+    fn text(&mut self, scalar: u32) -> Result<(), InputError> {
+        let Some(character) = char::from_u32(scalar) else {
+            return Ok(());
+        };
+        let mut units = [0u16; 2];
+        let mut inputs = Vec::with_capacity(4);
+        for &unit in character.encode_utf16(&mut units).iter() {
+            for up in [false, true] {
+                let flags = if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE };
+                inputs.push(keyboard(VIRTUAL_KEY(0), unit, flags));
+            }
+        }
+        send(&inputs)
+    }
+
+    /// Maps a position from 0 to 65535 across a display to the normalized
+    /// coordinates of `MOUSEEVENTF_VIRTUALDESK`.
+    fn virtual_desk_position(&self, display: u8, x: u16, y: u16) -> Option<(i32, i32)> {
+        let rect = self.displays.get(&display)?;
+        let pixel_x = rect.left as i64 + x as i64 * (rect.right - rect.left - 1).max(0) as i64 / 65535;
+        let pixel_y = rect.top as i64 + y as i64 * (rect.bottom - rect.top - 1).max(0) as i64 / 65535;
+        let (left, top, width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN) as i64,
+                GetSystemMetrics(SM_YVIRTUALSCREEN) as i64,
+                GetSystemMetrics(SM_CXVIRTUALSCREEN) as i64,
+                GetSystemMetrics(SM_CYVIRTUALSCREEN) as i64,
+            )
+        };
+        let normalized_x = (pixel_x - left) * 65535 / (width - 1).max(1);
+        let normalized_y = (pixel_y - top) * 65535 / (height - 1).max(1);
+        Some((normalized_x as i32, normalized_y as i32))
+    }
+}
+
+/// Caps Lock, Num Lock, and Scroll Lock as the host sees them.
+pub fn lock_keys() -> LockKeys {
+    let toggled = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) } & 1 != 0;
+    LockKeys { caps_lock: toggled(VK_CAPITAL), num_lock: toggled(VK_NUMLOCK), scroll_lock: toggled(VK_SCROLL) }
+}
+
+#[link(name = "sas")]
+unsafe extern "system" {
+    /// `AsUser` is a Win32 BOOL, FALSE for a caller that runs as a service.
+    fn SendSAS(as_user: i32);
+}
+
+/// Sends Ctrl+Alt+Del. Only the service calls this, and the software SAS
+/// generation policy must allow services, design document 06.
+pub fn send_sas() {
+    unsafe { SendSAS(0) }
+}
+
+/// Locks the console session. The agent calls this inside that session.
+pub fn lock_workstation() -> windows::core::Result<()> {
+    unsafe { LockWorkStation() }
+}
+
+fn send(inputs: &[INPUT]) -> Result<(), InputError> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        return Err(InputError::Blocked { sent, expected: inputs.len() as u32 });
+    }
+    Ok(())
+}
+
+fn key_input(key: WindowsKey, down: bool) -> INPUT {
+    let up = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
+    match key {
+        WindowsKey::Scan { code, extended } => {
+            let extended = if extended { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+            keyboard(VIRTUAL_KEY(0), code, KEYEVENTF_SCANCODE | extended | up)
+        }
+        WindowsKey::VirtualKey(code) => keyboard(VIRTUAL_KEY(code), 0, up),
+    }
+}
+
+fn keyboard(virtual_key: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: virtual_key, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+        },
+    }
+}
+
+fn mouse_input(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    }
+}
+
+/// Event flags and `mouseData` of a button record.
+fn button_flags(code: u16, down: bool) -> Option<(MOUSE_EVENT_FLAGS, u32)> {
+    let flags = match (code, down) {
+        (button::LEFT, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+        (button::LEFT, false) => (MOUSEEVENTF_LEFTUP, 0),
+        (button::RIGHT, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+        (button::RIGHT, false) => (MOUSEEVENTF_RIGHTUP, 0),
+        (button::MIDDLE, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+        (button::MIDDLE, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+        (button::BACK, true) => (MOUSEEVENTF_XDOWN, XBUTTON1),
+        (button::BACK, false) => (MOUSEEVENTF_XUP, XBUTTON1),
+        (button::FORWARD, true) => (MOUSEEVENTF_XDOWN, XBUTTON2),
+        (button::FORWARD, false) => (MOUSEEVENTF_XUP, XBUTTON2),
+        _ => return None,
+    };
+    Some(flags)
+}

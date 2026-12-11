@@ -1,0 +1,43 @@
+# 17 arc-host
+
+The Windows service. Design references are [04](../design/04-architecture.md), [05](../design/05-connectivity-and-protocol.md), [06](../design/06-security.md), [14](../design/14-windows-installers.md), and [15](../design/15-local-discovery.md).
+
+## Tasks
+
+- [x] Command line with `run`, `console`, `install`, `uninstall`, `vdd add`, `vdd remove`, and `restore-displays`
+- [x] Service entry point with stop handling and console session change notifications
+- [x] Host configuration in `%ProgramData%\DesktopArc\host.toml`
+- [x] Device key in the TPM through the Platform Crypto Provider, with DPAPI in machine scope otherwise
+- [x] TLS WebSocket listener on TCP 40400 with the device key certificate
+- [x] Session orchestration from signaling to streaming, with sign-in before media tracks
+- [x] Windows sign-in with `LogonUser`, empty passwords refused
+- [x] Agent supervision with `CreateProcessAsUser` in the console session, restarts, and session switches
+- [x] Frame ring reader that feeds the transport, with keyframe requests after drops
+- [x] VDD session lifecycle and restore at service start
+- [x] Local network advertising on Private and Domain networks, following network changes
+- [x] Install and uninstall steps for the service, firewall rules, SAS policy, and VDD
+- [x] Audit log without content
+- [x] Access rules on `%ProgramData%\DesktopArc` for SYSTEM and Administrators, and SYSTEM only on the DPAPI key file
+
+## Decisions made while writing
+
+- One session runs at a time. A second client gets a bye with the reason `busy`, and a new connection from the client of the running session replaces that session.
+- A session ends when its signaling WebSocket closes, when ICE reports the path lost, or when the transport closes. The client reconnects with its resume token.
+- Virtual displays go back to the saved topology 60 seconds after a session ends, the length of the resume window, unless the client asked to keep them. Service stop restores right away.
+- The service streams one display in Phase 1 and offers a sound track in the first renegotiation, so turning sound on later needs no new offer.
+- The VDD package hash is SHA-256 over the package files in name order, each as its name, a zero byte, its length as a little-endian u64, and its content.
+- Restore shortcut default is Ctrl+Alt+Shift+F12.
+- `LogonUser` refusals for wrong credentials, locked, disabled, or expired accounts, and logon restrictions all reach the client as the same rejection. The log keeps the reason.
+- `arc-host restore-displays` turns VDD off, so Windows brings the physical monitors back, and leaves the restore file for the service's next start.
+- The TLS listener uses rustls with the aws-lc-rs provider, which prefers the X25519MLKEM768 key exchange.
+
+## Later
+
+- [ ] Broker connection, Phase 2
+- [ ] Tray app with the session indicator and host settings
+- [ ] Transport in a restricted process, Phase 5
+- [ ] Organization policies, Phase 5
+- [ ] Round trip and loss in the statistics overlay once the transport reports them
+- [ ] Encoder restart when the client changes the quality preference during a session
+- [x] Build with Rust 1.100.1, clippy and rustfmt clean
+- [ ] Test

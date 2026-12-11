@@ -1,0 +1,129 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core/arc-proto",
+    "crates/core/arc-identity",
+    "crates/core/arc-keymap",
+    "crates/core/arc-clipboard",
+    "crates/core/arc-audio",
+    "crates/core/arc-stats",
+    "crates/core/arc-discovery",
+    "crates/core/arc-transport",
+    "crates/core/arc-session",
+    "crates/windows/arc-ipc-win",
+    "crates/windows/arc-display-vdd",
+    "crates/windows/arc-capture-dxgi",
+    "crates/windows/arc-encode-win",
+    "crates/windows/arc-input-win",
+    "crates/windows/arc-agent",
+    "crates/windows/arc-host",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+repository = "https://github.com/DOCaCola/DesktopArc"
+rust-version = "1.85"
+
+[workspace.dependencies]
+arc-proto = { path = "crates/core/arc-proto" }
+arc-identity = { path = "crates/core/arc-identity" }
+arc-keymap = { path = "crates/core/arc-keymap" }
+arc-clipboard = { path = "crates/core/arc-clipboard" }
+arc-audio = { path = "crates/core/arc-audio" }
+arc-stats = { path = "crates/core/arc-stats" }
+arc-discovery = { path = "crates/core/arc-discovery" }
+arc-transport = { path = "crates/core/arc-transport" }
+arc-session = { path = "crates/core/arc-session" }
+arc-ipc-win = { path = "crates/windows/arc-ipc-win" }
+arc-display-vdd = { path = "crates/windows/arc-display-vdd" }
+arc-capture-dxgi = { path = "crates/windows/arc-capture-dxgi" }
+arc-encode-win = { path = "crates/windows/arc-encode-win" }
+arc-input-win = { path = "crates/windows/arc-input-win" }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+data-encoding = "2"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+if-addrs = "0.13"
+mdns-sd = "0.22"
+openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+openh264-sys2 = { version = "0.9", default-features = false }
+opus = "0.4"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+prost = "0.13"
+prost-build = "0.13"
+protox = "0.7"
+rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["pem"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+str0m = { version = "0.26", default-features = false, features = ["wincrypto"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+tokio-tungstenite = "0.26"
+toml = "0.8"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows-service = "0.8"
+
+[workspace.dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking_NetworkListManager",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+split-debuginfo = "packed"

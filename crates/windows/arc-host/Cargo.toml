@@ -1,0 +1,37 @@
+[package]
+name = "arc-host"
+description = "DesktopArc host service for Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-audio.workspace = true
+arc-discovery.workspace = true
+arc-display-vdd.workspace = true
+arc-identity.workspace = true
+arc-input-win.workspace = true
+arc-ipc-win.workspace = true
+arc-proto.workspace = true
+arc-session.workspace = true
+arc-transport.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+data-encoding.workspace = true
+futures-util.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true
+windows-service.workspace = true

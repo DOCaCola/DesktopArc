@@ -1,0 +1,11 @@
+[package]
+name = "arc-clipboard"
+description = "DesktopArc clipboard offers, transfers, and format conversions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arc-proto.workspace = true

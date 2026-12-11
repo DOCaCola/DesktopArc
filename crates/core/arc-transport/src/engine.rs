@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use arc_proto::channel::Channel;
+use crossbeam_channel::{Receiver, Sender, select};
+use str0m::bwe::{Bitrate, BweKind};
+use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::channel::ChannelId;
+use str0m::format::Codec;
+use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+
+use crate::admission::SendBudget;
+use crate::sockets::{HostSockets, Packet};
+use crate::{
+    AudioPacket, Command, MediaOffer, TransportConfig, TransportError, TransportEvent, VideoCodec, VideoFrame,
+};
+
+/// Owner of the `Rtc` instance on the transport thread.
+pub(crate) struct Engine {
+    rtc: Rtc,
+    sockets: HostSockets,
+    events: Sender<TransportEvent>,
+    channels: HashMap<ChannelId, Channel>,
+    channel_ids: HashMap<Channel, ChannelId>,
+    display_mids: HashMap<u32, Mid>,
+    audio_mid: Option<Mid>,
+    pending_offer: Option<SdpPendingOffer>,
+    budget: SendBudget,
+}
+
+impl Engine {
+    pub fn new(
+        config: &TransportConfig,
+        sockets: HostSockets,
+        events: Sender<TransportEvent>,
+    ) -> Result<Engine, TransportError> {
+        let now = Instant::now();
+        let mut rtc = Rtc::builder()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_h265(true)
+            .enable_opus(true, false)
+            .enable_bwe(Some(Bitrate::kbps(config.initial_bitrate_kbps as u64)))
+            .build(now);
+        for address in sockets.addresses() {
+            let candidate = Candidate::host(address, "udp").map_err(rtc_error)?;
+            rtc.add_local_candidate(candidate);
+        }
+        Ok(Engine {
+            rtc,
+            sockets,
+            events,
+            channels: HashMap::new(),
+            channel_ids: HashMap::new(),
+            display_mids: HashMap::new(),
+            audio_mid: None,
+            pending_offer: None,
+            budget: SendBudget::new(config.initial_bitrate_kbps, now),
+        })
+    }
+
+    pub fn run(mut self, commands: Receiver<Command>) {
+        let (packet_tx, packet_rx) = crossbeam_channel::unbounded::<Packet>();
+        if let Err(error) = self.sockets.start_readers(packet_tx) {
+            tracing::error!(%error, "socket readers failed to start");
+            let _ = self.events.send(TransportEvent::Closed);
+            return;
+        }
+        loop {
+            // Every mutation is followed by a full drain, as str0m requires.
+            let deadline = match self.drain() {
+                Ok(deadline) => deadline,
+                Err(error) => {
+                    tracing::warn!(%error, "transport stopped");
+                    break;
+                }
+            };
+            if !self.rtc.is_alive() {
+                break;
+            }
+            let deadline = self.budget.resume_at().map_or(deadline, |resume| resume.min(deadline));
+            let wait = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            let result = select! {
+                recv(commands) -> command => match command {
+                    Ok(Command::Close) | Err(_) => break,
+                    Ok(command) => self.command(command),
+                },
+                recv(packet_rx) -> packet => match packet {
+                    Ok(packet) => self.receive(packet),
+                    Err(_) => break,
+                },
+                default(wait) => self.timeout(),
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, "transport input failed");
+            }
+        }
+        let _ = self.events.send(TransportEvent::Closed);
+    }
+
+    fn receive(&mut self, packet: Packet) -> Result<(), TransportError> {
+        let contents = packet.data.as_slice().try_into().map_err(rtc_error)?;
+        let input = Input::Receive(
+            Instant::now(),
+            Receive { proto: Protocol::Udp, source: packet.source, destination: packet.destination, contents },
+        );
+        self.rtc.handle_input(input).map_err(rtc_error)
+    }
+
+    fn timeout(&mut self) -> Result<(), TransportError> {
+        let now = Instant::now();
+        if let Some(paused) = self.budget.poll(now) {
+            self.emit(TransportEvent::CaptureAdmission { paused });
+        }
+        self.rtc.handle_input(Input::Timeout(now)).map_err(rtc_error)
+    }
+
+    fn command(&mut self, command: Command) -> Result<(), TransportError> {
+        match command {
+            Command::AcceptOffer { sdp, reply } => {
+                let _ = reply.send(self.accept_offer(&sdp));
+            }
+            Command::AddMedia { displays, audio, reply } => {
+                let _ = reply.send(self.add_media(&displays, audio));
+            }
+            Command::AcceptAnswer { sdp, reply } => {
+                let _ = reply.send(self.accept_answer(&sdp));
+            }
+            Command::Send { channel, data } => self.send(channel, &data)?,
+            Command::WriteVideo(frame) => self.write_video(frame)?,
+            Command::WriteAudio(packet) => self.write_audio(packet)?,
+            Command::SetDesiredBitrate { desired_kbps } => {
+                self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(desired_kbps as u64));
+            }
+            Command::Close => {}
+        }
+        Ok(())
+    }
+
+    fn accept_offer(&mut self, sdp: &str) -> Result<String, TransportError> {
+        let offer = SdpOffer::from_sdp_string(sdp).map_err(rtc_error)?;
+        let answer = self.rtc.sdp_api().accept_offer(offer).map_err(rtc_error)?;
+        Ok(answer.to_sdp_string())
+    }
+
+    fn add_media(&mut self, displays: &[u32], audio: bool) -> Result<MediaOffer, TransportError> {
+        let mut change = self.rtc.sdp_api();
+        let mut video_mids = Vec::new();
+        for &display in displays {
+            let stream = format!("display-{display}");
+            let mid = change.add_media(MediaKind::Video, Direction::SendOnly, Some(stream.clone()), Some(stream), None);
+            video_mids.push((display, mid));
+        }
+        let audio_mid = audio.then(|| {
+            change.add_media(
+                MediaKind::Audio,
+                Direction::SendOnly,
+                Some("host-sound".into()),
+                Some("host-sound".into()),
+                None,
+            )
+        });
+        let (offer, pending) =
+            change.apply().ok_or_else(|| TransportError::Rtc("renegotiation without changes".into()))?;
+        self.pending_offer = Some(pending);
+        for &(display, mid) in &video_mids {
+            self.display_mids.insert(display, mid);
+        }
+        if audio_mid.is_some() {
+            self.audio_mid = audio_mid;
+        }
+        Ok(MediaOffer {
+            sdp: offer.to_sdp_string(),
+            video_mids: video_mids.into_iter().map(|(display, mid)| (display, mid.to_string())).collect(),
+        })
+    }
+
+    fn accept_answer(&mut self, sdp: &str) -> Result<(), TransportError> {
+        let pending = self.pending_offer.take().ok_or(TransportError::NoPendingOffer)?;
+        let answer = SdpAnswer::from_sdp_string(sdp).map_err(rtc_error)?;
+        self.rtc.sdp_api().accept_answer(pending, answer).map_err(rtc_error)
+    }
+
+    fn send(&mut self, channel: Channel, data: &[u8]) -> Result<(), TransportError> {
+        let Some(&id) = self.channel_ids.get(&channel) else {
+            tracing::debug!(?channel, "channel not open, message dropped");
+            return Ok(());
+        };
+        if let Some(mut open) = self.rtc.channel(id) {
+            open.write(true, data).map_err(rtc_error)?;
+        }
+        Ok(())
+    }
+
+    fn write_video(&mut self, frame: VideoFrame) -> Result<(), TransportError> {
+        let Some(&mid) = self.display_mids.get(&frame.display) else {
+            return Ok(());
+        };
+        let codec = match frame.codec {
+            VideoCodec::H264 => Codec::H264,
+            VideoCodec::Hevc => Codec::H265,
+        };
+        let Some(writer) = self.rtc.writer(mid) else {
+            return Ok(());
+        };
+        let Some(pt) = writer.payload_params().find(|params| params.spec().codec == codec).map(|params| params.pt())
+        else {
+            tracing::warn!(display = frame.display, ?codec, "codec not negotiated on the track");
+            return Ok(());
+        };
+        let now = Instant::now();
+        let media_time = MediaTime::from_90khz(frame.capture_us * 9 / 100);
+        let size = frame.data.len();
+        writer.write(pt, now, media_time, frame.data).map_err(rtc_error)?;
+        if let Some(paused) = self.budget.spend(size, now) {
+            self.emit(TransportEvent::CaptureAdmission { paused });
+        }
+        Ok(())
+    }
+
+    fn write_audio(&mut self, packet: AudioPacket) -> Result<(), TransportError> {
+        let Some(mid) = self.audio_mid else {
+            return Ok(());
+        };
+        let Some(writer) = self.rtc.writer(mid) else {
+            return Ok(());
+        };
+        let Some(pt) =
+            writer.payload_params().find(|params| params.spec().codec == Codec::Opus).map(|params| params.pt())
+        else {
+            return Ok(());
+        };
+        let media_time = MediaTime::new(packet.capture_us * 48 / 1000, Frequency::FORTY_EIGHT_KHZ);
+        writer.write(pt, Instant::now(), media_time, packet.data).map_err(rtc_error)
+    }
+
+    /// Drains `poll_output` until str0m returns its next deadline.
+    fn drain(&mut self) -> Result<Instant, TransportError> {
+        loop {
+            match self.rtc.poll_output().map_err(rtc_error)? {
+                Output::Timeout(deadline) => return Ok(deadline),
+                Output::Transmit(transmit) => {
+                    self.sockets.send(transmit.source, transmit.destination, &transmit.contents)
+                }
+                Output::Event(event) => self.event(event),
+            }
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Connected => self.emit(TransportEvent::Connected),
+            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                self.emit(TransportEvent::Disconnected)
+            }
+            Event::ChannelOpen(id, label) => match Channel::from_label(&label) {
+                Some(channel) => {
+                    self.channels.insert(id, channel);
+                    self.channel_ids.insert(channel, id);
+                    self.emit(TransportEvent::ChannelOpen(channel));
+                }
+                None => tracing::debug!(%label, "unknown data channel"),
+            },
+            Event::ChannelData(data) => {
+                if let Some(&channel) = self.channels.get(&data.id) {
+                    self.emit(TransportEvent::ChannelData(channel, data.data));
+                }
+            }
+            Event::ChannelClose(id) => {
+                if let Some(channel) = self.channels.remove(&id) {
+                    self.channel_ids.remove(&channel);
+                    self.emit(TransportEvent::ChannelClosed(channel));
+                }
+            }
+            Event::KeyframeRequest(request) => {
+                let display =
+                    self.display_mids.iter().find(|(_, mid)| **mid == request.mid).map(|(display, _)| *display);
+                if let Some(display) = display {
+                    self.emit(TransportEvent::KeyframeRequest { display });
+                }
+            }
+            Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
+                let kbps = (estimate.as_u64() / 1000) as u32;
+                self.budget.set_rate(kbps, Instant::now());
+                self.emit(TransportEvent::BitrateEstimate { kbps });
+            }
+            _ => {}
+        }
+    }
+
+    fn emit(&self, event: TransportEvent) {
+        let _ = self.events.send(event);
+    }
+}
+
+fn rtc_error(error: impl std::fmt::Display) -> TransportError {
+    TransportError::Rtc(error.to_string())
+}

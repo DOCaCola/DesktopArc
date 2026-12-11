@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Mode catalog for VDD, design document 03.
+//!
+//! Every virtual monitor shares one mode list that VDD reads when its adapter
+//! initializes, capped at 100 modes. The catalog is built for the session
+//! that is about to start.
+
+use arc_proto::v1::{ClientScreen, VirtualDisplaySpec};
+
+/// Most modes VDD reports.
+pub const MAX_MODES: usize = 100;
+
+/// Refresh rate that VDD's global list adds to every resolution.
+pub const GLOBAL_REFRESH_HZ: u32 = 60;
+
+/// Common sizes for resizing during the session.
+const COMMON_SIZES: [(u32, u32); 8] =
+    [(1280, 720), (1600, 900), (1920, 1080), (1920, 1200), (2560, 1440), (2560, 1600), (3440, 1440), (3840, 2160)];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VddMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+}
+
+/// Builds the catalog in the order of the design's table, so the modes the
+/// session needs survive the cap. VDD adds the global refresh rate to every
+/// resolution, so each new resolution costs that mode as well.
+pub fn build(screens: &[ClientScreen], requested: &[VirtualDisplaySpec], saved: &[VirtualDisplaySpec]) -> Vec<VddMode> {
+    let mut catalog = Catalog::default();
+    for display in requested {
+        catalog.add(display.width_px, display.height_px, hz(display.refresh_mhz));
+    }
+    for screen in screens {
+        let refresh = hz(screen.refresh_mhz);
+        catalog.add(screen.width_px, screen.height_px, refresh);
+        catalog.add(screen.width_px, screen.height_px, GLOBAL_REFRESH_HZ);
+    }
+    for screen in screens {
+        catalog.add(screen.fullscreen_width_px, screen.fullscreen_height_px, hz(screen.refresh_mhz));
+    }
+    for screen in screens {
+        for percent in [75, 50] {
+            catalog.add(screen.width_px * percent / 100, screen.height_px * percent / 100, hz(screen.refresh_mhz));
+        }
+    }
+    for display in saved {
+        catalog.add(display.width_px, display.height_px, hz(display.refresh_mhz));
+    }
+    for (width, height) in COMMON_SIZES {
+        catalog.add(width, height, GLOBAL_REFRESH_HZ);
+    }
+    catalog.modes
+}
+
+#[derive(Default)]
+struct Catalog {
+    modes: Vec<VddMode>,
+}
+
+impl Catalog {
+    fn add(&mut self, width: u32, height: u32, refresh_hz: u32) {
+        // Encoders and NV12 need even sizes.
+        let (width, height) = (width & !1, height & !1);
+        if width == 0 || height == 0 || refresh_hz == 0 {
+            return;
+        }
+        let mode = VddMode { width, height, refresh_hz };
+        let global = VddMode { refresh_hz: GLOBAL_REFRESH_HZ, ..mode };
+        let mut added = Vec::new();
+        for candidate in [mode, global] {
+            if !self.modes.contains(&candidate) && !added.contains(&candidate) {
+                added.push(candidate);
+            }
+        }
+        if self.modes.len() + added.len() <= MAX_MODES {
+            self.modes.extend(added);
+        }
+    }
+}
+
+/// Rounds millihertz to whole hertz, 59940 to 60.
+fn hz(refresh_mhz: u32) -> u32 {
+    (refresh_mhz + 500) / 1000
+}

@@ -1,0 +1,10 @@
+[package]
+name = "arc-keymap"
+description = "DesktopArc HID usage tables and key translations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]

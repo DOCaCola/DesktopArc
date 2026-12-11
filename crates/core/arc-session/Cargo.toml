@@ -1,0 +1,18 @@
+[package]
+name = "arc-session"
+description = "DesktopArc session state, signaling, sign-in, and negotiation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arc-identity.workspace = true
+arc-proto.workspace = true
+data-encoding.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

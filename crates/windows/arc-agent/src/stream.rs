@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Capture and encode loop of one streamed display, design document 04.
+//!
+//! Each display runs on its own thread with its own D3D11 device on the
+//! adapter that owns the output. The thread keeps the newest captured frame
+//! until the frame rate limit and the service's send budget let it through,
+//! so a paused or limited stream always encodes the latest picture.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use arc_capture_dxgi::pointer::CursorImage;
+use arc_capture_dxgi::{CaptureError, Captured, Duplicator, PointerPosition, desktop};
+use arc_encode_win::{Candidate, EncodeError, EncoderSettings, VideoEncoder};
+use arc_ipc_win::IpcError;
+use arc_ipc_win::ring::{FrameRecord, RecordKind};
+use arc_proto::v1::agent_event::Body as Event;
+use arc_proto::v1::cursor_message::Body as CursorBody;
+use arc_proto::v1::{
+    Codec, CursorMessage, CursorPosition, CursorShape, EncoderStatistics, ErrorCode, StreamStarted, StreamTarget,
+};
+use arc_stats::RollingWindow;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+use crate::Shared;
+
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+const CAPTURE_WAIT_MS: u32 = 100;
+const REOPEN_DELAY: Duration = Duration::from_secs(1);
+/// Cursor shapes the client keeps, design document 11.
+const CLIENT_SHAPE_CACHE: usize = 64;
+/// Encode times kept for the statistics.
+const ENCODE_WINDOW: usize = 240;
+
+pub enum StreamCommand {
+    Bitrate(u32),
+    Keyframe,
+    Pause(bool),
+    FrameRateLimit(u32),
+    Stop,
+}
+
+pub struct StreamHandle {
+    commands: Sender<StreamCommand>,
+    thread: JoinHandle<()>,
+}
+
+impl StreamHandle {
+    pub fn start(
+        shared: Arc<Shared>,
+        target: StreamTarget,
+        encoder: &arc_proto::v1::EncoderSettings,
+        refresh_mhz: u32,
+        scale_percent: u32,
+    ) -> std::io::Result<StreamHandle> {
+        let (commands, receiver) = crossbeam_channel::unbounded();
+        let stream = Stream {
+            shared,
+            codec: Codec::try_from(encoder.codec).unwrap_or(Codec::H264),
+            bitrate_kbps: encoder.bitrate_kbps,
+            frame_rate_limit: encoder.frame_rate_limit,
+            refresh_mhz,
+            scale_percent,
+            paused: false,
+            force_keyframe: true,
+            last_encode: None,
+            sent_shapes: VecDeque::new(),
+            encode_us: RollingWindow::new(ENCODE_WINDOW),
+            frames: 0,
+            last_report: Instant::now(),
+            encoder_name: String::new(),
+            target,
+        };
+        let thread = std::thread::Builder::new()
+            .name(format!("stream-{}", stream.target.display))
+            .spawn(move || stream.run(receiver))?;
+        Ok(StreamHandle { commands, thread })
+    }
+
+    pub fn send(&self, command: StreamCommand) {
+        let _ = self.commands.send(command);
+    }
+
+    pub fn stop(self) {
+        let _ = self.commands.send(StreamCommand::Stop);
+        let _ = self.thread.join();
+    }
+}
+
+struct Stream {
+    shared: Arc<Shared>,
+    target: StreamTarget,
+    codec: Codec,
+    bitrate_kbps: u32,
+    /// 0 follows the display's refresh rate.
+    frame_rate_limit: u32,
+    refresh_mhz: u32,
+    scale_percent: u32,
+    /// The service's send budget ran out.
+    paused: bool,
+    force_keyframe: bool,
+    last_encode: Option<Instant>,
+    /// Hashes of shapes the client has, oldest first.
+    sent_shapes: VecDeque<u64>,
+    encode_us: RollingWindow,
+    frames: u32,
+    last_report: Instant,
+    encoder_name: String,
+}
+
+impl Stream {
+    fn run(mut self, commands: Receiver<StreamCommand>) {
+        if let Err(error) = desktop::attach_to_input_desktop() {
+            tracing::warn!(%error, "capture thread could not attach to the input desktop");
+        }
+        let display_id = self.target.display;
+        let mut candidate_index = 0;
+        loop {
+            let duplicator = match Duplicator::open(&self.target.device_name) {
+                Ok(duplicator) => duplicator,
+                Err(error) => {
+                    tracing::warn!(%error, display = display_id, "desktop duplication did not open");
+                    if self.wait_for_commands(&commands, REOPEN_DELAY) {
+                        return;
+                    }
+                    let _ = desktop::attach_to_input_desktop();
+                    continue;
+                }
+            };
+            let candidates: Vec<Candidate> =
+                arc_encode_win::probe(duplicator.adapter_luid(), self.shared.openh264.as_deref())
+                    .into_iter()
+                    .filter(|candidate| candidate.codec == self.codec)
+                    .collect();
+            let Some((encoder, index)) = self.open_encoder(&duplicator, &candidates, candidate_index) else {
+                self.shared.events.error(
+                    ErrorCode::EncoderFailed,
+                    display_id,
+                    format!("no {:?} encoder opened", self.codec),
+                );
+                return;
+            };
+            candidate_index = index;
+            if self.capture(duplicator, encoder, &candidates, &mut candidate_index, &commands) {
+                return;
+            }
+            // Desktop Duplication lost access after a desktop switch or a mode
+            // change, so the thread follows the input desktop and opens the output again.
+            match desktop::attach_to_input_desktop() {
+                Ok(info) => tracing::info!(desktop = %info.name, display = display_id, "capture re-attached"),
+                Err(error) => tracing::warn!(%error, display = display_id, "re-attaching to the input desktop failed"),
+            }
+        }
+    }
+
+    /// Captures and encodes until access is lost. Returns true when the stream stops.
+    fn capture(
+        &mut self,
+        mut duplicator: Duplicator,
+        mut encoder: Box<dyn VideoEncoder>,
+        candidates: &[Candidate],
+        candidate_index: &mut usize,
+        commands: &Receiver<StreamCommand>,
+    ) -> bool {
+        self.announce(&duplicator, encoder.as_ref());
+        self.force_keyframe = true;
+        let mut pending: Option<(ID3D11Texture2D, u64)> = None;
+        loop {
+            if !self.apply_commands(commands, encoder.as_mut()) {
+                return true;
+            }
+            match duplicator.next_frame(self.wait_ms(pending.is_some())) {
+                Ok(Some(captured)) => {
+                    if let Some(frame) = self.on_captured(captured, duplicator.size()) {
+                        pending = Some(frame);
+                    }
+                }
+                Ok(None) => {}
+                Err(CaptureError::AccessLost) => return false,
+                Err(error) => {
+                    tracing::warn!(%error, display = self.target.display, "capture failed");
+                    return false;
+                }
+            }
+            if self.due(pending.is_some()) {
+                let (texture, capture_us) = pending.take().expect("a due frame is pending");
+                if let Err(error) = self.encode(encoder.as_mut(), &texture, capture_us) {
+                    tracing::warn!(%error, encoder = encoder.name(), "encoder failed, trying the next one");
+                    let Some((next, index)) = self.open_encoder(&duplicator, candidates, *candidate_index + 1) else {
+                        self.shared.events.error(ErrorCode::EncoderFailed, self.target.display, format!("{error}"));
+                        return true;
+                    };
+                    encoder = next;
+                    *candidate_index = index;
+                    self.announce(&duplicator, encoder.as_ref());
+                    self.force_keyframe = true;
+                }
+            }
+            self.report();
+        }
+    }
+
+    fn open_encoder(
+        &self,
+        duplicator: &Duplicator,
+        candidates: &[Candidate],
+        start: usize,
+    ) -> Option<(Box<dyn VideoEncoder>, usize)> {
+        let (width, height) = duplicator.size();
+        let settings =
+            EncoderSettings { width, height, frame_rate: self.encoder_frame_rate(), bitrate_kbps: self.bitrate_kbps };
+        for (index, candidate) in candidates.iter().enumerate().skip(start) {
+            match arc_encode_win::open(
+                candidate,
+                duplicator.adapter_luid(),
+                duplicator.device(),
+                duplicator.context(),
+                &settings,
+            ) {
+                Ok(encoder) => return Some((encoder, index)),
+                Err(error) => tracing::warn!(%error, encoder = %candidate.name, "encoder did not open"),
+            }
+        }
+        None
+    }
+
+    fn refresh_hz(&self) -> u32 {
+        match (self.refresh_mhz + 500) / 1000 {
+            0 => 60,
+            hz => hz,
+        }
+    }
+
+    fn encoder_frame_rate(&self) -> u32 {
+        match self.frame_rate_limit {
+            0 => self.refresh_hz(),
+            limit => limit.min(self.refresh_hz()),
+        }
+    }
+
+    fn frame_interval(&self) -> Option<Duration> {
+        (self.frame_rate_limit > 0).then(|| Duration::from_micros(1_000_000 / self.frame_rate_limit as u64))
+    }
+
+    /// A pending frame goes to the encoder unless capture is paused or the
+    /// frame rate limit holds it back.
+    fn due(&self, has_pending: bool) -> bool {
+        let interval_passed = match (self.frame_interval(), self.last_encode) {
+            (Some(interval), Some(last)) => last.elapsed() >= interval,
+            _ => true,
+        };
+        has_pending && !self.paused && interval_passed
+    }
+
+    /// Waits for the next captured frame, or only until the frame rate limit
+    /// lets a held frame through.
+    fn wait_ms(&self, has_pending: bool) -> u32 {
+        match (has_pending && !self.paused, self.frame_interval(), self.last_encode) {
+            (true, Some(interval), Some(last)) => {
+                let remaining = interval.saturating_sub(last.elapsed());
+                (remaining.as_millis() as u32).clamp(1, CAPTURE_WAIT_MS)
+            }
+            _ => CAPTURE_WAIT_MS,
+        }
+    }
+
+    /// Applies queued commands. Returns false when the stream stops.
+    fn apply_commands(&mut self, commands: &Receiver<StreamCommand>, encoder: &mut dyn VideoEncoder) -> bool {
+        loop {
+            match commands.try_recv() {
+                Ok(StreamCommand::Stop) | Err(TryRecvError::Disconnected) => return false,
+                Ok(StreamCommand::Bitrate(kbps)) => {
+                    self.bitrate_kbps = kbps;
+                    if let Err(error) = encoder.set_bitrate(kbps) {
+                        tracing::warn!(%error, kbps, "bitrate change failed");
+                    }
+                }
+                Ok(other) => self.store(other),
+                Err(TryRecvError::Empty) => return true,
+            }
+        }
+    }
+
+    /// Waits while no output is open. Returns true when the stream stops.
+    fn wait_for_commands(&mut self, commands: &Receiver<StreamCommand>, delay: Duration) -> bool {
+        match commands.recv_timeout(delay) {
+            Ok(StreamCommand::Stop) | Err(RecvTimeoutError::Disconnected) => true,
+            Ok(other) => {
+                self.store(other);
+                false
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+        }
+    }
+
+    fn store(&mut self, command: StreamCommand) {
+        match command {
+            StreamCommand::Bitrate(kbps) => self.bitrate_kbps = kbps,
+            StreamCommand::Keyframe => self.force_keyframe = true,
+            StreamCommand::Pause(paused) => self.paused = paused,
+            StreamCommand::FrameRateLimit(limit) => self.frame_rate_limit = limit,
+            StreamCommand::Stop => {}
+        }
+    }
+
+    fn announce(&mut self, duplicator: &Duplicator, encoder: &dyn VideoEncoder) {
+        let (width, height) = duplicator.size();
+        self.encoder_name = encoder.name().to_string();
+        tracing::info!(display = self.target.display, width, height, encoder = %self.encoder_name, "stream started");
+        self.shared.events.send(Event::StreamStarted(StreamStarted {
+            display: self.target.display,
+            codec: encoder.codec() as i32,
+            width_px: width,
+            height_px: height,
+            refresh_mhz: self.refresh_mhz,
+            encoder_name: self.encoder_name.clone(),
+        }));
+    }
+
+    /// Sends cursor updates and returns the new frame, when the image changed.
+    fn on_captured(&mut self, captured: Captured, size: (u32, u32)) -> Option<(ID3D11Texture2D, u64)> {
+        if let Some(shape) = captured.pointer_shape {
+            self.send_shape(shape);
+        }
+        if let Some(position) = captured.pointer_position {
+            self.send_position(position, size);
+        }
+        captured.texture.map(|texture| (texture, captured.capture_us))
+    }
+
+    /// Sends a shape's pixels the first time and its hash while the client still has it.
+    fn send_shape(&mut self, shape: CursorImage) {
+        let body = if self.sent_shapes.contains(&shape.hash) {
+            CursorBody::ShapeHash(shape.hash)
+        } else {
+            if self.sent_shapes.len() == CLIENT_SHAPE_CACHE {
+                self.sent_shapes.pop_front();
+            }
+            self.sent_shapes.push_back(shape.hash);
+            CursorBody::Shape(CursorShape {
+                hash: shape.hash,
+                width: shape.width,
+                height: shape.height,
+                hotspot_x: shape.hotspot_x,
+                hotspot_y: shape.hotspot_y,
+                argb: shape.argb,
+                inversion_mask: shape.inversion_mask,
+                scale_percent: self.scale_percent,
+            })
+        };
+        self.shared.events.send(Event::Cursor(CursorMessage { body: Some(body) }));
+    }
+
+    fn send_position(&self, position: PointerPosition, (width, height): (u32, u32)) {
+        let scale = |value: i32, extent: u32| {
+            let last = extent.max(2) - 1;
+            (value.clamp(0, last as i32) as u64 * 65535 / last as u64) as u32
+        };
+        self.shared.events.send(Event::CursorPosition(CursorPosition {
+            display: self.target.display,
+            x: scale(position.x, width),
+            y: scale(position.y, height),
+            visible: position.visible,
+            suppressed: self.shared.cursor_suppressed.load(Ordering::Relaxed),
+            last_pointer_sequence: self.shared.last_pointer_sequence.load(Ordering::Relaxed),
+        }));
+    }
+
+    fn encode(
+        &mut self,
+        encoder: &mut dyn VideoEncoder,
+        texture: &ID3D11Texture2D,
+        capture_us: u64,
+    ) -> Result<(), EncodeError> {
+        self.last_encode = Some(Instant::now());
+        let force_keyframe = std::mem::take(&mut self.force_keyframe);
+        let frames = encoder.encode(texture, capture_us, force_keyframe)?;
+        for frame in frames {
+            self.encode_us.push(frame.encode_end_us.saturating_sub(frame.encode_start_us));
+            self.frames += 1;
+            let record = FrameRecord {
+                kind: RecordKind::Video,
+                display: self.target.display as u8,
+                keyframe: frame.keyframe,
+                codec: encoder.codec() as i32 as u8,
+                capture_us: frame.capture_us,
+                encode_start_us: frame.encode_start_us,
+                encode_end_us: frame.encode_end_us,
+                data: frame.data,
+            };
+            let pushed = self.shared.ring.lock().expect("ring lock").push(&record);
+            match pushed {
+                Ok(()) => {}
+                Err(IpcError::Full(_) | IpcError::TooLarge(_)) => {
+                    // The client misses this frame, so the next one must not refer to it.
+                    self.shared.events.send(Event::FrameDropped(self.target.display));
+                    self.force_keyframe = true;
+                }
+                Err(error) => tracing::warn!(%error, "frame ring write failed"),
+            }
+        }
+        Ok(())
+    }
+
+    fn report(&mut self) {
+        if self.last_report.elapsed() < REPORT_INTERVAL {
+            return;
+        }
+        let percentiles = self.encode_us.percentiles();
+        self.shared.events.send(Event::EncoderStatistics(EncoderStatistics {
+            display: self.target.display,
+            frames: std::mem::take(&mut self.frames),
+            encode_p50_us: percentiles.p50 as u32,
+            encode_p95_us: percentiles.p95 as u32,
+            encoder_name: self.encoder_name.clone(),
+        }));
+        self.last_report = Instant::now();
+    }
+}

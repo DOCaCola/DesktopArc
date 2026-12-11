@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Host settings in `host.toml`. A missing file means the defaults.
+
+use std::ops::RangeInclusive;
+use std::path::Path;
+
+use arc_proto::v1::{ClipboardSettings, SignInMethod};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostConfig {
+    /// Name clients show for this host. Empty uses the computer name.
+    pub display_name: String,
+    pub signaling_port: u16,
+    pub ice_port_first: u16,
+    pub ice_port_last: u16,
+    /// Local network advertising, design document 15.
+    pub advertise: bool,
+    pub sign_in_host_account: bool,
+    pub sign_in_paired_device: bool,
+    pub clipboard_to_client: bool,
+    pub clipboard_from_client: bool,
+    pub clipboard_max_format_bytes: u64,
+    /// Copies content that password managers mark as sensitive.
+    pub clipboard_sync_sensitive: bool,
+    /// Offers virtual displays only mode when VDD is installed.
+    pub virtual_displays: bool,
+    /// Virtual keys of the local restore shortcut, Ctrl+Alt+Shift+F12 by default.
+    pub restore_shortcut: Vec<u32>,
+    /// Cisco's OpenH264 binary. Empty when it is not installed.
+    pub openh264_path: String,
+}
+
+impl Default for HostConfig {
+    fn default() -> HostConfig {
+        HostConfig {
+            display_name: String::new(),
+            signaling_port: arc_proto::DEFAULT_SIGNALING_PORT,
+            ice_port_first: *arc_proto::DEFAULT_ICE_PORTS.start(),
+            ice_port_last: *arc_proto::DEFAULT_ICE_PORTS.end(),
+            advertise: true,
+            sign_in_host_account: true,
+            sign_in_paired_device: true,
+            clipboard_to_client: true,
+            clipboard_from_client: true,
+            clipboard_max_format_bytes: 32 * 1024 * 1024,
+            clipboard_sync_sensitive: false,
+            virtual_displays: true,
+            restore_shortcut: vec![0x11, 0x12, 0x10, 0x7B],
+            openh264_path: String::new(),
+        }
+    }
+}
+
+impl HostConfig {
+    pub fn load(path: &Path) -> anyhow::Result<HostConfig> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(toml::from_str(&text)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HostConfig::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let temporary = path.with_extension("toml.tmp");
+        std::fs::write(&temporary, toml::to_string_pretty(self)?)?;
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    }
+
+    pub fn ice_ports(&self) -> RangeInclusive<u16> {
+        self.ice_port_first..=self.ice_port_last
+    }
+
+    pub fn sign_in_methods(&self) -> Vec<SignInMethod> {
+        let mut methods = Vec::new();
+        if self.sign_in_host_account {
+            methods.push(SignInMethod::HostAccount);
+        }
+        if self.sign_in_paired_device {
+            methods.push(SignInMethod::PairedDevice);
+        }
+        methods
+    }
+
+    /// Clipboard settings for the agent. Sharing runs only while the session may control the host.
+    pub fn clipboard_settings(&self, sharing: bool) -> ClipboardSettings {
+        ClipboardSettings {
+            to_client: sharing && self.clipboard_to_client,
+            from_client: sharing && self.clipboard_from_client,
+            max_format_bytes: self.clipboard_max_format_bytes,
+            sync_sensitive: self.clipboard_sync_sensitive,
+        }
+    }
+
+    pub fn openh264(&self) -> Option<std::path::PathBuf> {
+        (!self.openh264_path.is_empty()).then(|| std::path::PathBuf::from(&self.openh264_path))
+    }
+}

@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Video encoders on Windows hosts, design documents 02 and 04.
+//!
+//! The design's order of preference is NVENC, AMF, Intel VPL, a hardware
+//! encoder through Media Foundation, and OpenH264. This crate implements the
+//! last two. Hardware Media Foundation encoders run on the capture device,
+//! so frames stay in GPU memory from capture to bitstream. All encoders
+//! produce Annex B access units.
+
+mod convert;
+mod media_foundation;
+mod software;
+
+use std::path::{Path, PathBuf};
+
+use arc_proto::v1::{Codec, CodecCapability};
+use windows::Win32::Foundation::LUID;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+
+pub use convert::Nv12Converter;
+
+#[derive(Debug, thiserror::Error)]
+pub enum EncodeError {
+    #[error("Windows call failed: {0}")]
+    Windows(#[from] windows::core::Error),
+    #[error("OpenH264 failed: {0}")]
+    OpenH264(String),
+    #[error("no encoder named {0}")]
+    Missing(String),
+}
+
+/// One encoded access unit.
+#[derive(Debug)]
+pub struct EncodedFrame {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub capture_us: u64,
+    pub encode_start_us: u64,
+    pub encode_end_us: u64,
+}
+
+/// Settings an encoder opens with.
+#[derive(Clone, Debug)]
+pub struct EncoderSettings {
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: u32,
+    pub bitrate_kbps: u32,
+}
+
+pub trait VideoEncoder {
+    fn name(&self) -> &str;
+
+    fn codec(&self) -> Codec;
+
+    /// Encodes a BGRA texture from the capture device. Returns every access
+    /// unit that became ready, which is usually the one for this frame.
+    fn encode(
+        &mut self,
+        frame: &ID3D11Texture2D,
+        capture_us: u64,
+        force_keyframe: bool,
+    ) -> Result<Vec<EncodedFrame>, EncodeError>;
+
+    fn set_bitrate(&mut self, kbps: u32) -> Result<(), EncodeError>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Backend {
+    MediaFoundation,
+    OpenH264(PathBuf),
+}
+
+/// An encoder the probe found, in the order of preference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub codec: Codec,
+    pub name: String,
+    backend: Backend,
+}
+
+impl Candidate {
+    pub fn capability(&self) -> CodecCapability {
+        CodecCapability {
+            codec: self.codec as i32,
+            chroma: arc_proto::v1::ChromaFormat::ChromaFormat420 as i32,
+            bit_depth: 8,
+            max_width: 0,
+            max_height: 0,
+            max_frame_rate: 0,
+            name: self.name.clone(),
+        }
+    }
+}
+
+/// Starts Media Foundation for the process. The agent calls it once.
+pub fn startup() -> Result<(), EncodeError> {
+    media_foundation::startup()
+}
+
+/// Lists the encoders on an adapter: hardware HEVC and H.264 encoders through
+/// Media Foundation, then OpenH264 when Cisco's binary is installed.
+pub fn probe(adapter: LUID, openh264: Option<&Path>) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    for codec in [Codec::Hevc, Codec::H264] {
+        match media_foundation::hardware_encoders(adapter, codec) {
+            Ok(names) => candidates.extend(names.into_iter().map(|name| Candidate {
+                codec,
+                name,
+                backend: Backend::MediaFoundation,
+            })),
+            Err(error) => tracing::warn!(?codec, %error, "Media Foundation encoder probe failed"),
+        }
+    }
+    if let Some(path) = openh264.filter(|path| path.exists()) {
+        candidates.push(Candidate {
+            codec: Codec::H264,
+            name: "OpenH264".into(),
+            backend: Backend::OpenH264(path.to_path_buf()),
+        });
+    }
+    candidates
+}
+
+/// Opens a probed encoder on the capture device.
+pub fn open(
+    candidate: &Candidate,
+    adapter: LUID,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    settings: &EncoderSettings,
+) -> Result<Box<dyn VideoEncoder>, EncodeError> {
+    match &candidate.backend {
+        Backend::MediaFoundation => Ok(Box::new(media_foundation::MediaFoundationEncoder::open(
+            adapter,
+            candidate.codec,
+            &candidate.name,
+            device,
+            context,
+            settings,
+        )?)),
+        Backend::OpenH264(path) => Ok(Box::new(software::OpenH264Encoder::open(path, device, context, settings)?)),
+    }
+}

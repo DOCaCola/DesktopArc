@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Host sound through WASAPI loopback, design document 13.
+//!
+//! The capture follows the default render endpoint unless the client chose
+//! one, and reopens when the default changes. Windows converts the mix to
+//! 48 kHz float stereo, which Opus encodes in 10 ms packets for the ring.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use arc_audio::{HOST_SOUND_KBPS, OpusEncoder, SAMPLE_RATE};
+use arc_ipc_win::ring::{FrameRecord, RecordKind};
+use windows::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
+    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
+};
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+use windows::core::HSTRING;
+
+use crate::Shared;
+
+const CHANNELS: u16 = 2;
+/// `WAVE_FORMAT_IEEE_FLOAT`.
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+/// WASAPI buffer of 20 ms, in 100-nanosecond units.
+const BUFFER_DURATION: i64 = 200_000;
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// A running capture. Dropping it stops the capture thread.
+pub struct AudioCapture {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioCapture {
+    /// `endpoint_id` is empty for the default render endpoint.
+    pub fn start(shared: Arc<Shared>, endpoint_id: String, bitrate_kbps: u32) -> AudioCapture {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("audio".into())
+            .spawn(move || run(shared, endpoint_id, bitrate_kbps, flag))
+            .inspect_err(|error| tracing::warn!(%error, "audio thread did not start"))
+            .ok();
+        AudioCapture { stop, thread }
+    }
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run(shared: Arc<Shared>, endpoint_id: String, bitrate_kbps: u32, stop: Arc<AtomicBool>) {
+    if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
+        tracing::warn!(%error, "COM did not start on the audio thread");
+        return;
+    }
+    let bitrate = if bitrate_kbps == 0 { HOST_SOUND_KBPS } else { bitrate_kbps };
+    let mut encoder = match OpusEncoder::new(CHANNELS, bitrate) {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            tracing::warn!(%error, "Opus encoder did not open");
+            return;
+        }
+    };
+    let enumerator: IMMDeviceEnumerator = match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+        Ok(enumerator) => enumerator,
+        Err(error) => {
+            tracing::warn!(%error, "audio device enumerator unavailable");
+            return;
+        }
+    };
+    while !stop.load(Ordering::Relaxed) {
+        if let Err(error) = capture(&shared, &enumerator, &endpoint_id, &mut encoder, &stop) {
+            tracing::warn!(%error, "audio capture failed, retrying");
+            std::thread::sleep(RETRY_DELAY);
+        }
+    }
+}
+
+/// Captures until `stop` is set or the default endpoint changes.
+fn capture(
+    shared: &Shared,
+    enumerator: &IMMDeviceEnumerator,
+    endpoint_id: &str,
+    encoder: &mut OpusEncoder,
+    stop: &AtomicBool,
+) -> windows::core::Result<()> {
+    let follows_default = endpoint_id.is_empty();
+    let device = if follows_default {
+        unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? }
+    } else {
+        unsafe { enumerator.GetDevice(&HSTRING::from(endpoint_id))? }
+    };
+    let device_id = id_of(&device)?;
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
+    let block_align = CHANNELS * 4;
+    let format = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+        nChannels: CHANNELS,
+        nSamplesPerSec: SAMPLE_RATE,
+        nAvgBytesPerSec: SAMPLE_RATE * block_align as u32,
+        nBlockAlign: block_align,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    };
+    let flags =
+        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_DURATION, 0, &format, None)? };
+    let capture_client: IAudioCaptureClient = unsafe { client.GetService()? };
+    unsafe { client.Start()? };
+    tracing::info!(endpoint = %device_id, "audio capture started");
+
+    let mut last_default_check = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(POLL_INTERVAL);
+        while unsafe { capture_client.GetNextPacketSize()? } > 0 {
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut buffer_flags = 0u32;
+            unsafe { capture_client.GetBuffer(&mut data, &mut frames, &mut buffer_flags, None, None)? };
+            let capture_us = arc_ipc_win::clock::now_micros();
+            let samples = frames as usize * CHANNELS as usize;
+            let silent = buffer_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+            let chunk: Vec<f32> = if silent || data.is_null() {
+                vec![0.0; samples]
+            } else {
+                unsafe { std::slice::from_raw_parts(data as *const f32, samples).to_vec() }
+            };
+            unsafe { capture_client.ReleaseBuffer(frames)? };
+            send_packets(shared, encoder, &chunk, capture_us);
+        }
+        if follows_default && last_default_check.elapsed() >= DEFAULT_CHECK_INTERVAL {
+            last_default_check = Instant::now();
+            let current =
+                unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.and_then(|device| id_of(&device));
+            if current.is_ok_and(|current| current != device_id) {
+                tracing::info!("default audio endpoint changed");
+                break;
+            }
+        }
+    }
+    unsafe { client.Stop()? };
+    Ok(())
+}
+
+fn send_packets(shared: &Shared, encoder: &mut OpusEncoder, samples: &[f32], capture_us: u64) {
+    let packets = match encoder.push(samples) {
+        Ok(packets) => packets,
+        Err(error) => {
+            tracing::warn!(%error, "Opus encoding failed");
+            return;
+        }
+    };
+    for data in packets {
+        let record = FrameRecord {
+            kind: RecordKind::Audio,
+            display: 0,
+            keyframe: false,
+            codec: 0,
+            capture_us,
+            encode_start_us: capture_us,
+            encode_end_us: arc_ipc_win::clock::now_micros(),
+            data,
+        };
+        // A full ring drops this packet. Opus conceals a lost packet on the client.
+        let _ = shared.ring.lock().expect("ring lock").push(&record);
+    }
+}
+
+fn id_of(device: &IMMDevice) -> windows::core::Result<String> {
+    unsafe {
+        let id = device.GetId()?;
+        let text = id.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id.0 as *const _));
+        Ok(text)
+    }
+}

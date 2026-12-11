@@ -1,0 +1,13 @@
+[package]
+name = "arc-capture-dxgi"
+description = "DesktopArc Desktop Duplication capture, desktop tracking, and cursor shapes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arc-ipc-win.workspace = true
+thiserror.workspace = true
+windows.workspace = true

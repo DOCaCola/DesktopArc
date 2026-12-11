@@ -1,0 +1,591 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// DesktopArc protocol schema, version 1.
+//
+// This file is the single source of the control, cursor, clipboard, and agent
+// IPC messages. The Rust core compiles it with prost, and the Swift and C#
+// clients generate their own code from it. Input records use the fixed binary
+// layout in arc-proto's input module, design document 05.
+
+syntax = "proto3";
+
+package desktoparc.v1;
+
+// ---------------------------------------------------------------------------
+// Shared types
+// ---------------------------------------------------------------------------
+
+enum Platform {
+  PLATFORM_UNSPECIFIED = 0;
+  PLATFORM_WINDOWS = 1;
+  PLATFORM_MACOS = 2;
+}
+
+enum Codec {
+  CODEC_UNSPECIFIED = 0;
+  CODEC_H264 = 1;
+  CODEC_HEVC = 2;
+  CODEC_AV1 = 3;
+}
+
+enum ChromaFormat {
+  CHROMA_FORMAT_UNSPECIFIED = 0;
+  CHROMA_FORMAT_420 = 1;
+  CHROMA_FORMAT_444 = 2;
+}
+
+enum SignInMethod {
+  SIGN_IN_METHOD_UNSPECIFIED = 0;
+  SIGN_IN_METHOD_HOST_ACCOUNT = 1;
+  SIGN_IN_METHOD_PAIRED_DEVICE = 2;
+  SIGN_IN_METHOD_ATTENDED_APPROVAL = 3;
+}
+
+enum DisplayMode {
+  DISPLAY_MODE_UNSPECIFIED = 0;
+  DISPLAY_MODE_HOST_DISPLAYS = 1;
+  DISPLAY_MODE_HOST_AND_VIRTUAL_DISPLAYS = 2;
+  DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY = 3;
+}
+
+enum VirtualDisplaySizing {
+  VIRTUAL_DISPLAY_SIZING_UNSPECIFIED = 0;
+  VIRTUAL_DISPLAY_SIZING_MATCHED = 1;
+  VIRTUAL_DISPLAY_SIZING_FIXED = 2;
+}
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_OWNER = 1;
+  ROLE_CONTROLLER = 2;
+  ROLE_VIEWER = 3;
+}
+
+// A codec that an encoder produces or a decoder accepts.
+message CodecCapability {
+  Codec codec = 1;
+  ChromaFormat chroma = 2;
+  uint32 bit_depth = 3;
+  uint32 max_width = 4;
+  uint32 max_height = 5;
+  uint32 max_frame_rate = 6;
+  // Encoder or decoder name for the statistics overlay, such as "NVIDIA H.264 Encoder MFT".
+  string name = 7;
+}
+
+// A client screen, used for matched virtual displays and the mode catalog.
+message ClientScreen {
+  uint32 width_px = 1;
+  uint32 height_px = 2;
+  // Backing scale factor times 100, so 200 for a Retina screen.
+  uint32 scale_percent = 3;
+  // Refresh rate in millihertz, 120000 for a 120 Hz screen.
+  uint32 refresh_mhz = 4;
+  int32 x = 5;
+  int32 y = 6;
+  // Size of a full-screen window, which leaves out the menu bar strip beside a notch.
+  uint32 fullscreen_width_px = 7;
+  uint32 fullscreen_height_px = 8;
+}
+
+// A monitor on the host, physical or virtual.
+message HostMonitor {
+  uint32 index = 1;
+  // GDI device name such as \\.\DISPLAY1, used by the agent and never shown.
+  string device_name = 2;
+  string friendly_name = 3;
+  uint32 width_px = 4;
+  uint32 height_px = 5;
+  uint32 refresh_mhz = 6;
+  uint32 scale_percent = 7;
+  int32 x = 8;
+  int32 y = 9;
+  bool primary = 10;
+  bool is_virtual = 11;
+}
+
+// ---------------------------------------------------------------------------
+// Control channel
+// ---------------------------------------------------------------------------
+
+message Hello {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  Platform platform = 3;
+  string device_name = 4;
+  string app_version = 5;
+  // Client only.
+  repeated ClientScreen screens = 6;
+  // Client decoders, or host encoders.
+  repeated CodecCapability codecs = 7;
+  // Host only.
+  repeated SignInMethod sign_in_methods = 8;
+  uint32 max_displays = 9;
+}
+
+message SignIn {
+  oneof method {
+    HostAccountCredentials host_account = 1;
+    PairedDeviceProof paired_device = 2;
+    string resume_token = 3;
+  }
+}
+
+message HostAccountCredentials {
+  // User name, optionally as DOMAIN\user or user@domain.
+  string user_name = 1;
+  string password = 2;
+  // Asks the host to remember this client device after a successful sign-in.
+  bool pair_device = 3;
+}
+
+message PairedDeviceProof {
+  // ECDSA P-256 signature in DER over the challenge from SignInChallenge.
+  bytes signature = 1;
+}
+
+// Sent by the host right after its hello, for paired-device sign-in.
+message SignInChallenge {
+  bytes challenge = 1;
+}
+
+message SignInResult {
+  bool success = 1;
+  Role role = 2;
+  string message = 3;
+  // Seconds until the method unlocks after repeated failures, 0 when it is open.
+  uint32 retry_after_seconds = 4;
+  string account_name = 5;
+  // Token that lets the client resume within 60 seconds without a new sign-in.
+  string resume_token = 6;
+}
+
+// Sent after sign-in. Keeps the host's monitor layout from unauthenticated peers.
+message DisplayOffer {
+  repeated DisplayMode modes = 1;
+  repeated HostMonitor monitors = 2;
+  uint32 max_virtual_displays = 3;
+  uint32 max_virtual_width = 4;
+  uint32 max_virtual_height = 5;
+  uint32 default_scale_percent = 6;
+}
+
+message VirtualDisplaySpec {
+  uint32 width_px = 1;
+  uint32 height_px = 2;
+  uint32 refresh_mhz = 3;
+  // Windows scale factor, 100 to 300.
+  uint32 scale_percent = 4;
+  int32 x = 5;
+  int32 y = 6;
+}
+
+message DisplayRequest {
+  DisplayMode mode = 1;
+  VirtualDisplaySizing sizing = 2;
+  repeated VirtualDisplaySpec virtual_displays = 3;
+  // Host displays mode in Phase 1 streams one host monitor at a time.
+  repeated uint32 host_monitor_indexes = 4;
+  bool keep_after_disconnect = 5;
+}
+
+message StreamedDisplay {
+  // Display index used in input records and cursor updates.
+  uint32 display = 1;
+  // The video track's mid in the session description.
+  string mid = 2;
+  Codec codec = 3;
+  uint32 width_px = 4;
+  uint32 height_px = 5;
+  uint32 refresh_mhz = 6;
+  bool is_virtual = 7;
+  string encoder_name = 8;
+}
+
+message DisplayStatus {
+  DisplayMode mode = 1;
+  repeated StreamedDisplay displays = 2;
+  // Set when the session moved to host displays mode, for example after the local restore shortcut.
+  string notice = 3;
+}
+
+enum BandwidthMode {
+  BANDWIDTH_MODE_UNSPECIFIED = 0;
+  BANDWIDTH_MODE_AUTOMATIC = 1;
+  BANDWIDTH_MODE_AUTOMATIC_WITH_LIMIT = 2;
+  BANDWIDTH_MODE_FIXED = 3;
+}
+
+enum QualityPreference {
+  QUALITY_PREFERENCE_UNSPECIFIED = 0;
+  QUALITY_PREFERENCE_BALANCED = 1;
+  QUALITY_PREFERENCE_SMOOTHNESS = 2;
+  QUALITY_PREFERENCE_SHARPNESS = 3;
+}
+
+message StreamSettings {
+  BandwidthMode bandwidth_mode = 1;
+  // Limit or fixed rate in kilobits per second.
+  uint32 bandwidth_kbps = 2;
+  QualityPreference quality = 3;
+  // 0 matches the client's refresh rate.
+  uint32 frame_rate_limit = 4;
+  bool audio_enabled = 5;
+  // Render endpoint ID, empty for the default device.
+  string audio_endpoint_id = 6;
+  bool high_audio_quality = 7;
+}
+
+message InputOwnership {
+  // True asks for input or reports that this client owns it.
+  bool owns_input = 1;
+}
+
+// Ctrl+Alt+Del. Windows hosts answer with SendSAS.
+message SecureAttention {}
+
+message CaptureHint {
+  bool capture = 1;
+  bool cursor_confined = 2;
+  bool cursor_hidden = 3;
+  bool fullscreen_window = 4;
+}
+
+message LockKeys {
+  bool caps_lock = 1;
+  bool num_lock = 2;
+  bool scroll_lock = 3;
+}
+
+// Caps Lock state of the client, sent when a session window gains focus.
+message FocusLockKeys {
+  bool caps_lock = 1;
+}
+
+// Times of one frame on the client, in host clock microseconds.
+message FrameTimes {
+  uint32 display = 1;
+  uint64 capture_time_us = 2;
+  uint64 received_us = 3;
+  uint64 decoded_us = 4;
+  uint64 presented_us = 5;
+}
+
+message ClockProbe {
+  uint64 client_send_us = 1;
+}
+
+message ClockReply {
+  uint64 client_send_us = 1;
+  uint64 host_receive_us = 2;
+  uint64 host_send_us = 3;
+}
+
+message VideoPause {
+  uint32 display = 1;
+  bool paused = 2;
+}
+
+message HostStatistics {
+  uint32 display = 1;
+  string encoder_name = 2;
+  uint32 target_kbps = 3;
+  uint32 estimate_kbps = 4;
+  uint32 actual_kbps = 5;
+  uint32 frame_rate = 6;
+  uint32 encode_p50_us = 7;
+  uint32 encode_p95_us = 8;
+  uint32 round_trip_ms = 9;
+  float loss_fraction = 10;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_VERSION_MISMATCH = 1;
+  ERROR_CODE_NOT_SIGNED_IN = 2;
+  ERROR_CODE_NOT_PERMITTED = 3;
+  ERROR_CODE_DISPLAY_UNAVAILABLE = 4;
+  ERROR_CODE_ENCODER_FAILED = 5;
+  ERROR_CODE_AGENT_UNAVAILABLE = 6;
+  ERROR_CODE_INVALID_MESSAGE = 7;
+}
+
+message ErrorReport {
+  ErrorCode code = 1;
+  string message = 2;
+  // For version mismatches, "host" or "client".
+  string update_side = 3;
+}
+
+message ControlMessage {
+  oneof body {
+    Hello hello = 1;
+    SignInChallenge sign_in_challenge = 2;
+    SignIn sign_in = 3;
+    SignInResult sign_in_result = 4;
+    DisplayOffer display_offer = 5;
+    DisplayRequest display_request = 6;
+    DisplayStatus display_status = 7;
+    StreamSettings stream_settings = 8;
+    InputOwnership input_ownership = 9;
+    SecureAttention secure_attention = 10;
+    CaptureHint capture_hint = 11;
+    LockKeys lock_keys = 12;
+    FocusLockKeys focus_lock_keys = 13;
+    FrameTimes frame_times = 14;
+    ClockProbe clock_probe = 15;
+    ClockReply clock_reply = 16;
+    VideoPause video_pause = 17;
+    HostStatistics statistics = 18;
+    ErrorReport error = 19;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cursor channels
+// ---------------------------------------------------------------------------
+
+// Cursor shape as ARGB with an optional inversion mask.
+message CursorShape {
+  uint64 hash = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  int32 hotspot_x = 4;
+  int32 hotspot_y = 5;
+  // Width times height pixels, 4 bytes each, in A, R, G, B order.
+  bytes argb = 6;
+  // One bit per pixel, rows padded to whole bytes. Set bits invert the screen. Empty when nothing inverts.
+  bytes inversion_mask = 7;
+  // Scale the host drew the shape for, times 100.
+  uint32 scale_percent = 8;
+}
+
+// Sent on the reliable cursor channel.
+message CursorMessage {
+  oneof body {
+    // A new shape, sent the first time its hash appears.
+    CursorShape shape = 1;
+    // A shape the client already has.
+    uint64 shape_hash = 2;
+  }
+}
+
+// Sent on the unordered cursor-pos channel.
+message CursorPosition {
+  uint32 display = 1;
+  // 0 to 65535 across and down the display.
+  uint32 x = 2;
+  uint32 y = 3;
+  bool visible = 4;
+  // Windows stopped drawing the cursor because of touch or pen input.
+  bool suppressed = 5;
+  uint32 last_pointer_sequence = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard channel
+// ---------------------------------------------------------------------------
+
+message ClipboardFormat {
+  string mime = 1;
+  uint64 size = 2;
+}
+
+message ClipboardOffer {
+  uint64 sequence = 1;
+  repeated ClipboardFormat formats = 2;
+  bool sensitive = 3;
+}
+
+message ClipboardRequest {
+  uint64 sequence = 1;
+  repeated string mimes = 2;
+}
+
+message ClipboardChunk {
+  uint64 sequence = 1;
+  string mime = 2;
+  uint64 offset = 3;
+  bytes data = 4;
+  bool last = 5;
+}
+
+message ClipboardCancel {
+  uint64 sequence = 1;
+}
+
+message ClipboardMessage {
+  oneof body {
+    ClipboardOffer offer = 1;
+    ClipboardRequest request = 2;
+    ClipboardChunk chunk = 3;
+    ClipboardCancel cancel = 4;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// IPC between arc-host and arc-agent on Windows hosts
+// ---------------------------------------------------------------------------
+
+message EncoderSettings {
+  Codec codec = 1;
+  uint32 bitrate_kbps = 2;
+  // 0 follows the display's refresh rate.
+  uint32 frame_rate_limit = 3;
+  QualityPreference quality = 4;
+  // Path of Cisco's OpenH264 binary, empty when it is not installed.
+  string openh264_path = 5;
+}
+
+message StreamTarget {
+  uint32 display = 1;
+  string device_name = 2;
+  uint32 width_px = 3;
+  uint32 height_px = 4;
+  bool is_virtual = 5;
+}
+
+message ApplyTopology {
+  DisplayMode mode = 1;
+  repeated VirtualDisplaySpec virtual_displays = 2;
+  // Device instance ID of the VDD device, used to find its outputs.
+  string vdd_instance_id = 3;
+  string restore_file = 4;
+}
+
+message StartStream {
+  repeated StreamTarget targets = 1;
+  EncoderSettings encoder = 2;
+}
+
+message SetBitrate {
+  uint32 display = 1;
+  uint32 bitrate_kbps = 2;
+}
+
+message RequestKeyframe {
+  uint32 display = 1;
+}
+
+message PauseCapture {
+  uint32 display = 1;
+  bool paused = 2;
+}
+
+message InputRecords {
+  // One or more 20-byte input records.
+  bytes records = 1;
+}
+
+message StartAudio {
+  string endpoint_id = 1;
+  uint32 bitrate_kbps = 2;
+}
+
+message ClipboardSettings {
+  bool to_client = 1;
+  bool from_client = 2;
+  uint64 max_format_bytes = 3;
+  bool sync_sensitive = 4;
+}
+
+message LocalRestoreShortcut {
+  // Virtual key codes that must be held together, for example Ctrl, Alt, Shift, and F12.
+  repeated uint32 virtual_keys = 1;
+}
+
+message AgentCommand {
+  oneof body {
+    ApplyTopology apply_topology = 1;
+    // Restores the display topology from the restore file.
+    string restore_topology = 2;
+    StartStream start_stream = 3;
+    // Stops all video streams.
+    bool stop_stream = 4;
+    SetBitrate set_bitrate = 5;
+    RequestKeyframe request_keyframe = 6;
+    PauseCapture pause_capture = 7;
+    InputRecords input = 8;
+    InputRecords pointer = 9;
+    FocusLockKeys focus_lock_keys = 10;
+    StartAudio start_audio = 11;
+    bool stop_audio = 12;
+    ClipboardSettings clipboard_settings = 13;
+    ClipboardMessage clipboard = 14;
+    bool release_all_input = 15;
+    uint32 frame_rate_limit = 16;
+    LocalRestoreShortcut local_restore_shortcut = 17;
+    bool lock_workstation = 18;
+    bool shutdown = 19;
+    bool list_monitors = 20;
+    // Saves the current display topology to this restore file before the service enables VDD.
+    string save_topology = 21;
+  }
+}
+
+message AgentReady {
+  uint32 session_id = 1;
+  uint32 process_id = 2;
+  repeated HostMonitor monitors = 3;
+  repeated CodecCapability encoders = 4;
+}
+
+message TopologyApplied {
+  repeated HostMonitor monitors = 1;
+  // Monitors to stream, in display order.
+  repeated StreamTarget targets = 2;
+}
+
+message StreamStarted {
+  uint32 display = 1;
+  Codec codec = 2;
+  uint32 width_px = 3;
+  uint32 height_px = 4;
+  uint32 refresh_mhz = 5;
+  string encoder_name = 6;
+}
+
+message AgentError {
+  ErrorCode code = 1;
+  string message = 2;
+  uint32 display = 3;
+}
+
+message DesktopChanged {
+  string desktop_name = 1;
+  // The secure desktop, the lock screen, or the sign-in screen.
+  bool secure = 2;
+}
+
+message EncoderStatistics {
+  uint32 display = 1;
+  uint32 frames = 2;
+  uint32 encode_p50_us = 3;
+  uint32 encode_p95_us = 4;
+  string encoder_name = 5;
+}
+
+message AgentEvent {
+  oneof body {
+    AgentReady ready = 1;
+    TopologyApplied topology_applied = 2;
+    bool topology_restored = 3;
+    StreamStarted stream_started = 4;
+    CursorMessage cursor = 5;
+    CursorPosition cursor_position = 6;
+    ClipboardMessage clipboard = 7;
+    CaptureHint capture_hint = 8;
+    LockKeys lock_keys = 9;
+    EncoderStatistics encoder_statistics = 10;
+    // The person at the host pressed the local restore shortcut.
+    bool local_restore_requested = 11;
+    DesktopChanged desktop_changed = 12;
+    AgentError error = 13;
+    // The ring had no room for a frame, so the next frame must be a keyframe.
+    uint32 frame_dropped = 14;
+    // Monitors changed outside a session request, for example after a monitor was unplugged.
+    TopologyApplied monitors_changed = 15;
+    // The restore file from save_topology is written.
+    bool topology_saved = 16;
+  }
+}

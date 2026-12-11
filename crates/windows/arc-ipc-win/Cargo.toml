@@ -1,0 +1,13 @@
+[package]
+name = "arc-ipc-win"
+description = "DesktopArc local IPC between arc-host and arc-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rand.workspace = true
+thiserror.workspace = true
+windows.workspace = true

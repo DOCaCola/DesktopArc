@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! The host side of a session from the client's hello to streaming.
+
+use std::net::IpAddr;
+use std::time::Instant;
+
+use arc_identity::{Fingerprint, VerifyingKey};
+use arc_proto::v1::control_message::Body;
+use arc_proto::v1::sign_in::Method;
+use arc_proto::v1::{
+    ClockReply, CodecCapability, ControlMessage, DisplayRequest, ErrorCode, ErrorReport, FocusLockKeys, FrameTimes,
+    Hello, InputOwnership, Platform, Role, SignIn, SignInChallenge, SignInMethod, SignInResult, StreamSettings,
+};
+use rand::RngCore;
+
+use crate::paired::{PairedDevice, PairedDeviceStore};
+use crate::resume::{ResumeGrant, ResumeTokens};
+use crate::signin::{AuthError, Authenticator, RateLimiter, VerifiedAccount};
+
+/// What the host announces in its hello.
+#[derive(Clone, Debug)]
+pub struct HostInfo {
+    pub device_name: String,
+    pub app_version: String,
+    pub encoders: Vec<CodecCapability>,
+    pub sign_in_methods: Vec<SignInMethod>,
+    pub max_displays: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionState {
+    AwaitingHello,
+    AwaitingSignIn,
+    SignedIn,
+    Ended,
+}
+
+/// How a session signed in, for the audit log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInKind {
+    HostAccount,
+    PairedDevice,
+    ResumeToken,
+}
+
+/// Host-wide sign-in state that every session shares.
+pub struct SignInServices<'a> {
+    pub authenticator: &'a dyn Authenticator,
+    pub paired: &'a mut PairedDeviceStore,
+    pub limiter: &'a mut RateLimiter,
+    pub resume: &'a mut ResumeTokens,
+    pub now: Instant,
+    /// Seconds since the Unix epoch, for pairing records.
+    pub unix_time: u64,
+}
+
+/// What the host has to do after a control message.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostAction {
+    /// Send this message on the control channel.
+    Send(Body),
+    /// Sign-in succeeded. The host sends its display offer next.
+    SignedIn {
+        role: Role,
+        account: String,
+        kind: SignInKind,
+    },
+    /// Sign-in failed, for the audit log.
+    SignInFailed {
+        kind: SignInKind,
+        reason: String,
+    },
+    DisplayRequest(DisplayRequest),
+    StreamSettings(StreamSettings),
+    /// The client gave up input, so held keys and buttons must be released.
+    InputReleased,
+    SecureAttention,
+    FocusLockKeys(FocusLockKeys),
+    FrameTimes(FrameTimes),
+    /// End the session after sending this report.
+    End(ErrorReport),
+}
+
+pub struct HostSession {
+    info: HostInfo,
+    host_fingerprint: Fingerprint,
+    client_key: VerifyingKey,
+    client_fingerprint: Fingerprint,
+    client_address: IpAddr,
+    challenge: [u8; 32],
+    state: SessionState,
+    client_hello: Option<Hello>,
+    role: Role,
+    account: String,
+    owns_input: bool,
+    resume_token: Option<String>,
+}
+
+impl HostSession {
+    pub fn new(
+        info: HostInfo,
+        host_fingerprint: Fingerprint,
+        client_key: VerifyingKey,
+        client_address: IpAddr,
+    ) -> HostSession {
+        let mut challenge = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut challenge);
+        HostSession {
+            info,
+            host_fingerprint,
+            client_fingerprint: Fingerprint::of(&client_key),
+            client_key,
+            client_address,
+            challenge,
+            state: SessionState::AwaitingHello,
+            client_hello: None,
+            role: Role::Unspecified,
+            account: String::new(),
+            owns_input: false,
+            resume_token: None,
+        }
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.state
+    }
+
+    pub fn client_hello(&self) -> Option<&Hello> {
+        self.client_hello.as_ref()
+    }
+
+    pub fn client_fingerprint(&self) -> Fingerprint {
+        self.client_fingerprint
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn resume_token(&self) -> Option<&str> {
+        self.resume_token.as_deref()
+    }
+
+    /// Keyboard, mouse, and clipboard reach the host only from a signed-in
+    /// owner or controller that owns input.
+    pub fn may_control(&self) -> bool {
+        self.state == SessionState::SignedIn && self.owns_input && matches!(self.role, Role::Owner | Role::Controller)
+    }
+
+    pub fn end(&mut self) {
+        self.state = SessionState::Ended;
+    }
+
+    pub fn handle(
+        &mut self,
+        message: ControlMessage,
+        services: &mut SignInServices<'_>,
+        now_us: u64,
+    ) -> Vec<HostAction> {
+        let Some(body) = message.body else {
+            return vec![invalid("control message without a body")];
+        };
+        match (self.state, body) {
+            (SessionState::AwaitingHello, Body::Hello(hello)) => self.hello(hello),
+            (SessionState::AwaitingSignIn, Body::SignIn(sign_in)) => self.sign_in(sign_in, services),
+            (_, Body::ClockProbe(probe)) => vec![HostAction::Send(Body::ClockReply(ClockReply {
+                client_send_us: probe.client_send_us,
+                host_receive_us: now_us,
+                host_send_us: now_us,
+            }))],
+            (SessionState::SignedIn, body) => self.signed_in(body),
+            (SessionState::Ended, _) => Vec::new(),
+            (_, _) => vec![HostAction::Send(Body::Error(ErrorReport {
+                code: ErrorCode::NotSignedIn as i32,
+                message: "sign in first".into(),
+                update_side: String::new(),
+            }))],
+        }
+    }
+
+    fn hello(&mut self, hello: Hello) -> Vec<HostAction> {
+        if let Err(report) = crate::version::check(hello.protocol_major, hello.protocol_minor) {
+            self.state = SessionState::Ended;
+            return vec![HostAction::End(report)];
+        }
+        self.client_hello = Some(hello);
+        self.state = SessionState::AwaitingSignIn;
+        let host_hello = Hello {
+            protocol_major: arc_proto::PROTOCOL_MAJOR,
+            protocol_minor: arc_proto::PROTOCOL_MINOR,
+            platform: Platform::Windows as i32,
+            device_name: self.info.device_name.clone(),
+            app_version: self.info.app_version.clone(),
+            screens: Vec::new(),
+            codecs: self.info.encoders.clone(),
+            sign_in_methods: self.info.sign_in_methods.iter().map(|method| *method as i32).collect(),
+            max_displays: self.info.max_displays,
+        };
+        vec![
+            HostAction::Send(Body::Hello(host_hello)),
+            HostAction::Send(Body::SignInChallenge(SignInChallenge { challenge: self.challenge.to_vec() })),
+        ]
+    }
+
+    fn sign_in(&mut self, sign_in: SignIn, services: &mut SignInServices<'_>) -> Vec<HostAction> {
+        let Some(method) = sign_in.method else {
+            return vec![invalid("sign-in without a method")];
+        };
+        let (kind, enabled) = match &method {
+            Method::HostAccount(_) => {
+                (SignInKind::HostAccount, self.info.sign_in_methods.contains(&SignInMethod::HostAccount))
+            }
+            Method::PairedDevice(_) => {
+                (SignInKind::PairedDevice, self.info.sign_in_methods.contains(&SignInMethod::PairedDevice))
+            }
+            // A resume token continues a session that already signed in with an enabled method.
+            Method::ResumeToken(_) => (SignInKind::ResumeToken, true),
+        };
+        if !enabled {
+            return self.reject(kind, "this sign-in method is turned off on the host", false, services);
+        }
+        if let Some(remaining) = services.limiter.locked(self.client_fingerprint, self.client_address, services.now) {
+            let result = SignInResult {
+                success: false,
+                message: "too many failed attempts".into(),
+                retry_after_seconds: remaining.as_secs().max(1) as u32,
+                ..Default::default()
+            };
+            return vec![
+                HostAction::Send(Body::SignInResult(result)),
+                HostAction::SignInFailed { kind, reason: "locked".into() },
+            ];
+        }
+        let outcome = match method {
+            Method::HostAccount(credentials) => {
+                self.host_account(&credentials.user_name, &credentials.password, credentials.pair_device, services)
+            }
+            Method::PairedDevice(proof) => self.paired_device(&proof.signature, services),
+            Method::ResumeToken(token) => services
+                .resume
+                .redeem(&token, self.client_fingerprint, services.now)
+                .map(|grant| VerifiedAccount { name: grant.account, role: grant.role })
+                .ok_or_else(|| "the resume token is unknown or expired".to_string()),
+        };
+        match outcome {
+            Ok(account) => self.accept(account, kind, services),
+            Err(reason) => self.reject(kind, &reason, true, services),
+        }
+    }
+
+    fn host_account(
+        &self,
+        user_name: &str,
+        password: &str,
+        pair_device: bool,
+        services: &mut SignInServices<'_>,
+    ) -> Result<VerifiedAccount, String> {
+        if password.is_empty() {
+            return Err(AuthError::EmptyPassword.to_string());
+        }
+        let account = services.authenticator.verify(user_name, password).map_err(|error| error.to_string())?;
+        if pair_device {
+            let device_name = self.client_hello.as_ref().map(|hello| hello.device_name.clone()).unwrap_or_default();
+            let record = PairedDevice {
+                fingerprint: self.client_fingerprint.to_hex(),
+                device_name,
+                account: account.name.clone(),
+                role: account.role as i32,
+                paired_at: services.unix_time,
+            };
+            if let Err(error) = services.paired.pair(record) {
+                tracing::warn!(%error, "pairing could not be saved");
+            }
+        }
+        Ok(account)
+    }
+
+    fn paired_device(&self, signature: &[u8], services: &mut SignInServices<'_>) -> Result<VerifiedAccount, String> {
+        let device = services.paired.get(&self.client_fingerprint).ok_or("this device is not paired")?;
+        let role = Role::try_from(device.role).map_err(|_| "the pairing record is invalid")?;
+        arc_identity::verify_challenge(&self.client_key, &self.host_fingerprint, &self.challenge, signature)
+            .map_err(|_| "the device proof is invalid")?;
+        Ok(VerifiedAccount { name: device.account.clone(), role })
+    }
+
+    fn accept(
+        &mut self,
+        account: VerifiedAccount,
+        kind: SignInKind,
+        services: &mut SignInServices<'_>,
+    ) -> Vec<HostAction> {
+        services.limiter.success(self.client_fingerprint);
+        let token = services.resume.issue(ResumeGrant {
+            device: self.client_fingerprint,
+            account: account.name.clone(),
+            role: account.role,
+        });
+        self.state = SessionState::SignedIn;
+        self.role = account.role;
+        self.account = account.name.clone();
+        self.owns_input = matches!(account.role, Role::Owner | Role::Controller);
+        self.resume_token = Some(token.clone());
+        let result = SignInResult {
+            success: true,
+            role: account.role as i32,
+            message: String::new(),
+            retry_after_seconds: 0,
+            account_name: account.name.clone(),
+            resume_token: token,
+        };
+        vec![
+            HostAction::Send(Body::SignInResult(result)),
+            HostAction::Send(Body::InputOwnership(InputOwnership { owns_input: self.owns_input })),
+            HostAction::SignedIn { role: account.role, account: account.name, kind },
+        ]
+    }
+
+    fn reject(
+        &mut self,
+        kind: SignInKind,
+        reason: &str,
+        counts_toward_limit: bool,
+        services: &mut SignInServices<'_>,
+    ) -> Vec<HostAction> {
+        if counts_toward_limit {
+            services.limiter.failure(self.client_fingerprint, self.client_address, services.now);
+        }
+        let retry_after_seconds = services
+            .limiter
+            .locked(self.client_fingerprint, self.client_address, services.now)
+            .map_or(0, |remaining| remaining.as_secs().max(1) as u32);
+        let result =
+            SignInResult { success: false, message: reason.to_string(), retry_after_seconds, ..Default::default() };
+        vec![
+            HostAction::Send(Body::SignInResult(result)),
+            HostAction::SignInFailed { kind, reason: reason.to_string() },
+        ]
+    }
+
+    fn signed_in(&mut self, body: Body) -> Vec<HostAction> {
+        match body {
+            Body::DisplayRequest(request) => vec![HostAction::DisplayRequest(request)],
+            Body::StreamSettings(settings) => vec![HostAction::StreamSettings(settings)],
+            Body::InputOwnership(ownership) => self.input_ownership(ownership.owns_input),
+            Body::SecureAttention(_) if self.may_control() => vec![HostAction::SecureAttention],
+            Body::FocusLockKeys(keys) if self.may_control() => vec![HostAction::FocusLockKeys(keys)],
+            Body::FrameTimes(times) => vec![HostAction::FrameTimes(times)],
+            Body::SecureAttention(_) | Body::FocusLockKeys(_) => vec![HostAction::Send(Body::Error(ErrorReport {
+                code: ErrorCode::NotPermitted as i32,
+                message: "this session does not own input".into(),
+                update_side: String::new(),
+            }))],
+            _ => vec![invalid("unexpected control message")],
+        }
+    }
+
+    fn input_ownership(&mut self, wanted: bool) -> Vec<HostAction> {
+        let allowed = wanted && matches!(self.role, Role::Owner | Role::Controller);
+        let released = self.owns_input && !allowed;
+        self.owns_input = allowed;
+        let mut actions = vec![HostAction::Send(Body::InputOwnership(InputOwnership { owns_input: allowed }))];
+        if released {
+            actions.push(HostAction::InputReleased);
+        }
+        actions
+    }
+}
+
+fn invalid(message: &str) -> HostAction {
+    HostAction::Send(Body::Error(ErrorReport {
+        code: ErrorCode::InvalidMessage as i32,
+        message: message.to_string(),
+        update_side: String::new(),
+    }))
+}
