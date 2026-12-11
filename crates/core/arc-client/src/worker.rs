@@ -8,6 +8,10 @@
 //! control, cursor, and video messages into delegate calls and video sink
 //! frames. Requests from the client arrive on a channel, so every change to
 //! the session happens on this thread.
+//!
+//! When the connection drops after sign-in, the thread reconnects to the
+//! same host key and signs in with the resume token, which the host accepts
+//! for 60 seconds, then requests the display it streamed before.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -26,9 +30,10 @@ use arc_proto::v1::{
     DisplayStatus, FocusLockKeys, HostAccountCredentials, HostMonitor, PairedDeviceProof, Platform, Role,
     SecureAttention, SignIn, SignInMethod, StreamedDisplay, cursor_message,
 };
+use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{Signal, encode_device_key, sign_description, verify_description};
 use arc_transport::{ReceivedVideo, Transport, TransportConfig, TransportEvent, VideoCodec};
-use crossbeam_channel::{Receiver, select};
+use crossbeam_channel::{Receiver, RecvTimeoutError, select};
 
 use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
@@ -47,6 +52,23 @@ const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 /// Time the bye gets to reach the host when the session ends.
 const BYE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Waits between reconnection attempts. The last one repeats until the resume window ends.
+const RECONNECT_DELAYS: [Duration; 4] =
+    [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(5)];
+
+/// Marks errors after which the session can resume on a new connection.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ConnectionLost(pub String);
+
+/// Why the session loop stopped.
+enum Ending {
+    /// The client or the host ended the session, or it failed in a way a new connection does not repair.
+    Final(anyhow::Error),
+    /// The connection to the host broke.
+    Lost(anyhow::Error),
+}
+
 pub(crate) enum Request {
     SignInHostAccount { user_name: String, password: String, pair_device: bool },
     SignInPairedDevice,
@@ -57,6 +79,7 @@ pub(crate) enum Request {
     SecureAttention,
     FocusCapsLock(bool),
     Keyframe(u32),
+    DropConnection,
     Disconnect,
 }
 
@@ -71,11 +94,7 @@ pub(crate) fn spawn(id: u64, config: ClientConfig, delegate: Arc<dyn SessionDele
         .spawn(move || {
             delegate.on_state(SessionState::Connecting);
             let reason = match Worker::connect(id, &config, delegate.clone(), requests) {
-                Ok(mut worker) => {
-                    let end = worker.run();
-                    worker.say_goodbye(&end);
-                    format!("{end:#}")
-                }
+                Ok(mut worker) => worker.run_until_closed(),
                 Err(error) => format!("{error:#}"),
             };
             video::remove_sink(id);
@@ -89,8 +108,7 @@ struct Worker {
     delegate: Arc<dyn SessionDelegate>,
     requests: Receiver<Request>,
     key: SoftwareKey,
-    device_name: String,
-    hevc: bool,
+    config: ClientConfig,
     first_use: bool,
     // Declared before the runtime, so the signaling task's handles drop while the runtime still runs.
     signaling: Signaling,
@@ -103,6 +121,12 @@ struct Worker {
     challenge: Vec<u8>,
     account: String,
     role: AccessRole,
+    /// Signs the session in again after a reconnect, from the last successful sign-in.
+    resume_token: Option<String>,
+    /// A reconnected session signs in with the resume token and requests its display again.
+    resuming: bool,
+    /// The host monitor the client asked for, which a resumed session requests again.
+    requested_display: Option<u32>,
     /// Video track mid of each streamed display.
     display_mids: HashMap<u32, String>,
     /// Displays whose frames wait for a keyframe after loss or a new track.
@@ -116,7 +140,7 @@ struct Worker {
 }
 
 impl Worker {
-    /// Opens the signaling connection and sends the hello and the first offer.
+    /// Opens the first connection to the host.
     fn connect(
         id: u64,
         config: &ClientConfig,
@@ -130,18 +154,7 @@ impl Worker {
             .transpose()?;
         let key = crate::key::load_or_create(Path::new(&config.key_path))?;
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
-        let signaling = runtime.block_on(signaling::connect(&config.host, config.port, pinned))?;
-        let transport =
-            Transport::start(TransportConfig { ice_ports: 0..=0, initial_bitrate_kbps: INITIAL_BITRATE_KBPS })?;
-
-        signaling.send(Signal::Hello {
-            device_key: encode_device_key(key.verifying_key()),
-            device_name: config.device_name.clone(),
-            protocol_major: arc_proto::PROTOCOL_MAJOR,
-        })?;
-        let offer = transport.create_channel_offer()?;
-        let signature = sign_description(&key, PeerRole::Client, &offer)?;
-        signaling.send(Signal::Offer { sdp: offer, signature })?;
+        let (signaling, transport) = open_link(&runtime, config, &key, pinned)?;
 
         // Until the host's hello arrives, keys pass through as if both ran the same platform.
         let client = client_platform();
@@ -154,8 +167,7 @@ impl Worker {
             delegate,
             requests,
             key,
-            device_name: config.device_name.clone(),
-            hevc: config.hevc,
+            config: config.clone(),
             first_use: pinned.is_none(),
             host_fingerprint: Fingerprint::of(&signaling.host_key),
             signaling,
@@ -167,6 +179,9 @@ impl Worker {
             challenge: Vec::new(),
             account: String::new(),
             role: AccessRole::Viewer,
+            resume_token: None,
+            resuming: false,
+            requested_display: None,
             display_mids: HashMap::new(),
             awaiting_keyframe: HashSet::new(),
             keyframe_requested_at: HashMap::new(),
@@ -176,8 +191,23 @@ impl Worker {
         })
     }
 
-    /// Runs until the session ends and returns the reason.
-    fn run(&mut self) -> anyhow::Error {
+    /// Runs the session across reconnects and returns why it closed.
+    fn run_until_closed(&mut self) -> String {
+        loop {
+            let end = match self.run() {
+                Ending::Lost(lost) if self.resume_token.is_some() => match self.reconnect(lost) {
+                    Ok(()) => continue,
+                    Err(end) => end,
+                },
+                Ending::Lost(end) | Ending::Final(end) => end,
+            };
+            self.say_goodbye(&end);
+            return format!("{end:#}");
+        }
+    }
+
+    /// Runs until the session ends or the connection drops.
+    fn run(&mut self) -> Ending {
         let requests = self.requests.clone();
         let signals = self.signaling.incoming.clone();
         let events = self.transport.events().clone();
@@ -189,15 +219,68 @@ impl Worker {
                 },
                 recv(signals) -> signal => match signal {
                     Ok(signal) => self.signal(signal),
-                    Err(_) => Err(anyhow!("the host closed the signaling connection")),
+                    Err(_) => Err(ConnectionLost("the host closed the signaling connection".into()).into()),
                 },
                 recv(events) -> event => match event {
                     Ok(event) => self.transport_event(event),
-                    Err(_) => Err(anyhow!("the transport stopped")),
+                    Err(_) => Err(ConnectionLost("the transport stopped".into()).into()),
                 },
             };
-            if let Err(end) = step {
-                return end;
+            match step {
+                Ok(()) => {}
+                Err(lost) if lost.downcast_ref::<ConnectionLost>().is_some() => return Ending::Lost(lost),
+                Err(end) => return Ending::Final(end),
+            }
+        }
+    }
+
+    /// Opens new connections to the same host key until one works, within
+    /// the resume window. Returns the reason the session ends when none does.
+    fn reconnect(&mut self, lost: anyhow::Error) -> Result<(), anyhow::Error> {
+        let reason = format!("{lost:#}");
+        let deadline = Instant::now() + RESUME_WINDOW;
+        let mut delays = RECONNECT_DELAYS.iter().copied().chain(std::iter::repeat(RECONNECT_DELAYS[3]));
+        for attempt in 1.. {
+            self.delegate.on_state(SessionState::Reconnecting { attempt, reason: reason.clone() });
+            match open_link(&self.runtime, &self.config, &self.key, Some(self.host_fingerprint)) {
+                Ok((signaling, transport)) => {
+                    self.signaling = signaling;
+                    self.transport = transport;
+                    self.display_mids.clear();
+                    self.awaiting_keyframe.clear();
+                    self.keyframe_requested_at.clear();
+                    self.input = InputEncoder::default();
+                    self.keyboard.release_all();
+                    self.resuming = true;
+                    return Ok(());
+                }
+                Err(error) => tracing::info!(attempt, error = format!("{error:#}"), "reconnecting failed"),
+            }
+            let delay = delays.next().expect("the delays repeat");
+            if Instant::now() + delay >= deadline {
+                break;
+            }
+            self.wait_offline(delay)?;
+        }
+        Err(anyhow!("the connection to the host was lost and did not come back: {reason}"))
+    }
+
+    /// Waits between reconnection attempts. Input has no host to go to, a
+    /// display request or a profile applies to the resumed session, and a
+    /// disconnect ends the session.
+    fn wait_offline(&mut self, delay: Duration) -> anyhow::Result<()> {
+        let until = Instant::now() + delay;
+        loop {
+            match self.requests.recv_deadline(until) {
+                Ok(Request::Disconnect) => bail!("the client disconnected"),
+                Ok(Request::HostDisplay(monitor_index)) => self.requested_display = Some(monitor_index),
+                Ok(Request::KeyboardProfile(profile)) => {
+                    self.keyboard.set_profile(profile.clone());
+                    self.chosen_profile = Some(profile);
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => bail!("the client released the session"),
             }
         }
     }
@@ -222,6 +305,7 @@ impl Worker {
                 self.send_control(Body::SignIn(SignIn { method: Some(Method::PairedDevice(proof)) }))?;
             }
             Request::HostDisplay(monitor_index) => {
+                self.requested_display = Some(monitor_index);
                 self.send_control(Body::DisplayRequest(DisplayRequest {
                     mode: DisplayMode::HostDisplays as i32,
                     host_monitor_indexes: vec![monitor_index],
@@ -258,13 +342,17 @@ impl Worker {
                 self.ask_for_keyframe(display);
             }
             Request::Disconnect => bail!("the client disconnected"),
+            Request::DropConnection => {
+                return Err(ConnectionLost("the client dropped the connection to test reconnecting".into()).into());
+            }
         }
         Ok(())
     }
 
     fn send_input(&mut self, event: InputEvent) -> anyhow::Result<()> {
         let (channel, record) = self.input.encode(event);
-        Ok(self.transport.send(channel, record.to_vec())?)
+        self.transport.send(channel, record.to_vec()).map_err(|error| ConnectionLost(error.to_string()))?;
+        Ok(())
     }
 
     fn send_key_actions(&mut self, actions: Vec<KeyAction>) -> anyhow::Result<()> {
@@ -324,7 +412,7 @@ impl Worker {
             ..Default::default()
         };
         let mut codecs = vec![decoder(Codec::H264)];
-        if self.hevc {
+        if self.config.hevc {
             codecs.push(decoder(Codec::Hevc));
         }
         let platform = if cfg!(target_os = "macos") { Platform::Macos } else { Platform::Windows };
@@ -332,7 +420,7 @@ impl Worker {
             protocol_major: arc_proto::PROTOCOL_MAJOR,
             protocol_minor: arc_proto::PROTOCOL_MINOR,
             platform: platform as i32,
-            device_name: self.device_name.clone(),
+            device_name: self.config.device_name.clone(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             codecs,
             ..Default::default()
@@ -341,7 +429,10 @@ impl Worker {
 
     fn send_control(&self, body: Body) -> anyhow::Result<()> {
         let message = ControlMessage { body: Some(body) };
-        Ok(self.transport.send(Channel::Control, message.encode_to_vec())?)
+        self.transport
+            .send(Channel::Control, message.encode_to_vec())
+            .map_err(|error| ConnectionLost(error.to_string()))?;
+        Ok(())
     }
 
     fn channel_data(&mut self, channel: Channel, data: &[u8]) -> anyhow::Result<()> {
@@ -350,7 +441,7 @@ impl Worker {
                 let message =
                     ControlMessage::decode(data).context("a control message from the host does not decode")?;
                 if let Some(body) = message.body {
-                    self.control(body);
+                    self.control(body)?;
                 }
             }
             Channel::Cursor => {
@@ -388,7 +479,7 @@ impl Worker {
         Ok(())
     }
 
-    fn control(&mut self, body: Body) {
+    fn control(&mut self, body: Body) -> anyhow::Result<()> {
         match body {
             Body::Hello(hello) => {
                 self.host_name = hello.device_name;
@@ -401,6 +492,10 @@ impl Worker {
                     self.keyboard.set_profile(profile.clone());
                 }
                 self.sign_in_options = hello.sign_in_methods.into_iter().filter_map(sign_in_option).collect();
+            }
+            Body::SignInChallenge(_) if self.resuming => {
+                let token = self.resume_token.clone().expect("a resuming session has a resume token");
+                self.send_control(Body::SignIn(SignIn { method: Some(Method::ResumeToken(token)) }))?;
             }
             Body::SignInChallenge(challenge) => {
                 self.challenge = challenge.challenge;
@@ -418,17 +513,30 @@ impl Worker {
             Body::SignInResult(result) if result.success => {
                 self.account = result.account_name;
                 self.role = access_role(result.role);
+                self.resume_token = Some(result.resume_token);
+            }
+            Body::SignInResult(result) if self.resuming => {
+                bail!("the host did not resume the session: {}", result.message)
             }
             Body::SignInResult(result) => self.delegate.on_state(SessionState::SignInFailed {
                 message: result.message,
                 retry_after_seconds: result.retry_after_seconds,
             }),
-            Body::DisplayOffer(offer) => self.delegate.on_state(SessionState::SignedIn {
-                account: self.account.clone(),
-                role: self.role,
-                monitors: offer.monitors.into_iter().map(monitor_info).collect(),
-            }),
-            Body::DisplayStatus(status) => self.display_status(status),
+            Body::DisplayOffer(offer) => match self.requested_display.filter(|_| self.resuming) {
+                Some(monitor_index) => self.request(Request::HostDisplay(monitor_index))?,
+                None => {
+                    self.resuming = false;
+                    self.delegate.on_state(SessionState::SignedIn {
+                        account: self.account.clone(),
+                        role: self.role,
+                        monitors: offer.monitors.into_iter().map(monitor_info).collect(),
+                    });
+                }
+            },
+            Body::DisplayStatus(status) => {
+                self.resuming = false;
+                self.display_status(status);
+            }
             Body::LockKeys(keys) => self.delegate.on_lock_keys(LockKeyState {
                 caps_lock: keys.caps_lock,
                 num_lock: keys.num_lock,
@@ -437,6 +545,7 @@ impl Worker {
             Body::Error(report) => self.delegate.on_error(report.message),
             other => tracing::debug!(?other, "control message not handled"),
         }
+        Ok(())
     }
 
     /// Maps the video tracks to displays. A display on a new track waits for a keyframe.
@@ -494,6 +603,27 @@ impl Worker {
             tracing::debug!(%error, %mid, "keyframe request not sent");
         }
     }
+}
+
+/// Opens the signaling connection and the transport, and sends the hello and
+/// the first offer with every data channel.
+fn open_link(
+    runtime: &tokio::runtime::Runtime,
+    config: &ClientConfig,
+    key: &SoftwareKey,
+    pinned: Option<Fingerprint>,
+) -> anyhow::Result<(Signaling, Transport)> {
+    let signaling = runtime.block_on(signaling::connect(&config.host, config.port, pinned))?;
+    let transport = Transport::start(TransportConfig { ice_ports: 0..=0, initial_bitrate_kbps: INITIAL_BITRATE_KBPS })?;
+    signaling.send(Signal::Hello {
+        device_key: encode_device_key(key.verifying_key()),
+        device_name: config.device_name.clone(),
+        protocol_major: arc_proto::PROTOCOL_MAJOR,
+    })?;
+    let offer = transport.create_channel_offer()?;
+    let signature = sign_description(key, PeerRole::Client, &offer)?;
+    signaling.send(Signal::Offer { sdp: offer, signature })?;
+    Ok((signaling, transport))
 }
 
 fn sign_in_option(method: i32) -> Option<SignInOption> {

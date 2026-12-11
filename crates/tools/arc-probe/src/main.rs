@@ -57,6 +57,9 @@ struct Args {
     /// Moves the host pointer across the middle of the display once video runs.
     #[arg(long)]
     move_pointer: bool,
+    /// Drops the connection this many seconds after video starts, as a network failure would, to test reconnecting.
+    #[arg(long)]
+    drop_after: Option<u64>,
 }
 
 /// Forwards states to the main thread and prints cursor updates.
@@ -164,11 +167,19 @@ fn main() -> anyhow::Result<()> {
     arc_client_set_video_sink(session.id(), Some(on_video), std::ptr::null_mut());
 
     let mut stop_at: Option<Instant> = None;
+    let mut drop_at: Option<Instant> = None;
     let mut leaving = false;
     let outcome = loop {
-        let wait = stop_at.map_or(STEP_TIMEOUT, |at| at.saturating_duration_since(Instant::now()));
+        let next = [stop_at, drop_at].into_iter().flatten().min();
+        let wait = next.map_or(STEP_TIMEOUT, |at| at.saturating_duration_since(Instant::now()));
         let state = match states.recv_timeout(wait) {
             Ok(state) => state,
+            Err(RecvTimeoutError::Timeout) if drop_at.is_some_and(|at| at <= Instant::now()) => {
+                println!("dropping the connection");
+                drop_at = None;
+                session.drop_connection();
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) if !leaving => {
                 leaving = true;
                 stop_at = Some(Instant::now() + Duration::from_secs(5));
@@ -227,11 +238,13 @@ fn main() -> anyhow::Result<()> {
                 }
                 if stop_at.is_none() {
                     stop_at = Some(Instant::now() + Duration::from_secs(args.seconds));
+                    drop_at = args.drop_after.map(|seconds| Instant::now() + Duration::from_secs(seconds));
                     if let (true, Some(display)) = (args.move_pointer, displays.first()) {
                         move_pointer(&session, display);
                     }
                 }
             }
+            SessionState::Reconnecting { attempt, reason } => println!("reconnecting, attempt {attempt}: {reason}"),
             SessionState::Closed { reason } => {
                 println!("closed: {reason}");
                 break Ok(());

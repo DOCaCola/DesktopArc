@@ -290,6 +290,13 @@ pub enum SessionState {
         /// Message for the user, for example after the host switched back to its own displays.
         notice: String,
     },
+    /// The connection dropped and the session reconnects without a new
+    /// sign-in. Streaming follows once it is back, Closed when the host's
+    /// 60 second resume window ends first.
+    Reconnecting {
+        attempt: u32,
+        reason: String,
+    },
     Closed {
         reason: String,
     },
@@ -447,6 +454,12 @@ impl ClientSession {
 
     pub fn disconnect(&self) {
         self.request(Request::Disconnect);
+    }
+
+    /// Drops the connection without telling the host, as a network failure
+    /// would, so clients can test reconnecting.
+    pub fn drop_connection(&self) {
+        self.request(Request::DropConnection);
     }
 }
 
