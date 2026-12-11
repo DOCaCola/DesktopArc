@@ -251,6 +251,15 @@ final class VideoView: NSView {
         guard let session, let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil else {
             return false
         }
+        if event.type == .keyDown, performAppShortcut(event) {
+            // The host saw the shortcut's modifiers go down. Releasing them
+            // there now, and ignoring them until the user lifts them, keeps a
+            // Command key released on its own from reaching a Windows host
+            // as the Windows key.
+            session.releaseAll()
+            hostModifierKeys = Self.heldModifierKeys(in: event.modifierFlags)
+            return true
+        }
         switch event.type {
         case .keyDown, .keyUp:
             syncModifiers(event.modifierFlags, to: session)
@@ -269,13 +278,22 @@ final class VideoView: NSView {
         return true
     }
 
-    /// Presses and releases modifier keys on the host until they match the
-    /// flags of an event. Every input event carries the flags, so the host
-    /// also learns about modifiers held down while the window became key,
-    /// which sent no flagsChanged event to this window.
-    private func syncModifiers(_ flags: NSEvent.ModifierFlags, to session: ClientSession) {
+    /// Runs the menu item for an app shortcut, which uses Control, Option,
+    /// and Command together so that the usual shortcuts still reach the host.
+    private func performAppShortcut(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.control, .option, .command, .shift])
+        guard UserDefaults.standard.bool(forKey: AppSettings.appShortcutsInSessions),
+              modifiers == [.control, .option, .command]
+        else {
+            return false
+        }
+        return NSApp.mainMenu?.performKeyEquivalent(with: event) == true
+    }
+
+    /// Key codes of the modifier keys that the flags of an event hold down.
+    private static func heldModifierKeys(in flags: NSEvent.ModifierFlags) -> Set<UInt16> {
         var keysDown: Set<UInt16> = []
-        for modifier in Self.modifierKeys where flags.contains(modifier.flag) {
+        for modifier in modifierKeys where flags.contains(modifier.flag) {
             let rightDown = flags.rawValue & modifier.right.deviceMask != 0
             if rightDown {
                 keysDown.insert(modifier.right.keyCode)
@@ -286,6 +304,15 @@ final class VideoView: NSView {
                 keysDown.insert(modifier.left.keyCode)
             }
         }
+        return keysDown
+    }
+
+    /// Presses and releases modifier keys on the host until they match the
+    /// flags of an event. Every input event carries the flags, so the host
+    /// also learns about modifiers held down while the window became key,
+    /// which sent no flagsChanged event to this window.
+    private func syncModifiers(_ flags: NSEvent.ModifierFlags, to session: ClientSession) {
+        let keysDown = Self.heldModifierKeys(in: flags)
         for keyCode in hostModifierKeys.subtracting(keysDown) {
             sendKey(keyCode, down: false, to: session)
         }

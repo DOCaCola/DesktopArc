@@ -7,6 +7,10 @@ struct DesktopArcApp: App {
     @State private var computers = ComputerStore()
     @State private var windows = SessionWindows()
 
+    init() {
+        AppSettings.registerDefaults()
+    }
+
     var body: some Scene {
         Window("DesktopArc", id: "computers") {
             ComputerListView(computers: computers, windows: windows)
@@ -17,6 +21,9 @@ struct DesktopArcApp: App {
                     .keyboardShortcut("o")
             }
             SessionCommands(windows: windows)
+        }
+        Settings {
+            SettingsView()
         }
     }
 }
