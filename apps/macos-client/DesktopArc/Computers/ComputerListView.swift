@@ -2,26 +2,48 @@
 
 import SwiftUI
 
-/// Default TCP port of a host's direct-mode listener.
-private let defaultPort: UInt16 = 40400
+/// State of the computer list that menu commands change.
+@MainActor
+@Observable
+final class ComputerListState {
+    var isConnectingToAddress = false
+}
 
 struct ComputerListView: View {
     let computers: ComputerStore
     let windows: SessionWindows
+    @Bindable var state: ComputerListState
 
     @State private var selection: Computer.ID?
     @State private var editedComputer: Computer?
-    @State private var isQuickConnecting = false
+    @State private var searchText = ""
 
     var body: some View {
-        List(computers.computers, selection: $selection) { computer in
-            VStack(alignment: .leading, spacing: 2) {
-                Text(computer.name)
-                    .font(.headline)
-                Text(verbatim: "\(computer.address):\(computer.port)")
-                    .foregroundStyle(.secondary)
+        List(selection: $selection) {
+            if let address = typedAddress {
+                Button {
+                    connect(to: address)
+                } label: {
+                    Label("Connect to \(address.text)", systemImage: "arrow.right.circle")
+                }
+                .buttonStyle(.plain)
+                .selectionDisabled()
             }
-            .padding(.vertical, 4)
+            ForEach(shownComputers) { computer in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(computer.name)
+                        .font(.headline)
+                    Text(verbatim: HostAddress(host: computer.address, port: computer.port).text)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .searchable(text: $searchText, placement: .toolbar, prompt: "Search or enter an address")
+        .onSubmit(of: .search) {
+            if shownComputers.isEmpty, let address = typedAddress {
+                connect(to: address)
+            }
         }
         .contextMenu(forSelectionType: Computer.ID.self) { ids in
             if let computer = computer(withID: ids.first) {
@@ -36,19 +58,19 @@ struct ComputerListView: View {
             }
         }
         .overlay {
-            if computers.computers.isEmpty {
+            if computers.computers.isEmpty, searchText.isEmpty {
                 ContentUnavailableView {
                     Label("No Computers", systemImage: "desktopcomputer")
                 } description: {
                     Text("Add a computer by its IP address or host name.")
                 } actions: {
                     Button("Add Computer…") { editedComputer = newComputer() }
-                    Button("Quick Connect…") { isQuickConnecting = true }
+                    Button("Connect to Address…") { state.isConnectingToAddress = true }
                 }
             }
         }
         .toolbar {
-            Button("Quick Connect", systemImage: "bolt.horizontal") { isQuickConnecting = true }
+            Button("Connect to Address", systemImage: "bolt.horizontal") { state.isConnectingToAddress = true }
             Button("Add Computer", systemImage: "plus") { editedComputer = newComputer() }
             Button("Connect", systemImage: "play.fill") {
                 if let computer = computer(withID: selection) {
@@ -60,12 +82,27 @@ struct ComputerListView: View {
         .sheet(item: $editedComputer) { computer in
             ComputerEditor(computer: computer) { computers.save($0) }
         }
-        .sheet(isPresented: $isQuickConnecting) {
-            QuickConnectView { computer in
-                windows.connect(to: computer, isSaved: false) { computers.save($0) }
-            }
+        .sheet(isPresented: $state.isConnectingToAddress) {
+            ConnectToAddressView(recentAddresses: computers.recentAddresses) { connect(to: $0) }
         }
         .frame(minWidth: 360, minHeight: 280)
+    }
+
+    private var shownComputers: [Computer] {
+        guard !searchText.isEmpty else { return computers.computers }
+        return computers.computers.filter {
+            $0.name.localizedStandardContains(searchText) || $0.address.localizedStandardContains(searchText)
+        }
+    }
+
+    /// The search text as an address, unless it is the address of a saved computer.
+    private var typedAddress: HostAddress? {
+        guard let address = HostAddress(parsing: searchText),
+              !computers.computers.contains(where: { $0.address == address.host && $0.port == address.port })
+        else {
+            return nil
+        }
+        return address
     }
 
     private func computer(withID id: Computer.ID?) -> Computer? {
@@ -73,47 +110,62 @@ struct ComputerListView: View {
     }
 
     private func newComputer() -> Computer {
-        Computer(name: "", address: "", port: defaultPort)
+        Computer(name: "", address: "", port: HostAddress.defaultPort)
     }
 
     private func connect(to computer: Computer) {
         windows.connect(to: computer, isSaved: true) { computers.save($0) }
     }
+
+    /// Connects without saving the computer, and remembers the address for the next connection.
+    private func connect(to address: HostAddress) {
+        computers.addRecentAddress(address)
+        let computer = Computer(name: address.host, address: address.host, port: address.port)
+        windows.connect(to: computer, isSaved: false) { computers.save($0) }
+    }
 }
 
 /// Connects to an address without adding it to the computer list.
-private struct QuickConnectView: View {
-    let onConnect: (Computer) -> Void
+private struct ConnectToAddressView: View {
+    let recentAddresses: [String]
+    let onConnect: (HostAddress) -> Void
 
-    @State private var address = ""
-    @State private var port = defaultPort
+    @State private var text = ""
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                TextField("Address", text: $address, prompt: Text("IP address or host name"))
-                TextField("Port", value: $port, format: .number.grouping(.never))
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Connect to Address")
+                .font(.headline)
+            TextField("Address", text: $text, prompt: Text("IP address or host name, with an optional port"))
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(connect)
+            if !recentAddresses.isEmpty {
+                Text("Recent")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                ForEach(recentAddresses, id: \.self) { address in
+                    Button(address) { text = address }
+                        .buttonStyle(.link)
+                }
             }
-            .formStyle(.grouped)
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Connect") {
-                    onConnect(Computer(name: trimmedAddress, address: trimmedAddress, port: port))
-                    dismiss()
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(trimmedAddress.isEmpty)
+                Button("Connect", action: connect)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(HostAddress(parsing: text) == nil)
             }
-            .padding()
         }
+        .padding(20)
         .frame(width: 400)
     }
 
-    private var trimmedAddress: String {
-        address.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func connect() {
+        guard let address = HostAddress(parsing: text) else { return }
+        onConnect(address)
+        dismiss()
     }
 }
 

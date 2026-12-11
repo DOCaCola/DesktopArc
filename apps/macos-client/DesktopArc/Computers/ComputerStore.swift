@@ -51,6 +51,9 @@ struct Computer: Identifiable, Codable, Hashable {
     var isPaired: Bool
     /// Without settings, sessions use the default profile for the host's platform.
     var keyboard: KeyboardSettings?
+    /// The `id` key of the host's local network advertisement, learned at
+    /// the first sign-in, which matches a nearby host to this computer.
+    var hostID: String?
 
     init(name: String, address: String, port: UInt16) {
         self.name = name
@@ -66,11 +69,16 @@ struct Computer: Identifiable, Codable, Hashable {
 @Observable
 final class ComputerStore {
     private static let defaultsKey = "computers"
+    private static let recentAddressesKey = "recentAddresses"
+    private static let recentAddressLimit = 10
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "computers")
 
     private(set) var computers: [Computer] = []
+    /// Addresses of Quick Connect sessions, the latest first.
+    private(set) var recentAddresses: [String]
 
     init() {
+        recentAddresses = UserDefaults.standard.stringArray(forKey: Self.recentAddressesKey) ?? []
         guard let data = UserDefaults.standard.data(forKey: Self.defaultsKey) else { return }
         do {
             computers = try JSONDecoder().decode([Computer].self, from: data)
@@ -96,6 +104,13 @@ final class ComputerStore {
         } catch {
             Self.logger.error("Password of a removed computer could not be deleted: \(error)")
         }
+    }
+
+    func addRecentAddress(_ address: HostAddress) {
+        recentAddresses.removeAll { $0 == address.text }
+        recentAddresses.insert(address.text, at: 0)
+        recentAddresses = Array(recentAddresses.prefix(Self.recentAddressLimit))
+        UserDefaults.standard.set(recentAddresses, forKey: Self.recentAddressesKey)
     }
 
     private func persist() {
