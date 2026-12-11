@@ -61,6 +61,8 @@ final class SessionMenuState {
     var isPaired = false
     /// The host injects pen input, reported at sign-in.
     var hostTakesPen = false
+    /// The host creates virtual game controllers, reported at sign-in.
+    var hostTakesGameControllers = false
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
@@ -169,6 +171,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var session: ClientSession?
     private var clipboard: ClipboardSharing?
     private let fileTransfers: FileTransferList
+    private let gameControllers: GameControllers
     /// The transfers of the current connection attempt's session.
     private var transfers: SessionTransfers?
     /// Plays the host's sound while video runs, and records the microphone while the session takes it.
@@ -212,12 +215,14 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         isSaved: Bool,
         computers: ComputerStore,
         nearby: NearbyComputers,
-        fileTransfers: FileTransferList
+        fileTransfers: FileTransferList,
+        gameControllers: GameControllers
     ) {
         self.computer = computer
         self.computers = computers
         self.nearby = nearby
         self.fileTransfers = fileTransfers
+        self.gameControllers = gameControllers
         menuState = SessionMenuState(
             isSaved: isSaved,
             stream: computer.stream ?? StreamSettings(),
@@ -378,6 +383,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         self.session = session
         transfers.session = session
         self.transfers = transfers
+        gameControllers.update()
         // Clipboard changes before the sign-in wait in the core until it completes.
         let clipboard = ClipboardSharing(
             session: session,
@@ -468,7 +474,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .awaitingApproval:
             Self.logger.notice("The host asks the person signed in there")
             signInModel?.isAwaitingAnswer = true
-        case .signedIn(_, _, let monitors, let macAddresses, let virtualDisplay, let penInput):
+        case .signedIn(_, _, let monitors, let macAddresses, let virtualDisplay, let penInput, let gamepadInput):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
             if let signInModel, menuState.isSaved, !signInModel.isAsking {
                 storePassword(from: signInModel)
@@ -483,6 +489,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             menuState.virtualDisplayOffer = virtualDisplay
             menuState.hostTakesPen = penInput
             updatePenInput()
+            menuState.hostTakesGameControllers = gamepadInput
             showMonitors(monitors)
         case .streaming(let displays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
@@ -558,6 +565,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             }
             session = nil
             menuState.ownsInput = false
+            gameControllers.update()
             window?.subtitle = ""
             if end == .accessRemoved {
                 computer.isPaired = false
@@ -920,6 +928,30 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         alert.messageText = computer.name
         alert.informativeText = message
         alert.beginSheetModal(for: window)
+    }
+
+    // MARK: - Game controllers
+
+    /// The session that gets the Mac's game controllers while this window
+    /// is the last session window the user worked in, nil while the
+    /// computer's settings keep them on the Mac.
+    var gameControllerSession: ClientSession? {
+        let keyboard = menuState.keyboard ?? computer.keyboard
+        return keyboard?.sendsGameControllers == false ? nil : session
+    }
+
+    fileprivate func showGamepadStatus(index: UInt32, attached: Bool, emulated: GamepadKind, message: String) {
+        let name = "Controller \(index + 1)"
+        if attached {
+            showOverlay("\(name) plays as \(emulated.title) on \(computer.name)", fontSize: 15)
+        } else {
+            showOverlay("\(name) stays on this Mac, because \(message)", fontSize: 15)
+        }
+    }
+
+    fileprivate func applyGamepadFeedback(_ feedback: GamepadFeedback) {
+        guard let session else { return }
+        gameControllers.apply(feedback, from: session)
     }
 
     fileprivate func addCursorShape(_ shape: CursorShape) {
@@ -1515,6 +1547,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         session?.setKeyboardProfile(profile: settings.profile(host: hostPlatform))
         setClickMappings(settings.clickMappings ?? [])
         updatePenInput()
+        gameControllers.update()
         if menuState.isSaved {
             computers.storeKeyboardSettings(settings, of: computer.id)
         } else {
@@ -1749,6 +1782,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         // The session's last state change finds no session to retry.
         session = nil
+        gameControllers.update()
         stopClipboard()
         stopSessionAudio()
         endDisplaySleepActivity()
@@ -1992,6 +2026,14 @@ private final class SessionEvents: SessionDelegate {
 
     func onSessionEndWarning(reason: SessionEndWarningReason, secondsLeft: UInt32, withdrawn: Bool) {
         deliver { $0.showSessionEndWarning(reason, secondsLeft: secondsLeft, withdrawn: withdrawn) }
+    }
+
+    func onGamepadStatus(index: UInt32, attached: Bool, emulated: GamepadKind, message: String) {
+        deliver { $0.showGamepadStatus(index: index, attached: attached, emulated: emulated, message: message) }
+    }
+
+    func onGamepadFeedback(feedback: GamepadFeedback) {
+        deliver { $0.applyGamepadFeedback(feedback) }
     }
 
     private func deliver(_ action: @escaping @MainActor (SessionWindowController) -> Void) {

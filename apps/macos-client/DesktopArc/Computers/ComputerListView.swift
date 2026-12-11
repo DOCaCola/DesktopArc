@@ -708,6 +708,8 @@ private struct ComputerEditor: View {
                         .help("Games that turn the view with the mouse then get its motion. Control-Option-Command-G releases the mouse.")
                     Toggle("Send pens and tablets as a mouse", isOn: sendsPenAsMouse)
                         .help("Remote computers that take pen input otherwise receive the pressure, tilt, and eraser of the pen.")
+                    Toggle("Send game controllers", isOn: sendsGameControllers)
+                        .help("Remote computers that create game controllers receive the controllers connected to this Mac while the session window is in front.")
                     Button("Restore Keyboard and Mouse Defaults") { keyboard = KeyboardSettings() }
                         .disabled(keyboard == KeyboardSettings())
                 }
@@ -779,6 +781,13 @@ private struct ComputerEditor: View {
         Binding(
             get: { keyboard.sendsPenAsMouse ?? false },
             set: { keyboard.sendsPenAsMouse = $0 }
+        )
+    }
+
+    private var sendsGameControllers: Binding<Bool> {
+        Binding(
+            get: { keyboard.sendsGameControllers ?? true },
+            set: { keyboard.sendsGameControllers = $0 }
         )
     }
 

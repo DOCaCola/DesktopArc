@@ -129,6 +129,9 @@ message Hello {
   // Host only. The host injects the pen records of the pen channel, design
   // document 17. Clients send pens to other hosts as a mouse.
   bool pen_input = 11;
+  // Host only. The host creates virtual game controllers for the
+  // controllers of the session that owns input, design document 11.
+  bool gamepad_input = 12;
 }
 
 message SignIn {
@@ -418,6 +421,49 @@ message SessionEndWarning {
   bool withdrawn = 3;
 }
 
+enum GamepadKind {
+  // A controller of another make, or one the client cannot tell.
+  GAMEPAD_KIND_GENERIC = 0;
+  GAMEPAD_KIND_XBOX = 1;
+  GAMEPAD_KIND_PLAYSTATION = 2;
+  GAMEPAD_KIND_NINTENDO = 3;
+}
+
+// The client's controller with this index connected, or the client gained
+// input with it connected. The client sends one for every connected
+// controller whenever it gains input, and the host creates a virtual
+// controller for each. Indexes run from 0 to 3.
+message GamepadArrived {
+  uint32 index = 1;
+  GamepadKind kind = 2;
+  string name = 3;
+  // The controller has a gyroscope and an accelerometer.
+  bool motion = 4;
+  bool touchpad = 5;
+  bool rumble = 6;
+  // Rumble motors in the triggers.
+  bool trigger_rumble = 7;
+  // A light bar whose color the host can set.
+  bool light = 8;
+}
+
+// The client's controller disconnected. The host removes every virtual
+// controller on its own when the session loses input or ends.
+message GamepadRemoved {
+  uint32 index = 1;
+}
+
+// The host's answer to GamepadArrived.
+message GamepadStatus {
+  uint32 index = 1;
+  // A virtual controller exists for the index.
+  bool attached = 2;
+  // The kind the host emulates, which games see.
+  GamepadKind emulated = 3;
+  // Why the host could not create one.
+  string message = 4;
+}
+
 // The end of one host log file. The host answers a LogRequest with one per file.
 message HostLogTail {
   // The file name, for example "arc-host.log.2026-12-11".
@@ -462,6 +508,9 @@ message ControlMessage {
     AudioEndpoints audio_endpoints = 23;
     MicrophoneState microphone = 24;
     SessionEndWarning session_end_warning = 25;
+    GamepadArrived gamepad_arrived = 26;
+    GamepadRemoved gamepad_removed = 27;
+    GamepadStatus gamepad_status = 28;
   }
 }
 
@@ -679,6 +728,81 @@ message FileRequest {
 message FileUnavailable {
   uint64 request = 1;
   string message = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Gamepad channel, design document 11
+// ---------------------------------------------------------------------------
+
+// Motion axes point right, up, and toward the player for a controller held
+// level in front of the player.
+message GamepadMotion {
+  // Radians per second, counterclockwise around each axis.
+  float gyro_x = 1;
+  float gyro_y = 2;
+  float gyro_z = 3;
+  // Meters per second squared, gravity included.
+  float accel_x = 4;
+  float accel_y = 5;
+  float accel_z = 6;
+}
+
+message GamepadTouch {
+  // 0 or 1, the finger's slot on the touchpad.
+  uint32 finger = 1;
+  // 0 to 65535 across the touchpad, and down.
+  uint32 x = 2;
+  uint32 y = 3;
+}
+
+// The full state of a client controller. The client sends one whenever the
+// state changes and repeats the latest every 100 ms, so a lost record costs
+// nothing. The host ignores records older than the newest it applied.
+message GamepadState {
+  uint32 index = 1;
+  // Counts the records of all controllers, wrapping at 2^32.
+  uint32 sequence = 2;
+  // Bits in the order of design document 11, starting with the bottom face button.
+  uint32 buttons = 3;
+  // -32768 to 32767, positive to the right and up.
+  sint32 left_x = 4;
+  sint32 left_y = 5;
+  sint32 right_x = 6;
+  sint32 right_y = 7;
+  // 0 to 65535.
+  uint32 left_trigger = 8;
+  uint32 right_trigger = 9;
+  // Present for controllers that arrived with motion.
+  GamepadMotion motion = 10;
+  // Fingers on the touchpad, at most two.
+  repeated GamepadTouch touches = 11;
+}
+
+// What a game asks of a virtual controller. The host sends it whenever it
+// changes and repeats it every 100 ms while a motor runs, and the client
+// stops the motors when no feedback came for 250 ms.
+message GamepadFeedback {
+  uint32 index = 1;
+  // Counts the host's feedback records, wrapping at 2^32.
+  uint32 sequence = 2;
+  // 0 to 65535 for the large motor in the left grip and the small one in the right.
+  uint32 low_frequency = 3;
+  uint32 high_frequency = 4;
+  // 0 to 65535 for the trigger motors.
+  uint32 left_trigger = 5;
+  uint32 right_trigger = 6;
+  // The light bar's color as 0xRRGGBB, when the game set one.
+  optional uint32 light = 7;
+}
+
+// Sent on the unordered gamepad channel.
+message GamepadMessage {
+  oneof body {
+    // Client to host.
+    GamepadState state = 1;
+    // Host to client.
+    GamepadFeedback feedback = 2;
+  }
 }
 
 // ---------------------------------------------------------------------------

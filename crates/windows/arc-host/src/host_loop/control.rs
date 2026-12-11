@@ -173,6 +173,8 @@ impl HostLoop {
             Channel::Input | Channel::Pointer | Channel::Pen => self.input(channel, data),
             Channel::Clipboard => self.clipboard_from_client(data),
             Channel::Files => self.files_from_client(data),
+            // The hello does not offer game controllers yet, so clients send no states.
+            Channel::Gamepad => tracing::debug!("controller state on a host without virtual controllers"),
             Channel::Cursor | Channel::CursorPos => {
                 tracing::debug!(channel = channel.label(), "the client sent on a host channel")
             }
@@ -249,6 +251,13 @@ impl HostLoop {
             HostAction::RemoveAccess => self.remove_access(),
             HostAction::SendLogs => self.send_logs(),
             HostAction::Microphone(on) => self.microphone(on),
+            // The hello does not offer game controllers yet, so sessions answer arrivals before they get here.
+            HostAction::GamepadArrived(arrived) => {
+                tracing::warn!(index = arrived.index, "controller arrived on a host without virtual controllers")
+            }
+            HostAction::GamepadRemoved(index) => {
+                tracing::warn!(index, "controller removed on a host without virtual controllers")
+            }
             // The host does not list attended approval in its hello yet, so sessions refuse the method before asking.
             HostAction::AskApproval(request) => {
                 tracing::warn!(

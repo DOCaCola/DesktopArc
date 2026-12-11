@@ -20,6 +20,10 @@
 //! messages for the files channel this thread sends. Clipboard content with
 //! copied files passes through that thread, which lists the files, and
 //! comes back unless a newer clipboard change overtook it.
+//!
+//! Game controllers go to hosts that create virtual ones while the client
+//! owns input, design document 11. A 100 ms tick repeats their states and
+//! stops motors whose feedback ended.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -49,14 +53,16 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, never, select, tick};
 use crate::audio::{MicrophoneSender, SoundReceiver};
 use crate::clipboard::{Clipboard, ClipboardOptions, ClipboardRequest};
 use crate::files::{Files, FilesOutput, FilesRequest, HostFileList};
+use crate::gamepad::{self, Gamepads};
 use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
     AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientScreenInfo, CodecPreference, CursorImage,
-    CursorPlacement, HostAudioEndpoint, HostIdentity, HostMicrophoneCable, HostMonitorInfo, HostPlatform, LockKeyState,
-    MediaRoute, QualityPreference, SessionDelegate, SessionEnd, SessionEndWarningReason, SessionState, SignInFailure,
-    SignInOption, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplayOffer,
+    CursorPlacement, GamepadFeedback, GamepadInfo, GamepadInput, HostAudioEndpoint, HostIdentity, HostMicrophoneCable,
+    HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute, QualityPreference, SessionDelegate, SessionEnd,
+    SessionEndWarningReason, SessionState, SignInFailure, SignInOption, StreamStatistics, StreamedDisplayInfo,
+    VideoCodecKind, VideoSettings, VirtualDisplayOffer,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -144,6 +150,9 @@ pub(crate) enum Request {
     },
     Microphone(bool),
     Files(FilesRequest),
+    GamepadConnected(GamepadInfo),
+    GamepadDisconnected(u32),
+    Gamepad(GamepadInput),
     DropConnection,
     Disconnect,
 }
@@ -232,6 +241,12 @@ struct Worker {
     host_instance: Option<u64>,
     /// The host's hello offered pen input.
     host_pen_input: bool,
+    /// The host's hello offered virtual game controllers.
+    host_gamepad_input: bool,
+    gamepads: Gamepads,
+    /// Ticks every `gamepad::REPEAT_PERIOD` while `gamepad_ticking` is set.
+    gamepad_ticks: Receiver<Instant>,
+    gamepad_ticking: bool,
     /// The addresses the media flows between, from the transport.
     route: Option<Route>,
 }
@@ -316,6 +331,10 @@ impl Worker {
             connection: 0,
             host_instance: None,
             host_pen_input: false,
+            host_gamepad_input: false,
+            gamepads: Gamepads::default(),
+            gamepad_ticks: never(),
+            gamepad_ticking: false,
             route: None,
         })
     }
@@ -343,6 +362,7 @@ impl Worker {
         let file_messages = self.files.outgoing.clone();
         loop {
             let microphone_ticks = self.microphone_ticks.clone();
+            let gamepad_ticks = self.gamepad_ticks.clone();
             let step = select! {
                 recv(requests) -> request => match request {
                     Ok(request) => self.request(request),
@@ -357,6 +377,7 @@ impl Worker {
                     Err(_) => Err(ConnectionLost("the transport stopped".into()).into()),
                 },
                 recv(microphone_ticks) -> _ => self.send_microphone(),
+                recv(gamepad_ticks) -> now => self.gamepad_tick(now.expect("tick channels stay open")),
                 recv(file_messages) -> output => self.files_output(output.expect("the file transfer thread runs while the session does")),
             };
             match step {
@@ -376,6 +397,7 @@ impl Worker {
         // Input, the microphone, and file transfers wait for the resumed session's ownership answer.
         self.owns_input = false;
         self.update_microphone()?;
+        self.update_gamepads()?;
         self.connection += 1;
         self.files.connection_lost();
         let deadline = Instant::now() + RESUME_WINDOW;
@@ -545,6 +567,19 @@ impl Worker {
                 self.update_microphone()?;
             }
             Request::Files(request) => self.files.request(request),
+            Request::GamepadConnected(info) => {
+                let outgoing = self.gamepads.connected(info);
+                self.send_gamepad_messages(outgoing)?;
+            }
+            Request::GamepadDisconnected(index) => {
+                let (outgoing, stopped) = self.gamepads.disconnected(index);
+                stopped.into_iter().for_each(|feedback| self.delegate.on_gamepad_feedback(feedback));
+                self.send_gamepad_messages(outgoing)?;
+            }
+            Request::Gamepad(input) => {
+                let outgoing = self.gamepads.input(input);
+                self.send_gamepad_messages(outgoing)?;
+            }
             Request::RemoveAccess => self.send_control(Body::RemoveAccess(RemoveAccess {}))?,
             Request::HostLog => self.send_control(Body::LogRequest(LogRequest {}))?,
             Request::Disconnect => return Err(disconnected("the client disconnected")),
@@ -603,6 +638,49 @@ impl Worker {
             sender.write_audio(packet).map_err(|error| ConnectionLost(error.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Passes the controllers to the host while it creates virtual ones and
+    /// the session owns input. Losing input stops their motors.
+    fn update_gamepads(&mut self) -> anyhow::Result<()> {
+        let (outgoing, stopped) = self.gamepads.set_active(self.host_gamepad_input && self.owns_input);
+        self.gamepad_feedback(stopped);
+        self.send_gamepad_messages(outgoing)
+    }
+
+    fn gamepad_tick(&mut self, now: Instant) -> anyhow::Result<()> {
+        let (outgoing, stopped) = self.gamepads.tick(now);
+        self.gamepad_feedback(stopped);
+        self.send_gamepad_messages(outgoing)
+    }
+
+    fn gamepad_feedback(&self, feedback: Vec<GamepadFeedback>) {
+        for feedback in feedback {
+            self.delegate.on_gamepad_feedback(feedback);
+        }
+    }
+
+    /// Sends controller messages and starts or stops the repeat tick.
+    fn send_gamepad_messages(&mut self, outgoing: Vec<gamepad::Outgoing>) -> anyhow::Result<()> {
+        for message in outgoing {
+            match message {
+                gamepad::Outgoing::Control(body) => self.send_control(body)?,
+                gamepad::Outgoing::Gamepad(data) => {
+                    self.transport.send(Channel::Gamepad, data).map_err(|error| ConnectionLost(error.to_string()))?
+                }
+            }
+        }
+        self.update_gamepad_ticks();
+        Ok(())
+    }
+
+    /// Starts or stops the repeat tick.
+    fn update_gamepad_ticks(&mut self) {
+        let ticking = self.gamepads.ticking();
+        if ticking != self.gamepad_ticking {
+            self.gamepad_ticking = ticking;
+            self.gamepad_ticks = if ticking { tick(gamepad::REPEAT_PERIOD) } else { never() };
+        }
     }
 
     /// Sends a message of the file transfer thread, unless it belongs to a
@@ -798,6 +876,14 @@ impl Worker {
                 self.clipboard_actions(actions)?;
             }
             Channel::Files => self.files.host_message(data),
+            Channel::Gamepad => {
+                let feedback =
+                    self.gamepads.feedback(data, Instant::now()).context("controller feedback from the host")?;
+                if let Some(feedback) = feedback {
+                    self.delegate.on_gamepad_feedback(feedback);
+                }
+                self.update_gamepad_ticks();
+            }
             Channel::Input | Channel::Pointer | Channel::Pen => {
                 tracing::debug!(channel = channel.label(), "the host sent on a client channel")
             }
@@ -824,6 +910,7 @@ impl Worker {
                 }
                 self.sign_in_options = hello.sign_in_methods.into_iter().filter_map(sign_in_option).collect();
                 self.host_pen_input = hello.pen_input;
+                self.host_gamepad_input = hello.gamepad_input;
             }
             Body::SignInChallenge(_) if self.resuming => {
                 let token = self.resume_token.clone().expect("a resuming session has a resume token");
@@ -878,6 +965,7 @@ impl Worker {
                         mac_addresses: self.host_mac_addresses.clone(),
                         virtual_display,
                         pen_input: self.host_pen_input,
+                        gamepad_input: self.host_gamepad_input,
                     });
                 }
             },
@@ -904,6 +992,7 @@ impl Worker {
                 }
                 self.update_microphone()?;
                 self.files.set_permitted(ownership.owns_input);
+                self.update_gamepads()?;
                 self.delegate.on_input_ownership(ownership.owns_input);
             }
             Body::Statistics(statistics) => self.statistics(statistics),
@@ -927,6 +1016,12 @@ impl Worker {
                 };
                 self.delegate.on_session_end_warning(reason, warning.seconds_left, warning.withdrawn);
             }
+            Body::GamepadStatus(status) => self.delegate.on_gamepad_status(
+                status.index,
+                status.attached,
+                gamepad::gamepad_kind(status.emulated),
+                status.message,
+            ),
             Body::AudioEndpoints(list) => self.delegate.on_host_audio_endpoints(
                 list.endpoints
                     .into_iter()

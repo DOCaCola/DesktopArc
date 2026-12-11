@@ -6,6 +6,7 @@
 
 pub mod channel;
 pub mod framing;
+pub mod gamepad;
 pub mod input;
 
 /// Messages generated from `proto/desktoparc.proto`.

@@ -348,6 +348,7 @@ impl HostLoop {
             instance_id: self.instance_id,
             mac_addresses: crate::discovery::wake_mac_addresses(),
             pen_input: true,
+            gamepad_input: false,
         };
         let host = HostSession::new(info, self.host_fingerprint, client_key, connection.peer.ip());
         Ok(Session {

@@ -4,7 +4,8 @@
 //! as a paired device, streams one monitor for a while, and writes the
 //! received video to a file. It prints the host's clipboard text and can
 //! put text on the host's clipboard, and it sends files to the host and
-//! receives the host's files, also as files on the clipboard.
+//! receives the host's files, also as files on the clipboard. It can
+//! connect a game controller that holds no buttons.
 //!
 //! The password comes from the `ARC_PASSWORD` environment variable, so it
 //! stays out of the command line and the shell history.
@@ -23,9 +24,10 @@ use arc_client::audio::{arc_client_read_audio, arc_client_write_microphone};
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
     AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientSession, ClipboardData, ClipboardOptions,
-    CodecPreference, CursorImage, CursorPlacement, FileOptions, FileTransferId, FileTransferUpdate, HostAudioEndpoint,
-    HostFileList, HostMicrophoneCable, LockKeyState, QualityPreference, SessionDelegate, SessionEndWarningReason,
-    SessionState, StreamStatistics, StreamedDisplayInfo, VideoSettings, VirtualDisplaySize, device_fingerprint,
+    CodecPreference, CursorImage, CursorPlacement, FileOptions, FileTransferId, FileTransferUpdate, GamepadFeedback,
+    GamepadInfo, GamepadInput, GamepadKind, HostAudioEndpoint, HostFileList, HostMicrophoneCable, LockKeyState,
+    QualityPreference, SessionDelegate, SessionEndWarningReason, SessionState, StreamStatistics, StreamedDisplayInfo,
+    VideoSettings, VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_FILE_LIST, MIME_TEXT};
 use clap::Parser;
@@ -133,6 +135,11 @@ struct Args {
     /// Fetches the files on the host's clipboard into this folder whenever the host copies files.
     #[arg(long)]
     paste_files: Option<PathBuf>,
+    /// Connects an Xbox controller at index 0 with no buttons held and its
+    /// sticks centered, and prints the host's answer and rumble. Needs a
+    /// session that owns input and a host that creates virtual controllers.
+    #[arg(long, conflicts_with = "observe")]
+    gamepad: bool,
 }
 
 /// Forwards states to the main thread, prints cursor and clipboard updates,
@@ -285,6 +292,17 @@ impl SessionDelegate for Printer {
         }
     }
 
+    fn on_gamepad_status(&self, index: u32, attached: bool, emulated: GamepadKind, message: String) {
+        match attached {
+            true => println!("controller {index} attached as {emulated:?}"),
+            false => println!("controller {index} refused: {message}"),
+        }
+    }
+
+    fn on_gamepad_feedback(&self, feedback: GamepadFeedback) {
+        println!("controller feedback {feedback:?}");
+    }
+
     fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>) {
         println!("host pastes {mimes:?} of offer {sequence}");
         let Some(session) = self.session.get().and_then(Weak::upgrade) else {
@@ -415,6 +433,30 @@ fn main() -> anyhow::Result<()> {
         session.set_microphone(true);
         send_tone(session.id())
     });
+    if args.gamepad {
+        session.gamepad_connected(GamepadInfo {
+            index: 0,
+            kind: GamepadKind::Xbox,
+            name: "arc-probe controller".into(),
+            motion: false,
+            touchpad: false,
+            rumble: true,
+            trigger_rumble: true,
+            light: false,
+        });
+        session.send_gamepad(GamepadInput {
+            index: 0,
+            buttons: 0,
+            left_x: 0,
+            left_y: 0,
+            right_x: 0,
+            right_y: 0,
+            left_trigger: 0,
+            right_trigger: 0,
+            motion: None,
+            touches: Vec::new(),
+        });
+    }
     // The session offers the text and the files once it signs in.
     let text: Vec<ClipboardData> = args
         .clipboard
@@ -497,9 +539,17 @@ fn main() -> anyhow::Result<()> {
                     "sign-in failed, {failure:?}: {message} (retry after {retry_after_seconds} s)"
                 ));
             }
-            SessionState::SignedIn { account, role, monitors, mac_addresses, virtual_display, pen_input } => {
+            SessionState::SignedIn {
+                account,
+                role,
+                monitors,
+                mac_addresses,
+                virtual_display,
+                pen_input,
+                gamepad_input,
+            } => {
                 println!("signed in as {account} ({role:?}), Wake-on-LAN addresses {mac_addresses:?}");
-                println!("virtual displays: {virtual_display:?}, pen input: {pen_input}");
+                println!("virtual displays: {virtual_display:?}, pen input: {pen_input}, controllers: {gamepad_input}");
                 for monitor in &monitors {
                     println!(
                         "  monitor {}: {} {}x{} at {},{}{}",
