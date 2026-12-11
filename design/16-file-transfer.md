@@ -31,7 +31,7 @@ sequenceDiagram
 ```
 
 - The offer lists every entry with its relative path, size, modification time, and whether it is a folder, and the total size. Paths use forward slashes and never leave the transfer's folder.
-- The receiver accepts or refuses the offer. A refusal carries a reason, such as file transfer off on the host, a client that does not own input, too little free space, or a transfer above the size limit.
+- The receiver accepts or refuses the offer. A refusal carries a reason, such as file transfer off on the host, a client that does not own input, no user signed in on the host, too little free space, or a transfer above the size limit.
 - Chunks carry the entry index, the offset, and up to 64 KB of data. The sender keeps at most 8 MB unacknowledged, and the receiver acknowledges every 1 MB it wrote. This paces the transfer by what the receiver writes and what the network carries, without filling the transport's buffers.
 - After the last chunk of a file, the sender sends the file's SHA-256. The receiver writes each file to a partial file next to its destination, compares the hash, and renames it on success. A mismatch fails the transfer.
 - Either side cancels a running transfer. The receiver deletes its partial files, and files it finished stay.
@@ -40,6 +40,8 @@ sequenceDiagram
 ## Paths
 
 The receiver checks every path before it writes anything. It refuses absolute paths, drive letters, empty components, `.` and `..`, components that Windows reserves such as CON, NUL, COM1, and LPT1, names that end in a dot or a space, and characters that Windows forbids in names. Both sides apply the Windows rules, so a transfer between two Macs behaves the same as one to Windows.
+
+The sender makes names portable before it offers them, because Mac names often hold a colon, a question mark, or a trailing dot. Each forbidden character becomes an underscore, trailing dots and spaces go, and a reserved name such as CON.txt becomes CON_.txt. Names that then repeat in a folder, ignoring case as Windows does, get a number. Symbolic links inside folders stay behind, so a link loop cannot make a transfer endless and no file outside the chosen folders travels, and the sender's app lists them. A link the user chose directly brings the file or folder it points to.
 
 ## Host side
 

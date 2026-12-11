@@ -49,8 +49,10 @@ pub struct FileTransferId {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FileTransferUpdate {
     /// The transfer was lined up or accepted. The names are the files and
-    /// folders the sender chose, for files from the host as they landed.
-    Started { names: Vec<String>, total_bytes: u64 },
+    /// folders the sender chose, for files from the host as they landed. A
+    /// transfer to the host lists the symbolic links inside folders that
+    /// stay behind, and their names as the host would have seen them.
+    Started { names: Vec<String>, total_bytes: u64, skipped: Vec<String> },
     /// The receiver wrote this many bytes so far.
     Progress { bytes: u64, total_bytes: u64 },
     /// Every file arrived. For files from the host, the paths of the chosen items.
@@ -223,8 +225,8 @@ impl TransferThread {
                     self.outgoing.send(message).expect("the session thread receives until it ends the transfers");
                     continue;
                 }
-                TransferEvent::Started { id, names, total_bytes } => {
-                    (id, FileTransferUpdate::Started { names, total_bytes })
+                TransferEvent::Started { id, names, total_bytes, skipped } => {
+                    (id, FileTransferUpdate::Started { names, total_bytes, skipped })
                 }
                 TransferEvent::Progress { id, bytes, total_bytes } => {
                     (id, FileTransferUpdate::Progress { bytes, total_bytes })
