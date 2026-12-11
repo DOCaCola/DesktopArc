@@ -176,7 +176,7 @@ The host tells the client after sign-in which modes it offers ([05](05-connectiv
 
 In host displays mode the client scales each host display into its window and keeps the aspect ratio. In Phase 1 it shows one host display at a time and switches between them from its Display menu. From Phase 2 it shows all of them in one window or each in its own window.
 
-Retina Macs report a backing scale of 2. The panel of a 14-inch MacBook Pro has 3024 × 1964 pixels, and a matched display close to that size needs a Windows scale factor to keep text readable. DesktopArc defaults to 175 % for Retina Macs and lets the user pick 100 % to 300 % per host. Windows has no documented API for a monitor's scale factor, which [03](03-virtual-display-driver.md) lists as a risk.
+Retina Macs report a backing scale of 2. The panel of a 14-inch MacBook Pro has 3024 × 1964 pixels. With Retina resolution, on by default, a matched display gets the Mac's pixels and the desktop scale times the backing scale, which puts Windows in HiDPI mode. At the host's suggested 100 % that is 200 %, so Windows apps have the size they would have at 1512 × 982 and the sharpness of the Retina panel. With Retina resolution off, a matched display gets one pixel per point at the desktop scale, which needs less bandwidth and looks less sharp. The user picks the desktop scale from 100 % to 300 % per host. Windows has no documented API for a monitor's scale factor, which [03](03-virtual-display-driver.md) lists as a risk.
 
 ### Input
 
@@ -217,7 +217,7 @@ The macOS client ships in Phase 1.
 - `VTDecompressionSession` decodes H.264 and HEVC in hardware into IOSurface-backed pixel buffers.
 - Presentation goes either through a `CAMetalLayer` with display sync turned off or through `AVSampleBufferDisplayLayer`, the path OpenDisplay's receivers use. Spike S5 measures both and keeps the one with lower decode-to-photon latency. ([OpenDisplay](https://github.com/peetzweg/opendisplay))
 - Frames are presented as soon as they are decoded, with no jitter buffer. On ProMotion screens the client asks for a 120 Hz virtual display.
-- Matched displays are sized in pixels, the window's size in points times its `backingScaleFactor`. The client sends a new display request when a window moves to a screen with a different scale or refresh rate.
+- Matched displays are sized in pixels, the window's size in points times its `backingScaleFactor` with Retina resolution and times 1 without it. The client sends a new display request when a window moves to a screen with a different scale or refresh rate.
 - `NSEvent` key codes map to HID usages through the core's tables. System shortcuts such as Cmd+Tab and Cmd+Space reach the session only through a `CGEventTap`, which the client installs while a session window has focus and the user has turned system shortcuts on or game mode has captured the mouse. The tap needs the Accessibility permission, which the client requests the first time the user turns the option on or game mode first captures. Spike S5 lists which shortcuts the tap can capture.
 - The session window has a Send keys menu for keys and combinations that the Mac keyboard lacks or that macOS keeps for itself ([11](11-keyboard-cursor-and-game-mode.md)).
 - In game mode the client holds and hides its cursor with `CGAssociateMouseAndMouseCursorPosition` and reads raw mouse counts through `GCMouse` ([11](11-keyboard-cursor-and-game-mode.md)).

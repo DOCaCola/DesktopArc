@@ -1634,13 +1634,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// pixels of the Mac screens. Design document 04 sizes a display by the video area.
     private func currentVirtualDisplays() -> [PlacedVirtualDisplay]? {
         guard let offer = menuState.virtualDisplayOffer, let screen = window?.screen else { return nil }
-        let pixels: CGSize
+        let size: VirtualDisplaySize
         switch menuState.display.resolution {
         case .matchWindow:
-            let scale = screen.backingScaleFactor
-            pixels = CGSize(width: arrangementView.bounds.width * scale, height: arrangementView.bounds.height * scale)
+            size = matchedDisplaySize(points: arrangementView.bounds.size, screen: screen, offer: offer)
         case .matchScreen:
-            pixels = Self.fullScreenPixels(of: screen)
+            size = matchedDisplaySize(points: Self.fullScreenPoints(of: screen), screen: screen, offer: offer)
         case .matchAllScreens:
             return matchedScreenDisplays(offer: offer)
         case .preset(let preset):
@@ -1657,9 +1656,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 )
             }
         case .fixed(let width, let height):
-            pixels = CGSize(width: width, height: height)
+            size = virtualDisplaySize(
+                pixels: CGSize(width: width, height: height),
+                scalePercent: menuState.display.scalePercent ?? Int(offer.defaultScalePercent),
+                screen: screen
+            )
         }
-        return [PlacedVirtualDisplay(size: virtualDisplaySize(pixels: pixels, screen: screen, offer: offer), x: 0, y: 0)]
+        return [PlacedVirtualDisplay(size: size, x: 0, y: 0)]
     }
 
     /// One display per Mac screen in the order of `NSScreen.screens`, so
@@ -1669,7 +1672,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// screens are, all with their tops at the same height.
     private func matchedScreenDisplays(offer: VirtualDisplayOffer) -> [PlacedVirtualDisplay] {
         let screens = Array(NSScreen.screens.prefix(min(Int(offer.maxDisplays), Self.maxDisplays)))
-        let sizes = screens.map { virtualDisplaySize(pixels: Self.fullScreenPixels(of: $0), screen: $0, offer: offer) }
+        let sizes = screens.map { matchedDisplaySize(points: Self.fullScreenPoints(of: $0), screen: $0, offer: offer) }
         var positions = [Int32](repeating: 0, count: screens.count)
         var nextX: Int32 = 0
         for position in screens.indices.sorted(by: { screens[$0].frame.minX < screens[$1].frame.minX }) {
@@ -1679,21 +1682,35 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         return zip(sizes, positions).map { PlacedVirtualDisplay(size: $0, x: $1, y: 0) }
     }
 
-    /// The pixels of a full-screen window on this screen, below the camera housing.
-    private static func fullScreenPixels(of screen: NSScreen) -> CGSize {
-        let scale = screen.backingScaleFactor
-        return CGSize(width: screen.frame.width * scale, height: (screen.frame.height - screen.safeAreaInsets.top) * scale)
+    /// The points of a full-screen window on this screen, below the camera housing.
+    private static func fullScreenPoints(of screen: NSScreen) -> CGSize {
+        CGSize(width: screen.frame.width, height: screen.frame.height - screen.safeAreaInsets.top)
     }
 
-    /// A virtual display of these pixels with the settings' scale and the
-    /// settings' refresh rate or that of the screen it shows on.
-    private func virtualDisplaySize(pixels: CGSize, screen: NSScreen, offer: VirtualDisplayOffer) -> VirtualDisplaySize {
+    /// A virtual display that matches these points of a Mac screen. With
+    /// Retina resolution it has the screen's pixels and the settings' scale
+    /// times the screen's backing scale, so the host draws as sharply as the
+    /// screen shows and its apps keep the size they have in points.
+    /// Without it, the display has one pixel per point.
+    private func matchedDisplaySize(points: CGSize, screen: NSScreen, offer: VirtualDisplayOffer) -> VirtualDisplaySize {
+        let pixelsPerPoint = menuState.display.usesRetinaResolution ?? true ? screen.backingScaleFactor : 1
+        let scalePercent = CGFloat(menuState.display.scalePercent ?? Int(offer.defaultScalePercent)) * pixelsPerPoint
+        return virtualDisplaySize(
+            pixels: CGSize(width: points.width * pixelsPerPoint, height: points.height * pixelsPerPoint),
+            scalePercent: Int(scalePercent.rounded()),
+            screen: screen
+        )
+    }
+
+    /// A virtual display of these pixels and this scale with the settings'
+    /// refresh rate or that of the screen it shows on.
+    private func virtualDisplaySize(pixels: CGSize, scalePercent: Int, screen: NSScreen) -> VirtualDisplaySize {
         // The host rounds odd sizes down to even ones.
         VirtualDisplaySize(
             width: UInt32(pixels.width) & ~1,
             height: UInt32(pixels.height) & ~1,
             refreshMhz: UInt32((menuState.display.refreshRate ?? screen.maximumFramesPerSecond) * 1000),
-            scalePercent: UInt32(menuState.display.scalePercent ?? Int(offer.defaultScalePercent))
+            scalePercent: UInt32(scalePercent)
         )
     }
 
