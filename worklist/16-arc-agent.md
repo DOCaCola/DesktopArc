@@ -9,7 +9,7 @@ The session agent in the console session. Design references are [03](../design/0
 - [x] Capture and encode loop per streamed display with frame admission, the frame rate limit, keyframe requests, and bitrate changes
 - [x] One refinement frame 250 ms after the screen stops changing, and keyframes for requests on an unchanged screen
 - [x] Re-attachment to the input desktop on access loss
-- [x] Cursor shapes sent once by hash, positions with the last applied pointer sequence
+- [x] Cursor shapes with their pixels on every change, which the host sends each client once by hash, design document 11, and positions with the last applied pointer sequence
 - [x] Input injection on the input desktop
 - [x] WASAPI loopback on the default or a chosen endpoint, following default device changes, Opus into the ring
 - [x] Surround sound, design document 13. Loopback in 7.1, 5.1 with the rear or the side pair, or stereo, the most both the mix's channel mask and the client's `max_channels` have, reordered to Vorbis order and encoded with `SurroundEncoder` at `host_sound_kbps`. The layout goes into the ring as an AudioFormat record ahead of its first packet, and stays pending while the ring is full. Tested with arc-probe `--speakers 5.1` and `7.1` on a 5.1 endpoint with the side pair, which gave 6 channels with the stereo content in front left and front right, and with stereo. Center, LFE, and the surround pair are untested with real content, since playing a test signal into this endpoint would be audible at the host

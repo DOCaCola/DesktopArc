@@ -12,7 +12,6 @@
 //! as one refinement frame, so text turns sharp. A keyframe request while the
 //! screen stays unchanged encodes the last picture as a keyframe right away.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -24,10 +23,9 @@ use arc_encode_win::{Candidate, EncodeError, EncoderSettings, FrameKind, VideoEn
 use arc_ipc_win::IpcError;
 use arc_ipc_win::ring::{FrameRecord, RecordKind};
 use arc_proto::v1::agent_event::Body as Event;
-use arc_proto::v1::cursor_message::Body as CursorBody;
 use arc_proto::v1::{
-    ChromaFormat, Codec, CursorMessage, CursorPosition, CursorShape, EncoderStatistics, ErrorCode, QualityPreference,
-    StreamStarted, StreamTarget,
+    ChromaFormat, Codec, CursorPosition, CursorShape, EncoderStatistics, ErrorCode, QualityPreference, StreamStarted,
+    StreamTarget,
 };
 use arc_stats::RollingWindow;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -43,8 +41,6 @@ const REOPEN_DELAY: Duration = Duration::from_secs(1);
 const OUTPUT_GONE_AFTER: Duration = Duration::from_secs(5);
 /// Time without a new frame before the refinement frame.
 const REFINEMENT_DELAY: Duration = Duration::from_millis(250);
-/// Cursor shapes the client keeps, design document 11.
-const CLIENT_SHAPE_CACHE: usize = 64;
 /// Encode times kept for the statistics.
 const ENCODE_WINDOW: usize = 240;
 
@@ -88,7 +84,6 @@ impl StreamHandle {
             force_keyframe: true,
             last_encode: None,
             next_frame_due: None,
-            sent_shapes: VecDeque::new(),
             encode_us: RollingWindow::new(ENCODE_WINDOW),
             frames: 0,
             last_report: Instant::now(),
@@ -139,8 +134,6 @@ struct Stream {
     /// a fixed grid, so a frame that goes out late does not delay the ones
     /// after it.
     next_frame_due: Option<Instant>,
-    /// Hashes of shapes the client has, oldest first.
-    sent_shapes: VecDeque<u64>,
     encode_us: RollingWindow,
     frames: u32,
     last_report: Instant,
@@ -477,27 +470,19 @@ impl Stream {
         captured.texture.map(|texture| (texture, captured.capture_us))
     }
 
-    /// Sends a shape's pixels the first time and its hash while the client still has it.
-    fn send_shape(&mut self, shape: CursorImage) {
-        let body = if self.sent_shapes.contains(&shape.hash) {
-            CursorBody::ShapeHash(shape.hash)
-        } else {
-            if self.sent_shapes.len() == CLIENT_SHAPE_CACHE {
-                self.sent_shapes.pop_front();
-            }
-            self.sent_shapes.push_back(shape.hash);
-            CursorBody::Shape(CursorShape {
-                hash: shape.hash,
-                width: shape.width,
-                height: shape.height,
-                hotspot_x: shape.hotspot_x,
-                hotspot_y: shape.hotspot_y,
-                argb: shape.argb,
-                inversion_mask: shape.inversion_mask,
-                scale_percent: self.scale_percent,
-            })
-        };
-        self.shared.events.send(Event::Cursor(CursorMessage { body: Some(body) }));
+    /// Sends every shape with its pixels. The host knows which shapes each
+    /// client keeps, design document 11.
+    fn send_shape(&self, shape: CursorImage) {
+        self.shared.events.send(Event::Cursor(CursorShape {
+            hash: shape.hash,
+            width: shape.width,
+            height: shape.height,
+            hotspot_x: shape.hotspot_x,
+            hotspot_y: shape.hotspot_y,
+            argb: shape.argb,
+            inversion_mask: shape.inversion_mask,
+            scale_percent: self.scale_percent,
+        }));
     }
 
     fn send_position(&self, position: PointerPosition, (width, height): (u32, u32)) {
