@@ -117,7 +117,11 @@ impl Helper {
                     continue;
                 }
                 TransferEvent::Progress { .. } => continue,
-                TransferEvent::Started { id, names, total_bytes, skipped } => {
+                TransferEvent::Unavailable { request, message } => {
+                    tracing::info!(request, %message, "files on the client's clipboard are unavailable");
+                    continue;
+                }
+                TransferEvent::Started { id, names, total_bytes, skipped, .. } => {
                     tracing::info!(
                         ?id,
                         items = names.len(),
