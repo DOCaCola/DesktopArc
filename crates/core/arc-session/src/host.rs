@@ -58,6 +58,9 @@ pub struct SignInServices<'a> {
     pub now: Instant,
     /// Seconds since the Unix epoch, for pairing records.
     pub unix_time: u64,
+    /// Someone uses the host's own keyboard or mouse, and the host refuses
+    /// new sessions meanwhile. A resuming session continues.
+    pub computer_in_use: bool,
 }
 
 /// What the host has to do after a control message.
@@ -109,6 +112,8 @@ pub struct HostSession {
     account: String,
     owns_input: bool,
     resume_token: Option<String>,
+    /// When the first sign-in of this session happened, carried across resumes.
+    signed_in_at: Option<Instant>,
 }
 
 impl HostSession {
@@ -133,6 +138,7 @@ impl HostSession {
             account: String::new(),
             owns_input: false,
             resume_token: None,
+            signed_in_at: None,
         }
     }
 
@@ -158,6 +164,12 @@ impl HostSession {
 
     pub fn resume_token(&self) -> Option<&str> {
         self.resume_token.as_deref()
+    }
+
+    /// When the session first signed in. A resumed session keeps the time
+    /// of the sign-in before the connection dropped.
+    pub fn signed_in_at(&self) -> Option<Instant> {
+        self.signed_in_at
     }
 
     /// Keyboard, mouse, and clipboard reach the host only from a signed-in
@@ -253,19 +265,24 @@ impl HostSession {
                 HostAction::SignInFailed { kind, reason: "locked".into() },
             ];
         }
+        if services.computer_in_use && kind != SignInKind::ResumeToken {
+            let reason = "someone is using the host computer";
+            return self.reject(kind, (SignInFailure::ComputerInUse, reason.into()), false, services);
+        }
+        let now = services.now;
         let outcome = match method {
-            Method::HostAccount(credentials) => {
-                self.host_account(&credentials.user_name, &credentials.password, credentials.pair_device, services)
-            }
-            Method::PairedDevice(proof) => self.paired_device(&proof.signature, services),
+            Method::HostAccount(credentials) => self
+                .host_account(&credentials.user_name, &credentials.password, credentials.pair_device, services)
+                .map(|account| (account, now)),
+            Method::PairedDevice(proof) => self.paired_device(&proof.signature, services).map(|account| (account, now)),
             Method::ResumeToken(token) => services
                 .resume
                 .redeem(&token, self.client_fingerprint, services.now)
-                .map(|grant| VerifiedAccount { name: grant.account, role: grant.role })
+                .map(|grant| (VerifiedAccount { name: grant.account, role: grant.role }, grant.signed_in_at))
                 .ok_or_else(|| (SignInFailure::ResumeExpired, "the resume token is unknown or expired".into())),
         };
         match outcome {
-            Ok(account) => self.accept(account, kind, services),
+            Ok((account, signed_in_at)) => self.accept(account, signed_in_at, kind, services),
             Err(rejection) => self.reject(kind, rejection, true, services),
         }
     }
@@ -313,6 +330,7 @@ impl HostSession {
     fn accept(
         &mut self,
         account: VerifiedAccount,
+        signed_in_at: Instant,
         kind: SignInKind,
         services: &mut SignInServices<'_>,
     ) -> Vec<HostAction> {
@@ -321,12 +339,14 @@ impl HostSession {
             device: self.client_fingerprint,
             account: account.name.clone(),
             role: account.role,
+            signed_in_at,
         });
         self.state = SessionState::SignedIn;
         self.role = account.role;
         self.account = account.name.clone();
         self.owns_input = matches!(account.role, Role::Owner | Role::Controller);
         self.resume_token = Some(token.clone());
+        self.signed_in_at = Some(signed_in_at);
         let result = SignInResult {
             success: true,
             role: account.role as i32,

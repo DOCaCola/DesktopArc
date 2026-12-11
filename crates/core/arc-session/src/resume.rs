@@ -20,6 +20,8 @@ pub struct ResumeGrant {
     pub device: Fingerprint,
     pub account: String,
     pub role: Role,
+    /// The first sign-in of the session, so the host's time limit counts across resumes.
+    pub signed_in_at: Instant,
 }
 
 #[derive(Debug)]

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Capture hints for automatic game mode, lock key reports, and desktop
-//! changes, design document 11.
+//! Capture hints for automatic game mode, lock key reports, desktop
+//! changes, design document 11, and local input for the host's refusal of
+//! new sessions while someone uses the computer, design document 06.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -20,6 +21,9 @@ use crate::Shared;
 use crate::window::{WindowCommand, WindowHandle};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Local input reports go out at most this often.
+const LOCAL_INPUT_REPORT_MS: i32 = 1_000;
 
 /// A cursor that disappears within this time after pointer input from the
 /// client was hidden by a game, which hides it on a click or on focus.
@@ -41,6 +45,7 @@ fn run(shared: Arc<Shared>, window: WindowHandle) {
     let mut last_desktop: Option<DesktopInfo> = None;
     let mut was_hidden = false;
     let mut hidden_by_input = false;
+    let mut reported_local_tick: Option<u32> = None;
     loop {
         if let Ok(info) = desktop::input_desktop() {
             if last_desktop.as_ref() != Some(&info) {
@@ -82,6 +87,16 @@ fn run(shared: Arc<Shared>, window: WindowHandle) {
         if last_locks.as_ref() != Some(&locks) {
             shared.events.send(Event::LockKeys(locks));
             last_locks = Some(locks);
+        }
+
+        if let Some(local) = arc_input_win::last_local_input() {
+            // Signed, so input hidden behind an injection never reports an older time again.
+            let newer =
+                reported_local_tick.is_none_or(|tick| local.tick.wrapping_sub(tick) as i32 >= LOCAL_INPUT_REPORT_MS);
+            if newer {
+                shared.events.send(Event::LocalInputAgeMs(local.age_ms));
+                reported_local_tick = Some(local.tick);
+            }
         }
         std::thread::sleep(POLL_INTERVAL);
     }

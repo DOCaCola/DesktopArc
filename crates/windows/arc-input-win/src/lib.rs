@@ -9,18 +9,21 @@
 //! client gives up input or disconnects.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use arc_keymap::windows::{WindowsKey, key_for_usage};
 use arc_proto::input::{InputKind, InputRecord, button, sequence_after, wheel_axis};
 use arc_proto::v1::LockKeys;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
+    GetKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, LASTINPUTINFO, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK,
+    VK_SCROLL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -32,6 +35,13 @@ const CAPS_LOCK_SCAN: u16 = 0x3A;
 /// `mouseData` values of the two extra buttons.
 const XBUTTON1: u32 = 1;
 const XBUTTON2: u32 = 2;
+
+/// Tick count when this process last injected input.
+static LAST_INJECTION_TICK: AtomicU32 = AtomicU32::new(0);
+
+/// Injected input shows up in the session's last input time shortly after
+/// `SendInput` returns, so input this close after an injection counts as injected.
+const INJECTION_SLACK_MS: i32 = 250;
 
 #[derive(Debug, thiserror::Error)]
 pub enum InputError {
@@ -283,10 +293,34 @@ fn send(inputs: &[INPUT]) -> Result<(), InputError> {
         return Ok(());
     }
     let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    LAST_INJECTION_TICK.store(unsafe { GetTickCount() }, Ordering::Relaxed);
     if sent as usize != inputs.len() {
         return Err(InputError::Blocked { sent, expected: inputs.len() as u32 });
     }
     Ok(())
+}
+
+/// The newest input from the computer's own keyboard and mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalInput {
+    /// `GetTickCount` when the input happened.
+    pub tick: u32,
+    pub age_ms: u32,
+}
+
+/// The session's last input, unless this process injected it. Windows keeps
+/// one last input time for the session, so local input that came before the
+/// latest injection is hidden behind it.
+pub fn last_local_input() -> Option<LocalInput> {
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return None;
+    }
+    let after_injection = info.dwTime.wrapping_sub(LAST_INJECTION_TICK.load(Ordering::Relaxed)) as i32;
+    if (0..=INJECTION_SLACK_MS).contains(&after_injection) {
+        return None;
+    }
+    Some(LocalInput { tick: info.dwTime, age_ms: unsafe { GetTickCount() }.wrapping_sub(info.dwTime) })
 }
 
 fn key_input(key: WindowsKey, down: bool) -> INPUT {

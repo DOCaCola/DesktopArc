@@ -50,5 +50,6 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [ ] Transport in a restricted process, Phase 5
 - [ ] Organization policies, Phase 5
 - [x] The quality preference sets the frame rate in the agent's capture pacing and changes during a session without restarting the encoder. Tested with the probe at a fixed 3 Mbit/s on a 1512×944 display at 120 Hz, where Smoothness kept 120 fps and Sharpness ran at 20 fps. The bits-per-pixel values are untuned
+- [x] Session limits from design document 06, all off by default. The idle timeout and the time limit warn a minute ahead and end the session with their own reasons, and new sign-ins are refused while the computer's own keyboard or mouse was used recently. Tested with the probe at 2 minutes each, the time limit across a dropped and resumed connection, and the refusal while the PC was in use. Exclusion of the agent's own injected input is untested
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
 - [ ] Test

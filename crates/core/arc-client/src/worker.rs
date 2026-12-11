@@ -614,6 +614,8 @@ impl Worker {
                     ByeReason::ClientOutdated => SessionEnd::ClientOutdated,
                     ByeReason::HostOutdated => SessionEnd::HostOutdated,
                     ByeReason::AccessRemoved => SessionEnd::AccessRemoved,
+                    ByeReason::IdleTimeout => SessionEnd::IdleTimeout,
+                    ByeReason::TimeLimit => SessionEnd::TimeLimit,
                     ByeReason::Error => SessionEnd::Failed,
                 };
                 return Err(SessionEnded { end, message: format!("the host ended the session: {message}") }.into());
@@ -1046,6 +1048,7 @@ fn sign_in_failure(failure: i32) -> SignInFailure {
         Ok(ProtoSignInFailure::NotPaired) => SignInFailure::NotPaired,
         Ok(ProtoSignInFailure::ResumeExpired) => SignInFailure::ResumeExpired,
         Ok(ProtoSignInFailure::HostError) => SignInFailure::HostError,
+        Ok(ProtoSignInFailure::ComputerInUse) => SignInFailure::ComputerInUse,
         Ok(ProtoSignInFailure::Unspecified) | Err(_) => SignInFailure::Unspecified,
     }
 }

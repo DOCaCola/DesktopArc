@@ -25,7 +25,8 @@ use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::{
     AgentReady, AudioEndpoints, CaptureHint, ControlMessage, DisplayMode, DisplayRequest, ErrorCode, ErrorReport,
-    HostMonitor, LockKeys, StreamSettings, StreamStarted, StreamTarget, StreamedDisplay, VirtualDisplaySpec,
+    HostMonitor, LockKeys, SessionEndReason, SessionEndWarning, StreamSettings, StreamStarted, StreamTarget,
+    StreamedDisplay, VirtualDisplaySpec,
 };
 use arc_session::paired::PairedDeviceStore;
 use arc_session::resume::{RESUME_WINDOW, ResumeTokens};
@@ -57,6 +58,9 @@ const RESTORE_DELAY: Duration = RESUME_WINDOW;
 
 /// Time the agent gets to restore the topology when the service stops.
 const SHUTDOWN_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The idle timeout and the time limit warn the client this long ahead.
+const END_WARNING: Duration = Duration::from_secs(60);
 
 /// What happens after the agent restored the saved topology.
 enum AfterRestore {
@@ -123,6 +127,10 @@ struct Session {
     path: PathStatistics,
     /// The agent plays the client's microphone into the cable.
     microphone: bool,
+    /// The last keyboard, mouse, or controller input from the client, for the idle timeout.
+    last_input: Instant,
+    /// The end the client was last warned about.
+    end_warning: Option<SessionEndReason>,
 }
 
 impl Session {
@@ -161,6 +169,8 @@ pub struct HostLoop {
     capture_hint: Option<CaptureHint>,
     /// The agent's last list of render endpoints, for clients that sign in later.
     audio_endpoints: Option<AudioEndpoints>,
+    /// The last input from this computer's own keyboard or mouse that the agent reported.
+    last_local_input: Option<Instant>,
     authenticator: WindowsAuthenticator,
     paired: PairedDeviceStore,
     limiter: RateLimiter,
@@ -199,6 +209,7 @@ impl HostLoop {
             lock_keys: None,
             capture_hint: None,
             audio_endpoints: None,
+            last_local_input: None,
             authenticator: WindowsAuthenticator,
             limiter: RateLimiter::default(),
             resume: ResumeTokens::default(),
@@ -338,6 +349,8 @@ impl HostLoop {
             statistics_at: HashMap::new(),
             path: PathStatistics::default(),
             microphone: false,
+            last_input: Instant::now(),
+            end_warning: None,
         })
     }
 
@@ -394,6 +407,52 @@ impl HostLoop {
         }
         self.limiter.purge(now);
         self.resume.purge(now);
+        self.check_session_limits(now);
+    }
+
+    /// Ends a session that reached the idle timeout or the time limit, and
+    /// warns the client a minute before, design document 06.
+    fn check_session_limits(&mut self, now: Instant) {
+        let Some(session) = self.session.as_mut().filter(|session| session.signed_in()) else {
+            return;
+        };
+        if !session.host.may_control() {
+            session.last_input = now;
+        }
+        let idle =
+            self.config.idle_timeout().map(|timeout| (session.last_input + timeout, SessionEndReason::IdleTimeout));
+        let time_limit = self
+            .config
+            .session_time_limit()
+            .zip(session.host.signed_in_at())
+            .map(|(limit, signed_in_at)| (signed_in_at + limit, SessionEndReason::TimeLimit));
+        let Some((end_at, reason)) = idle.into_iter().chain(time_limit).min_by_key(|(end_at, _)| *end_at) else {
+            return;
+        };
+        if now >= end_at {
+            match reason {
+                SessionEndReason::IdleTimeout => {
+                    self.end_session(ByeReason::IdleTimeout, "the session sent no input for the host's idle timeout")
+                }
+                _ => self.end_session(ByeReason::TimeLimit, "the session reached the host's time limit"),
+            }
+        } else if end_at - now <= END_WARNING && session.end_warning != Some(reason) {
+            session.end_warning = Some(reason);
+            let seconds_left = (end_at - now).as_millis().div_ceil(1000) as u32;
+            tracing::info!(?reason, seconds_left, "the session ends soon");
+            session.send(Body::SessionEndWarning(SessionEndWarning {
+                reason: reason as i32,
+                seconds_left,
+                withdrawn: false,
+            }));
+        }
+    }
+
+    /// Someone used this computer's own keyboard or mouse within the time the
+    /// host settings name, so new sessions are refused.
+    fn computer_in_use(&self) -> bool {
+        let window = Duration::from_secs(self.config.local_use_refusal_seconds as u64);
+        !window.is_zero() && self.last_local_input.is_some_and(|at| at.elapsed() < window)
     }
 
     /// Ends the session and puts the physical monitors back before the

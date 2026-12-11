@@ -172,6 +172,9 @@ enum SignInFailure {
   SIGN_IN_FAILURE_RESUME_EXPIRED = 7;
   // The host could not check the sign-in.
   SIGN_IN_FAILURE_HOST_ERROR = 8;
+  // Someone used the host's own keyboard or mouse within the time the host
+  // settings name, and the host refuses new sessions meanwhile.
+  SIGN_IN_FAILURE_COMPUTER_IN_USE = 9;
 }
 
 message SignInResult {
@@ -380,6 +383,23 @@ message MicrophoneState {
   bool on = 1;
 }
 
+enum SessionEndReason {
+  SESSION_END_REASON_UNSPECIFIED = 0;
+  // The session sent no input for the host's idle timeout.
+  SESSION_END_REASON_IDLE_TIMEOUT = 1;
+  // The session reached the host's time limit.
+  SESSION_END_REASON_TIME_LIMIT = 2;
+}
+
+// The host ends the session soon. It sends this once, a minute before the
+// end, and once more with withdrawn set when input from the client cancels
+// an idle timeout.
+message SessionEndWarning {
+  SessionEndReason reason = 1;
+  uint32 seconds_left = 2;
+  bool withdrawn = 3;
+}
+
 // The end of one host log file. The host answers a LogRequest with one per file.
 message HostLogTail {
   // The file name, for example "arc-host.log.2026-12-11".
@@ -423,6 +443,7 @@ message ControlMessage {
     HostLogTail host_log = 22;
     AudioEndpoints audio_endpoints = 23;
     MicrophoneState microphone = 24;
+    SessionEndWarning session_end_warning = 25;
   }
 }
 
@@ -788,5 +809,9 @@ message AgentEvent {
     bool topology_saved = 16;
     // The render endpoints changed, and once after the agent starts.
     AudioEndpoints audio_endpoints = 17;
+    // Someone used the host's own keyboard or mouse this many milliseconds
+    // ago. Sent once after the agent starts and after new local input, at
+    // most once a second. Input the agent injected does not count.
+    uint32 local_input_age_ms = 18;
   }
 }
