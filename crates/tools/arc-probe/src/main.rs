@@ -9,6 +9,10 @@
 //!
 //! The password comes from the `ARC_PASSWORD` environment variable, so it
 //! stays out of the command line and the shell history.
+//!
+//! With `--broker` the probe reaches a host of its account through the
+//! broker, design document 19, and enrolls with a code it prints when the
+//! broker does not know its key.
 
 use std::f32::consts::TAU;
 use std::ffi::c_void;
@@ -23,12 +27,13 @@ use anyhow::{Context, bail};
 use arc_client::audio::{arc_client_read_audio, arc_client_write_microphone};
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
-    AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientSession, ClipboardData, ClipboardOptions,
-    CodecPreference, ColorFormat, CursorImage, CursorPlacement, DecoderFormat, FileOptions, FileTransferId,
-    FileTransferUpdate, GamepadFeedback, GamepadInfo, GamepadInput, GamepadKind, HostAudioEndpoint, HostFileList,
-    HostMicrophoneCable, LockKeyState, ParticipantPlacement, QualityPreference, SessionDelegate,
-    SessionEndWarningReason, SessionParticipant, SessionState, SpeakerLayout, StreamStatistics, StreamedDisplayInfo,
-    VideoCodecKind, VideoSettings, VirtualDisplaySize, device_fingerprint,
+    AccountDelegate, AccountHost, AccountInfo, AccountStatus, AudioSettings, Bandwidth, BrokerAccount,
+    BrokerConnectionMode, BrokerEnrollment, BrokerSettings, CaptureHint, ClientConfig, ClientSession, ClipboardData,
+    ClipboardOptions, CodecPreference, ColorFormat, CursorImage, CursorPlacement, DecoderFormat, EnrollmentCode,
+    EnrollmentDelegate, FileOptions, FileTransferId, FileTransferUpdate, GamepadFeedback, GamepadInfo, GamepadInput,
+    GamepadKind, HostAudioEndpoint, HostFileList, HostMicrophoneCable, LockKeyState, ParticipantPlacement,
+    QualityPreference, SessionDelegate, SessionEndWarningReason, SessionParticipant, SessionState, SpeakerLayout,
+    StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_FILE_LIST, MIME_TEXT};
 use clap::Parser;
@@ -39,10 +44,19 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 struct Args {
-    /// Host name or IP address.
+    /// Host name or IP address, or with --broker the name or device ID of a host of the account.
     host: String,
     #[arg(long, default_value_t = arc_proto::DEFAULT_SIGNALING_PORT)]
     port: u16,
+    /// Broker address, such as https://broker.example.com/#sha256=<hex>.
+    #[arg(long)]
+    broker: Option<String>,
+    /// Candidates of a brokered session, automatic, direct, or relay.
+    #[arg(long, value_parser = parse_connection_mode, default_value = "automatic", requires = "broker")]
+    connection_mode: BrokerConnectionMode,
+    /// HTTP proxy for the broker and for TURN over TCP and TLS.
+    #[arg(long, requires = "broker")]
+    proxy: Option<String>,
     /// Account on the host, whose password comes from ARC_PASSWORD. Without
     /// it the probe signs in as a paired device.
     #[arg(long, conflicts_with = "ask")]
@@ -410,13 +424,26 @@ fn main() -> anyhow::Result<()> {
     let file = args.output.as_deref().map(File::create).transpose().context("the output file cannot be created")?;
     let _ = VIDEO.set(Mutex::new(VideoStats { file, ..Default::default() }));
 
+    let brokered = match &args.broker {
+        Some(broker_url) => {
+            let settings = BrokerSettings {
+                broker_url: broker_url.clone(),
+                proxy: args.proxy.clone(),
+                key_path: key_path.clone(),
+                device_name: "arc-probe".into(),
+                connection_mode: args.connection_mode,
+            };
+            Some(open_account(settings, &args.host)?)
+        }
+        None => None,
+    };
     let (states_tx, states) = crossbeam_channel::unbounded();
     let config = ClientConfig {
         host: args.host.clone(),
         port: args.port,
         key_path,
         device_name: "arc-probe".into(),
-        pinned_fingerprint: args.pin.clone(),
+        pinned_fingerprint: brokered.as_ref().map(|(_, host)| host.fingerprint.clone()).or(args.pin.clone()),
         codec: args.codec,
         color_format: args.color_format,
         decoders: probe_decoders(),
@@ -448,7 +475,10 @@ fn main() -> anyhow::Result<()> {
         copy: copy.clone(),
         paste_files: args.paste_files.clone(),
     });
-    let session = ClientSession::connect(config, printer.clone());
+    let session = match brokered {
+        Some((account, host)) => ClientSession::connect_brokered(config, account, host.device_id, printer.clone()),
+        None => ClientSession::connect(config, printer.clone()),
+    };
     let _ = printer.session.set(Arc::downgrade(&session));
     arc_client_set_video_sink(session.id(), Some(on_video), std::ptr::null_mut());
     session.set_video_settings(VideoSettings {
@@ -803,6 +833,117 @@ fn parse_codec(text: &str) -> Result<CodecPreference, String> {
         "hevc" => Ok(CodecPreference::Hevc),
         "av1" => Ok(CodecPreference::Av1),
         other => Err(format!("{other}: use automatic, h264, hevc or av1")),
+    }
+}
+
+fn parse_connection_mode(text: &str) -> Result<BrokerConnectionMode, String> {
+    match text {
+        "automatic" => Ok(BrokerConnectionMode::Automatic),
+        "direct" => Ok(BrokerConnectionMode::DirectOnly),
+        "relay" => Ok(BrokerConnectionMode::RelayOnly),
+        other => Err(format!("{other}: use automatic, direct or relay")),
+    }
+}
+
+/// What the broker account and the enrollment report to the probe.
+enum AccountEvent {
+    Status(AccountStatus),
+    Hosts(Vec<AccountHost>),
+    Code(EnrollmentCode),
+    Enrolled(AccountInfo),
+    Failed(String),
+}
+
+struct AccountEvents(Sender<AccountEvent>);
+
+impl AccountEvents {
+    fn send(&self, event: AccountEvent) {
+        // The probe stops listening once it has picked the host.
+        let _ = self.0.send(event);
+    }
+}
+
+impl AccountDelegate for AccountEvents {
+    fn on_status(&self, status: AccountStatus) {
+        self.send(AccountEvent::Status(status));
+    }
+
+    fn on_hosts(&self, hosts: Vec<AccountHost>) {
+        self.send(AccountEvent::Hosts(hosts));
+    }
+}
+
+impl EnrollmentDelegate for AccountEvents {
+    fn on_code(&self, code: EnrollmentCode) {
+        self.send(AccountEvent::Code(code));
+    }
+
+    fn on_enrolled(&self, account: AccountInfo) {
+        self.send(AccountEvent::Enrolled(account));
+    }
+
+    fn on_failed(&self, message: String) {
+        self.send(AccountEvent::Failed(message));
+    }
+}
+
+/// Connects to the broker, enrolls this device first when the broker does
+/// not know it, and picks the online host with the device ID or name `host`.
+fn open_account(settings: BrokerSettings, host: &str) -> anyhow::Result<(Arc<BrokerAccount>, AccountHost)> {
+    loop {
+        let (events_tx, events) = crossbeam_channel::unbounded();
+        let account = BrokerAccount::connect(settings.clone(), Arc::new(AccountEvents(events_tx)))?;
+        loop {
+            match events.recv_timeout(STEP_TIMEOUT).context("the broker did not answer")? {
+                AccountEvent::Status(AccountStatus::Connecting) => println!("connecting to the broker"),
+                AccountEvent::Status(AccountStatus::Connected { account }) => {
+                    println!(
+                        "signed in to {} <{}> as device {}",
+                        account.display_name, account.email, account.device_id
+                    )
+                }
+                AccountEvent::Status(AccountStatus::Removed) => break,
+                AccountEvent::Hosts(hosts) => {
+                    for entry in &hosts {
+                        let presence = if entry.online { "online" } else { "offline" };
+                        println!("host {} {} {} {presence}", entry.device_id, entry.name, entry.fingerprint_display);
+                    }
+                    let Some(entry) = hosts.into_iter().find(|entry| entry.device_id == host || entry.name == host)
+                    else {
+                        bail!("the account has no host {host}");
+                    };
+                    if !entry.online {
+                        bail!("the host {host} is offline");
+                    }
+                    return Ok((account, entry));
+                }
+                AccountEvent::Code(_) | AccountEvent::Enrolled(_) | AccountEvent::Failed(_) => {
+                    unreachable!("the account reports no enrollment")
+                }
+            }
+        }
+        drop(account);
+        enroll(&settings)?;
+    }
+}
+
+/// Adds this device to an account with a code the user approves on the broker's website.
+fn enroll(settings: &BrokerSettings) -> anyhow::Result<()> {
+    let (events_tx, events) = crossbeam_channel::unbounded();
+    let _enrollment = BrokerEnrollment::start(settings.clone(), Arc::new(AccountEvents(events_tx)))?;
+    loop {
+        match events.recv().context("the enrollment stopped")? {
+            AccountEvent::Code(code) => println!(
+                "the broker does not know this device. Open {} and enter {}, or open {} (valid for {} s)",
+                code.verification_uri, code.user_code, code.verification_uri_complete, code.expires_in
+            ),
+            AccountEvent::Enrolled(account) => {
+                println!("enrolled in {} <{}> as device {}", account.display_name, account.email, account.device_id);
+                return Ok(());
+            }
+            AccountEvent::Failed(message) => bail!("the enrollment failed: {message}"),
+            AccountEvent::Status(_) | AccountEvent::Hosts(_) => unreachable!("the enrollment reports no account"),
+        }
     }
 }
 
