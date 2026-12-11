@@ -144,6 +144,8 @@ private struct SessionMenu: View {
         ))
         .keyboardShortcut("f", modifiers: appShortcutModifiers)
         .disabled(session == nil)
+        Button("Full Screen on All Mac Screens") { session?.toggleFullScreenOnAllScreens() }
+            .disabled(state?.hasDisplayWindows != true)
         Toggle("Observe Only", isOn: Binding(
             get: { state?.isObserving ?? false },
             set: { session?.setObserving($0) }
