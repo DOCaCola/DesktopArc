@@ -29,12 +29,12 @@ use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
     BandwidthMode, ChromaFormat, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition, DisplayMode,
     DisplayRequest, DisplayStatus, FocusLockKeys, HostAccountCredentials, HostMonitor, HostStatistics, InputOwnership,
-    PairedDeviceProof, Platform, RemoveAccess, Role, SecureAttention, SignIn, SignInMethod, StreamSettings,
+    LogRequest, PairedDeviceProof, Platform, RemoveAccess, Role, SecureAttention, SignIn, SignInMethod, StreamSettings,
     StreamedDisplay, VideoPause, cursor_message,
 };
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
-use arc_transport::{ReceivedVideo, Transport, TransportConfig, TransportEvent, VideoCodec};
+use arc_transport::{ReceivedVideo, Route, Transport, TransportConfig, TransportEvent, VideoCodec};
 use crossbeam_channel::{Receiver, RecvTimeoutError, select};
 
 use crate::audio::SoundReceiver;
@@ -44,7 +44,7 @@ use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
     AccessRole, AudioSettings, Bandwidth, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo,
-    HostPlatform, LockKeyState, QualityPreference, SessionDelegate, SessionEnd, SessionState, SignInOption,
+    HostPlatform, LockKeyState, MediaRoute, QualityPreference, SessionDelegate, SessionEnd, SessionState, SignInOption,
     StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings,
 };
 
@@ -109,6 +109,7 @@ pub(crate) enum Request {
     AudioSettings(AudioSettings),
     Observe(bool),
     RemoveAccess,
+    HostLog,
     Clipboard(ClipboardRequest),
     ClipboardOptions(ClipboardOptions),
     VideoPause { display: u32, paused: bool },
@@ -184,6 +185,8 @@ struct Worker {
     owns_input: bool,
     /// The host's instance ID from its first hello, which changes when the host restarts.
     host_instance: Option<u64>,
+    /// The addresses the media flows between, from the transport.
+    route: Option<Route>,
 }
 
 /// Frames, bytes, and keyframe requests of one display since a point in time.
@@ -257,6 +260,7 @@ impl Worker {
             observing: config.start_observing,
             owns_input: false,
             host_instance: None,
+            route: None,
         })
     }
 
@@ -364,6 +368,9 @@ impl Worker {
                 Ok(Request::RemoveAccess) => {
                     self.delegate.on_error("the access can only be removed while the host is connected".into())
                 }
+                Ok(Request::HostLog) => {
+                    self.delegate.on_error("the host's log can only be read while the host is connected".into())
+                }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => return Ok(()),
                 Err(RecvTimeoutError::Disconnected) => return Err(disconnected("the client released the session")),
@@ -469,6 +476,7 @@ impl Worker {
                 }
             }
             Request::RemoveAccess => self.send_control(Body::RemoveAccess(RemoveAccess {}))?,
+            Request::HostLog => self.send_control(Body::LogRequest(LogRequest {}))?,
             Request::Disconnect => return Err(disconnected("the client disconnected")),
             Request::DropConnection => {
                 return Err(ConnectionLost("the client dropped the connection to test reconnecting".into()).into());
@@ -539,6 +547,7 @@ impl Worker {
             TransportEvent::ChannelData(channel, data) => self.channel_data(channel, &data)?,
             TransportEvent::Video(video) => self.video(video),
             TransportEvent::Audio(audio) => self.sound.receive(audio.contiguous, &audio.data),
+            TransportEvent::Path(path) => self.route = path.route,
             TransportEvent::Closed => return Err(ConnectionLost("the connection closed".into()).into()),
             // Hosts send these events, which concern outgoing media.
             TransportEvent::KeyframeRequest { .. }
@@ -734,6 +743,9 @@ impl Worker {
                 self.delegate.on_input_ownership(ownership.owns_input);
             }
             Body::Statistics(statistics) => self.statistics(statistics),
+            Body::HostLog(tail) => {
+                self.delegate.on_host_log(tail.name, tail.size, String::from_utf8_lossy(&tail.text).into_owned())
+            }
             other => tracing::debug!(?other, "control message not handled"),
         }
         Ok(())
@@ -820,6 +832,13 @@ impl Worker {
             received_fps,
             received_kbps,
             keyframe_requests: received.keyframe_requests,
+            round_trip_us: host.round_trip_us,
+            loss_fraction: host.loss_fraction,
+            route: self.route.as_ref().map(|route| MediaRoute {
+                local_address: route.local.to_string(),
+                remote_address: route.remote.to_string(),
+                protocol: route.protocol.clone(),
+            }),
         });
     }
 }

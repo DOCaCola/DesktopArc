@@ -14,6 +14,7 @@ The WebRTC peer connection on str0m, with UDP sockets in the host's ICE port ran
 - [x] Bandwidth estimate events from transport-wide congestion control, and the bitrate split per display
 - [x] Frame admission from a send budget fed at the estimated rate
 - [x] Local DTLS fingerprint for signing, and the remote fingerprint from the SDP
+- [x] Path statistics once a second from str0m, with the round trip of the ICE checks, loss in both directions, and the selected address pair and protocol
 
 ## Notes
 

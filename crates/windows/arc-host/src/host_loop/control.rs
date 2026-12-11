@@ -2,6 +2,9 @@
 
 //! Control messages, data channels, transport events, and agent events.
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::Instant;
 
 use arc_audio::{HOST_SOUND_HIGH_KBPS, HOST_SOUND_KBPS};
@@ -14,8 +17,8 @@ use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::{
     AgentError, AgentReady, ClipboardMessage, ControlMessage, DisplayMode, DisplayOffer, EncoderStatistics, ErrorCode,
-    ErrorReport, HostStatistics, InputRecords, LocalRestoreShortcut, PauseCapture, RequestKeyframe, Role, StartAudio,
-    StreamSettings, VideoPause, clipboard_message,
+    ErrorReport, HostLogTail, HostStatistics, InputRecords, LocalRestoreShortcut, PauseCapture, RequestKeyframe, Role,
+    StartAudio, StreamSettings, VideoPause, clipboard_message,
 };
 use arc_session::bandwidth::{desired_kbps, per_display_kbps, session_target_kbps};
 use arc_session::signaling::{ByeReason, Signal};
@@ -83,6 +86,17 @@ impl HostLoop {
                 };
                 session.admission_paused = paused;
                 self.apply_pauses();
+            }
+            TransportEvent::Path(path) => {
+                let Some(session) = self.session.as_mut() else {
+                    return;
+                };
+                if path.route != session.path.route
+                    && let Some(route) = &path.route
+                {
+                    tracing::info!(local = %route.local, remote = %route.remote, protocol = %route.protocol, "media route");
+                }
+                session.path = path;
             }
             TransportEvent::Closed => self.end_session(ByeReason::ConnectionLost, "the connection closed"),
             TransportEvent::Video(_) | TransportEvent::Audio(_) => {
@@ -219,6 +233,7 @@ impl HostLoop {
             HostAction::FrameTimes(times) => tracing::trace!(display = times.display, "frame times"),
             HostAction::VideoPause(pause) => self.video_pause(pause),
             HostAction::RemoveAccess => self.remove_access(),
+            HostAction::SendLogs => self.send_logs(),
             HostAction::End(report) => {
                 let message = report.message.clone();
                 let reason = ByeReason::for_report(&report);
@@ -514,8 +529,51 @@ impl HostLoop {
             frame_rate: statistics.frames,
             encode_p50_us: statistics.encode_p50_us,
             encode_p95_us: statistics.encode_p95_us,
-            round_trip_ms: 0,
-            loss_fraction: 0.0,
+            round_trip_us: session.path.round_trip.map_or(0, |round_trip| round_trip.as_micros() as u32),
+            loss_fraction: session.path.egress_loss.unwrap_or(0.0),
         }));
     }
+
+    /// Sends an owner the end of the newest host and agent log, and audits it.
+    fn send_logs(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        self.audit
+            .record("logs_read", json!({ "device": session.fingerprint_hex(), "account": session.host.account() }));
+        for prefix in ["arc-host.log", "arc-agent.log"] {
+            match log_tail(&self.paths.logs, prefix) {
+                Ok(tail) => session.send(Body::HostLog(tail)),
+                Err(error) => {
+                    tracing::warn!(%error, prefix, "a log could not be read");
+                    self.send_error(ErrorCode::Unspecified, format!("the {prefix} file could not be read: {error}"));
+                }
+            }
+        }
+    }
+}
+
+/// How much of each log file an owner gets, which fits one data channel message.
+const LOG_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Reads the end of the newest log file whose name starts with `prefix`. The
+/// daily files end in the date, so the newest has the largest name.
+fn log_tail(directory: &Path, prefix: &str) -> std::io::Result<HostLogTail> {
+    let name = std::fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(prefix))
+        .max()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("no {prefix} file")))?;
+    let mut file = File::open(directory.join(&name))?;
+    let size = file.metadata()?.len();
+    let start = size.saturating_sub(LOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)?;
+    if start > 0 {
+        let first_line = text.iter().position(|&byte| byte == b'\n').map_or(text.len(), |newline| newline + 1);
+        text.drain(..first_line);
+    }
+    Ok(HostLogTail { name, size, text })
 }

@@ -204,7 +204,7 @@ The agent registers with `AddClipboardFormatListener` and offers UTF-8 text in P
 
 ### Statistics
 
-Every frame carries its capture time. The agent records encode start and end, the service records the send time, and the client reports receive, decode, and present times over the control channel. The client shows them as an overlay together with the encoder, decoder, bitrate, frame rate, round trip, and loss. The same data feeds the spike measurements.
+Every frame carries its capture time. The agent records encode start and end, the service records the send time, and the client reports receive, decode, and present times over the control channel. The client shows them as an overlay together with the encoder, decoder, bitrate, frame rate, round trip, and loss. The overlay also names the address pair and protocol the media takes. The same data feeds the spike measurements.
 
 ## Clients
 

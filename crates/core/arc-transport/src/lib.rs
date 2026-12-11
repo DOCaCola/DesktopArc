@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use arc_proto::channel::Channel;
 use crossbeam_channel::{Receiver, Sender};
@@ -116,7 +117,7 @@ pub(crate) enum Command {
 }
 
 /// What the transport reports to the session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TransportEvent {
     Connected,
     /// ICE lost the path to the peer.
@@ -140,8 +141,33 @@ pub enum TransportEvent {
     CaptureAdmission {
         paused: bool,
     },
+    /// The connection's round trip, loss, and path, once a second.
+    Path(PathStatistics),
     /// The run loop ended.
     Closed,
+}
+
+/// Quality and route of the peer connection, from str0m's statistics.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PathStatistics {
+    /// Round trip of the ICE checks on the selected pair, or of the
+    /// transport-wide congestion control feedback when ICE has none yet.
+    pub round_trip: Option<Duration>,
+    /// Share of the packets this side sent that the peer reported lost.
+    pub egress_loss: Option<f32>,
+    /// Share of the packets the peer sent that never arrived here.
+    pub ingress_loss: Option<f32>,
+    /// The selected candidate pair, once ICE chose one.
+    pub route: Option<Route>,
+}
+
+/// The addresses the media flows between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
+    /// "udp", "tcp", "ssltcp", or "tls".
+    pub protocol: String,
 }
 
 /// Handle to the transport thread of one session.

@@ -7,6 +7,7 @@ Session state, signaling messages, capability negotiation, the sign-in protocol,
 - [x] Signaling messages over the TLS WebSocket, with the client's device key and signed DTLS fingerprints
 - [x] Bye reasons, so the other side can tell the user what to do next
 - [x] A device removes its own pairing, which also drops its resume tokens
+- [x] Host log requests for owners, and a not permitted error for other roles
 - [x] Host instance ID in the hello
 - [x] Session state machine from hello to streaming, with roles and input ownership
 - [x] Version check that ends a session on a major mismatch and names the side to update
