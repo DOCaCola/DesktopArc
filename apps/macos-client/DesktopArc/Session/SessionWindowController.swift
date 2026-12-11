@@ -1088,7 +1088,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         cursorHashes.append(shape.hash)
         cursorShapes[shape.hash] = shape
         if cursorHashes.count > Self.cursorCacheSize {
-            cursorShapes[cursorHashes.removeFirst()] = nil
+            let evicted = cursorHashes.removeFirst()
+            cursorShapes[evicted] = nil
+            for view in arrangementView.videoViews {
+                view.forgetCursor(hash: evicted)
+            }
         }
         showCursorShape(shape)
     }

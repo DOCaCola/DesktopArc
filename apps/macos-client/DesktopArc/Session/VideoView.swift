@@ -164,7 +164,19 @@ final class VideoView: NSView {
         didSet { updateHostCursor() }
     }
     private var cursorVisible = true
-    private var hostCursor = NSCursor.arrow
+    /// The cursor of the view's cursor rectangle over the video.
+    private var hostCursor = NSCursor.arrow {
+        didSet {
+            if hostCursor !== oldValue {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
+    /// Cursors built from host shapes, by shape hash, with the points per
+    /// pixel each was built for. A shape the host shows again, such as a
+    /// frame of an animated cursor, gets the same NSCursor back, so the
+    /// cursor rectangle stays as it is.
+    private var builtCursors: [UInt64: (pointsPerPixel: CGFloat, cursor: NSCursor)] = [:]
     /// Where the host cursor is on this display, from 0 to 1 across and down
     /// the video. Nil while it is on another display.
     private var hostCursorPosition: CGPoint?
@@ -263,6 +275,7 @@ final class VideoView: NSView {
         videoLayerView.frame = videoRect
         CATransaction.commit()
         sharedPointers.videoRect = videoRect
+        window?.invalidateCursorRects(for: self)
     }
 
     /// Host pixels per Mac screen pixel at the current size of the video.
@@ -340,18 +353,27 @@ final class VideoView: NSView {
         let shape: NSCursor? = if !cursorVisible {
             nil
         } else if let cursorShape, videoSize.width > 0 {
-            cursorShape.makeCursor(pointsPerPixel: cursorPointsPerPixel(of: cursorShape))
+            cursor(for: cursorShape)
         } else {
             NSCursor.arrow
         }
         hostCursor = ownsInput ? shape ?? Self.hiddenCursor : NSCursor.arrow
         sharedPointers.hostCursorShape = !ownsInput || capturesMouse ? shape : nil
-        if let window, window.isKeyWindow, !isHiddenOrHasHiddenAncestor {
-            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-            if bounds.contains(point) {
-                showCursor(at: point)
-            }
+    }
+
+    private func cursor(for shape: CursorShape) -> NSCursor {
+        let pointsPerPixel = cursorPointsPerPixel(of: shape)
+        if let built = builtCursors[shape.hash], built.pointsPerPixel == pointsPerPixel {
+            return built.cursor
         }
+        let cursor = shape.makeCursor(pointsPerPixel: pointsPerPixel)
+        builtCursors[shape.hash] = (pointsPerPixel, cursor)
+        return cursor
+    }
+
+    /// Drops the cursor built from a shape the session no longer keeps.
+    func forgetCursor(hash: UInt64) {
+        builtCursors[hash] = nil
     }
 
     private func cursorPointsPerPixel(of shape: CursorShape) -> CGFloat {
@@ -361,16 +383,13 @@ final class VideoView: NSView {
         }
     }
 
-    /// Shows the host cursor over the video and the Mac's arrow over the
-    /// bars around it. The view sets the cursor at every pointer motion,
-    /// because macOS shows its own cursors at the window's edges and title
-    /// bar and keeps them after the pointer moved on.
-    private func showCursor(at point: CGPoint) {
-        (videoRect.contains(point) ? hostCursor : NSCursor.arrow).set()
-    }
-
-    override func cursorUpdate(with event: NSEvent) {
-        showCursor(at: convert(event.locationInWindow, from: nil))
+    /// AppKit shows the host cursor over the video and the Mac's arrow over
+    /// the bars around it. The view never sets the cursor itself, because
+    /// macOS puts its arrow back after a cursor that a view set outside a
+    /// cursor rectangle, and AppKit hands a cursor built from an image to the
+    /// window server again at every set.
+    override func resetCursorRects() {
+        addCursorRect(videoRect.intersection(bounds), cursor: hostCursor)
     }
 
     // MARK: - Keyboard
@@ -603,7 +622,7 @@ final class VideoView: NSView {
         }
         let trackingArea = NSTrackingArea(
             rect: .zero,
-            options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
             owner: self
         )
         addTrackingArea(trackingArea)
@@ -635,7 +654,6 @@ final class VideoView: NSView {
             return
         }
         let point = convert(event.locationInWindow, from: nil)
-        showCursor(at: point)
         follow(point)
         sendPointer(at: point)
     }
