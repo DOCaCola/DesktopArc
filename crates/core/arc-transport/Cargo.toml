@@ -10,9 +10,16 @@ rust-version.workspace = true
 [dependencies]
 arc-proto.workspace = true
 crossbeam-channel.workspace = true
+data-encoding.workspace = true
 if-addrs.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+stun-proto.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+turn-client-proto.workspace = true
+turn-client-rustls.workspace = true
+url.workspace = true
 
 # str0m's DTLS and SRTP run on the operating system's crypto library.
 [target.'cfg(windows)'.dependencies]
