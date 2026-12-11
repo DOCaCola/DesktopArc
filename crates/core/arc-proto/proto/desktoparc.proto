@@ -352,7 +352,8 @@ message CursorShape {
   uint32 height = 3;
   int32 hotspot_x = 4;
   int32 hotspot_y = 5;
-  // Width times height pixels, 4 bytes each, in A, R, G, B order.
+  // Width times height pixels, 4 bytes each, in A, R, G, B order with
+  // premultiplied alpha, as Windows delivers color cursors.
   bytes argb = 6;
   // One bit per pixel, rows padded to whole bytes. Set bits invert the screen. Empty when nothing inverts.
   bytes inversion_mask = 7;

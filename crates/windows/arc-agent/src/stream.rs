@@ -167,7 +167,7 @@ impl Stream {
         candidate_index: &mut usize,
         commands: &Receiver<StreamCommand>,
     ) -> bool {
-        self.announce(&duplicator, encoder.as_ref());
+        self.announce(encoder.as_ref());
         self.force_keyframe = true;
         let mut pending: Option<(ID3D11Texture2D, u64)> = None;
         loop {
@@ -197,7 +197,7 @@ impl Stream {
                     };
                     encoder = next;
                     *candidate_index = index;
-                    self.announce(&duplicator, encoder.as_ref());
+                    self.announce(encoder.as_ref());
                     self.force_keyframe = true;
                 }
             }
@@ -308,8 +308,8 @@ impl Stream {
         }
     }
 
-    fn announce(&mut self, duplicator: &Duplicator, encoder: &dyn VideoEncoder) {
-        let (width, height) = duplicator.size();
+    fn announce(&mut self, encoder: &dyn VideoEncoder) {
+        let (width, height) = encoder.size();
         self.encoder_name = encoder.name().to_string();
         tracing::info!(display = self.target.display, width, height, encoder = %self.encoder_name, "stream started");
         self.shared.events.send(Event::StreamStarted(StreamStarted {

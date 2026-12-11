@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! BGRA to NV12 on the GPU with the D3D11 video processor.
+//!
+//! The output can be smaller than the input by the odd last row or column
+//! that NV12 cannot hold. The source rectangle crops it, so pixels map one to
+//! one without scaling.
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
@@ -37,8 +42,8 @@ impl Nv12Converter {
     pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        width: u32,
-        height: u32,
+        (input_width, input_height): (u32, u32),
+        (width, height): (u32, u32),
         frame_rate: u32,
     ) -> windows::core::Result<Nv12Converter> {
         let video_device: ID3D11VideoDevice = device.cast()?;
@@ -47,8 +52,8 @@ impl Nv12Converter {
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
-            InputWidth: width,
-            InputHeight: height,
+            InputWidth: input_width,
+            InputHeight: input_height,
             OutputFrameRate: rate,
             OutputWidth: width,
             OutputHeight: height,
@@ -59,6 +64,8 @@ impl Nv12Converter {
         unsafe {
             video_context.VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             video_context.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            let source = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&source));
         }
         let mut outputs = Vec::with_capacity(OUTPUT_POOL);
         for _ in 0..OUTPUT_POOL {

@@ -23,6 +23,8 @@ pub struct OpenH264Encoder {
     encoder: Encoder,
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
+    /// Encoded size. The staging texture has the captured size, and
+    /// `read_back` leaves out an odd last row or column.
     width: u32,
     height: u32,
     pixels: Vec<u8>,
@@ -60,13 +62,14 @@ impl OpenH264Encoder {
         };
         let mut staging = None;
         unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+        let (width, height) = settings.coded_size();
         Ok(OpenH264Encoder {
             encoder,
             context: context.clone(),
             staging: staging.expect("CreateTexture2D succeeded without a texture"),
-            width: settings.width,
-            height: settings.height,
-            pixels: vec![0; (settings.width * settings.height * 4) as usize],
+            width,
+            height,
+            pixels: vec![0; (width * height * 4) as usize],
         })
     }
 
@@ -95,6 +98,10 @@ impl VideoEncoder for OpenH264Encoder {
 
     fn codec(&self) -> Codec {
         Codec::H264
+    }
+
+    fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
     }
 
     fn encode(
