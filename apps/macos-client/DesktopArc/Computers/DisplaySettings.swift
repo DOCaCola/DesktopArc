@@ -28,6 +28,9 @@ enum VirtualResolution: Codable, Hashable {
     /// there, as many as the host creates. The main screen's display
     /// becomes the host's primary display.
     case matchAllScreens
+    /// A layout of virtual displays the user saved from a session, with
+    /// each display's own refresh rate and scale.
+    case preset(DisplayPreset)
     /// A size in pixels.
     case fixed(width: Int, height: Int)
 
@@ -47,9 +50,32 @@ enum VirtualResolution: Codable, Hashable {
         case .matchWindow: "Match Window"
         case .matchScreen: "Match Screen"
         case .matchAllScreens: "One per Mac Screen"
+        case .preset(let preset): preset.name
         case .fixed(let width, let height): "\(width) × \(height)"
         }
     }
+
+    var isPreset: Bool {
+        if case .preset = self { true } else { false }
+    }
+}
+
+/// Virtual displays that a session showed, saved under a name, design document 03.
+struct DisplayPreset: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var name: String
+    /// In the order of the display numbers, the first one primary on the host.
+    var displays: [PresetDisplay]
+}
+
+/// A virtual display of a preset, with its position on the host's desktop, all in pixels.
+struct PresetDisplay: Codable, Hashable {
+    var width: Int
+    var height: Int
+    var x: Int
+    var y: Int
+    var refreshMhz: Int
+    var scalePercent: Int
 }
 
 /// The display settings of a computer. They apply when the host offers
@@ -64,9 +90,19 @@ struct DisplaySettings: Codable, Hashable {
     /// The host keeps the virtual display and its monitors dark after the
     /// session ends. Nil, as in computers saved before the setting, is off.
     var keepsVirtualDisplay: Bool?
+    /// Layouts saved from sessions. Nil, as in computers saved before presets, means none.
+    var presets: [DisplayPreset]?
 
     static let scales = [100, 125, 150, 175, 200, 225, 250, 300]
     static let refreshRates = [30, 60, 75, 90, 120, 144, 165, 240]
+
+    /// Removes a preset, and a size that used it goes back to Match Window.
+    mutating func removePreset(_ preset: DisplayPreset) {
+        presets?.removeAll { $0.id == preset.id }
+        if resolution == .preset(preset) {
+            resolution = .matchWindow
+        }
+    }
 }
 
 /// Controls for the display settings, in a menu and in a form.
@@ -89,6 +125,12 @@ struct DisplaySettingsPickers: View {
             ForEach(resolutionChoices, id: \.self) { resolution in
                 Text(resolution.title).tag(resolution)
             }
+            if let presets = settings.presets, !presets.isEmpty {
+                Divider()
+                ForEach(presets) { preset in
+                    Text(preset.name).tag(VirtualResolution.preset(preset))
+                }
+            }
         }
         .disabled(settings.mode != .virtualDisplay)
         Picker("Desktop Scale", selection: $settings.scalePercent) {
@@ -98,7 +140,7 @@ struct DisplaySettingsPickers: View {
                 Text("\(scale)%").tag(Int?.some(scale))
             }
         }
-        .disabled(settings.mode != .virtualDisplay)
+        .disabled(settings.mode != .virtualDisplay || settings.resolution.isPreset)
         Picker("Refresh Rate", selection: $settings.refreshRate) {
             Text("Match This Mac").tag(Int?.none)
             Divider()
@@ -106,7 +148,7 @@ struct DisplaySettingsPickers: View {
                 Text("\(rate) Hz").tag(Int?.some(rate))
             }
         }
-        .disabled(settings.mode != .virtualDisplay)
+        .disabled(settings.mode != .virtualDisplay || settings.resolution.isPreset)
         Toggle("Keep Virtual Display After Disconnecting", isOn: keepsVirtualDisplay)
             .disabled(settings.mode != .virtualDisplay || !hostKeepsDisplays)
             .help("The remote computer's monitors stay dark until the next session asks for another display or someone there presses the restore shortcut. Applies when the session asks for the virtual display, at the next connection or the next size change.")
@@ -185,5 +227,22 @@ struct CustomVirtualSizeFields: View {
 
     private static func clamped(_ side: Int) -> Int {
         min(max(side, VirtualResolution.customRange.lowerBound), VirtualResolution.customRange.upperBound)
+    }
+}
+
+/// The computer's saved display layouts with their displays, each with a remove button, in a form.
+struct DisplayPresetList: View {
+    @Binding var settings: DisplaySettings
+
+    var body: some View {
+        ForEach(settings.presets ?? []) { preset in
+            LabeledContent(preset.name) {
+                HStack {
+                    Text(preset.displays.map { "\($0.width) × \($0.height)" }.joined(separator: ", "))
+                        .foregroundStyle(.secondary)
+                    Button("Remove") { settings.removePreset(preset) }
+                }
+            }
+        }
     }
 }

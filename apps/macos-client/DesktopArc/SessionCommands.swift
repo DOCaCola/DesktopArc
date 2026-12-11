@@ -81,6 +81,8 @@ private struct SessionMenu: View {
             .disabled(!isStreaming || (state?.monitors.count ?? 0) < 2)
         DisplaySettingsPickers(settings: display, hostKeepsDisplays: state?.virtualDisplayOffer?.keepsAfterDisconnect == true)
             .disabled(state?.virtualDisplayOffer == nil)
+        Button("Save Current Display Layout as Preset…") { session?.saveDisplayPreset() }
+            .disabled(state?.showsVirtualDisplay != true)
         Menu("Send Keys") {
             ForEach(Array((state?.sendKeys ?? []).enumerated()), id: \.offset) { _, group in
                 Section(group.title) {

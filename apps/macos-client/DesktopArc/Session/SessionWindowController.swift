@@ -1569,6 +1569,19 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             pixels = Self.fullScreenPixels(of: screen)
         case .matchAllScreens:
             return matchedScreenDisplays(offer: offer)
+        case .preset(let preset):
+            return preset.displays.prefix(min(Int(offer.maxDisplays), Self.maxDisplays)).map { display in
+                PlacedVirtualDisplay(
+                    size: VirtualDisplaySize(
+                        width: UInt32(display.width),
+                        height: UInt32(display.height),
+                        refreshMhz: UInt32(display.refreshMhz),
+                        scalePercent: UInt32(display.scalePercent)
+                    ),
+                    x: Int32(display.x),
+                    y: Int32(display.y)
+                )
+            }
         case .fixed(let width, let height):
             pixels = CGSize(width: width, height: height)
         }
@@ -1622,6 +1635,40 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             requestVirtualDisplay()
         } else if menuState.showsVirtualDisplay {
             showMonitors(menuState.monitors)
+        }
+    }
+
+    /// Asks for a name and saves the virtual displays the session shows as
+    /// a preset of the computer, which this and later sessions then use.
+    func saveDisplayPreset() {
+        guard let window else { return }
+        let displays = virtualDisplays.map { display in
+            PresetDisplay(
+                width: Int(display.size.width),
+                height: Int(display.size.height),
+                x: Int(display.x),
+                y: Int(display.y),
+                refreshMhz: Int(display.size.refreshMhz),
+                scalePercent: Int(display.size.scalePercent)
+            )
+        }
+        let suggestedName = displays.map { "\($0.width) × \($0.height)" }.joined(separator: " + ")
+        let alert = NSAlert()
+        alert.messageText = "Save Current Display Layout as Preset"
+        alert.informativeText = "Sessions with \(computer.name) use the preset from now on. It keeps the size, position, refresh rate, and scale of each virtual display. Remove presets in the computer's settings."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.placeholderString = suggestedName
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            let preset = DisplayPreset(name: field.stringValue.isEmpty ? suggestedName : field.stringValue, displays: displays)
+            var display = menuState.display
+            display.presets = (display.presets ?? []) + [preset]
+            display.resolution = .preset(preset)
+            setDisplay(display)
         }
     }
 
