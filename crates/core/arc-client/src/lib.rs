@@ -346,9 +346,45 @@ pub enum SessionState {
         attempt: u32,
         reason: String,
     },
+    /// The session ended. `reason` describes the end for logs and details.
     Closed {
+        end: SessionEnd,
         reason: String,
     },
+}
+
+/// Why a session ended, so the app can say what to do next.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SessionEnd {
+    /// This client disconnected or released the session.
+    Disconnected,
+    /// The host ended the session.
+    EndedByHost,
+    /// The host serves another device.
+    HostBusy,
+    /// A new connection from this device took the session over.
+    Replaced,
+    /// The host shut down.
+    HostShutdown,
+    /// The host did not answer on its address and port.
+    HostUnreachable,
+    /// The host presented a key that differs from the pinned one. The app
+    /// warns the user, who can pin the new key after comparing fingerprints
+    /// with the host.
+    HostKeyChanged {
+        pinned_fingerprint: String,
+        pinned_fingerprint_display: String,
+        presented_fingerprint: String,
+        presented_fingerprint_display: String,
+    },
+    /// The connection broke and did not come back within the resume window.
+    ConnectionLost,
+    /// This client's protocol version is older than the host's.
+    ClientOutdated,
+    /// The host's protocol version is older than this client's.
+    HostOutdated,
+    /// Another failure, which the reason describes.
+    Failed,
 }
 
 /// A cursor shape. The host sends its pixels once, and later only its hash.
@@ -629,6 +665,13 @@ impl ClientSession {
     /// A paste on the client needs a format of the host's offer before its data arrived.
     pub fn clipboard_format_needed(&self, sequence: u64, mime: String) {
         self.request(Request::Clipboard(ClipboardRequest::FormatNeeded { sequence, mime }));
+    }
+
+    /// Pauses a display's video while its window is minimized or covered,
+    /// and resumes it with a keyframe. The session repeats the pauses after
+    /// a reconnect, design document 13.
+    pub fn set_video_paused(&self, display: u32, paused: bool) {
+        self.request(Request::VideoPause { display, paused });
     }
 
     pub fn disconnect(&self) {

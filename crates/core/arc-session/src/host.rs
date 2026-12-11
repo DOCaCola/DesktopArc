@@ -11,6 +11,7 @@ use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
     ClockReply, CodecCapability, ControlMessage, DisplayRequest, ErrorCode, ErrorReport, FocusLockKeys, FrameTimes,
     Hello, InputOwnership, Platform, Role, SignIn, SignInChallenge, SignInMethod, SignInResult, StreamSettings,
+    VideoPause,
 };
 use rand::RngCore;
 
@@ -78,6 +79,8 @@ pub enum HostAction {
     SecureAttention,
     FocusLockKeys(FocusLockKeys),
     FrameTimes(FrameTimes),
+    /// The client hides or shows a display's video, design document 13.
+    VideoPause(VideoPause),
     /// End the session after sending this report.
     End(ErrorReport),
 }
@@ -350,6 +353,7 @@ impl HostSession {
             Body::SecureAttention(_) if self.may_control() => vec![HostAction::SecureAttention],
             Body::FocusLockKeys(keys) if self.may_control() => vec![HostAction::FocusLockKeys(keys)],
             Body::FrameTimes(times) => vec![HostAction::FrameTimes(times)],
+            Body::VideoPause(pause) => vec![HostAction::VideoPause(pause)],
             Body::SecureAttention(_) | Body::FocusLockKeys(_) => vec![HostAction::Send(Body::Error(ErrorReport {
                 code: ErrorCode::NotPermitted as i32,
                 message: "this session does not own input".into(),

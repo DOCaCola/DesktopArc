@@ -5,6 +5,7 @@ Session state, signaling messages, capability negotiation, the sign-in protocol,
 ## Tasks
 
 - [x] Signaling messages over the TLS WebSocket, with the client's device key and signed DTLS fingerprints
+- [x] Bye reasons, so the other side can tell the user what to do next
 - [x] Session state machine from hello to streaming, with roles and input ownership
 - [x] Version check that ends a session on a major mismatch and names the side to update
 - [x] Codec choice per display from host encoders and client decoders

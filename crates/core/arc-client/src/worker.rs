@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::Context;
 use arc_clipboard::SyncAction;
 use arc_identity::{DeviceKey, Fingerprint, PeerRole, SoftwareKey};
 use arc_keymap::profile::{self as keymap, KeyAction};
@@ -30,10 +30,10 @@ use arc_proto::v1::{
     BandwidthMode, ChromaFormat, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition, DisplayMode,
     DisplayRequest, DisplayStatus, FocusLockKeys, HostAccountCredentials, HostMonitor, HostStatistics,
     PairedDeviceProof, Platform, Role, SecureAttention, SignIn, SignInMethod, StreamSettings, StreamedDisplay,
-    cursor_message,
+    VideoPause, cursor_message,
 };
 use arc_session::resume::RESUME_WINDOW;
-use arc_session::signaling::{Signal, encode_device_key, sign_description, verify_description};
+use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
 use arc_transport::{ReceivedVideo, Transport, TransportConfig, TransportEvent, VideoCodec};
 use crossbeam_channel::{Receiver, RecvTimeoutError, select};
 
@@ -44,8 +44,8 @@ use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
     AccessRole, AudioSettings, Bandwidth, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo,
-    HostPlatform, LockKeyState, QualityPreference, SessionDelegate, SessionState, SignInOption, StreamStatistics,
-    StreamedDisplayInfo, VideoCodecKind, VideoSettings,
+    HostPlatform, LockKeyState, QualityPreference, SessionDelegate, SessionEnd, SessionState, SignInOption,
+    StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -65,6 +65,27 @@ const RECONNECT_DELAYS: [Duration; 4] =
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct ConnectionLost(pub String);
+
+/// Ends the session for a reason the app tells apart.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(crate) struct SessionEnded {
+    pub end: SessionEnd,
+    pub message: String,
+}
+
+fn disconnected(message: &str) -> anyhow::Error {
+    SessionEnded { end: SessionEnd::Disconnected, message: message.to_string() }.into()
+}
+
+/// Why the session ended, from the error that ended it.
+fn session_end(error: &anyhow::Error) -> SessionEnd {
+    match (error.downcast_ref::<SessionEnded>(), error.downcast_ref::<ConnectionLost>()) {
+        (Some(ended), _) => ended.end.clone(),
+        (None, Some(_)) => SessionEnd::ConnectionLost,
+        (None, None) => SessionEnd::Failed,
+    }
+}
 
 /// Why the session loop stopped.
 enum Ending {
@@ -88,6 +109,7 @@ pub(crate) enum Request {
     AudioSettings(AudioSettings),
     Clipboard(ClipboardRequest),
     ClipboardOptions(ClipboardOptions),
+    VideoPause { display: u32, paused: bool },
     DropConnection,
     Disconnect,
 }
@@ -102,12 +124,12 @@ pub(crate) fn spawn(id: u64, config: ClientConfig, delegate: Arc<dyn SessionDele
         .name(format!("arc-client-{id}"))
         .spawn(move || {
             delegate.on_state(SessionState::Connecting);
-            let reason = match Worker::connect(id, &config, delegate.clone(), requests) {
+            let end = match Worker::connect(id, &config, delegate.clone(), requests) {
                 Ok(mut worker) => worker.run_until_closed(),
-                Err(error) => format!("{error:#}"),
+                Err(error) => error,
             };
             video::remove_sink(id);
-            delegate.on_state(SessionState::Closed { reason });
+            delegate.on_state(SessionState::Closed { end: session_end(&end), reason: format!("{end:#}") });
         })
         .expect("the session thread starts");
 }
@@ -148,6 +170,8 @@ struct Worker {
     chosen_profile: Option<keymap::KeyboardProfile>,
     /// The settings the host gets after every sign-in.
     stream_settings: StreamSettings,
+    /// Displays the client paused, which the host gets again after every sign-in.
+    paused_displays: HashSet<u32>,
     /// What reached the client per display since the host's last statistics.
     received: HashMap<u32, Received>,
     sound: SoundReceiver,
@@ -218,14 +242,15 @@ impl Worker {
             keyboard: keymap::Keyboard::new(client, client),
             chosen_profile: None,
             stream_settings: StreamSettings::default(),
+            paused_displays: HashSet::new(),
             received: HashMap::new(),
             sound: SoundReceiver::new(id)?,
             clipboard: Clipboard::new(config.clipboard.clone()),
         })
     }
 
-    /// Runs the session across reconnects and returns why it closed.
-    fn run_until_closed(&mut self) -> String {
+    /// Runs the session across reconnects and returns the error that closed it.
+    fn run_until_closed(&mut self) -> anyhow::Error {
         loop {
             let end = match self.run() {
                 Ending::Lost(lost) if self.resume_token.is_some() => match self.reconnect(lost) {
@@ -235,7 +260,7 @@ impl Worker {
                 Ending::Lost(end) | Ending::Final(end) => end,
             };
             self.say_goodbye(&end);
-            return format!("{end:#}");
+            return end;
         }
     }
 
@@ -248,7 +273,7 @@ impl Worker {
             let step = select! {
                 recv(requests) -> request => match request {
                     Ok(request) => self.request(request),
-                    Err(_) => Err(anyhow!("the client released the session")),
+                    Err(_) => Err(disconnected("the client released the session")),
                 },
                 recv(signals) -> signal => match signal {
                     Ok(signal) => self.signal(signal),
@@ -298,7 +323,8 @@ impl Worker {
             }
             self.wait_offline(delay)?;
         }
-        Err(anyhow!("the connection to the host was lost and did not come back: {reason}"))
+        let message = format!("the connection to the host was lost and did not come back: {reason}");
+        Err(SessionEnded { end: SessionEnd::ConnectionLost, message }.into())
     }
 
     /// Waits between reconnection attempts. Input has no host to go to, a
@@ -308,7 +334,7 @@ impl Worker {
         let until = Instant::now() + delay;
         loop {
             match self.requests.recv_deadline(until) {
-                Ok(Request::Disconnect) => bail!("the client disconnected"),
+                Ok(Request::Disconnect) => return Err(disconnected("the client disconnected")),
                 Ok(Request::HostDisplay(monitor_index)) => self.requested_display = Some(monitor_index),
                 Ok(Request::KeyboardProfile(profile)) => {
                     self.keyboard.set_profile(profile.clone());
@@ -321,16 +347,22 @@ impl Worker {
                     self.clipboard_actions(actions)?;
                 }
                 Ok(Request::ClipboardOptions(options)) => self.clipboard.set_options(options),
+                Ok(Request::VideoPause { display, paused }) => mark_paused(&mut self.paused_displays, display, paused),
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => return Ok(()),
-                Err(RecvTimeoutError::Disconnected) => bail!("the client released the session"),
+                Err(RecvTimeoutError::Disconnected) => return Err(disconnected("the client released the session")),
             }
         }
     }
 
     /// Tells the host why the session ends and waits briefly until the bye is out.
-    fn say_goodbye(&mut self, reason: &anyhow::Error) {
-        if self.signaling.send(Signal::Bye { reason: format!("{reason:#}") }).is_ok() {
+    fn say_goodbye(&mut self, end: &anyhow::Error) {
+        let reason = match session_end(end) {
+            SessionEnd::Disconnected => ByeReason::Ended,
+            SessionEnd::ConnectionLost => ByeReason::ConnectionLost,
+            _ => ByeReason::Error,
+        };
+        if self.signaling.send(Signal::Bye { reason, message: format!("{end:#}") }).is_ok() {
             let task = &mut self.signaling.task;
             let _ = self.runtime.block_on(async { tokio::time::timeout(BYE_TIMEOUT, task).await });
         }
@@ -401,7 +433,17 @@ impl Worker {
                 self.clipboard_actions(actions)?;
             }
             Request::ClipboardOptions(options) => self.clipboard.set_options(options),
-            Request::Disconnect => bail!("the client disconnected"),
+            Request::VideoPause { display, paused } => {
+                mark_paused(&mut self.paused_displays, display, paused);
+                // The host answers a resume with a keyframe, and frames before it are dropped.
+                if !paused {
+                    self.awaiting_keyframe.insert(display);
+                }
+                if self.resume_token.is_some() {
+                    self.send_control(Body::VideoPause(VideoPause { display, paused }))?;
+                }
+            }
+            Request::Disconnect => return Err(disconnected("the client disconnected")),
             Request::DropConnection => {
                 return Err(ConnectionLost("the client dropped the connection to test reconnecting".into()).into());
             }
@@ -440,7 +482,19 @@ impl Worker {
                 let signature = sign_description(&self.key, PeerRole::Client, &answer)?;
                 self.signaling.send(Signal::Answer { sdp: answer, signature })?;
             }
-            Signal::Bye { reason } => bail!("the host ended the session: {reason}"),
+            Signal::Bye { reason, message } => {
+                let end = match reason {
+                    ByeReason::Ended => SessionEnd::EndedByHost,
+                    ByeReason::Busy => SessionEnd::HostBusy,
+                    ByeReason::Replaced => SessionEnd::Replaced,
+                    ByeReason::Shutdown => SessionEnd::HostShutdown,
+                    ByeReason::ConnectionLost => SessionEnd::ConnectionLost,
+                    ByeReason::ClientOutdated => SessionEnd::ClientOutdated,
+                    ByeReason::HostOutdated => SessionEnd::HostOutdated,
+                    ByeReason::Error => SessionEnd::Failed,
+                };
+                return Err(SessionEnded { end, message: format!("the host ended the session: {message}") }.into());
+            }
             Signal::Hello { .. } => tracing::warn!("the host sent a hello during the session"),
         }
         Ok(())
@@ -449,14 +503,16 @@ impl Worker {
     fn transport_event(&mut self, event: TransportEvent) -> anyhow::Result<()> {
         match event {
             TransportEvent::Connected => tracing::info!("peer connection established"),
-            TransportEvent::Disconnected => bail!("the connection to the host was lost"),
+            TransportEvent::Disconnected => {
+                return Err(ConnectionLost("the connection to the host was lost".into()).into());
+            }
             TransportEvent::ChannelOpen(Channel::Control) => self.send_hello()?,
             TransportEvent::ChannelOpen(channel) => tracing::debug!(channel = channel.label(), "data channel open"),
             TransportEvent::ChannelClosed(channel) => tracing::debug!(channel = channel.label(), "data channel closed"),
             TransportEvent::ChannelData(channel, data) => self.channel_data(channel, &data)?,
             TransportEvent::Video(video) => self.video(video),
             TransportEvent::Audio(audio) => self.sound.receive(audio.contiguous, &audio.data),
-            TransportEvent::Closed => bail!("the connection closed"),
+            TransportEvent::Closed => return Err(ConnectionLost("the connection closed".into()).into()),
             // Hosts send these events, which concern outgoing media.
             TransportEvent::KeyframeRequest { .. }
             | TransportEvent::BitrateEstimate { .. }
@@ -602,9 +658,13 @@ impl Worker {
                 self.send_control(Body::StreamSettings(self.stream_settings.clone()))?;
                 let actions = self.clipboard.signed_in();
                 self.clipboard_actions(actions)?;
+                for &display in &self.paused_displays {
+                    self.send_control(Body::VideoPause(VideoPause { display, paused: true }))?;
+                }
             }
             Body::SignInResult(result) if self.resuming => {
-                bail!("the host did not resume the session: {}", result.message)
+                let message = format!("the host did not resume the session: {}", result.message);
+                return Err(SessionEnded { end: SessionEnd::ConnectionLost, message }.into());
             }
             Body::SignInResult(result) => self.delegate.on_state(SessionState::SignInFailed {
                 message: result.message,
@@ -743,6 +803,14 @@ fn apply_video_settings(stream: &mut StreamSettings, settings: VideoSettings) {
 fn apply_audio_settings(stream: &mut StreamSettings, settings: AudioSettings) {
     stream.audio_enabled = settings.enabled;
     stream.high_audio_quality = settings.high_quality;
+}
+
+fn mark_paused(paused_displays: &mut HashSet<u32>, display: u32, paused: bool) {
+    if paused {
+        paused_displays.insert(display);
+    } else {
+        paused_displays.remove(&display);
+    }
 }
 
 /// Opens the signaling connection and the transport, and sends the hello and

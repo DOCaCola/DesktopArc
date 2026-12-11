@@ -11,12 +11,12 @@
 mod control;
 mod display;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail};
+use anyhow::anyhow;
 use arc_display_vdd::device::VddDevice;
 use arc_identity::{DeviceKey, Fingerprint, PeerRole, VerifyingKey};
 use arc_proto::Message;
@@ -29,7 +29,7 @@ use arc_proto::v1::{
 };
 use arc_session::paired::PairedDeviceStore;
 use arc_session::resume::{RESUME_WINDOW, ResumeTokens};
-use arc_session::signaling::{Signal, decode_device_key, sign_description, verify_description};
+use arc_session::signaling::{ByeReason, Signal, decode_device_key, sign_description, verify_description};
 use arc_session::signin::RateLimiter;
 use arc_session::{HostInfo, HostSession, SessionState};
 use arc_transport::{MediaOffer, Transport, TransportConfig};
@@ -109,6 +109,10 @@ struct Session {
     mids: HashMap<u32, String>,
     audio_negotiated: bool,
     streamed: Vec<StreamedDisplay>,
+    /// Displays the client paused, for example while their window is hidden.
+    client_paused: HashSet<u32>,
+    /// The network queue stands, so capture of every display waits.
+    admission_paused: bool,
     /// Notice for the next display status.
     notice: String,
     statistics_at: HashMap<u32, Instant>,
@@ -217,11 +221,11 @@ impl HostLoop {
                 },
                 recv(transport_events) -> event => match event {
                     Ok(event) => self.transport_event(event),
-                    Err(_) => self.end_session("the transport stopped"),
+                    Err(_) => self.end_session(ByeReason::ConnectionLost, "the transport stopped"),
                 },
                 recv(signals) -> signal => match signal {
                     Ok(signal) => self.signal(signal),
-                    Err(_) => self.end_session("the client closed the signaling connection"),
+                    Err(_) => self.end_session(ByeReason::ConnectionLost, "the client closed the signaling connection"),
                 },
                 recv(ticker) -> _ => self.tick(),
             }
@@ -233,52 +237,54 @@ impl HostLoop {
         let fingerprint = decode_device_key(&connection.device_key).ok().map(|key| Fingerprint::of(&key));
         if let Some(session) = &self.session {
             if Some(session.host.client_fingerprint()) == fingerprint {
-                self.end_session("replaced by a new connection from the same device");
+                self.end_session(ByeReason::Replaced, "replaced by a new connection from the same device");
             } else {
-                self.audit.record(
-                    "connection_refused",
-                    json!({ "peer": connection.peer.to_string(), "device_name": connection.device_name, "reason": "busy" }),
-                );
-                let _ = connection.signals_out.send(Signal::Bye { reason: "busy".into() });
+                self.refuse(&connection, ByeReason::Busy, "the host serves another device");
                 return;
             }
         }
-        let peer = connection.peer;
-        let device_name = connection.device_name.clone();
-        let signals_out = connection.signals_out.clone();
-        match self.start_session(connection) {
+        if let Err(report) = arc_session::version::check(connection.protocol_major, 0) {
+            let message = format!("{} (update the {})", report.message, report.update_side);
+            self.refuse(&connection, ByeReason::for_report(&report), &message);
+            return;
+        }
+        match self.start_session(&connection) {
             Ok(session) => {
-                tracing::info!(%peer, device = %device_name, "session started");
+                tracing::info!(peer = %connection.peer, device = %connection.device_name, "session started");
                 self.audit.record(
                     "connection",
-                    json!({ "peer": peer.to_string(), "device_name": device_name, "device": session.fingerprint_hex() }),
+                    json!({
+                        "peer": connection.peer.to_string(),
+                        "device_name": connection.device_name,
+                        "device": session.fingerprint_hex(),
+                    }),
                 );
                 self.session = Some(session);
             }
-            Err(error) => {
-                tracing::warn!(%peer, "connection refused: {error:#}");
-                self.audit.record(
-                    "connection_refused",
-                    json!({ "peer": peer.to_string(), "device_name": device_name, "reason": error.to_string() }),
-                );
-                let _ = signals_out.send(Signal::Bye { reason: error.to_string() });
-            }
+            Err(error) => self.refuse(&connection, ByeReason::Error, &format!("{error:#}")),
         }
+    }
+
+    /// Turns a connection away with a bye and records it in the audit log.
+    fn refuse(&mut self, connection: &IncomingConnection, reason: ByeReason, message: &str) {
+        tracing::warn!(peer = %connection.peer, ?reason, "connection refused: {message}");
+        self.audit.record(
+            "connection_refused",
+            json!({ "peer": connection.peer.to_string(), "device_name": connection.device_name, "reason": message }),
+        );
+        let _ = connection.signals_out.send(Signal::Bye { reason, message: message.to_string() });
     }
 
     /// Checks the client's signature over its offer, answers it, and starts
     /// the transport. Sign-in follows on the control channel.
-    fn start_session(&mut self, connection: IncomingConnection) -> anyhow::Result<Session> {
-        if let Err(report) = arc_session::version::check(connection.protocol_major, 0) {
-            bail!("{} (update the {})", report.message, report.update_side);
-        }
+    fn start_session(&mut self, connection: &IncomingConnection) -> anyhow::Result<Session> {
         let client_key = decode_device_key(&connection.device_key)?;
         verify_description(&client_key, PeerRole::Client, &connection.offer_sdp, &connection.offer_signature)?;
         let transport = Transport::start(TransportConfig {
             ice_ports: self.config.ice_ports(),
             initial_bitrate_kbps: INITIAL_BITRATE_KBPS,
         })?;
-        let answer = transport.accept_offer(connection.offer_sdp)?;
+        let answer = transport.accept_offer(connection.offer_sdp.clone())?;
         let signature = sign_description(&*self.key, PeerRole::Host, &answer)?;
         connection
             .signals_out
@@ -295,10 +301,10 @@ impl HostLoop {
         Ok(Session {
             host,
             transport,
-            signals_in: connection.signals_in,
-            signals_out: connection.signals_out,
+            signals_in: connection.signals_in.clone(),
+            signals_out: connection.signals_out.clone(),
             client_key,
-            client_name: connection.device_name,
+            client_name: connection.device_name.clone(),
             peer: connection.peer,
             started: Instant::now(),
             settings: StreamSettings::default(),
@@ -311,6 +317,8 @@ impl HostLoop {
             mids: HashMap::new(),
             audio_negotiated: false,
             streamed: Vec::new(),
+            client_paused: HashSet::new(),
+            admission_paused: false,
             notice: String::new(),
             statistics_at: HashMap::new(),
         })
@@ -320,7 +328,7 @@ impl HostLoop {
     /// releases held input, and stops sharing the clipboard. Virtual
     /// displays go back to the saved topology after the resume window,
     /// unless the client asked to keep them.
-    fn end_session(&mut self, reason: &str) {
+    fn end_session(&mut self, reason: ByeReason, message: &str) {
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -337,18 +345,18 @@ impl HostLoop {
         if let Some(token) = session.host.resume_token() {
             self.resume.session_ended(token, now);
         }
-        tracing::info!(peer = %session.peer, reason, "session ended");
+        tracing::info!(peer = %session.peer, ?reason, details = message, "session ended");
         self.audit.record(
             "session_end",
             json!({
                 "device": session.fingerprint_hex(),
                 "device_name": session.client_name,
                 "peer": session.peer.to_string(),
-                "reason": reason,
+                "reason": message,
                 "seconds": session.started.elapsed().as_secs(),
             }),
         );
-        let _ = session.signals_out.send(Signal::Bye { reason: reason.to_string() });
+        let _ = session.signals_out.send(Signal::Bye { reason, message: message.to_string() });
         let keep = session.request.as_ref().is_some_and(|request| request.keep_after_disconnect);
         if self.paths.display_restore.exists() && !keep {
             self.restore_at = Some(now + RESTORE_DELAY);
@@ -371,7 +379,7 @@ impl HostLoop {
     /// Ends the session and puts the physical monitors back before the
     /// supervisor stops the agent.
     fn shutdown(&mut self, notices: &Receiver<AgentNotice>) {
-        self.end_session("the host is shutting down");
+        self.end_session(ByeReason::Shutdown, "the host is shutting down");
         if self.paths.display_restore.exists() && self.agent_ready.is_some() {
             self.restoring = None;
             self.begin_restore(AfterRestore::Nothing);

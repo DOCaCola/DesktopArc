@@ -65,6 +65,9 @@ struct Args {
     /// Drops the connection this many seconds after video starts, as a network failure would, to test reconnecting.
     #[arg(long)]
     drop_after: Option<u64>,
+    /// Pauses the first display's video this many seconds after video starts, and resumes it 3 seconds later.
+    #[arg(long)]
+    pause_after: Option<u64>,
     /// Holds the video at this rate in kbit/s.
     #[arg(long)]
     fixed_kbps: Option<u32>,
@@ -265,9 +268,12 @@ fn main() -> anyhow::Result<()> {
 
     let mut stop_at: Option<Instant> = None;
     let mut drop_at: Option<Instant> = None;
+    let mut pause_at: Option<Instant> = None;
+    let mut resume_at: Option<Instant> = None;
+    let mut first_display = 0;
     let mut leaving = false;
     let outcome = loop {
-        let next = [stop_at, drop_at].into_iter().flatten().min();
+        let next = [stop_at, drop_at, pause_at, resume_at].into_iter().flatten().min();
         let wait = next.map_or(STEP_TIMEOUT, |at| at.saturating_duration_since(Instant::now()));
         let state = match states.recv_timeout(wait) {
             Ok(state) => state,
@@ -275,6 +281,19 @@ fn main() -> anyhow::Result<()> {
                 println!("dropping the connection");
                 drop_at = None;
                 session.drop_connection();
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) if pause_at.is_some_and(|at| at <= Instant::now()) => {
+                println!("pausing display {first_display}");
+                pause_at = None;
+                resume_at = Some(Instant::now() + Duration::from_secs(3));
+                session.set_video_paused(first_display, true);
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) if resume_at.is_some_and(|at| at <= Instant::now()) => {
+                println!("resuming display {first_display}");
+                resume_at = None;
+                session.set_video_paused(first_display, false);
                 continue;
             }
             Err(RecvTimeoutError::Timeout) if !leaving => {
@@ -336,14 +355,16 @@ fn main() -> anyhow::Result<()> {
                 if stop_at.is_none() {
                     stop_at = Some(Instant::now() + Duration::from_secs(args.seconds));
                     drop_at = args.drop_after.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+                    pause_at = args.pause_after.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+                    first_display = displays.first().map_or(0, |display| display.display);
                     if let (true, Some(display)) = (args.move_pointer, displays.first()) {
                         move_pointer(&session, display);
                     }
                 }
             }
             SessionState::Reconnecting { attempt, reason } => println!("reconnecting, attempt {attempt}: {reason}"),
-            SessionState::Closed { reason } => {
-                println!("closed: {reason}");
+            SessionState::Closed { end, reason } => {
+                println!("closed ({end:?}): {reason}");
                 break Ok(());
             }
         }
