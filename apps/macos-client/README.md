@@ -45,7 +45,7 @@ File > Import Computers from URL downloads such a file from a web address, so a 
 
 ## Logs
 
-The app and the client core write to the unified log under the subsystem `org.desktoparc.client`. The core writes to the category `core` and logs its info messages at the default level, so macOS keeps them and they can be read after a session. The environment variable `DESKTOPARC_LOG` sets the core's level with the syntax of `RUST_LOG`, for example `DESKTOPARC_LOG=debug`, and the level is info without it.
+The app and the client core write to the unified log under the subsystem `org.desktoparc.client`. The core writes to the category `core` and logs its info messages at the default level, so macOS keeps them and they can be read after a session. The environment variable `DESKTOPARC_LOG` sets the core's filter with the syntax of `RUST_LOG`, for example `DESKTOPARC_LOG=debug`. Without it the level is info, and the TURN client, which logs each poll of a relay allocation at info, logs warnings only.
 
 ```sh
 log show --info --last 10m --predicate 'subsystem == "org.desktoparc.client"'

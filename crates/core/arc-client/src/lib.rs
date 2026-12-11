@@ -82,20 +82,18 @@ pub fn protocol_major() -> u32 {
 /// Sends the core's log to the system log, on macOS with subsystem
 /// `org.desktoparc.client` and category `core`, where info messages keep
 /// the default level so the system stores them. The `DESKTOPARC_LOG`
-/// environment variable sets the level, info by default. The app reads a
-/// variable of its own because a `RUST_LOG` set for the whole login session
-/// is meant for other tools. Call it once at launch.
+/// environment variable sets the filter. By default it is info, with warnings
+/// only from the TURN client, which logs each poll of an allocation at info.
+/// The app reads a variable of its own because a `RUST_LOG` set for the
+/// whole login session is meant for other tools. Call it once at launch.
 #[uniffi::export]
 pub fn start_logging() {
     use tracing_subscriber::EnvFilter;
-    use tracing_subscriber::filter::LevelFilter;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let filter = EnvFilter::builder()
-        .with_default_directive(LevelFilter::INFO.into())
-        .with_env_var("DESKTOPARC_LOG")
-        .from_env_lossy();
+    let directives = std::env::var("DESKTOPARC_LOG").unwrap_or_else(|_| "info,turn_client_proto=warn".into());
+    let filter = EnvFilter::builder().parse_lossy(directives);
     let registry = tracing_subscriber::registry().with(filter);
     #[cfg(target_os = "macos")]
     registry.with(logging::SystemLog::new("org.desktoparc.client", "core")).init();
