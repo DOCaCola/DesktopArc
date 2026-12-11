@@ -145,7 +145,7 @@ extension LockKeyState {
 /// signs in, and shows one host display at a time.
 @MainActor
 final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation,
-    VideoWindowController
+    NSMenuDelegate, VideoWindowController
 {
     /// Records when each step of a connection happens, so slow steps show
     /// up in the unified log with their timestamps.
@@ -1006,6 +1006,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Shows who joined, left, or took control of a shared session, and
     /// passes the person with control and the people without it to the video views.
     fileprivate func showParticipants(_ participants: [SessionParticipant]) {
+        let summary = participants.map { "\($0.id) \($0.name)\($0.isYou ? " (you)" : "")\($0.ownsInput ? " with input" : "")" }
+        Self.logger.notice("Participants: \(summary.joined(separator: ", "), privacy: .public)")
         let previous = menuState.participants
         menuState.participants = participants
         updatePeopleToolbarItem()
@@ -1065,6 +1067,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         item.isHidden = !menuState.isShared
         let menu = NSMenu(title: "People")
         menu.autoenablesItems = false
+        // Take Control gets its state each time the menu opens.
+        menu.delegate = self
         for participant in menuState.participants {
             let entry = NSMenuItem(title: participant.title, action: nil, keyEquivalent: "")
             entry.isEnabled = false
@@ -1073,7 +1077,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menu.addItem(.separator())
         let takeControl = NSMenuItem(title: "Take Control", action: #selector(takeControl), keyEquivalent: "")
         takeControl.target = self
-        takeControl.isEnabled = menuState.canTakeControl
         menu.addItem(takeControl)
         item.menu = menu
     }
@@ -1688,6 +1691,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             menuState.isStreaming
         default:
             true
+        }
+    }
+
+    /// The People menu, whose Take Control depends on the session's state when it opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        for item in menu.items where item.action == #selector(takeControl) {
+            item.isEnabled = menuState.canTakeControl
         }
     }
 
