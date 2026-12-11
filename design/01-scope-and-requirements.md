@@ -19,7 +19,7 @@ Each session uses one of three display modes. The client asks on the first conne
 
 | Mode | What the client shows | The host's own monitors | Needs virtual displays | Phase on Windows hosts |
 | --- | --- | --- | --- | --- |
-| Host displays | The host's active monitors at their own resolution, scaled into the client window | Unchanged, and anyone at the host sees the session on them | No | 1 with one display at a time, 2 with all displays at once |
+| Host displays | The host's active monitors at their own resolution, scaled into the client window | Unchanged, and anyone at the host sees the session on them | No | 1, with one monitor or several at once, up to four |
 | Host and virtual displays | The host's monitors plus virtual displays sized to the client | Stay on and show the session | Yes | 2 |
 | Virtual displays only | Virtual displays sized to the client, or a saved fixed layout | Turned off for the session and back on when it ends | Yes | 1 |
 

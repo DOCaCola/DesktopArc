@@ -14,8 +14,8 @@ use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::{
     ApplyTopology, ClientScreen, CodecCapability, DisplayMode, DisplayRequest, DisplayStatus, EncoderSettings,
-    ErrorCode, StartStream, StreamStarted, StreamTarget, StreamedDisplay, TopologyApplied, VirtualDisplaySizing,
-    VirtualDisplaySpec,
+    ErrorCode, HostMonitor, StartStream, StreamStarted, StreamTarget, StreamedDisplay, TopologyApplied,
+    VirtualDisplaySizing, VirtualDisplaySpec,
 };
 use arc_session::bandwidth::{per_display_kbps, session_target_kbps};
 use arc_session::catalog;
@@ -24,7 +24,7 @@ use arc_session::signaling::{ByeReason, Signal, sign_description, verify_descrip
 use serde_json::json;
 
 use super::control::{MAX_VIRTUAL_HEIGHT, MAX_VIRTUAL_WIDTH, audio_kbps};
-use super::{AfterRestore, Flow, HostLoop, Session};
+use super::{AfterRestore, Flow, HostLoop, MAX_DISPLAYS, Session};
 use crate::displays;
 
 /// Refresh rate for a virtual display when the client reports none.
@@ -79,27 +79,54 @@ impl HostLoop {
         }
     }
 
-    /// Streams the requested monitor, or the primary monitor when the request names none.
+    /// Streams the requested monitors, or the primary monitor when the
+    /// request names none. Each monitor's position in the request becomes its
+    /// display index in input records and cursor updates.
     fn start_host_displays(&mut self, request: &DisplayRequest) {
-        let monitor = match request.host_monitor_indexes.first() {
-            Some(index) => self.monitors.iter().find(|monitor| monitor.index == *index),
-            None => self.monitors.iter().find(|monitor| monitor.primary).or(self.monitors.first()),
+        if request.host_monitor_indexes.len() > MAX_DISPLAYS as usize {
+            self.send_error(
+                ErrorCode::DisplayUnavailable,
+                format!("this host streams at most {MAX_DISPLAYS} displays"),
+            );
+            return;
+        }
+        // Windows duplicates each monitor once per process.
+        let mut distinct = request.host_monitor_indexes.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.len() < request.host_monitor_indexes.len() {
+            self.send_error(ErrorCode::InvalidMessage, "the request names a monitor more than once");
+            return;
+        }
+        let monitors: Option<Vec<&HostMonitor>> = if request.host_monitor_indexes.is_empty() {
+            let primary = self.monitors.iter().find(|monitor| monitor.primary).or(self.monitors.first());
+            primary.map(|monitor| vec![monitor])
+        } else {
+            request
+                .host_monitor_indexes
+                .iter()
+                .map(|index| self.monitors.iter().find(|monitor| monitor.index == *index))
+                .collect()
         };
-        let Some(monitor) = monitor else {
+        let Some(monitors) = monitors else {
             self.send_error(ErrorCode::DisplayUnavailable, "the requested monitor is not connected");
             return;
         };
-        let target = StreamTarget {
-            display: 0,
-            device_name: monitor.device_name.clone(),
-            width_px: monitor.width_px,
-            height_px: monitor.height_px,
-            is_virtual: monitor.is_virtual,
-        };
+        let targets = monitors
+            .iter()
+            .zip(0..)
+            .map(|(monitor, display)| StreamTarget {
+                display,
+                device_name: monitor.device_name.clone(),
+                width_px: monitor.width_px,
+                height_px: monitor.height_px,
+                is_virtual: monitor.is_virtual,
+            })
+            .collect();
         if let Some(session) = self.session.as_mut() {
             session.mode = DisplayMode::HostDisplays;
         }
-        self.start_streams(vec![target]);
+        self.start_streams(targets);
     }
 
     fn begin_virtual(&mut self, request: &DisplayRequest) {
@@ -448,12 +475,13 @@ fn replace_started(list: &mut Vec<StreamStarted>, started: StreamStarted) {
 }
 
 /// The agent's start command for the session's targets. The codec suits
-/// the first target, and the bitrate is the display's share of the session.
-/// `None` when host and client share no codec.
+/// the widest and the tallest target, and the bitrate is each display's
+/// share of the session. `None` when host and client share no codec.
 fn start_command(encoders: &[CodecCapability], session: &mut Session, openh264_path: &str) -> Option<StartStream> {
     let decoders = session.host.client_hello().map(|hello| hello.codecs.as_slice()).unwrap_or_default();
-    let first = session.targets.first()?;
-    let codec = codec::choose(encoders, decoders, first.width_px, first.height_px)?;
+    let width = session.targets.iter().map(|target| target.width_px).max()?;
+    let height = session.targets.iter().map(|target| target.height_px).max()?;
+    let codec = codec::choose(encoders, decoders, width, height)?;
     let session_kbps = session_target_kbps(&session.settings, session.estimate_kbps);
     session.display_kbps = per_display_kbps(session_kbps, audio_kbps(&session.settings), session.targets.len() as u32);
     Some(StartStream {

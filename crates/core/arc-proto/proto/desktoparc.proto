@@ -191,7 +191,8 @@ message DisplayRequest {
   DisplayMode mode = 1;
   VirtualDisplaySizing sizing = 2;
   repeated VirtualDisplaySpec virtual_displays = 3;
-  // Host displays mode in Phase 1 streams one host monitor at a time.
+  // Host displays mode streams these monitors, each on its own track, up to
+  // the host's maximum. Without any it streams the primary monitor.
   repeated uint32 host_monitor_indexes = 4;
   bool keep_after_disconnect = 5;
 }
@@ -551,6 +552,9 @@ message AgentCommand {
     bool list_monitors = 20;
     // Saves the current display topology to this restore file before the service enables VDD.
     string save_topology = 21;
+    // The session ended. Releases held input and forgets the pointer sequence
+    // and the relative motion totals, which start over in the next session.
+    bool reset_input = 22;
   }
 }
 

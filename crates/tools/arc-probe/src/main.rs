@@ -20,9 +20,9 @@ use anyhow::{Context, bail};
 use arc_client::audio::arc_client_read_audio;
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
-    AudioSettings, Bandwidth, ClientConfig, ClientSession, ClipboardData, ClipboardOptions, CursorImage,
-    CursorPlacement, LockKeyState, QualityPreference, SessionDelegate, SessionState, StreamStatistics,
-    StreamedDisplayInfo, VideoSettings, device_fingerprint,
+    AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientSession, ClipboardData, ClipboardOptions,
+    CodecPreference, CursorImage, CursorPlacement, LockKeyState, QualityPreference, SessionDelegate, SessionState,
+    StreamStatistics, StreamedDisplayInfo, VideoSettings, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_TEXT};
 use clap::Parser;
@@ -41,9 +41,9 @@ struct Args {
     /// it the probe signs in as a paired device.
     #[arg(long)]
     user: Option<String>,
-    /// Index of the host monitor to stream.
-    #[arg(long, default_value_t = 0)]
-    monitor: u32,
+    /// Indexes of the host monitors to stream, repeated for several.
+    #[arg(long = "monitor", default_values_t = [0])]
+    monitors: Vec<u32>,
     /// Seconds to stream.
     #[arg(long, default_value_t = 10)]
     seconds: u64,
@@ -180,6 +180,10 @@ impl SessionDelegate for Printer {
         println!("owns input: {owns_input}");
     }
 
+    fn on_capture_hint(&self, hint: CaptureHint) {
+        println!("capture hint: {hint:?}");
+    }
+
     fn on_host_log(&self, name: String, size: u64, text: String) {
         let lines: Vec<&str> = text.lines().collect();
         println!("host log {name}: {size} bytes, {} bytes received, last lines:", text.len());
@@ -259,7 +263,7 @@ fn main() -> anyhow::Result<()> {
         key_path,
         device_name: "arc-probe".into(),
         pinned_fingerprint: args.pin.clone(),
-        hevc: !args.h264_only,
+        codec: if args.h264_only { CodecPreference::H264 } else { CodecPreference::Automatic },
         clipboard: ClipboardOptions {
             send_to_host: args.clipboard.is_some(),
             receive_from_host: true,
@@ -281,7 +285,12 @@ fn main() -> anyhow::Result<()> {
         .sound
         .as_ref()
         .map(|path| {
-            session.set_audio_settings(AudioSettings { enabled: true, high_quality: false });
+            session.set_audio_settings(AudioSettings {
+                enabled: true,
+                high_quality: false,
+                sync_delay_ms: 0,
+                low_latency: false,
+            });
             File::create(path).with_context(|| format!("{} cannot be created", path.display()))
         })
         .transpose()?
@@ -363,7 +372,7 @@ fn main() -> anyhow::Result<()> {
                         if monitor.primary { ", primary" } else { "" }
                     );
                 }
-                session.request_host_display(args.monitor);
+                session.request_host_displays(args.monitors.clone());
             }
             SessionState::Streaming { displays, notice } => {
                 for display in &displays {

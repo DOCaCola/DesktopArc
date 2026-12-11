@@ -48,6 +48,9 @@ use crate::paths::Paths;
 /// Start value of the bandwidth estimate.
 const INITIAL_BITRATE_KBPS: u32 = 5_000;
 
+/// Displays one session streams at most, design document 01.
+const MAX_DISPLAYS: u32 = 4;
+
 /// Virtual displays outlive a dropped connection by the resume window, so a
 /// client that reconnects finds its displays as it left them.
 const RESTORE_DELAY: Duration = RESUME_WINDOW;
@@ -300,7 +303,7 @@ impl HostLoop {
             app_version: env!("CARGO_PKG_VERSION").into(),
             encoders: self.agent_ready.as_ref().map(|ready| ready.encoders.clone()).unwrap_or_default(),
             sign_in_methods: self.config.sign_in_methods(),
-            max_displays: 1,
+            max_displays: MAX_DISPLAYS,
             instance_id: self.instance_id,
             mac_addresses: crate::discovery::wake_mac_addresses(),
         };
@@ -346,7 +349,7 @@ impl HostLoop {
         if was_signed_in {
             self.agent.send(Command::StopStream(true));
             self.agent.send(Command::StopAudio(true));
-            self.agent.send(Command::ReleaseAllInput(true));
+            self.agent.send(Command::ResetInput(true));
             self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(false)));
         }
         self.media.detach();

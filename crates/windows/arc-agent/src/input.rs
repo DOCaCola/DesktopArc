@@ -24,6 +24,8 @@ pub enum InputCommand {
     CapsLock(bool),
     /// Releases held keys and buttons, and reports back when done.
     ReleaseAll(Option<Sender<()>>),
+    /// Releases held input and forgets the session's pointer state.
+    Reset,
     /// Desktop rectangles of the streamed displays.
     Displays(Vec<(u8, RECT)>),
 }
@@ -74,6 +76,7 @@ fn run(shared: Arc<Shared>, commands: Receiver<InputCommand>) {
                     let _ = done.send(());
                 }
             }
+            InputCommand::Reset => with_retry(&mut injector, Injector::reset),
             InputCommand::Displays(rects) => injector.set_displays(rects),
         }
     }
