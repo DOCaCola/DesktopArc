@@ -65,6 +65,8 @@ final class SessionMenuState {
     var hostTakesPen = false
     /// The host creates virtual game controllers, reported at sign-in.
     var hostTakesGameControllers = false
+    /// The host picks the codec and ignores the codec setting, reported at sign-in.
+    var hostChoosesCodec = false
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
@@ -541,7 +543,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .awaitingApproval:
             Self.logger.notice("The host asks the person signed in there")
             signInModel?.isAwaitingAnswer = true
-        case .signedIn(_, _, let monitors, let macAddresses, let virtualDisplay, let penInput, let gamepadInput):
+        case .signedIn(
+            _, _, let monitors, let macAddresses, let virtualDisplay, let penInput, let gamepadInput, let hostChoosesCodec
+        ):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
             if let signInModel, menuState.isSaved, !signInModel.isAsking {
                 storePassword(from: signInModel)
@@ -557,6 +561,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             menuState.hostTakesPen = penInput
             updatePenInput()
             menuState.hostTakesGameControllers = gamepadInput
+            menuState.hostChoosesCodec = hostChoosesCodec
             showMonitors(monitors)
         case .streaming(let displays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")

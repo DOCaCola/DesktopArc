@@ -138,6 +138,14 @@ message Hello {
   // Client only. The most sound channels the client plays, 2, 6, or 8,
   // design document 13. 0 means 2.
   uint32 audio_channels = 13;
+  // Client only. The codec the user chose, CODEC_UNSPECIFIED to leave the
+  // choice to the host. The codecs field lists every codec the client
+  // decodes either way, so the host picks another codec when it encodes
+  // none of the chosen one.
+  Codec preferred_codec = 14;
+  // Host only. The host ignores the preferred codec of its clients and
+  // picks codecs in its own order.
+  bool host_chooses_codec = 15;
 }
 
 message SignIn {

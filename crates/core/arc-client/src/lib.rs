@@ -273,7 +273,9 @@ pub struct ClientConfig {
     /// Hex fingerprint of the host key from an earlier session. A host with
     /// another key fails the TLS handshake.
     pub pinned_fingerprint: Option<String>,
-    /// The video codecs the session offers the host.
+    /// The video codec the session asks the host for. The session offers
+    /// every codec of `decoders`, so a host that encodes none of this one
+    /// or picks codecs itself streams another.
     pub codec: CodecPreference,
     /// The color format the session asks the host for first. The session
     /// also offers 4:2:0 8-bit, which every host encodes.
@@ -613,6 +615,8 @@ pub enum SessionState {
         /// The host creates virtual game controllers for the controllers of
         /// `ClientSession::gamepad_connected` while the session owns input.
         gamepad_input: bool,
+        /// The host picks the codec itself and ignores `ClientConfig::codec`.
+        host_chooses_codec: bool,
     },
     /// Video runs for these displays. Sent again when a display changes, for
     /// example when the host switched encoders.
@@ -747,17 +751,14 @@ pub struct LockKeyState {
     pub scroll_lock: bool,
 }
 
-/// The video codecs a session offers the host, design document 05.
+/// The video codec a session asks the host for, design document 05.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum CodecPreference {
     /// AV1 where the client decodes it in hardware and the host encodes it,
     /// else HEVC where the host encodes it, else H.264.
     Automatic,
-    /// H.264 only.
     H264,
-    /// HEVC only.
     Hevc,
-    /// AV1 only.
     Av1,
 }
 

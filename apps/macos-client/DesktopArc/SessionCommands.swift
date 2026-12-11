@@ -114,13 +114,13 @@ private struct SessionMenu: View {
         Divider()
         StreamSettingsPickers(settings: stream, screenRate: state?.screenRate ?? 60)
             .disabled(session == nil)
-        Picker("Codec for Next Connection", selection: codec) {
+        Picker(state?.hostChoosesCodec == true ? "Codec Chosen by the Host" : "Codec for Next Connection", selection: codec) {
             ForEach(CodecSetting.allCases, id: \.self) { codec in
                 Text(codec.title).tag(codec)
                     .disabled(!codec.isAvailable)
             }
         }
-        .disabled(session == nil)
+        .disabled(session == nil || state?.hostChoosesCodec == true)
         Picker("Color for Next Connection", selection: colorFormat) {
             ForEach(ColorFormatSetting.allCases, id: \.self) { format in
                 Text(format.title).tag(format)

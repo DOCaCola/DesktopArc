@@ -578,10 +578,12 @@ fn display_status(
 /// is each display's share of the session. `None` when host and lead client
 /// share no codec.
 fn start_command(encoders: &[CodecCapability], session: &mut Session, openh264_path: &str) -> Option<StartStream> {
-    let decoders = session.lead()?.host.client_hello().map(|hello| hello.codecs.as_slice()).unwrap_or_default();
+    let lead = &session.lead()?.host;
+    let decoders = lead.client_hello().map(|hello| hello.codecs.as_slice()).unwrap_or_default();
+    let preferred = lead.preferred_codec();
     let width = session.targets.iter().map(|target| target.width_px).max()?;
     let height = session.targets.iter().map(|target| target.height_px).max()?;
-    let codec = codec::choose(encoders, decoders, width, height)?;
+    let codec = codec::choose(encoders, decoders, preferred, width, height)?;
     session.display_kbps = shared_display_kbps(session)?;
     Some(StartStream {
         targets: session.targets.clone(),
