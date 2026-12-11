@@ -31,6 +31,12 @@ final class SessionMenuState {
     var showsStatistics = UserDefaults.standard.bool(forKey: AppSettings.showsStatistics)
     /// The window is in full screen, in its own Space or on the current desktop.
     var isFullScreen = false
+    /// The session asks the host for view only, so it sends no input.
+    var isObserving = UserDefaults.standard.bool(forKey: AppSettings.startsObserving)
+    /// The host takes this session's input, reported after sign-in and on every change.
+    var ownsInput = false
+    /// The host knows this Mac as a paired device, so it can remove that access.
+    var isPaired = false
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
@@ -234,7 +240,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             deviceName: Host.current().localizedName ?? "Mac",
             pinnedFingerprint: computer.pinnedFingerprint,
             hevc: true,
-            clipboard: menuState.clipboard.options
+            clipboard: menuState.clipboard.options,
+            startObserving: menuState.isObserving
         )
         let hostClipboard = HostClipboard()
         let session = ClientSession.connect(
@@ -301,6 +308,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             automaticSignIn = nil
             dismissSignIn()
             computer.lastConnected = .now
+            menuState.isPaired = computer.isPaired
             saveSignIn()
             showMonitors(monitors)
         case .streaming(let displays, let notice):
@@ -351,6 +359,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             stopSoundOutput()
             videoView.session = nil
             session = nil
+            menuState.ownsInput = false
+            window?.subtitle = ""
+            if end == .accessRemoved {
+                computer.isPaired = false
+                menuState.isPaired = false
+                saveSignIn()
+            }
             if case .hostKeyChanged(_, _, let presented, let presentedDisplay) = end {
                 confirmChangedKey(presented: presented, presentedDisplay: presentedDisplay)
             }
@@ -371,7 +386,40 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .connectionLost: "The connection to \(name) was lost."
         case .clientOutdated: "\(name) needs a newer version of DesktopArc on this Mac."
         case .hostOutdated: "\(name) runs an older version of DesktopArc. Update it there."
+        case .hostRestarted: "\(name) restarted, so the session ended. Connect again to sign in."
+        case .accessRemoved: "This Mac no longer has access to \(name). Connecting again needs an account on \(name)."
         case .failed: reason
+        }
+    }
+
+    /// Switches between view only and control. The host confirms with an
+    /// input ownership report.
+    func setObserving(_ observing: Bool) {
+        menuState.isObserving = observing
+        session?.setObserving(observing: observing)
+    }
+
+    fileprivate func showInputOwnership(_ ownsInput: Bool) {
+        menuState.ownsInput = ownsInput
+        window?.subtitle = ownsInput ? "" : "View only"
+    }
+
+    /// Asks for confirmation and then deletes this Mac's pairing on the host,
+    /// which ends the session.
+    func confirmRemoveMyAccess() {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Remove this Mac's access to \(computer.name)?"
+        alert.informativeText = """
+            \(computer.name) forgets this Mac as a paired device and ends the session. \
+            Connecting again needs the user name and password of an account on \(computer.name).
+            """
+        alert.addButton(withTitle: "Remove Access")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons[0].hasDestructiveAction = true
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            self?.session?.removeMyAccess()
         }
     }
 
@@ -424,10 +472,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             stopSoundOutput()
             return
         }
-        let output = soundOutput ?? SoundOutput(
-            sessionID: session.id(),
-            deviceUID: UserDefaults.standard.string(forKey: AppSettings.soundOutputDevice)!
-        )
+        let output = soundOutput ?? SoundOutput(sessionID: session.id())
         output.setVolume(menuState.sound.volume, muted: menuState.sound.isMuted)
         soundOutput = output
     }
@@ -1077,6 +1122,10 @@ private final class SessionEvents: SessionDelegate {
 
     func onLockKeys(state: LockKeyState) {
         deliver { $0.showLockKeys(state) }
+    }
+
+    func onInputOwnership(ownsInput: Bool) {
+        deliver { $0.showInputOwnership(ownsInput) }
     }
 
     func onError(message: String) {

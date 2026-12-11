@@ -57,22 +57,87 @@ struct OutputDevice: Hashable {
 }
 
 /// Plays the host's sound of one session, design document 13. The engine
-/// pulls the samples from the core on its render thread.
+/// pulls the samples from the core on its render thread. It plays on the
+/// output device of the settings, and moves when the user picks another
+/// device or when the chosen device connects or goes away.
 @MainActor
 final class SoundOutput {
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "sound")
+    private static let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+    private static var devicesAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
 
-    private let engine = AVAudioEngine()
+    private let sessionID: UInt64
+    private var engine = AVAudioEngine()
+    /// UID of the device the engine plays on, empty for the system's default output.
+    private var deviceUID = ""
+    private var volume: Float = 1
     private var configurationObserver: NSObjectProtocol?
+    private var settingsObserver: NSObjectProtocol?
+    private var devicesListener: AudioObjectPropertyListenerBlock?
 
-    /// Plays on the device with this UID, or on the system's default output when the UID is empty.
-    init(sessionID: UInt64, deviceUID: String) {
-        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
-        let source = AVAudioSourceNode(format: format, renderBlock: hostSoundRenderBlock(SoundPull(sessionID: sessionID)))
+    init(sessionID: UInt64) {
+        self.sessionID = sessionID
+        startEngine(on: Self.chosenDevice())
+        settingsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.followChosenDevice() }
+        }
+        let devicesListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.followChosenDevice() }
+        }
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.devicesAddress, .main, devicesListener)
+        self.devicesListener = devicesListener
+    }
+
+    func setVolume(_ volume: Double, muted: Bool) {
+        self.volume = muted ? 0 : Float(volume)
+        engine.mainMixerNode.outputVolume = self.volume
+    }
+
+    func stop() {
+        if let settingsObserver {
+            NotificationCenter.default.removeObserver(settingsObserver)
+        }
+        settingsObserver = nil
+        if let devicesListener {
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.devicesAddress, .main, devicesListener)
+        }
+        devicesListener = nil
+        stopEngine()
+    }
+
+    /// The chosen device when it is connected, nil for the system's default output.
+    private static func chosenDevice() -> OutputDevice? {
+        let chosen = UserDefaults.standard.string(forKey: AppSettings.soundOutputDevice)!
+        guard !chosen.isEmpty else { return nil }
+        return OutputDevice.all().first { $0.uid == chosen }
+    }
+
+    private func followChosenDevice() {
+        let device = Self.chosenDevice()
+        guard (device?.uid ?? "") != deviceUID else { return }
+        stopEngine()
+        engine = AVAudioEngine()
+        startEngine(on: device)
+    }
+
+    private func startEngine(on device: OutputDevice?) {
+        deviceUID = device?.uid ?? ""
+        let source = AVAudioSourceNode(format: Self.format, renderBlock: hostSoundRenderBlock(SoundPull(sessionID: sessionID)))
         engine.attach(source)
-        engine.connect(source, to: engine.mainMixerNode, format: format)
-        if !deviceUID.isEmpty {
-            select(deviceUID)
+        engine.connect(source, to: engine.mainMixerNode, format: Self.format)
+        engine.mainMixerNode.outputVolume = volume
+        if let device {
+            select(device)
+        } else if !UserDefaults.standard.string(forKey: AppSettings.soundOutputDevice)!.isEmpty {
+            Self.logger.notice("The chosen output device is not connected, so sound plays on the default output")
         }
         start()
         // A device that changes its format or goes away stops the engine.
@@ -85,11 +150,7 @@ final class SoundOutput {
         }
     }
 
-    func setVolume(_ volume: Double, muted: Bool) {
-        engine.mainMixerNode.outputVolume = muted ? 0 : Float(volume)
-    }
-
-    func stop() {
+    private func stopEngine() {
         if let configurationObserver {
             NotificationCenter.default.removeObserver(configurationObserver)
         }
@@ -97,12 +158,7 @@ final class SoundOutput {
         engine.stop()
     }
 
-    /// A chosen device that is not connected leaves the sound on the system's default output.
-    private func select(_ uid: String) {
-        guard let device = OutputDevice.all().first(where: { $0.uid == uid }) else {
-            Self.logger.notice("The chosen output device is not connected, so sound plays on the default output")
-            return
-        }
+    private func select(_ device: OutputDevice) {
         do {
             try engine.outputNode.auAudioUnit.setDeviceID(device.id)
         } catch {

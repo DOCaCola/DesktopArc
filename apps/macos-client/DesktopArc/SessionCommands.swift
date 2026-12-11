@@ -114,9 +114,17 @@ private struct SessionMenu: View {
         ))
         .keyboardShortcut("f", modifiers: appShortcutModifiers)
         .disabled(session == nil)
+        Toggle("Observe Only", isOn: Binding(
+            get: { state?.isObserving ?? false },
+            set: { session?.setObserving($0) }
+        ))
+        .keyboardShortcut("o", modifiers: appShortcutModifiers)
+        .disabled(session == nil)
         Divider()
         Button("Add to Computers") { session?.addToComputers() }
             .disabled(!isStreaming || state?.isSaved != false)
+        Button("Remove My Access…") { session?.confirmRemoveMyAccess() }
+            .disabled(!isStreaming || state?.isPaired != true)
         Button("Disconnect") { session?.close() }
             .keyboardShortcut("w", modifiers: appShortcutModifiers)
             .disabled(session == nil)
