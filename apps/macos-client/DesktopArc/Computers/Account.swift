@@ -69,6 +69,9 @@ final class AccountModel {
     private(set) var hosts: [AccountHost] = []
     /// Why the last sign-in, connection, or sign-out failed, nil after a success.
     private(set) var problem: String?
+    /// The proxy that this Mac's network settings choose for the broker,
+    /// nil for a direct connection.
+    private(set) var systemProxy: String?
     /// The link that sessions through the account use, nil while signed out.
     @ObservationIgnored private(set) var account: BrokerAccount?
     @ObservationIgnored private var enrollment: BrokerEnrollment?
@@ -76,26 +79,45 @@ final class AccountModel {
     /// on their way from a released one carry another receiver and are dropped.
     @ObservationIgnored private var events: AccountEvents?
     @ObservationIgnored private var pendingSignOut: Task<Void, Never>?
+    /// Counts proxy lookups, so only the latest one sets `systemProxy`.
+    @ObservationIgnored private var proxyLookups = 0
 
-    /// Connects to the account this Mac signed in to before.
+    /// Looks up the system's proxy, follows its changes, and connects to the
+    /// account this Mac signed in to before.
     func start() {
-        if UserDefaults.standard.bool(forKey: AppSettings.isSignedInToAccount) {
-            connect()
+        SystemProxy.watchChanges { [weak self] in
+            Task {
+                await self?.lookUpSystemProxy()
+                self?.applyNetworkSettings()
+            }
+        }
+        Task {
+            await lookUpSystemProxy()
+            if UserDefaults.standard.bool(forKey: AppSettings.isSignedInToAccount) {
+                connect()
+            }
         }
     }
 
-    /// Asks the broker for a code that the user approves in a browser.
+    /// Asks the broker for a code that the user approves in a browser, after
+    /// looking up the system's proxy for the broker address in Settings.
     func signIn() {
         problem = nil
-        let events = AccountEvents(model: self)
-        do {
-            enrollment = try BrokerEnrollment.start(settings: settings(), delegate: events)
-        } catch {
-            problem = Self.message(of: error)
-            return
-        }
-        self.events = events
         status = .enrolling(nil)
+        Task {
+            await lookUpSystemProxy()
+            // The user may have cancelled, or signed in again, meanwhile.
+            guard status == .enrolling(nil), enrollment == nil else { return }
+            let events = AccountEvents(model: self)
+            do {
+                enrollment = try BrokerEnrollment.start(settings: settings(), delegate: events)
+            } catch {
+                status = .signedOut
+                problem = Self.message(of: error)
+                return
+            }
+            self.events = events
+        }
     }
 
     func cancelSignIn() {
@@ -123,7 +145,7 @@ final class AccountModel {
 
     /// Applies the Settings > Network choices to the account's link.
     func applyNetworkSettings() {
-        account?.setNetwork(connectionMode: AccountConnectionMode.current.core, proxy: Self.proxy)
+        account?.setNetwork(connectionMode: AccountConnectionMode.current.core, proxy: proxy)
     }
 
     /// The account's host with the key of a computer, by the fingerprint
@@ -132,28 +154,31 @@ final class AccountModel {
         hosts.first { $0.fingerprint == computer.pinnedFingerprint || $0.shortId == computer.hostID }
     }
 
-    /// The proxy from Settings > Network, or else the system's HTTPS proxy.
-    static var proxy: String? {
+    /// The proxy from Settings > Network, or else the system's proxy for the broker.
+    private var proxy: String? {
         let typed = UserDefaults.standard.string(forKey: AppSettings.accountProxy)!.trimmingCharacters(in: .whitespaces)
         return typed.isEmpty ? systemProxy : typed
     }
 
-    /// The HTTPS proxy of the network settings, without automatic proxy configuration.
-    static var systemProxy: String? {
-        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
-              settings[kCFNetworkProxiesHTTPSEnable as String] as? Int == 1,
-              let host = settings[kCFNetworkProxiesHTTPSProxy as String] as? String,
-              let port = settings[kCFNetworkProxiesHTTPSPort as String] as? Int
-        else {
-            return nil
+    /// Asks the network settings which proxy reaches the broker address in
+    /// Settings. The relays' TCP connections take the same proxy.
+    private func lookUpSystemProxy() async {
+        proxyLookups += 1
+        let lookup = proxyLookups
+        let proxy = if let url = URL(string: UserDefaults.standard.string(forKey: AppSettings.brokerURL)!) {
+            await SystemProxy.resolve(for: url)
+        } else {
+            nil as String?
         }
-        return "http://\(host):\(port)"
+        if lookup == proxyLookups {
+            systemProxy = proxy
+        }
     }
 
     private func settings() throws -> BrokerSettings {
         BrokerSettings(
             brokerUrl: UserDefaults.standard.string(forKey: AppSettings.brokerURL)!,
-            proxy: Self.proxy,
+            proxy: proxy,
             keyPath: try DeviceIdentity.keyPath(),
             deviceName: Host.current().localizedName ?? "Mac",
             connectionMode: AccountConnectionMode.current.core

@@ -117,7 +117,7 @@ The relay settings in `welcome` and `session` list STUN and TURN addresses such 
 
 Clients and hosts reach the broker and TURN over TLS through an HTTP proxy when one is set ([05](05-connectivity-and-protocol.md)). They open an HTTP CONNECT tunnel to the target and run TLS inside it.
 
-- The Mac client reads the system proxy settings, and Settings > Network offers a proxy URL such as `http://proxy.example.com:8080` that replaces them. A proxy that asks for a user name and password gets the ones in the URL.
+- The Mac client asks the system proxy settings which proxy reaches the broker, running a PAC file from the settings or from WPAD where one is set, and asks again when the settings change. TURN over TCP and TLS takes the same proxy. Settings > Network offers a proxy URL such as `http://proxy.example.com:8080` that replaces it. A proxy that asks for a user name and password gets the ones in the URL.
 - Windows hosts run as a service that does not see the signed-in user's proxy settings. They use the WinHTTP proxy settings, find a proxy through WPAD with `WinHttpGetProxyForUrl`, and take a proxy URL in their configuration.
 - UDP never goes through the proxy. A network that sends everything through a proxy reaches the host over TURN on TLS.
 
