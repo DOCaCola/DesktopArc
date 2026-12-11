@@ -483,7 +483,7 @@ fn start_command(encoders: &[CodecCapability], session: &mut Session, openh264_p
     let height = session.targets.iter().map(|target| target.height_px).max()?;
     let codec = codec::choose(encoders, decoders, width, height)?;
     let session_kbps = session_target_kbps(&session.settings, session.estimate_kbps);
-    session.display_kbps = per_display_kbps(session_kbps, audio_kbps(&session.settings), session.targets.len() as u32);
+    session.display_kbps = per_display_kbps(session_kbps, audio_kbps(session), session.targets.len() as u32);
     Some(StartStream {
         targets: session.targets.clone(),
         encoder: Some(EncoderSettings {

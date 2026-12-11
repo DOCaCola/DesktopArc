@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use arc_audio::{HOST_SOUND_HIGH_KBPS, HOST_SOUND_KBPS};
+use arc_audio::host_sound_kbps;
 use arc_ipc_win::clock;
 use arc_proto::Message;
 use arc_proto::channel::Channel;
@@ -27,7 +27,7 @@ use arc_session::{HostAction, SignInKind, SignInServices};
 use arc_transport::TransportEvent;
 use serde_json::json;
 
-use super::{Flow, HostLoop};
+use super::{Flow, HostLoop, Session};
 use crate::agent::AgentNotice;
 use crate::audit;
 
@@ -35,19 +35,26 @@ use crate::audit;
 pub(super) const MAX_VIRTUAL_WIDTH: u32 = 7680;
 pub(super) const MAX_VIRTUAL_HEIGHT: u32 = 4320;
 
-/// Bitrate of the sound track for these settings, 0 while sound is off.
-pub(super) fn audio_kbps(settings: &StreamSettings) -> u32 {
-    match (settings.audio_enabled, settings.high_audio_quality) {
-        (false, _) => 0,
-        (true, false) => HOST_SOUND_KBPS,
-        (true, true) => HOST_SOUND_HIGH_KBPS,
+/// The most channels the client plays, 0 when its hello names none.
+fn client_audio_channels(session: &Session) -> u32 {
+    session.host.client_hello().map_or(0, |hello| hello.audio_channels)
+}
+
+/// Bitrate of the sound track, 0 while sound is off. For a client with
+/// surround speakers it is the rate of their channels, the most the agent
+/// sends, since a captured endpoint with fewer speakers lowers it.
+pub(super) fn audio_kbps(session: &Session) -> u32 {
+    match session.settings.audio_enabled {
+        false => 0,
+        true => host_sound_kbps(client_audio_channels(session), session.settings.high_audio_quality),
     }
 }
 
-fn start_audio(settings: &StreamSettings) -> Command {
+fn start_audio(session: &Session) -> Command {
     Command::StartAudio(StartAudio {
-        endpoint_id: settings.audio_endpoint_id.clone(),
-        bitrate_kbps: audio_kbps(settings),
+        endpoint_id: session.settings.audio_endpoint_id.clone(),
+        high_quality: session.settings.high_audio_quality,
+        max_channels: client_audio_channels(session),
     })
 }
 
@@ -337,7 +344,7 @@ impl HostLoop {
             || current.audio_endpoint_id != previous.audio_endpoint_id
             || current.high_audio_quality != previous.high_audio_quality;
         if audio_changed {
-            self.agent.send(if current.audio_enabled { start_audio(current) } else { Command::StopAudio(true) });
+            self.agent.send(if current.audio_enabled { start_audio(session) } else { Command::StopAudio(true) });
         }
         self.apply_bitrates();
     }
@@ -350,7 +357,7 @@ impl HostLoop {
         };
         let session_kbps = session_target_kbps(&session.settings, session.estimate_kbps);
         let displays = session.targets.len().max(1) as u32;
-        session.display_kbps = per_display_kbps(session_kbps, audio_kbps(&session.settings), displays);
+        session.display_kbps = per_display_kbps(session_kbps, audio_kbps(session), displays);
         for display in &session.streamed {
             self.agent.send(Command::SetBitrate(arc_proto::v1::SetBitrate {
                 display: display.display,
@@ -492,7 +499,7 @@ impl HostLoop {
             self.agent.send(Command::FrameRateLimit(session.settings.frame_rate_limit));
         }
         if session.settings.audio_enabled {
-            self.agent.send(start_audio(&session.settings));
+            self.agent.send(start_audio(session));
         }
         match &mut session.flow {
             Flow::StartingStreams(started) => started.clear(),

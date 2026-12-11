@@ -9,6 +9,7 @@ Local IPC between arc-host and arc-agent. Design references are [04](../design/0
 - [x] Request pipe that serves one client after another under the same name, for `arc-user send`, with a check of the server's process ID on the client side
 - [x] Length-prefixed protobuf framing on the pipes
 - [x] Shared-memory ring for encoded video and audio, single producer and single consumer, with a wake-up event and SYSTEM-only access
+- [x] Ring records for the sound layout, an encoded AudioFormat ahead of the sound packets in that layout
 - [x] Frame record header with kind, display, codec, flags, and timestamps
 - [x] System-wide monotonic clock in microseconds from the performance counter
 
