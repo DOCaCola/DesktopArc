@@ -260,6 +260,11 @@ message StreamedDisplay {
   uint32 refresh_mhz = 6;
   bool is_virtual = 7;
   string encoder_name = 8;
+  ChromaFormat chroma = 9;
+  uint32 bit_depth = 10;
+  // The stream carries HDR video with the PQ transfer function and BT.2020
+  // primaries, from a host display that runs in HDR mode.
+  bool hdr = 11;
 }
 
 message DisplayStatus {
@@ -880,6 +885,9 @@ message EncoderSettings {
   QualityPreference quality = 4;
   // Path of Cisco's OpenH264 binary, empty when it is not installed.
   string openh264_path = 5;
+  // The color format the codec was chosen for.
+  ChromaFormat chroma = 6;
+  uint32 bit_depth = 7;
 }
 
 message StreamTarget {
@@ -1009,6 +1017,10 @@ message StreamStarted {
   uint32 height_px = 4;
   uint32 refresh_mhz = 5;
   string encoder_name = 6;
+  ChromaFormat chroma = 7;
+  uint32 bit_depth = 8;
+  // PQ transfer function and BT.2020 primaries, see StreamedDisplay.
+  bool hdr = 9;
 }
 
 message AgentError {

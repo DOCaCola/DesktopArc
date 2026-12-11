@@ -2,6 +2,10 @@
 
 //! Hardware H.264, HEVC, and AV1 encoders through Media Foundation.
 //!
+//! 8-bit streams take NV12 input with Main profiles. 10-bit streams take
+//! P010 input with the HEVC and AV1 Main 10 profiles, in BT.709 or, for a
+//! display in HDR mode, with PQ and BT.2020.
+//!
 //! Hardware encoder MFTs are asynchronous. They ask for input and announce
 //! output through events. The encoder keeps one frame in flight with low
 //! latency mode, constant bitrate, no B-frames, and a long GOP. It forces
@@ -25,16 +29,17 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
-    MFTEnum2, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
-    eAVEncAV1VProfile_Main_420_8, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main,
-    eAVEncH265VProfile_Main_420_8,
+    MFTEnum2, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020, MFVideoTransFunc_709,
+    MFVideoTransFunc_2084, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10, eAVEncAV1VProfile_Main_420_8,
+    eAVEncAV1VProfile_Main_420_10, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main,
+    eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR};
 
-use crate::convert::Nv12Converter;
+use crate::convert::YuvConverter;
 use crate::{EncodeError, EncodedFrame, EncoderSettings, FrameKind, REFINEMENT_BITRATE_FACTOR, VideoEncoder};
 
 /// GOP length in seconds. Keyframes come on request, so the GOP only bounds
@@ -54,9 +59,14 @@ fn subtype(codec: Codec) -> GUID {
     }
 }
 
-/// Hardware encoders on one adapter for one codec, by friendly name.
-fn enumerate(adapter: LUID, codec: Codec) -> Result<Vec<(String, IMFActivate)>, EncodeError> {
-    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+/// The uncompressed format an encoder takes for a bit depth.
+fn input_subtype(bit_depth: u32) -> GUID {
+    if bit_depth > 8 { MFVideoFormat_P010 } else { MFVideoFormat_NV12 }
+}
+
+/// Hardware encoders on one adapter for one codec and bit depth, by friendly name.
+fn enumerate(adapter: LUID, codec: Codec, bit_depth: u32) -> Result<Vec<(String, IMFActivate)>, EncodeError> {
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: input_subtype(bit_depth) };
     let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
     let mut attributes: Option<IMFAttributes> = None;
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
@@ -98,8 +108,8 @@ fn friendly_name(activate: &IMFActivate) -> Option<String> {
     }
 }
 
-pub fn hardware_encoders(adapter: LUID, codec: Codec) -> Result<Vec<String>, EncodeError> {
-    Ok(enumerate(adapter, codec)?.into_iter().map(|(name, _)| name).collect())
+pub fn hardware_encoders(adapter: LUID, codec: Codec, bit_depth: u32) -> Result<Vec<String>, EncodeError> {
+    Ok(enumerate(adapter, codec, bit_depth)?.into_iter().map(|(name, _)| name).collect())
 }
 
 pub struct MediaFoundationEncoder {
@@ -112,7 +122,7 @@ pub struct MediaFoundationEncoder {
     codec_api: ICodecAPI,
     bitrate_kbps: u32,
     _manager: IMFDXGIDeviceManager,
-    converter: Nv12Converter,
+    converter: YuvConverter,
     provides_samples: bool,
     output_size: u32,
     frame_duration: i64,
@@ -131,7 +141,7 @@ impl MediaFoundationEncoder {
         context: &ID3D11DeviceContext,
         settings: &EncoderSettings,
     ) -> Result<MediaFoundationEncoder, EncodeError> {
-        let (_, activate) = enumerate(adapter, codec)?
+        let (_, activate) = enumerate(adapter, codec, settings.bit_depth)?
             .into_iter()
             .find(|(found, _)| found == name)
             .ok_or_else(|| EncodeError::Missing(name.to_string()))?;
@@ -176,16 +186,19 @@ impl MediaFoundationEncoder {
 
             let output_type = media_type(subtype(codec), settings)?;
             output_type.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate_kbps * 1000)?;
-            let profile = match codec {
-                Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
-                Codec::Av1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
+            let ten_bit = settings.bit_depth > 8;
+            let profile = match (codec, ten_bit) {
+                (Codec::Hevc, false) => eAVEncH265VProfile_Main_420_8.0 as u32,
+                (Codec::Hevc, true) => eAVEncH265VProfile_Main_420_10.0 as u32,
+                (Codec::Av1, false) => eAVEncAV1VProfile_Main_420_8.0 as u32,
+                (Codec::Av1, true) => eAVEncAV1VProfile_Main_420_10.0 as u32,
                 _ => eAVEncH264VProfile_Main.0 as u32,
             };
             output_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
             transform.SetOutputType(0, &output_type, 0).map_err(step("setting the output type"))?;
             transform
-                .SetInputType(0, &media_type(MFVideoFormat_NV12, settings)?, 0)
-                .map_err(step("setting the NV12 input type"))?;
+                .SetInputType(0, &media_type(input_subtype(settings.bit_depth), settings)?, 0)
+                .map_err(step("setting the input type"))?;
 
             let stream_info = transform.GetOutputStreamInfo(0)?;
             let provides_samples = stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
@@ -196,14 +209,8 @@ impl MediaFoundationEncoder {
 
             let events: IMFMediaEventGenerator = transform.cast()?;
             let (width, height) = settings.coded_size();
-            let converter = Nv12Converter::new(
-                device,
-                context,
-                (settings.width, settings.height),
-                (width, height),
-                settings.frame_rate,
-            )
-            .map_err(step("creating the NV12 converter"))?;
+            let converter =
+                YuvConverter::new(device, context, settings).map_err(step("creating the color converter"))?;
             Ok(MediaFoundationEncoder {
                 name: name.to_string(),
                 codec,
@@ -302,9 +309,14 @@ fn media_type(subtype: GUID, settings: &EncoderSettings) -> windows::core::Resul
         media_type.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)?;
         media_type.SetUINT64(&MF_MT_FRAME_RATE, ((settings.frame_rate.max(1) as u64) << 32) | 1)?;
         media_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        let (matrix, primaries, transfer) = if settings.hdr {
+            (MFVideoTransferMatrix_BT2020_10.0, MFVideoPrimaries_BT2020.0, MFVideoTransFunc_2084.0)
+        } else {
+            (MFVideoTransferMatrix_BT709.0, MFVideoPrimaries_BT709.0, MFVideoTransFunc_709.0)
+        };
+        media_type.SetUINT32(&MF_MT_YUV_MATRIX, matrix as u32)?;
+        media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, primaries as u32)?;
+        media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer as u32)?;
         media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
         Ok(media_type)
     }

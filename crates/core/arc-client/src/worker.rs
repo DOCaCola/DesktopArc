@@ -1411,6 +1411,12 @@ fn streamed_info(streamed: StreamedDisplay) -> StreamedDisplayInfo {
         Ok(Codec::Av1) => VideoCodecKind::Av1,
         _ => VideoCodecKind::H264,
     };
+    let color_format = match (ChromaFormat::try_from(streamed.chroma), streamed.bit_depth) {
+        (Ok(ChromaFormat::ChromaFormat444), 10) => ColorFormat::Yuv444Bit10,
+        (Ok(ChromaFormat::ChromaFormat444), _) => ColorFormat::Yuv444Bit8,
+        (_, 10) => ColorFormat::Yuv420Bit10,
+        _ => ColorFormat::Yuv420Bit8,
+    };
     StreamedDisplayInfo {
         display: streamed.display,
         codec,
@@ -1419,5 +1425,7 @@ fn streamed_info(streamed: StreamedDisplay) -> StreamedDisplayInfo {
         refresh_mhz: streamed.refresh_mhz,
         is_virtual: streamed.is_virtual,
         encoder: streamed.encoder_name,
+        color_format,
+        hdr: streamed.hdr,
     }
 }

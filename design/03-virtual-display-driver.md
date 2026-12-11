@@ -103,7 +103,7 @@ VDD renders on the GPU named in its settings. Desktop Duplication and the encode
 
 With `HardwareCursor` enabled, the driver receives the cursor separately and Windows leaves it out of the composed frame. Desktop Duplication then reports the pointer position and shape, and the client draws the cursor locally. VDD's own guide recommends this mode for streaming to avoid a double cursor. ([How to configure the driver](https://github.com/VirtualDrivers/Virtual-Display-Driver/wiki/How-to-configure-the-driver))
 
-HDR needs Windows 11 23H2 or later and the `HDRPlus` option. The HDR capture path with FP16 duplication and HEVC Main 10 is Phase 4 work.
+HDR needs Windows 11 23H2 or later and the `HDRPlus` option. For a 10-bit stream, the Windows host duplicates an output in HDR mode as FP16 scRGB, and the D3D11 video processor converts it to P010 with the PQ transfer function and BT.2020 primaries before the encoder codes HEVC or AV1 Main 10. Outputs in SDR mode and 8-bit streams keep BGRA capture, where Windows maps HDR content to SDR ([02](02-streaming-options.md)).
 
 ## Installation and removal
 

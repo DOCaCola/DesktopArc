@@ -10,10 +10,11 @@ Desktop Duplication, desktop tracking, and cursor shapes. Design references are 
 - [x] Pointer position and shape updates
 - [x] Conversion of color, masked color, and monochrome shapes to ARGB with an inversion mask, and a 64-bit hash
 - [x] Input desktop name, to pause the clipboard on the secure desktop
+- [x] FP16 duplication of an output in HDR mode for 10-bit streams, BGRA otherwise
 
 ## Later
 
-- [ ] HDR capture with FP16 duplication, Phase 4
+- [ ] Test HDR capture on a display with Windows HDR turned on
 - [ ] Spike S2 measurements
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
 - [ ] Test
