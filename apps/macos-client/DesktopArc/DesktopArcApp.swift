@@ -87,6 +87,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             windows.connect(to: address)
         }
     }
+
+    /// A saved computer chosen in Spotlight connects.
+    func application(
+        _ application: NSApplication,
+        continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+    ) -> Bool {
+        guard let id = ComputerSpotlight.computerID(in: userActivity),
+              let computer = computers.computers.first(where: { $0.id == id })
+        else {
+            return false
+        }
+        windows.connect(to: computer, isSaved: true)
+        return true
+    }
 }
 
 /// Opens the computer list with the Connect to Address sheet.

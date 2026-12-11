@@ -40,12 +40,28 @@ enum QualitySetting: String, Codable, CaseIterable {
     }
 }
 
+/// The video codec a session asks the host for.
+enum CodecSetting: String, Codable, CaseIterable {
+    /// HEVC where the host can encode it, else H.264.
+    case automatic
+    case h264
+
+    var title: String {
+        switch self {
+        case .automatic: "Automatic"
+        case .h264: "H.264"
+        }
+    }
+}
+
 /// The video settings of a computer, design document 13.
 struct StreamSettings: Codable, Hashable {
     var bandwidth = BandwidthSetting.automatic
     var quality = QualitySetting.balanced
     /// Frames per second at most, nil to match the refresh rate of the Mac's screen.
     var frameRateLimit: Int?
+    /// Nil means automatic. A change applies at the next connection.
+    var codec: CodecSetting?
 
     /// The settings for a session on a screen with this refresh rate.
     func videoSettings(screenRate: Int) -> VideoSettings {

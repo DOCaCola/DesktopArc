@@ -217,7 +217,7 @@ struct ComputerListView: View {
                 if !shownComputers.isEmpty {
                     iconSection("Computers") {
                         ForEach(shownComputers) { computer in
-                            tile(.saved(computer.id), name: computer.name, platform: computer.platform) {
+                            tile(.saved(computer.id), name: computer.name, iconName: computer.iconName) {
                                 presenceMarker(for: computer)
                             }
                         }
@@ -226,7 +226,7 @@ struct ComputerListView: View {
                 if !shownNearbyHosts.isEmpty {
                     iconSection("Nearby") {
                         ForEach(shownNearbyHosts, id: \.name) { host in
-                            tile(.nearby(host.name), name: host.name, platform: host.platform.map(Platform.init)) {
+                            tile(.nearby(host.name), name: host.name, iconName: platformIconName(host.platform.map(Platform.init))) {
                                 newerClientMarker(for: host)
                             }
                         }
@@ -253,8 +253,8 @@ struct ComputerListView: View {
         }
     }
 
-    private func tile(_ item: ListItem, name: String, platform: Platform?, @ViewBuilder marker: () -> some View) -> some View {
-        ComputerTile(name: name, platform: platform, isSelected: selection.contains(item), marker: marker)
+    private func tile(_ item: ListItem, name: String, iconName: String, @ViewBuilder marker: () -> some View) -> some View {
+        ComputerTile(name: name, iconName: iconName, isSelected: selection.contains(item), marker: marker)
             .onTapGesture(count: 2) {
                 connect([item])
             }
@@ -316,7 +316,7 @@ struct ComputerListView: View {
     }
 
     private func savedRow(_ computer: Computer) -> some View {
-        ComputerRow(name: computer.name, address: HostAddress(host: computer.address, port: computer.port), platform: computer.platform) {
+        ComputerRow(name: computer.name, address: HostAddress(host: computer.address, port: computer.port), iconName: computer.iconName) {
             presenceMarker(for: computer)
             if let lastConnected = computer.lastConnected {
                 Text(lastConnected, format: .relative(presentation: .named))
@@ -330,7 +330,7 @@ struct ComputerListView: View {
 
     private func nearbyRow(_ host: NearbyHostInfo) -> some View {
         let address = HostAddress(host: host.connectAddress, port: host.port)
-        return ComputerRow(name: host.name, address: address, platform: host.platform.map(Platform.init)) {
+        return ComputerRow(name: host.name, address: address, iconName: platformIconName(host.platform.map(Platform.init))) {
             newerClientMarker(for: host)
         }
         .tag(ListItem.nearby(host.name))
@@ -557,6 +557,12 @@ private struct ComputerEditor: View {
                     TextField("Name", text: $computer.name, prompt: Text("Same as the address"))
                     Toggle("Favorite", isOn: isFavorite)
                     TextField("Tags", text: $tagsText, prompt: Text("Home, Work/Servers"))
+                    Picker("Icon", selection: $computer.icon) {
+                        Label("Automatic", systemImage: platformIconName(computer.platform)).tag(String?.none)
+                        ForEach(computerIcons, id: \.symbol) { icon in
+                            Label(icon.title, systemImage: icon.symbol).tag(String?.some(icon.symbol))
+                        }
+                    }
                     if isNew, !templates.isEmpty {
                         Picker("Copy settings from", selection: $templateID) {
                             Text("None").tag(Computer.ID?.none)
@@ -571,6 +577,12 @@ private struct ComputerEditor: View {
                 }
                 Section("Video") {
                     StreamSettingsPickers(settings: $stream, screenRate: NSScreen.main?.maximumFramesPerSecond ?? 60)
+                    Picker("Codec", selection: codec) {
+                        ForEach(CodecSetting.allCases, id: \.self) { codec in
+                            Text(codec.title).tag(codec)
+                        }
+                    }
+                    .help("Applies when a session connects")
                 }
                 Section("Clipboard") {
                     ClipboardSettingsPickers(settings: $clipboard)
@@ -660,6 +672,13 @@ private struct ComputerEditor: View {
         )
     }
 
+    private var codec: Binding<CodecSetting> {
+        Binding(
+            get: { stream.codec ?? .automatic },
+            set: { stream.codec = $0 }
+        )
+    }
+
     /// The button a click with the modifier sends, nil for a click with the modifier held.
     private func clickButton(for modifier: ClickModifier) -> Binding<UInt16?> {
         Binding(
@@ -731,17 +750,41 @@ private func platformIconName(_ platform: Platform?) -> String {
     }
 }
 
+/// Symbols the user can choose for a computer.
+private let computerIcons: [(title: String, symbol: String)] = [
+    ("Desktop", "desktopcomputer"),
+    ("PC", "pc"),
+    ("Display", "display"),
+    ("Laptop", "laptopcomputer"),
+    ("Mac mini", "macmini"),
+    ("Mac Pro", "macpro.gen3"),
+    ("Server", "server.rack"),
+    ("TV", "tv"),
+    ("Game Console", "gamecontroller"),
+    ("Home", "house"),
+    ("Office", "building.2"),
+    ("Work", "briefcase"),
+    ("Studio", "paintpalette"),
+    ("Workshop", "hammer"),
+]
+
+private extension Computer {
+    var iconName: String {
+        icon ?? platformIconName(platform)
+    }
+}
+
 /// A computer in the icon view, with a large icon for its platform, its
 /// name, and a marker beside the name.
 private struct ComputerTile<Marker: View>: View {
     let name: String
-    let platform: Platform?
+    let iconName: String
     let isSelected: Bool
     @ViewBuilder let marker: Marker
 
     var body: some View {
         VStack(spacing: 6) {
-            Image(systemName: platformIconName(platform))
+            Image(systemName: iconName)
                 .font(.system(size: 44))
                 .foregroundStyle(.secondary)
                 .frame(height: 56)
@@ -767,12 +810,12 @@ private struct ComputerTile<Marker: View>: View {
 private struct ComputerRow<Accessory: View>: View {
     let name: String
     let address: HostAddress
-    let platform: Platform?
+    let iconName: String
     @ViewBuilder let accessory: Accessory
 
     var body: some View {
         HStack {
-            Image(systemName: platformIconName(platform))
+            Image(systemName: iconName)
                 .font(.title2)
                 .foregroundStyle(.secondary)
                 .frame(width: 28)
