@@ -77,7 +77,7 @@ tokio-tungstenite = "0.26"
 toml = "0.8"
 tracing = "0.1"
 tracing-appender = "0.2"
-tracing-oslog = "0.3"
+oslog = { version = "0.2", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # uniffi-bindgen-cs 0.12 generates C# for UniFFI 0.32, design document 04.
 uniffi = { version = "0.32", default-features = false }

@@ -45,7 +45,7 @@ File > Import Computers from URL downloads such a file from a web address, so a 
 
 ## Logs
 
-The app and the client core write to the unified log under the subsystem `org.desktoparc.client`. The core writes to the category `core`, and the Info.plist keeps its info messages in the log store so they can be read after a session.
+The app and the client core write to the unified log under the subsystem `org.desktoparc.client`. The core writes to the category `core` and logs its info messages at the default level, so macOS keeps them and they can be read after a session.
 
 ```sh
 log show --info --last 10m --predicate 'subsystem == "org.desktoparc.client"'

@@ -17,6 +17,8 @@ pub mod audio;
 mod clipboard;
 mod input;
 mod key;
+#[cfg(target_os = "macos")]
+mod logging;
 mod nearby;
 mod signaling;
 pub mod video;
@@ -64,7 +66,8 @@ pub fn protocol_major() -> u32 {
 }
 
 /// Sends the core's log to the system log, on macOS with subsystem
-/// `org.desktoparc.client` and category `core`. The `RUST_LOG` environment
+/// `org.desktoparc.client` and category `core`, where info messages keep
+/// the default level so the system stores them. The `RUST_LOG` environment
 /// variable sets the level, info by default. Call it once at launch.
 #[uniffi::export]
 pub fn start_logging() {
@@ -76,7 +79,7 @@ pub fn start_logging() {
     let filter = EnvFilter::builder().with_default_directive(LevelFilter::INFO.into()).from_env_lossy();
     let registry = tracing_subscriber::registry().with(filter);
     #[cfg(target_os = "macos")]
-    registry.with(tracing_oslog::OsLogger::new("org.desktoparc.client", "core")).init();
+    registry.with(logging::SystemLog::new("org.desktoparc.client", "core")).init();
     #[cfg(not(target_os = "macos"))]
     registry.with(tracing_subscriber::fmt::layer()).init();
 }

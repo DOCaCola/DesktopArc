@@ -36,4 +36,4 @@ uniffi.workspace = true
 x509-cert.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tracing-oslog.workspace = true
+oslog.workspace = true
