@@ -75,6 +75,7 @@ impl StreamHandle {
             paused: false,
             force_keyframe: true,
             last_encode: None,
+            next_frame_due: None,
             sent_shapes: VecDeque::new(),
             encode_us: RollingWindow::new(ENCODE_WINDOW),
             frames: 0,
@@ -111,6 +112,10 @@ struct Stream {
     paused: bool,
     force_keyframe: bool,
     last_encode: Option<Instant>,
+    /// When the frame rate limit admits the next new frame. Due times follow
+    /// a fixed grid, so a frame that goes out late does not delay the ones
+    /// after it.
+    next_frame_due: Option<Instant>,
     /// Hashes of shapes the client has, oldest first.
     sent_shapes: VecDeque<u64>,
     encode_us: RollingWindow,
@@ -272,12 +277,14 @@ impl Stream {
             return None;
         }
         if frames.pending.is_some() {
-            let interval_passed = match (self.frame_interval(), self.last_encode) {
-                (Some(interval), Some(last)) => last.elapsed() >= interval,
-                _ => true,
-            };
-            if !interval_passed {
-                return None;
+            if let Some(interval) = self.frame_interval() {
+                let now = Instant::now();
+                let due = self.next_frame_due.unwrap_or(now);
+                if now < due {
+                    return None;
+                }
+                // A frame more than one interval late, after a still screen, starts a new grid.
+                self.next_frame_due = Some(if now - due >= interval { now + interval } else { due + interval });
             }
             let (texture, capture_us) = frames.pending.take().expect("a frame is pending");
             frames.shown = Some(texture.clone());
@@ -303,12 +310,12 @@ impl Stream {
     }
 
     /// Waits for the next captured frame, or only until the frame rate limit
-    /// lets a held frame through.
+    /// lets a held frame through, rounded up to whole milliseconds.
     fn wait_ms(&self, has_pending: bool) -> u32 {
-        match (has_pending && !self.paused, self.frame_interval(), self.last_encode) {
-            (true, Some(interval), Some(last)) => {
-                let remaining = interval.saturating_sub(last.elapsed());
-                (remaining.as_millis() as u32).clamp(1, CAPTURE_WAIT_MS)
+        match (has_pending && !self.paused, self.next_frame_due) {
+            (true, Some(due)) => {
+                let remaining = due.saturating_duration_since(Instant::now());
+                (remaining.as_micros().div_ceil(1000) as u32).clamp(1, CAPTURE_WAIT_MS)
             }
             _ => CAPTURE_WAIT_MS,
         }
@@ -348,7 +355,10 @@ impl Stream {
             StreamCommand::Bitrate(kbps) => self.bitrate_kbps = kbps,
             StreamCommand::Keyframe => self.force_keyframe = true,
             StreamCommand::Pause(paused) => self.paused = paused,
-            StreamCommand::FrameRateLimit(limit) => self.frame_rate_limit = limit,
+            StreamCommand::FrameRateLimit(limit) => {
+                self.frame_rate_limit = limit;
+                self.next_frame_due = None;
+            }
             StreamCommand::Stop => {}
         }
     }
