@@ -735,25 +735,34 @@ impl HostLoop {
     }
 
     /// Passes the agent's error to the clients and moves a display request
-    /// that it belongs to.
+    /// that it belongs to. A lost display reaches the clients as the notice
+    /// of the display status that follows.
     fn agent_error(&mut self, error: AgentError) {
-        self.forward_control(Body::Error(ErrorReport {
-            code: error.code,
-            message: error.message.clone(),
-            update_side: String::new(),
-        }));
         let display_error = error.code == ErrorCode::DisplayUnavailable as i32;
         let stream_error = display_error || error.code == ErrorCode::EncoderFailed as i32;
         let virtual_mode =
             self.session.as_ref().is_some_and(|session| session.mode == DisplayMode::VirtualDisplaysOnly);
-        match self.take_flow() {
+        let flow = self.take_flow();
+        // A virtual display that goes away before its stream starts ends
+        // virtual displays only mode as it does while streaming.
+        let display_lost = display_error
+            && match flow {
+                Some(Flow::StartingStreams(_)) => virtual_mode,
+                Some(Flow::Streaming) => true,
+                _ => false,
+            };
+        if !display_lost {
+            self.forward_control(Body::Error(ErrorReport {
+                code: error.code,
+                message: error.message.clone(),
+                update_side: String::new(),
+            }));
+        }
+        match flow {
+            _ if display_lost => self.display_lost(error.display),
             Some(Flow::SavingTopology(..)) if display_error => {}
             Some(Flow::ApplyingTopology) if display_error => self.begin_restore(super::AfterRestore::Nothing),
-            // A virtual display that goes away before its stream starts ends
-            // virtual displays only mode as it does while streaming.
-            Some(Flow::StartingStreams(_)) if display_error && virtual_mode => self.display_lost(error.display),
             Some(Flow::StartingStreams(started)) if stream_error => self.stream_failed(error.display, started),
-            Some(Flow::Streaming) if display_error => self.display_lost(error.display),
             Some(flow) => self.set_flow(flow),
             None => {}
         }
