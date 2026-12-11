@@ -26,7 +26,7 @@ The session agent in the console session. Design references are [03](../design/0
 
 ## Later
 
-- [ ] A 30 fps limit gives 27 to 28 frames per second, probably because capture pacing waits in whole Windows timer ticks
+- [x] Frame rate limit pacing on a fixed grid of due times, so late frames do not add up. A 30 fps limit gave 26.8 to 27.0 fps before and gives 29.5 to 30.9 fps now, 60 fps gives 58.8 to 60.7 fps, measured with arc-probe
 
 - [x] Microphone playback into a virtual audio cable, with at most 60 ms buffered, and VB-CABLE found by its device interface name. Not tested, because this PC has no VB-CABLE and no client sends a microphone yet
 - [ ] Several displays at once, Phase 2
