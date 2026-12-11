@@ -27,10 +27,10 @@ use arc_proto::channel::Channel;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
-    BandwidthMode, ChromaFormat, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition, DisplayMode,
-    DisplayRequest, DisplayStatus, FocusLockKeys, HostAccountCredentials, HostMonitor, HostStatistics, InputOwnership,
-    LogRequest, PairedDeviceProof, Platform, RemoveAccess, Role, SecureAttention, SignIn, SignInMethod, StreamSettings,
-    StreamedDisplay, VideoPause, cursor_message,
+    BandwidthMode, ChromaFormat, ClientScreen, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition,
+    DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, FocusLockKeys, HostAccountCredentials, HostMonitor,
+    HostStatistics, InputOwnership, LogRequest, PairedDeviceProof, Platform, RemoveAccess, Role, SecureAttention,
+    SignIn, SignInMethod, StreamSettings, StreamedDisplay, VideoPause, cursor_message,
 };
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
@@ -43,10 +43,10 @@ use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
-    AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, CodecPreference, CursorImage, CursorPlacement,
-    HostAudioEndpoint, HostIdentity, HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute, QualityPreference,
-    SessionDelegate, SessionEnd, SessionState, SignInOption, StreamStatistics, StreamedDisplayInfo, VideoCodecKind,
-    VideoSettings,
+    AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientScreenInfo, CodecPreference, CursorImage,
+    CursorPlacement, HostAudioEndpoint, HostIdentity, HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute,
+    QualityPreference, SessionDelegate, SessionEnd, SessionState, SignInOption, StreamStatistics, StreamedDisplayInfo,
+    VideoCodecKind, VideoSettings, VirtualDisplayOffer,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -99,7 +99,7 @@ enum Ending {
 pub(crate) enum Request {
     SignInHostAccount { user_name: String, password: String, pair_device: bool },
     SignInPairedDevice,
-    HostDisplays(Vec<u32>),
+    Display(DisplayRequest),
     Input(InputEvent),
     KeyboardProfile(keymap::KeyboardProfile),
     KeyCombination(Vec<u16>),
@@ -162,8 +162,8 @@ struct Worker {
     resume_token: Option<String>,
     /// A reconnected session signs in with the resume token and requests its display again.
     resuming: bool,
-    /// The host monitor the client asked for, which a resumed session requests again.
-    requested_displays: Option<Vec<u32>>,
+    /// The displays the client asked for, which a resumed session requests again.
+    requested_display: Option<DisplayRequest>,
     /// Video track mid of each streamed display.
     display_mids: HashMap<u32, String>,
     /// Displays whose frames wait for a keyframe after loss or a new track.
@@ -249,7 +249,7 @@ impl Worker {
             role: AccessRole::Viewer,
             resume_token: None,
             resuming: false,
-            requested_displays: None,
+            requested_display: None,
             display_mids: HashMap::new(),
             awaiting_keyframe: HashSet::new(),
             keyframe_requested_at: HashMap::new(),
@@ -355,7 +355,7 @@ impl Worker {
         loop {
             match self.requests.recv_deadline(until) {
                 Ok(Request::Disconnect) => return Err(disconnected("the client disconnected")),
-                Ok(Request::HostDisplays(monitor_indexes)) => self.requested_displays = Some(monitor_indexes),
+                Ok(Request::Display(request)) => self.requested_display = Some(request),
                 Ok(Request::KeyboardProfile(profile)) => {
                     self.keyboard.set_profile(profile.clone());
                     self.chosen_profile = Some(profile);
@@ -409,13 +409,9 @@ impl Worker {
                 let proof = PairedDeviceProof { signature };
                 self.send_control(Body::SignIn(SignIn { method: Some(Method::PairedDevice(proof)) }))?;
             }
-            Request::HostDisplays(monitor_indexes) => {
-                self.send_control(Body::DisplayRequest(DisplayRequest {
-                    mode: DisplayMode::HostDisplays as i32,
-                    host_monitor_indexes: monitor_indexes.clone(),
-                    ..Default::default()
-                }))?;
-                self.requested_displays = Some(monitor_indexes);
+            Request::Display(request) => {
+                self.send_control(Body::DisplayRequest(request.clone()))?;
+                self.requested_display = Some(request);
             }
             // Keys and clicks of a client that does not own input stay on the client.
             Request::Input(_) | Request::KeyCombination(_) | Request::SecureAttention | Request::FocusCapsLock(_)
@@ -583,6 +579,7 @@ impl Worker {
             platform: platform as i32,
             device_name: self.config.device_name.clone(),
             app_version: env!("CARGO_PKG_VERSION").into(),
+            screens: self.config.screens.iter().map(client_screen).collect(),
             codecs,
             ..Default::default()
         }))
@@ -723,15 +720,17 @@ impl Worker {
                 message: result.message,
                 retry_after_seconds: result.retry_after_seconds,
             }),
-            Body::DisplayOffer(offer) => match self.requested_displays.clone().filter(|_| self.resuming) {
-                Some(monitor_indexes) => self.request(Request::HostDisplays(monitor_indexes))?,
+            Body::DisplayOffer(offer) => match self.requested_display.clone().filter(|_| self.resuming) {
+                Some(request) => self.request(Request::Display(request))?,
                 None => {
                     self.resuming = false;
+                    let virtual_display = virtual_display_offer(&offer);
                     self.delegate.on_state(SessionState::SignedIn {
                         account: self.account.clone(),
                         role: self.role,
                         monitors: offer.monitors.into_iter().map(monitor_info).collect(),
                         mac_addresses: self.host_mac_addresses.clone(),
+                        virtual_display,
                     });
                 }
             },
@@ -952,6 +951,29 @@ fn monitor_info(monitor: HostMonitor) -> HostMonitorInfo {
         primary: monitor.primary,
         is_virtual: monitor.is_virtual,
     }
+}
+
+fn client_screen(screen: &ClientScreenInfo) -> ClientScreen {
+    ClientScreen {
+        width_px: screen.width,
+        height_px: screen.height,
+        scale_percent: screen.scale_percent,
+        refresh_mhz: screen.refresh_mhz,
+        x: screen.x,
+        y: screen.y,
+        fullscreen_width_px: screen.fullscreen_width,
+        fullscreen_height_px: screen.fullscreen_height,
+    }
+}
+
+/// The host offers virtual displays when it lists the virtual-only mode.
+fn virtual_display_offer(offer: &DisplayOffer) -> Option<VirtualDisplayOffer> {
+    let offered = offer.modes.contains(&(DisplayMode::VirtualDisplaysOnly as i32)) && offer.max_virtual_displays > 0;
+    offered.then_some(VirtualDisplayOffer {
+        max_width: offer.max_virtual_width,
+        max_height: offer.max_virtual_height,
+        default_scale_percent: offer.default_scale_percent,
+    })
 }
 
 fn streamed_info(streamed: StreamedDisplay) -> StreamedDisplayInfo {
