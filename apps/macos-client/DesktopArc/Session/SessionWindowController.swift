@@ -193,7 +193,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var streamedDisplays: [UInt32] = []
     /// The codec and color format of each streamed display, for the statistics overlay.
     private var streamFormats: [UInt32: String] = [:]
-    private let statusLabel = NSTextField(labelWithString: "")
+    /// Blurs the video while no stream runs, under the status and the buttons that connect again.
+    private let statusPanel = NSVisualEffectView()
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    /// Offered after the session ended.
+    private let reconnectButton = NSButton(title: "Reconnect", target: nil, action: nil)
     /// Offered when the host did not answer and reported adapter addresses before.
     private let wakeButton = NSButton(title: "Wake and Connect", target: nil, action: nil)
     private let statisticsLabel = NSTextField(labelWithString: "")
@@ -342,24 +346,31 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         content.addSubview(arrangementView)
 
         statusLabel.font = .systemFont(ofSize: 17)
-        statusLabel.textColor = .white
         statusLabel.alignment = .center
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(statusLabel)
-        NSLayoutConstraint.activate([
-            statusLabel.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            statusLabel.centerYAnchor.constraint(equalTo: content.centerYAnchor),
-            statusLabel.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, constant: -40),
-        ])
-
+        statusLabel.preferredMaxLayoutWidth = 520
+        reconnectButton.target = self
+        reconnectButton.action = #selector(connectToComputer)
+        reconnectButton.keyEquivalent = "\r"
+        reconnectButton.isHidden = true
         wakeButton.target = self
         wakeButton.action = #selector(wakeAndConnect)
         wakeButton.isHidden = true
-        wakeButton.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(wakeButton)
+        let statusStack = NSStackView(views: [statusLabel, reconnectButton, wakeButton])
+        statusStack.orientation = .vertical
+        statusStack.spacing = 16
+        statusStack.translatesAutoresizingMaskIntoConstraints = false
+        statusPanel.material = .hudWindow
+        statusPanel.blendingMode = .withinWindow
+        statusPanel.state = .active
+        statusPanel.appearance = NSAppearance(named: .darkAqua)
+        statusPanel.frame = content.bounds
+        statusPanel.autoresizingMask = [.width, .height]
+        statusPanel.addSubview(statusStack)
+        content.addSubview(statusPanel)
         NSLayoutConstraint.activate([
-            wakeButton.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            wakeButton.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 16),
+            statusStack.centerXAnchor.constraint(equalTo: statusPanel.centerXAnchor),
+            statusStack.centerYAnchor.constraint(equalTo: statusPanel.centerYAnchor),
+            statusStack.widthAnchor.constraint(lessThanOrEqualTo: statusPanel.widthAnchor, constant: -40),
         ])
 
         statisticsLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
@@ -394,7 +405,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     /// Connects to the computer's address, or through the account for a
     /// computer of the account that has no address.
-    private func connectToComputer() {
+    @objc private func connectToComputer() {
         guard computer.address.isEmpty else {
             connect(.address(computer.address))
             return
@@ -408,6 +419,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     private func connect(_ route: Route) {
         showStatus(connectingStatus)
+        reconnectButton.isHidden = true
         wakeButton.isHidden = true
         self.route = route
         virtualDisplays = []
@@ -662,6 +674,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             } else {
                 showStatus(message(for: end, reason: reason))
             }
+            reconnectButton.isHidden = false
             wakeButton.isHidden = !(end == .hostUnreachable && computer.canWake)
             displayPopUp.isEnabled = false
             menuState.isStreaming = false
@@ -2114,11 +2127,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     private func showStatus(_ text: String) {
         statusLabel.stringValue = text
-        statusLabel.isHidden = false
+        statusPanel.isHidden = false
     }
 
     private func hideStatus() {
-        statusLabel.isHidden = true
+        statusPanel.isHidden = true
     }
 
     // MARK: - Window
