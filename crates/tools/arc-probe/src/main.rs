@@ -84,6 +84,12 @@ struct Args {
     /// Offers the --clipboard text by type only and sends it when the host pastes.
     #[arg(long, requires = "clipboard")]
     clipboard_on_demand: bool,
+    /// Starts the session view-only.
+    #[arg(long)]
+    observe: bool,
+    /// Removes the probe's pairing on the host once video runs, which ends the session.
+    #[arg(long)]
+    remove_access: bool,
 }
 
 /// Forwards states to the main thread, prints cursor and clipboard updates,
@@ -159,6 +165,10 @@ impl SessionDelegate for Printer {
 
     fn on_clipboard_cancelled(&self, sequence: u64) {
         println!("host clipboard {sequence} cancelled");
+    }
+
+    fn on_input_ownership(&self, owns_input: bool) {
+        println!("owns input: {owns_input}");
     }
 
     fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>) {
@@ -239,6 +249,7 @@ fn main() -> anyhow::Result<()> {
             max_format_bytes: DEFAULT_MAX_FORMAT_BYTES,
             sync_sensitive: false,
         },
+        start_observing: args.observe,
     };
     let printer = Arc::new(Printer { states: states_tx, session: OnceLock::new(), clipboard: args.clipboard.clone() });
     let session = ClientSession::connect(config, printer.clone());
@@ -359,6 +370,10 @@ fn main() -> anyhow::Result<()> {
                     first_display = displays.first().map_or(0, |display| display.display);
                     if let (true, Some(display)) = (args.move_pointer, displays.first()) {
                         move_pointer(&session, display);
+                    }
+                    if args.remove_access {
+                        println!("removing the probe's access");
+                        session.remove_my_access();
                     }
                 }
             }

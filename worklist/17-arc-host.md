@@ -21,6 +21,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] Access rules on `%ProgramData%\DesktopArc` for SYSTEM and Administrators, and SYSTEM only on the DPAPI key file
 - [x] A bye reason at every session end, design document 05
 - [x] Video pause from the client, combined with the pause for a standing network queue, and a keyframe on resume
+- [x] Random instance ID for each service start, and Remove My Access with an audit entry
 
 ## Decisions made while writing
 

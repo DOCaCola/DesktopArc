@@ -122,6 +122,28 @@ impl HostLoop {
         }
     }
 
+    /// The client removed its own pairing. Its resume tokens go too, so
+    /// the device needs a new sign-in with a host account.
+    fn remove_access(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let device = session.host.client_fingerprint();
+        let result = self.paired.unpair(&device);
+        self.resume.revoke_device(device);
+        self.audit.record(
+            "access_removed",
+            json!({ "device": device.to_hex(), "device_name": session.client_name, "saved": result.is_ok() }),
+        );
+        match result {
+            Ok(()) => self.end_session(ByeReason::AccessRemoved, "the device removed its access"),
+            Err(error) => {
+                tracing::warn!(%error, "the pairing could not be removed");
+                self.end_session(ByeReason::Error, &format!("the pairing could not be removed: {error}"));
+            }
+        }
+    }
+
     fn channel_data(&mut self, channel: Channel, data: Vec<u8>) {
         match channel {
             Channel::Control => match ControlMessage::decode(data.as_slice()) {
@@ -196,6 +218,7 @@ impl HostLoop {
             HostAction::FocusLockKeys(keys) => self.agent.send(Command::FocusLockKeys(keys)),
             HostAction::FrameTimes(times) => tracing::trace!(display = times.display, "frame times"),
             HostAction::VideoPause(pause) => self.video_pause(pause),
+            HostAction::RemoveAccess => self.remove_access(),
             HostAction::End(report) => {
                 let message = report.message.clone();
                 let reason = ByeReason::for_report(&report);

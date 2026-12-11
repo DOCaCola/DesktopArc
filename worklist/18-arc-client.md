@@ -38,4 +38,7 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] An end reason in the closed state for every session end, with both fingerprints when the host key changed. Tested with a wrong pin, a closed port, a busy host, and a disconnect
 - [x] `set_video_paused` for hidden windows, repeated after a reconnect. Tested with arc-probe, the host encoded no frames during the pause and resumed with a keyframe
 - [x] A lost ICE path or a closed transport reconnects with the resume token like a dropped signaling connection
+- [x] Observe mode with `set_observing`, `start_observing`, and `on_input_ownership`. Input stays on the client while it does not own input. Tested with arc-probe
+- [x] `SessionEnd::HostRestarted` when a resumed session finds a new host instance ID. Tested by killing the host process during a session
+- [x] `remove_my_access` with `SessionEnd::AccessRemoved`. Tested with arc-probe, and the pairing was restored from a backup afterwards
 - [ ] ICE restart when the network changes during a session, so a reconnect is needed only when the host is unreachable

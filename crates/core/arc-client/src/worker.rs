@@ -28,9 +28,9 @@ use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
     BandwidthMode, ChromaFormat, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition, DisplayMode,
-    DisplayRequest, DisplayStatus, FocusLockKeys, HostAccountCredentials, HostMonitor, HostStatistics,
-    PairedDeviceProof, Platform, Role, SecureAttention, SignIn, SignInMethod, StreamSettings, StreamedDisplay,
-    VideoPause, cursor_message,
+    DisplayRequest, DisplayStatus, FocusLockKeys, HostAccountCredentials, HostMonitor, HostStatistics, InputOwnership,
+    PairedDeviceProof, Platform, RemoveAccess, Role, SecureAttention, SignIn, SignInMethod, StreamSettings,
+    StreamedDisplay, VideoPause, cursor_message,
 };
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
@@ -107,6 +107,8 @@ pub(crate) enum Request {
     Keyframe(u32),
     VideoSettings(VideoSettings),
     AudioSettings(AudioSettings),
+    Observe(bool),
+    RemoveAccess,
     Clipboard(ClipboardRequest),
     ClipboardOptions(ClipboardOptions),
     VideoPause { display: u32, paused: bool },
@@ -176,6 +178,12 @@ struct Worker {
     received: HashMap<u32, Received>,
     sound: SoundReceiver,
     clipboard: Clipboard,
+    /// The user chose to watch the host without controlling it.
+    observing: bool,
+    /// The host's last input ownership answer. Input requests wait for it.
+    owns_input: bool,
+    /// The host's instance ID from its first hello, which changes when the host restarts.
+    host_instance: Option<u64>,
 }
 
 /// Frames, bytes, and keyframe requests of one display since a point in time.
@@ -246,6 +254,9 @@ impl Worker {
             received: HashMap::new(),
             sound: SoundReceiver::new(id)?,
             clipboard: Clipboard::new(config.clipboard.clone()),
+            observing: config.start_observing,
+            owns_input: false,
+            host_instance: None,
         })
     }
 
@@ -312,6 +323,7 @@ impl Worker {
                     self.received.clear();
                     self.input = InputEncoder::default();
                     self.keyboard.release_all();
+                    self.owns_input = false;
                     self.resuming = true;
                     return Ok(());
                 }
@@ -348,6 +360,10 @@ impl Worker {
                 }
                 Ok(Request::ClipboardOptions(options)) => self.clipboard.set_options(options),
                 Ok(Request::VideoPause { display, paused }) => mark_paused(&mut self.paused_displays, display, paused),
+                Ok(Request::Observe(observing)) => self.observing = observing,
+                Ok(Request::RemoveAccess) => {
+                    self.delegate.on_error("the access can only be removed while the host is connected".into())
+                }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => return Ok(()),
                 Err(RecvTimeoutError::Disconnected) => return Err(disconnected("the client released the session")),
@@ -387,6 +403,9 @@ impl Worker {
                     ..Default::default()
                 }))?;
             }
+            // Keys and clicks of a client that does not own input stay on the client.
+            Request::Input(_) | Request::KeyCombination(_) | Request::SecureAttention | Request::FocusCapsLock(_)
+                if !self.owns_input => {}
             Request::Input(InputEvent::Key { usage, down }) => {
                 let actions = self.keyboard.key(usage, down);
                 self.send_key_actions(actions)?;
@@ -443,6 +462,13 @@ impl Worker {
                     self.send_control(Body::VideoPause(VideoPause { display, paused }))?;
                 }
             }
+            Request::Observe(observing) => {
+                self.observing = observing;
+                if self.resume_token.is_some() {
+                    self.send_control(Body::InputOwnership(InputOwnership { owns_input: !observing }))?;
+                }
+            }
+            Request::RemoveAccess => self.send_control(Body::RemoveAccess(RemoveAccess {}))?,
             Request::Disconnect => return Err(disconnected("the client disconnected")),
             Request::DropConnection => {
                 return Err(ConnectionLost("the client dropped the connection to test reconnecting".into()).into());
@@ -491,6 +517,7 @@ impl Worker {
                     ByeReason::ConnectionLost => SessionEnd::ConnectionLost,
                     ByeReason::ClientOutdated => SessionEnd::ClientOutdated,
                     ByeReason::HostOutdated => SessionEnd::HostOutdated,
+                    ByeReason::AccessRemoved => SessionEnd::AccessRemoved,
                     ByeReason::Error => SessionEnd::Failed,
                 };
                 return Err(SessionEnded { end, message: format!("the host ended the session: {message}") }.into());
@@ -623,6 +650,11 @@ impl Worker {
     fn control(&mut self, body: Body) -> anyhow::Result<()> {
         match body {
             Body::Hello(hello) => {
+                if self.host_instance.is_some_and(|instance| instance != hello.instance_id) {
+                    let message = "the host restarted, so the session cannot resume".to_string();
+                    return Err(SessionEnded { end: SessionEnd::HostRestarted, message }.into());
+                }
+                self.host_instance = Some(hello.instance_id);
                 self.host_name = hello.device_name;
                 self.host_platform = match Platform::try_from(hello.platform) {
                     Ok(Platform::Macos) => HostPlatform::Mac,
@@ -661,6 +693,9 @@ impl Worker {
                 for &display in &self.paused_displays {
                     self.send_control(Body::VideoPause(VideoPause { display, paused: true }))?;
                 }
+                if self.observing {
+                    self.send_control(Body::InputOwnership(InputOwnership { owns_input: false }))?;
+                }
             }
             Body::SignInResult(result) if self.resuming => {
                 let message = format!("the host did not resume the session: {}", result.message);
@@ -691,6 +726,13 @@ impl Worker {
                 scroll_lock: keys.scroll_lock,
             }),
             Body::Error(report) => self.delegate.on_error(report.message),
+            Body::InputOwnership(ownership) => {
+                self.owns_input = ownership.owns_input;
+                if !ownership.owns_input {
+                    self.keyboard.release_all();
+                }
+                self.delegate.on_input_ownership(ownership.owns_input);
+            }
             Body::Statistics(statistics) => self.statistics(statistics),
             other => tracing::debug!(?other, "control message not handled"),
         }
