@@ -3,10 +3,11 @@
 //! RGB to 4:4:4 YUV with a compute shader, for NVENC and Intel VPL, design document 04.
 //!
 //! The video processor has no 10-bit 4:4:4 output, and on NVIDIA GPUs no
-//! 8-bit 4:4:4 output either. NVENC takes 4:4:4 from Direct3D 11 as planes,
-//! which the shader writes one below the other into a texture three times
-//! the frame's height: an R8 texture with 8-bit studio range values, or an
-//! R16 texture with each 10-bit studio range value in the upper 10 bits.
+//! 8-bit 4:4:4 output either. NVENC takes 4:4:4 as planes, which the shader
+//! writes one below the other into a texture three times the frame's
+//! height, an R8 texture with 8-bit studio range values or an R16 texture
+//! with each 10-bit studio range value in the upper 10 bits. CUDA copies
+//! the texture into the device memory NVENC reads.
 //! Intel VPL takes 10-bit 4:4:4 as Y410, one 32-bit pixel with 10 bits each
 //! of U, Y, and V, which the shader writes through a R10G10B10A2 view. BGRA
 //! frames convert in BT.709. FP16 scRGB frames from a display in HDR mode,
