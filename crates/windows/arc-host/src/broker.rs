@@ -75,6 +75,7 @@ struct Settings {
     proxy: Option<String>,
     mode: ConnectionMode,
     presence_names: bool,
+    port_mapping: bool,
 }
 
 impl Settings {
@@ -89,6 +90,7 @@ impl Settings {
             proxy: crate::proxy::for_broker(&config),
             mode: config.connection_mode,
             presence_names: config.presence_names,
+            port_mapping: config.port_mapping,
         }))
     }
 }
@@ -207,7 +209,8 @@ fn handle_event(
             tracing::warn!("the broker no longer knows this host, enroll it again");
         }
         LinkEvent::Message(FromBroker::Incoming { session_id, client, mode, relays }) => {
-            let Some(ice) = ice_settings(connected.settings.mode, mode, &relays, connected.settings.proxy.clone())
+            let settings = &connected.settings;
+            let Some(ice) = ice_settings(settings.mode, mode, &relays, settings.proxy.clone(), settings.port_mapping)
             else {
                 tracing::warn!(session = session_id, ?mode, host_mode = ?connected.settings.mode, "the connection modes exclude each other");
                 let bye = Signal::Bye {
@@ -271,6 +274,7 @@ fn ice_settings(
     client: ConnectionMode,
     relays: &Relays,
     proxy: Option<String>,
+    port_mapping: bool,
 ) -> Option<IceSettings> {
     let policy = match (host, client) {
         (ConnectionMode::RelayOnly, ConnectionMode::DirectOnly)
@@ -290,7 +294,7 @@ fn ice_settings(
             credential: relays.credential.clone(),
         })
         .collect();
-    Some(IceSettings { servers, policy, proxy, port_mapping: true })
+    Some(IceSettings { servers, policy, proxy, port_mapping })
 }
 
 /// One brokered session. It waits for the client's hello and offer, hands
@@ -415,7 +419,7 @@ mod tests {
     #[test]
     fn connection_modes_combine() {
         use ConnectionMode::*;
-        let policy = |host, client| ice_settings(host, client, &relays(), None).map(|ice| ice.policy);
+        let policy = |host, client| ice_settings(host, client, &relays(), None, true).map(|ice| ice.policy);
         assert_eq!(policy(Automatic, Automatic), Some(CandidatePolicy::All));
         assert_eq!(policy(Automatic, DirectOnly), Some(CandidatePolicy::DirectOnly));
         assert_eq!(policy(RelayOnly, Automatic), Some(CandidatePolicy::RelayOnly));
@@ -423,7 +427,7 @@ mod tests {
         assert_eq!(policy(RelayOnly, DirectOnly), None);
         assert_eq!(policy(DirectOnly, RelayOnly), None);
 
-        let ice = ice_settings(Automatic, Automatic, &relays(), None).unwrap();
+        let ice = ice_settings(Automatic, Automatic, &relays(), None, true).unwrap();
         assert_eq!(ice.servers.len(), 2);
         assert_eq!(ice.servers[1].username, "1700000000:device");
     }

@@ -92,8 +92,7 @@ pub fn start_logging() {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let directives = std::env::var("DESKTOPARC_LOG").unwrap_or_else(|_| "info,turn_client_proto=warn".into());
-    let filter = EnvFilter::builder().parse_lossy(directives);
+    let filter = EnvFilter::try_from_env("DESKTOPARC_LOG").unwrap_or_else(|_| arc_transport::DEFAULT_LOG_FILTER.into());
     let registry = tracing_subscriber::registry().with(filter);
     #[cfg(target_os = "macos")]
     registry.with(logging::SystemLog::new("org.desktoparc.client", "core")).init();
