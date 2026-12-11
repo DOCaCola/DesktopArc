@@ -174,7 +174,7 @@ One peer connection with BUNDLE carries the whole session over a single UDP flow
 
 | Channel | Delivery | Content |
 | --- | --- | --- |
-| `control` | Reliable, ordered | hello, sign-in, display requests, codec and color changes, input ownership, stream settings, game mode capture hints, lock key states, controller arrival and removal, statistics, errors |
+| `control` | Reliable, ordered | hello, sign-in, display requests, codec and color changes, input ownership, stream settings, game mode capture hints, lock key states, controller arrival and removal, statistics, host log requests from owners, errors |
 | `input` | Reliable, ordered | Key, button, wheel, text, and release-all records |
 | `pointer` | Unordered, no retransmissions | Absolute pointer motion records, and relative records with running totals in game mode |
 | `pen` | Reliable, ordered | Pen and touch samples from Windows clients, Phase 4 |

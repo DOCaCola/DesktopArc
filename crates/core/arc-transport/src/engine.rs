@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arc_proto::channel::{Channel, Delivery};
 use crossbeam_channel::{Receiver, Sender, select};
@@ -11,14 +11,18 @@ use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::format::Codec;
 use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
+use str0m::stats::PeerStats;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::admission::SendBudget;
 use crate::sockets::{HostSockets, Packet};
 use crate::{
-    AudioPacket, Command, MediaOffer, ReceivedAudio, ReceivedVideo, TransportConfig, TransportError, TransportEvent,
-    VideoCodec, VideoFrame,
+    AudioPacket, Command, MediaOffer, PathStatistics, ReceivedAudio, ReceivedVideo, Route, TransportConfig,
+    TransportError, TransportEvent, VideoCodec, VideoFrame,
 };
+
+/// How often str0m reports the connection's statistics.
+const STATISTICS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Owner of the `Rtc` instance on the transport thread.
 pub(crate) struct Engine {
@@ -48,6 +52,7 @@ impl Engine {
             .enable_h265(true)
             .enable_opus(true, false)
             .enable_bwe(Some(Bitrate::kbps(config.initial_bitrate_kbps as u64)))
+            .set_stats_interval(Some(STATISTICS_INTERVAL))
             .build(now);
         for address in sockets.addresses() {
             let candidate = Candidate::host(address, "udp").map_err(rtc_error)?;
@@ -353,6 +358,7 @@ impl Engine {
                 self.budget.set_rate(kbps, Instant::now());
                 self.emit(TransportEvent::BitrateEstimate { kbps });
             }
+            Event::PeerStats(stats) => self.emit(TransportEvent::Path(path_statistics(stats))),
             _ => {}
         }
     }
@@ -364,4 +370,18 @@ impl Engine {
 
 fn rtc_error(error: impl std::fmt::Display) -> TransportError {
     TransportError::Rtc(error.to_string())
+}
+
+fn path_statistics(stats: PeerStats) -> PathStatistics {
+    let pair = stats.selected_candidate_pair;
+    PathStatistics {
+        round_trip: pair.as_ref().and_then(|pair| pair.current_round_trip_time).or(stats.rtt),
+        egress_loss: stats.egress_loss_fraction,
+        ingress_loss: stats.ingress_loss_fraction,
+        route: pair.map(|pair| Route {
+            local: pair.local.addr,
+            remote: pair.remote.addr,
+            protocol: pair.protocol.to_string(),
+        }),
+    }
 }

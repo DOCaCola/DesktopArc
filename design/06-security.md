@@ -54,6 +54,7 @@ Each session carries a role of owner, controller, or viewer. Share-link grants f
 | Clipboard | While owning input, in the directions both sides allow | While owning input, in the directions both sides allow | No | Off until the person at the host turns it on |
 | Microphone to the host | While owning input | While owning input | No | Off until the person at the host turns it on |
 | Host sound | Yes | Yes | Yes | Yes |
+| End of the host logs, for problem reports | Yes, with an audit entry | No | No | No |
 
 Clipboard sharing pauses on the secure desktop, the lock screen, and the sign-in screen, and the audit log records each transfer without its content. Content that password managers mark as sensitive keeps that marking on the other side ([12](12-clipboard.md)).
 

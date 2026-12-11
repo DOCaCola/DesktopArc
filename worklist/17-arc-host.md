@@ -22,6 +22,8 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] A bye reason at every session end, design document 05
 - [x] Video pause from the client, combined with the pause for a standing network queue, and a keyframe on resume
 - [x] Random instance ID for each service start, and Remove My Access with an audit entry
+- [x] Round trip and loss in the host statistics, and the media route in the host log. Tested with arc-probe on this PC, 0.23 to 0.29 ms over IPv6
+- [x] The end of the newest host and agent log for owners, with an audit entry. Tested with arc-probe
 
 ## Decisions made while writing
 
@@ -41,7 +43,6 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [ ] Tray app with the session indicator and host settings
 - [ ] Transport in a restricted process, Phase 5
 - [ ] Organization policies, Phase 5
-- [ ] Round trip and loss in the statistics overlay once the transport reports them
 - [ ] Encoder restart when the client changes the quality preference during a session
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
 - [ ] Test

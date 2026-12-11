@@ -501,6 +501,23 @@ pub struct StreamStatistics {
     /// Keyframes this client asked for since the previous report, after lost
     /// frames, on a new track, or after `request_keyframe`.
     pub keyframe_requests: u32,
+    /// Round trip between host and client in microseconds, as the host measured it, 0 before the first measurement.
+    pub round_trip_us: u32,
+    /// Share of the host's packets that the client reported lost in the last second.
+    pub loss_fraction: f32,
+    /// The addresses the media flows between, once the connection chose them.
+    pub route: Option<MediaRoute>,
+}
+
+/// The pair of addresses the connection uses, as this client sees it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MediaRoute {
+    /// This client's address and port.
+    pub local_address: String,
+    /// The host's address and port.
+    pub remote_address: String,
+    /// "udp", "tcp", "ssltcp", or "tls".
+    pub protocol: String,
 }
 
 /// Receives the session's progress on the session's thread.
@@ -532,6 +549,9 @@ pub trait SessionDelegate: Send + Sync {
     /// sent after sign-in and after every change. Input from a client that
     /// observes stays on the client.
     fn on_input_ownership(&self, owns_input: bool);
+    /// The end of one host log file, after `ClientSession::request_host_log`.
+    /// `size` is the whole file's size in bytes, `text` at most its last 64 KiB.
+    fn on_host_log(&self, name: String, size: u64, text: String);
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -706,6 +726,13 @@ impl ClientSession {
     /// host account. Works only while connected.
     pub fn remove_my_access(&self) {
         self.request(Request::RemoveAccess);
+    }
+
+    /// Asks the host for the end of its host and agent logs, for a problem
+    /// report. Only owners may read them. Each file arrives with
+    /// `on_host_log`, a refusal with `on_error`. Works only while connected.
+    pub fn request_host_log(&self) {
+        self.request(Request::HostLog);
     }
 
     pub fn disconnect(&self) {

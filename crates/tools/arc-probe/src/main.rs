@@ -90,6 +90,9 @@ struct Args {
     /// Removes the probe's pairing on the host once video runs, which ends the session.
     #[arg(long)]
     remove_access: bool,
+    /// Prints the end of the host's logs once video runs.
+    #[arg(long)]
+    host_log: bool,
 }
 
 /// Forwards states to the main thread, prints cursor and clipboard updates,
@@ -138,8 +141,11 @@ impl SessionDelegate for Printer {
     }
 
     fn on_statistics(&self, statistics: StreamStatistics) {
+        let route = statistics.route.map_or("not chosen yet".to_string(), |route| {
+            format!("{} {} to {}", route.protocol, route.local_address, route.remote_address)
+        });
         println!(
-            "statistics display {}: target {} kbit/s, estimate {}, sent {}, received {} at {:.1} frames/s, encoded {} frames, encode p50 {} us, keyframe requests {}",
+            "statistics display {}: target {} kbit/s, estimate {}, sent {}, received {} at {:.1} frames/s, encoded {} frames, encode p50 {} us, keyframe requests {}, round trip {:.2} ms, loss {:.1} %, route {}",
             statistics.display,
             statistics.target_kbps,
             statistics.estimate_kbps,
@@ -148,7 +154,10 @@ impl SessionDelegate for Printer {
             statistics.received_fps,
             statistics.encoded_frames,
             statistics.encode_p50_us,
-            statistics.keyframe_requests
+            statistics.keyframe_requests,
+            statistics.round_trip_us as f32 / 1000.0,
+            statistics.loss_fraction * 100.0,
+            route
         );
     }
 
@@ -169,6 +178,14 @@ impl SessionDelegate for Printer {
 
     fn on_input_ownership(&self, owns_input: bool) {
         println!("owns input: {owns_input}");
+    }
+
+    fn on_host_log(&self, name: String, size: u64, text: String) {
+        let lines: Vec<&str> = text.lines().collect();
+        println!("host log {name}: {size} bytes, {} bytes received, last lines:", text.len());
+        for line in &lines[lines.len().saturating_sub(5)..] {
+            println!("  {line}");
+        }
     }
 
     fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>) {
@@ -374,6 +391,9 @@ fn main() -> anyhow::Result<()> {
                     if args.remove_access {
                         println!("removing the probe's access");
                         session.remove_my_access();
+                    }
+                    if args.host_log {
+                        session.request_host_log();
                     }
                 }
             }

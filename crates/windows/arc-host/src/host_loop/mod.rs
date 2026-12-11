@@ -32,7 +32,7 @@ use arc_session::resume::{RESUME_WINDOW, ResumeTokens};
 use arc_session::signaling::{ByeReason, Signal, decode_device_key, sign_description, verify_description};
 use arc_session::signin::RateLimiter;
 use arc_session::{HostInfo, HostSession, SessionState};
-use arc_transport::{MediaOffer, Transport, TransportConfig};
+use arc_transport::{MediaOffer, PathStatistics, Transport, TransportConfig};
 use crossbeam_channel::{Receiver, select};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
@@ -116,6 +116,8 @@ struct Session {
     /// Notice for the next display status.
     notice: String,
     statistics_at: HashMap<u32, Instant>,
+    /// The connection's latest round trip, loss, and route.
+    path: PathStatistics,
 }
 
 impl Session {
@@ -325,6 +327,7 @@ impl HostLoop {
             admission_paused: false,
             notice: String::new(),
             statistics_at: HashMap::new(),
+            path: PathStatistics::default(),
         })
     }
 

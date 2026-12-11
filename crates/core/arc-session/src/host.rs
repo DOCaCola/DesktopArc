@@ -85,6 +85,8 @@ pub enum HostAction {
     VideoPause(VideoPause),
     /// The client removes its own pairing, and the session ends.
     RemoveAccess,
+    /// An owner asks for the end of the host's logs.
+    SendLogs,
     /// End the session after sending this report.
     End(ErrorReport),
 }
@@ -360,6 +362,12 @@ impl HostSession {
             Body::FrameTimes(times) => vec![HostAction::FrameTimes(times)],
             Body::VideoPause(pause) => vec![HostAction::VideoPause(pause)],
             Body::RemoveAccess(_) => vec![HostAction::RemoveAccess],
+            Body::LogRequest(_) if self.role == Role::Owner => vec![HostAction::SendLogs],
+            Body::LogRequest(_) => vec![HostAction::Send(Body::Error(ErrorReport {
+                code: ErrorCode::NotPermitted as i32,
+                message: "only owners can read the host's logs".into(),
+                update_side: String::new(),
+            }))],
             Body::SecureAttention(_) | Body::FocusLockKeys(_) => vec![HostAction::Send(Body::Error(ErrorReport {
                 code: ErrorCode::NotPermitted as i32,
                 message: "this session does not own input".into(),

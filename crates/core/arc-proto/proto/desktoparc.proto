@@ -300,7 +300,7 @@ message HostStatistics {
   uint32 frame_rate = 6;
   uint32 encode_p50_us = 7;
   uint32 encode_p95_us = 8;
-  uint32 round_trip_ms = 9;
+  uint32 round_trip_us = 9;
   float loss_fraction = 10;
 }
 
@@ -317,6 +317,19 @@ enum ErrorCode {
 
 // A paired device removes its own pairing. The host ends the session after it.
 message RemoveAccess {}
+
+// An owner asks for the end of the host's logs, for a problem report.
+message LogRequest {}
+
+// The end of one host log file. The host answers a LogRequest with one per file.
+message HostLogTail {
+  // The file name, for example "arc-host.log.2026-12-11".
+  string name = 1;
+  // The whole file's size in bytes.
+  uint64 size = 2;
+  // At most the last 64 KiB of the file, starting after a line break.
+  bytes text = 3;
+}
 
 message ErrorReport {
   ErrorCode code = 1;
@@ -347,6 +360,8 @@ message ControlMessage {
     HostStatistics statistics = 18;
     ErrorReport error = 19;
     RemoveAccess remove_access = 20;
+    LogRequest log_request = 21;
+    HostLogTail host_log = 22;
   }
 }
 
