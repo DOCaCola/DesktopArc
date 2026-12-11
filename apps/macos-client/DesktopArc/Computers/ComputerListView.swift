@@ -196,11 +196,8 @@ struct ComputerListView: View {
         computers.save(host.computer(saving: true))
     }
 
-    /// Connects without saving the computer, and remembers the address for the next connection.
     private func connect(to address: HostAddress) {
-        computers.addRecentAddress(address)
-        let computer = Computer(name: address.host, address: address.host, port: address.port)
-        windows.connect(to: computer, isSaved: false)
+        windows.connect(to: address)
     }
 }
 

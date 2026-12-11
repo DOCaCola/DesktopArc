@@ -27,6 +27,11 @@ struct DesktopArcApp: App {
                 Button("Play Stream Capture…") { appDelegate.windows.openStreamCapture() }
                     .keyboardShortcut("o")
             }
+            CommandGroup(after: .importExport) {
+                Button("Import Computers…") { appDelegate.computers.importFromFile() }
+                Button("Export Computers…") { appDelegate.computers.exportToFile() }
+                    .disabled(appDelegate.computers.computers.isEmpty)
+            }
             SessionCommands(windows: appDelegate.windows)
             CommandGroup(after: .help) {
                 Button("Save Diagnostic Log…") { Diagnostics.saveLog() }
@@ -71,6 +76,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let id = sender.representedObject as! UUID
         if let computer = computers.computers.first(where: { $0.id == id }) {
             windows.connect(to: computer, isSaved: true)
+        }
+    }
+
+    /// Links such as desktoparc://studio-pc.local connect to their address.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for address in urls.compactMap(HostAddress.init(url:)) {
+            windows.connect(to: address)
         }
     }
 }

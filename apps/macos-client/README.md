@@ -29,3 +29,14 @@ File > Play Stream Capture plays an H.264 or HEVC file in Annex B format through
 ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60 -t 5 -c:v libx264 -bf 0 -bsf:v h264_mp4toannexb -f h264 test.h264
 ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60 -t 5 -c:v libx265 -x265-params bframes=0 -f hevc test.h265
 ```
+
+## Links and computer files
+
+Links with the `desktoparc` scheme connect to the address they name, with the port optional as in the Connect to Address sheet. A link to the address of a saved computer opens that computer.
+
+```sh
+open desktoparc://studio-pc.local
+open 'desktoparc://[2001:db8::20]:40410'
+```
+
+File > Export Computers saves the computer list as JSON, and File > Import Computers adds the computers from such a file. The file keeps names, addresses, pinned host keys, user names, and keyboard settings. Passwords stay in the keychain, and pairings stay with the Mac that paired, so another Mac signs in with a password first.
