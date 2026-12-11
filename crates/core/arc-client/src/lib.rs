@@ -268,8 +268,12 @@ pub struct ClientConfig {
     pub pinned_fingerprint: Option<String>,
     /// The video codecs the session offers the host.
     pub codec: CodecPreference,
-    /// The client decodes AV1 in hardware, so Automatic offers it.
-    pub decodes_av1: bool,
+    /// The color format the session asks the host for first. The session
+    /// also offers 4:2:0 8-bit, which every host encodes.
+    pub color_format: ColorFormat,
+    /// The codecs and color formats the client decodes. The session offers
+    /// the host only these.
+    pub decoders: Vec<DecoderFormat>,
     /// Clipboard sharing from the start of the session. `ClientSession::set_clipboard_options` changes it.
     pub clipboard: ClipboardOptions,
     /// File transfer from the start of the session. `ClientSession::set_file_options` changes it.
@@ -483,6 +487,25 @@ pub enum VideoCodecKind {
     H264,
     Hevc,
     Av1,
+}
+
+/// Chroma subsampling and bit depth of the video, design document 02.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ColorFormat {
+    /// Color at half the resolution in both directions, 8 bits per sample.
+    Yuv420Bit8,
+    /// Color at full resolution, which keeps colored text and thin lines sharp.
+    Yuv444Bit8,
+    /// 10 bits per sample, which removes banding from gradients.
+    Yuv420Bit10,
+    Yuv444Bit10,
+}
+
+/// A codec and color format that the client decodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DecoderFormat {
+    pub codec: VideoCodecKind,
+    pub format: ColorFormat,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

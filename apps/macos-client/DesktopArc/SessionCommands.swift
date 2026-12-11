@@ -99,6 +99,13 @@ private struct SessionMenu: View {
             }
         }
         .disabled(session == nil)
+        Picker("Color for Next Connection", selection: colorFormat) {
+            ForEach(ColorFormatSetting.allCases, id: \.self) { format in
+                Text(format.title).tag(format)
+                    .disabled(!format.isAvailable)
+            }
+        }
+        .disabled(session == nil)
         Divider()
         Menu("Clipboard") {
             ClipboardSettingsPickers(settings: clipboard)
@@ -295,6 +302,18 @@ private struct SessionMenu: View {
                 guard let session else { return }
                 var stream = session.menuState.stream
                 stream.codec = codec
+                session.setStream(stream)
+            }
+        )
+    }
+
+    private var colorFormat: Binding<ColorFormatSetting> {
+        Binding(
+            get: { state?.stream.colorFormat ?? .yuv420 },
+            set: { format in
+                guard let session else { return }
+                var stream = session.menuState.stream
+                stream.colorFormat = format
                 session.setStream(stream)
             }
         )
