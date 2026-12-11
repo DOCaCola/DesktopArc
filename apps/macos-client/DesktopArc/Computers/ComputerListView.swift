@@ -739,7 +739,8 @@ private struct ComputerEditor: View {
                 Section("Display") {
                     DisplaySettingsPickers(settings: $display, hostKeepsDisplays: true)
                     CustomVirtualSizeFields(settings: $display)
-                    Text("A virtual display needs a host that offers one. Sessions with other hosts show the host's monitors.")
+                    DisplayPresetList(settings: $display)
+                    Text("A virtual display needs a host that offers one. Sessions with other hosts show the host's monitors. Save presets with Session > Save Current Display Layout as Preset….")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
