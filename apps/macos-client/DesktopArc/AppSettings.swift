@@ -60,6 +60,10 @@ enum AppSettings {
     static let inputTrailWidth = "inputTrailWidth"
     /// How long the trail lasts, 0 to follow the round trip to the host.
     static let inputTrailMilliseconds = "inputTrailMilliseconds"
+    /// Raw value of a `SyncLocation`.
+    static let syncLocation = "syncLocation"
+    /// Path of the folder for `SyncLocation.folder`, empty until the user chooses one.
+    static let syncFolder = "syncFolder"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -79,6 +83,8 @@ enum AppSettings {
             inputTrailColor: "FF9500",
             inputTrailWidth: 3.0,
             inputTrailMilliseconds: 0,
+            syncLocation: SyncLocation.off.rawValue,
+            syncFolder: "",
         ])
     }
 }
@@ -112,6 +118,7 @@ enum FullScreenMode: String, CaseIterable {
 
 struct SettingsView: View {
     let computers: ComputerStore
+    let sync: ComputerSync
 
     var body: some View {
         TabView {
@@ -129,6 +136,9 @@ struct SettingsView: View {
             }
             Tab("Sound", systemImage: "speaker.wave.2") {
                 SoundDeviceSettings()
+            }
+            Tab("Sync", systemImage: "arrow.triangle.2.circlepath") {
+                SyncSettings(sync: sync)
             }
         }
         .formStyle(.grouped)
@@ -352,5 +362,52 @@ private struct SoundDeviceSettings: View {
                 .foregroundStyle(.secondary)
         }
         .onAppear { devices = OutputDevice.all() }
+    }
+}
+private struct SyncSettings: View {
+    let sync: ComputerSync
+    @AppStorage(AppSettings.syncLocation) private var location = SyncLocation.off.rawValue
+    @AppStorage(AppSettings.syncFolder) private var folder = ""
+
+    var body: some View {
+        Form {
+            Picker("Sync the computer list through", selection: $location) {
+                ForEach(SyncLocation.allCases, id: \.self) { location in
+                    Text(location.title).tag(location.rawValue)
+                }
+            }
+            if location == SyncLocation.folder.rawValue {
+                LabeledContent("Folder") {
+                    HStack {
+                        Text(folder.isEmpty ? "None" : (folder as NSString).abbreviatingWithTildeInPath)
+                            .truncationMode(.middle)
+                        Button("Choose…", action: chooseFolder)
+                    }
+                }
+            }
+            if let problem = sync.problem {
+                Text("The last sync failed: \(problem)")
+                    .foregroundStyle(.red)
+            } else if let lastSync = sync.lastSync {
+                Text("Synced \(lastSync.formatted(date: .omitted, time: .standard)).")
+                    .foregroundStyle(.secondary)
+            }
+            Text("Computers, their settings, tags, and shared keyboard profiles sync to the other Macs that use the same place. Pairings and passwords stay on each Mac, so each Mac signs in once.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .onChange(of: location) { sync.restart() }
+        .onChange(of: folder) { sync.restart() }
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Sync Here"
+        if panel.runModal() == .OK, let url = panel.url {
+            folder = url.path
+        }
     }
 }
