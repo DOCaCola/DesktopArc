@@ -64,6 +64,8 @@ enum AppSettings {
     static let syncLocation = "syncLocation"
     /// Path of the folder for `SyncLocation.folder`, empty until the user chooses one.
     static let syncFolder = "syncFolder"
+    /// Crash reports from macOS are kept for diagnostic logs.
+    static let keepsCrashReports = "keepsCrashReports"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -85,6 +87,7 @@ enum AppSettings {
             inputTrailMilliseconds: 0,
             syncLocation: SyncLocation.off.rawValue,
             syncFolder: "",
+            keepsCrashReports: false,
         ])
     }
 }
@@ -151,6 +154,7 @@ private struct GeneralSettings: View {
     @AppStorage(AppSettings.sharesUniversalClipboard) private var sharesUniversalClipboard = false
     @AppStorage(AppSettings.startsObserving) private var startsObserving = false
     @AppStorage(AppSettings.presentsWithoutVerticalSync) private var presentsWithoutVerticalSync = false
+    @AppStorage(AppSettings.keepsCrashReports) private var keepsCrashReports = false
 
     var body: some View {
         Form {
@@ -176,6 +180,12 @@ private struct GeneralSettings: View {
                 Button("Open Privacy & Security…") {
                     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension")!)
                 }
+            }
+            Section("Crash Reports") {
+                Toggle("Keep crash reports for diagnostic logs", isOn: $keepsCrashReports)
+                Text("After a crash, macOS hands DesktopArc a report when it starts again. Help > Save Diagnostic Log adds the latest reports, and they leave this Mac only when you attach that log to a bug report.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
         }
     }
