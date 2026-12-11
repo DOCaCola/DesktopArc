@@ -53,7 +53,7 @@ use arc_proto::v1::{
 };
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
-use arc_transport::{ReceivedVideo, Route, Transport, TransportConfig, TransportEvent, VideoCodec};
+use arc_transport::{CandidatePolicy, ReceivedVideo, Route, Transport, TransportConfig, TransportEvent, VideoCodec};
 use crossbeam_channel::{Receiver, RecvTimeoutError, at, never, select, tick};
 
 use crate::audio::{self, MicrophoneSender, SoundReceiver};
@@ -833,7 +833,9 @@ impl Worker {
             // Hosts send these events, which concern outgoing media.
             TransportEvent::KeyframeRequest { .. }
             | TransportEvent::BitrateEstimate { .. }
-            | TransportEvent::CaptureAdmission { .. } => {}
+            | TransportEvent::CaptureAdmission { .. }
+            // Direct-mode sessions have no STUN or TURN servers, so only the end of gathering arrives.
+            | TransportEvent::LocalCandidate(_) => {}
         }
         Ok(())
     }
@@ -1275,7 +1277,13 @@ fn open_link(
     pinned: Option<Fingerprint>,
 ) -> anyhow::Result<(Signaling, Transport)> {
     let signaling = runtime.block_on(signaling::connect(&config.host, config.port, pinned))?;
-    let transport = Transport::start(TransportConfig { ice_ports: 0..=0, initial_bitrate_kbps: INITIAL_BITRATE_KBPS })?;
+    let transport = Transport::start(TransportConfig {
+        ice_ports: 0..=0,
+        initial_bitrate_kbps: INITIAL_BITRATE_KBPS,
+        ice_servers: Vec::new(),
+        candidate_policy: CandidatePolicy::All,
+        proxy: None,
+    })?;
     signaling.send(Signal::Hello {
         device_key: encode_device_key(key.verifying_key()),
         device_name: config.device_name.clone(),

@@ -15,10 +15,11 @@ use str0m::stats::PeerStats;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::admission::SendBudget;
+use crate::relay::{RelayOutput, Relays, StreamData};
 use crate::sockets::{HostSockets, Packet};
 use crate::{
-    AudioPacket, Command, MediaOffer, PathStatistics, ReceivedAudio, ReceivedVideo, Route, TransportConfig,
-    TransportError, TransportEvent, VideoCodec, VideoFrame,
+    AudioPacket, CandidatePolicy, Command, MediaOffer, PathStatistics, ReceivedAudio, ReceivedVideo, Route,
+    TransportConfig, TransportError, TransportEvent, VideoCodec, VideoFrame,
 };
 
 /// How often str0m reports the connection's statistics.
@@ -34,6 +35,9 @@ const SCTP_SEND_BUFFER: usize = 1024 * 1024;
 pub(crate) struct Engine {
     rtc: Rtc,
     sockets: HostSockets,
+    relays: Relays,
+    /// Data from the TCP connections of relays.
+    streams: Receiver<StreamData>,
     events: Sender<TransportEvent>,
     channels: HashMap<ChannelId, Channel>,
     channel_ids: HashMap<Channel, ChannelId>,
@@ -52,6 +56,7 @@ impl Engine {
     pub fn new(
         config: &TransportConfig,
         sockets: HostSockets,
+        servers: usize,
         events: Sender<TransportEvent>,
     ) -> Result<Engine, TransportError> {
         let now = Instant::now();
@@ -65,13 +70,19 @@ impl Engine {
             .set_stats_interval(Some(STATISTICS_INTERVAL))
             .set_sctp_max_buffered_amount(SCTP_SEND_BUFFER)
             .build(now);
-        for address in sockets.addresses() {
-            let candidate = Candidate::host(address, "udp").map_err(rtc_error)?;
-            rtc.add_local_candidate(candidate);
+        // Relay only keeps the host's addresses out of the session description.
+        if config.candidate_policy != CandidatePolicy::RelayOnly {
+            for address in sockets.addresses() {
+                let candidate = Candidate::host(address, "udp").map_err(rtc_error)?;
+                rtc.add_local_candidate(candidate);
+            }
         }
+        let (stream_tx, streams) = crossbeam_channel::unbounded();
         Ok(Engine {
             rtc,
             sockets,
+            relays: Relays::new(servers, stream_tx),
+            streams,
             events,
             channels: HashMap::new(),
             channel_ids: HashMap::new(),
@@ -95,6 +106,9 @@ impl Engine {
             // Acknowledgements that arrived with the last input free room in
             // the send buffer for queued messages.
             self.flush_outgoing();
+            if let Err(error) = self.relay_outputs() {
+                tracing::warn!(%error, "relayed input failed");
+            }
             // Every mutation is followed by a full drain, as str0m requires.
             let deadline = match self.drain() {
                 Ok(deadline) => deadline,
@@ -106,7 +120,12 @@ impl Engine {
             if !self.rtc.is_alive() {
                 break;
             }
+            // Sending through a relay can bring a candidate.
+            if self.relays.has_output() {
+                continue;
+            }
             let deadline = self.budget.resume_at().map_or(deadline, |resume| resume.min(deadline));
+            let deadline = self.relays.deadline().map_or(deadline, |wake| wake.min(deadline));
             // A deadline that already passed means str0m has work due, such as
             // frames waiting for packetization, one per timeout. Waiting even
             // 1 ms would last a whole timer tick, 15.6 ms by default on Windows,
@@ -121,16 +140,48 @@ impl Engine {
                     Ok(packet) => self.receive(packet),
                     Err(_) => break,
                 },
+                recv(self.streams) -> stream => {
+                    if let Ok(stream) = stream {
+                        self.relays.receive_stream(stream, &self.sockets, Instant::now());
+                    }
+                    Ok(())
+                }
                 default(wait) => self.timeout(),
             };
             if let Err(error) = result {
                 tracing::warn!(%error, "transport input failed");
             }
         }
+        self.relays.close(&self.sockets);
         let _ = self.events.send(TransportEvent::Closed);
     }
 
+    /// Hands candidates and relayed datagrams to str0m and the session.
+    fn relay_outputs(&mut self) -> Result<(), TransportError> {
+        while let Some(output) = self.relays.next_output() {
+            match output {
+                RelayOutput::Candidate(candidate) => {
+                    if let Some(added) = self.rtc.add_local_candidate(candidate) {
+                        let line = added.to_sdp_string();
+                        self.emit(TransportEvent::LocalCandidate(Some(line)));
+                    }
+                }
+                RelayOutput::Received { source, destination, data } => {
+                    let contents = data.as_slice().try_into().map_err(rtc_error)?;
+                    let input =
+                        Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination, contents });
+                    self.rtc.handle_input(input).map_err(rtc_error)?;
+                }
+                RelayOutput::GatheringDone => self.emit(TransportEvent::LocalCandidate(None)),
+            }
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, packet: Packet) -> Result<(), TransportError> {
+        if self.relays.receive(&packet, &self.sockets, Instant::now()) {
+            return Ok(());
+        }
         let contents = packet.data.as_slice().try_into().map_err(rtc_error)?;
         let input = Input::Receive(
             Instant::now(),
@@ -144,6 +195,7 @@ impl Engine {
         if let Some(paused) = self.budget.poll(now) {
             self.emit(TransportEvent::CaptureAdmission { paused });
         }
+        self.relays.poll(&self.sockets, now);
         self.rtc.handle_input(Input::Timeout(now)).map_err(rtc_error)
     }
 
@@ -168,6 +220,13 @@ impl Engine {
             Command::SetDesiredBitrate { desired_kbps } => {
                 self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(desired_kbps as u64));
             }
+            Command::AddRemoteCandidate { candidate: Some(line) } => {
+                let candidate = Candidate::from_sdp_string(&line).map_err(rtc_error)?;
+                self.rtc.add_remote_candidate(candidate);
+            }
+            // str0m keeps checking the pairs it has, so the end of the peer's candidates changes nothing.
+            Command::AddRemoteCandidate { candidate: None } => {}
+            Command::Gathered(gathered) => self.relays.gathered(gathered, &self.sockets, Instant::now()),
             Command::Close => {}
         }
         Ok(())
@@ -353,7 +412,10 @@ impl Engine {
             match self.rtc.poll_output().map_err(rtc_error)? {
                 Output::Timeout(deadline) => return Ok(deadline),
                 Output::Transmit(transmit) => {
-                    self.sockets.send(transmit.source, transmit.destination, &transmit.contents)
+                    let (source, destination) = (transmit.source, transmit.destination);
+                    if !self.relays.send(source, destination, &transmit.contents, &self.sockets, Instant::now()) {
+                        self.sockets.send(source, destination, &transmit.contents)
+                    }
                 }
                 Output::Event(event) => self.event(event),
             }
