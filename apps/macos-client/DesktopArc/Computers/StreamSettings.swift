@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import SwiftUI
+import VideoToolbox
 
 /// How the host sets the video bitrate. Rates are in Mbps.
 enum BandwidthSetting: Codable, Hashable {
@@ -42,21 +43,36 @@ enum QualitySetting: String, Codable, CaseIterable {
 
 /// The video codec a session asks the host for.
 enum CodecSetting: String, Codable, CaseIterable {
-    /// HEVC where the host can encode it, else H.264.
+    /// AV1 where this Mac decodes it in hardware and the host encodes it,
+    /// else HEVC where the host encodes it, else H.264.
     case automatic
     case h264
+    case hevc
+    case av1
+
+    /// This Mac decodes AV1 in hardware, which Apple silicon does from the M3 on.
+    static let decodesAV1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
 
     var title: String {
         switch self {
         case .automatic: "Automatic"
         case .h264: "H.264"
+        case .hevc: "HEVC"
+        case .av1: "AV1"
         }
+    }
+
+    /// AV1 needs a hardware decoder on this Mac.
+    var isAvailable: Bool {
+        self != .av1 || Self.decodesAV1
     }
 
     var preference: CodecPreference {
         switch self {
         case .automatic: .automatic
         case .h264: .h264
+        case .hevc: .hevc
+        case .av1: .av1
         }
     }
 }

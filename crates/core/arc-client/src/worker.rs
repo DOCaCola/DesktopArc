@@ -780,8 +780,13 @@ impl Worker {
             ..Default::default()
         };
         let codecs = match self.config.codec {
-            CodecPreference::Automatic => vec![decoder(Codec::H264), decoder(Codec::Hevc)],
+            CodecPreference::Automatic if self.config.decodes_av1 => {
+                vec![decoder(Codec::Av1), decoder(Codec::Hevc), decoder(Codec::H264)]
+            }
+            CodecPreference::Automatic => vec![decoder(Codec::Hevc), decoder(Codec::H264)],
             CodecPreference::H264 => vec![decoder(Codec::H264)],
+            CodecPreference::Hevc => vec![decoder(Codec::Hevc)],
+            CodecPreference::Av1 => vec![decoder(Codec::Av1)],
         };
         let platform = if cfg!(target_os = "macos") { Platform::Macos } else { Platform::Windows };
         self.send_control(Body::Hello(arc_proto::v1::Hello {
@@ -1077,6 +1082,7 @@ impl Worker {
         let codec = match video.codec {
             VideoCodec::H264 => Codec::H264,
             VideoCodec::Hevc => Codec::Hevc,
+            VideoCodec::Av1 => Codec::Av1,
         };
         let frame = Frame {
             display,
@@ -1262,6 +1268,7 @@ fn virtual_display_offer(offer: &DisplayOffer) -> Option<VirtualDisplayOffer> {
 fn streamed_info(streamed: StreamedDisplay) -> StreamedDisplayInfo {
     let codec = match Codec::try_from(streamed.codec) {
         Ok(Codec::Hevc) => VideoCodecKind::Hevc,
+        Ok(Codec::Av1) => VideoCodecKind::Av1,
         _ => VideoCodecKind::H264,
     };
     StreamedDisplayInfo {

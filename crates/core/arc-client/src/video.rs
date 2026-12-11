@@ -11,9 +11,10 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-/// Receives one access unit in Annex B. `codec` is 1 for H.264 and 2 for
-/// HEVC. `capture_us` is the host's capture time in microseconds. `data` is
-/// valid only during the call.
+/// Receives one access unit in Annex B for H.264, `codec` 1, and HEVC,
+/// `codec` 2, or one temporal unit of OBUs with their sizes for AV1,
+/// `codec` 3. `capture_us` is the host's capture time in microseconds.
+/// `data` is valid only during the call.
 pub type VideoCallback = unsafe extern "C" fn(
     context: *mut c_void,
     display: u32,

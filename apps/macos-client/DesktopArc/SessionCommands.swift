@@ -95,6 +95,7 @@ private struct SessionMenu: View {
         Picker("Codec for Next Connection", selection: codec) {
             ForEach(CodecSetting.allCases, id: \.self) { codec in
                 Text(codec.title).tag(codec)
+                    .disabled(!codec.isAvailable)
             }
         }
         .disabled(session == nil)

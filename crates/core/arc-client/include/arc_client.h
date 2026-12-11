@@ -14,9 +14,10 @@
 extern "C" {
 #endif
 
-// Receives one access unit in Annex B on the session's thread.
-// codec is 1 for H.264 and 2 for HEVC. capture_us is the host's capture time
-// in microseconds. data is valid only during the call. Frames of a display
+// Receives one access unit on the session's thread, in Annex B for H.264
+// (codec 1) and HEVC (codec 2), and as one temporal unit of OBUs with their
+// sizes for AV1 (codec 3). capture_us is the host's capture time in
+// microseconds. data is valid only during the call. Frames of a display
 // start with a keyframe, and after packet loss the next frame delivered is
 // a keyframe again.
 typedef void (*ArcVideoCallback)(void *context, uint32_t display, uint32_t codec, bool keyframe,

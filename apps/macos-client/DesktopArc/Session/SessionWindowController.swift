@@ -361,7 +361,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             keyPath: keyPath,
             deviceName: Host.current().localizedName ?? "Mac",
             pinnedFingerprint: computer.pinnedFingerprint,
-            codec: (menuState.stream.codec ?? .automatic).preference,
+            codec: Self.codec(menuState.stream.codec ?? .automatic).preference,
+            decodesAv1: CodecSetting.decodesAV1,
             clipboard: menuState.clipboard.options,
             files: menuState.fileTransfer.options,
             startObserving: menuState.isObserving,
@@ -1376,6 +1377,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
+    /// The codec setting the session asks for. Computers sync between Macs,
+    /// and a Mac without an AV1 decoder asks for Automatic in place of AV1.
+    private static func codec(_ setting: CodecSetting) -> CodecSetting {
+        setting.isAvailable ? setting : .automatic
+    }
+
     /// The Mac's screens for the host's mode list, the window's screen first.
     private static func clientScreens(first: NSScreen?) -> [ClientScreenInfo] {
         let screens = NSScreen.screens
@@ -1900,13 +1907,14 @@ private func receiveAccessUnit(
     length: Int
 ) {
     let decoders = Unmanaged<DisplayDecoders>.fromOpaque(context!).takeUnretainedValue()
+    let data = UnsafeRawBufferPointer(start: data, count: length)
     // The host numbers at most four displays, by their place in the request.
-    decoders.decoders[Int(display)].decode(
-        UnsafeRawBufferPointer(start: data, count: length),
-        codec: VideoCodecID(rawValue: codec)!,
-        keyframe: keyframe,
-        captureMicroseconds: captureMicroseconds
-    )
+    let decoder = decoders.decoders[Int(display)]
+    if codec == AV1.codecID {
+        decoder.decodeAV1(data, keyframe: keyframe, captureMicroseconds: captureMicroseconds)
+    } else {
+        decoder.decode(data, codec: VideoCodecID(rawValue: codec)!, keyframe: keyframe, captureMicroseconds: captureMicroseconds)
+    }
 }
 
 /// Receives session callbacks on the session's thread and moves them to the

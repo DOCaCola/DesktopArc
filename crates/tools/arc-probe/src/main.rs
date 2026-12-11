@@ -68,9 +68,10 @@ struct Args {
     /// Hex fingerprint of the host key, which the probe prints on first use.
     #[arg(long)]
     pin: Option<String>,
-    /// Offer H.264 only.
-    #[arg(long)]
-    h264_only: bool,
+    /// The codecs to offer, automatic, h264, hevc, or av1. Automatic offers
+    /// AV1, HEVC, and H.264.
+    #[arg(long, value_parser = parse_codec, default_value = "automatic")]
+    codec: CodecPreference,
     /// Moves the host pointer across the middle of the display once video runs.
     #[arg(long)]
     move_pointer: bool,
@@ -378,7 +379,8 @@ fn main() -> anyhow::Result<()> {
         key_path,
         device_name: "arc-probe".into(),
         pinned_fingerprint: args.pin.clone(),
-        codec: if args.h264_only { CodecPreference::H264 } else { CodecPreference::Automatic },
+        codec: args.codec,
+        decodes_av1: true,
         clipboard: ClipboardOptions {
             send_to_host: args.clipboard.is_some() || !args.copy.is_empty(),
             receive_from_host: true,
@@ -722,5 +724,15 @@ fn parse_quality(text: &str) -> Result<QualityPreference, String> {
         "smoothness" => Ok(QualityPreference::Smoothness),
         "sharpness" => Ok(QualityPreference::Sharpness),
         other => Err(format!("{other}: use balanced, smoothness or sharpness")),
+    }
+}
+
+fn parse_codec(text: &str) -> Result<CodecPreference, String> {
+    match text {
+        "automatic" => Ok(CodecPreference::Automatic),
+        "h264" => Ok(CodecPreference::H264),
+        "hevc" => Ok(CodecPreference::Hevc),
+        "av1" => Ok(CodecPreference::Av1),
+        other => Err(format!("{other}: use automatic, h264, hevc or av1")),
     }
 }

@@ -45,6 +45,9 @@ pub enum TransportError {
 pub enum VideoCodec {
     H264,
     Hevc,
+    /// Temporal units of OBUs that carry their sizes, the low overhead
+    /// bitstream format.
+    Av1,
 }
 
 #[derive(Clone, Debug)]
@@ -56,7 +59,7 @@ pub struct TransportConfig {
     pub initial_bitrate_kbps: u32,
 }
 
-/// One encoded access unit in Annex B.
+/// One encoded access unit in Annex B, or one AV1 temporal unit.
 #[derive(Debug)]
 pub struct VideoFrame {
     pub display: u32,
@@ -80,7 +83,7 @@ pub struct MediaOffer {
     pub video_mids: Vec<(u32, String)>,
 }
 
-/// One video access unit the client received, in Annex B.
+/// One video access unit the client received, in Annex B, or one AV1 temporal unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceivedVideo {
     /// Mid of the track, which the host maps to a display in its display status.

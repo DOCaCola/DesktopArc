@@ -2,9 +2,10 @@
 
 use arc_proto::v1::{Codec, CodecCapability};
 
-/// Codecs in the host's order of preference. HEVC gives the same quality at
-/// a lower bitrate, and H.264 decodes everywhere.
-const PREFERENCE: [Codec; 2] = [Codec::Hevc, Codec::H264];
+/// Codecs in the host's order of preference. AV1 gives the same quality at
+/// a lower bitrate than HEVC, HEVC at a lower bitrate than H.264, and H.264
+/// decodes everywhere. Clients offer AV1 only where hardware decodes it.
+const PREFERENCE: [Codec; 3] = [Codec::Av1, Codec::Hevc, Codec::H264];
 
 /// Picks the codec for a display from the intersection of host encoders and
 /// client decoders. Returns the host encoder's capability.
