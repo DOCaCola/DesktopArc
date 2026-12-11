@@ -119,6 +119,11 @@ pub(crate) enum Gathered {
         tls: Option<(ServerName<'static>, Arc<rustls::ClientConfig>)>,
         credentials: TurnCredentials,
     },
+    /// A router port mapping of the ICE socket at `local`.
+    Mapped {
+        local: SocketAddr,
+        external: SocketAddr,
+    },
     Failed {
         server: String,
         error: String,
@@ -340,6 +345,13 @@ impl Relays {
             }
             Gathered::Failed { server, error } => {
                 tracing::info!(%server, %error, "server unreachable for ICE candidates");
+                self.settle();
+            }
+            Gathered::Mapped { local, external } => {
+                match Candidate::server_reflexive(external, local, "udp") {
+                    Ok(candidate) => self.outputs.push_back(RelayOutput::Candidate(candidate)),
+                    Err(error) => tracing::debug!(%error, %external, "port-mapped address unusable"),
+                }
                 self.settle();
             }
         }

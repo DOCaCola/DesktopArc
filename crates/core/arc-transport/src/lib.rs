@@ -3,7 +3,7 @@
 //! The WebRTC peer connection of a session, design documents 02, 04, and 05.
 //!
 //! str0m performs no I/O, so this crate binds the UDP sockets, gathers host,
-//! server-reflexive, and relayed candidates, and runs str0m on its own
+//! server-reflexive, port-mapped, and relayed candidates, and runs str0m on its own
 //! thread. The thread follows str0m's rule that every mutation is followed by
 //! draining `poll_output` until it returns a timeout. Callers talk to the
 //! thread through [`Transport`].
@@ -14,6 +14,7 @@
 
 mod admission;
 mod engine;
+mod portmap;
 mod proxy;
 mod relay;
 mod sockets;
@@ -71,6 +72,10 @@ pub struct TransportConfig {
     /// HTTP proxy such as `http://user:password@proxy.example.com:8080` for
     /// TURN over TCP and TLS. UDP never goes through it.
     pub proxy: Option<String>,
+    /// Ask the router for a UDP mapping of the ICE socket through PCP,
+    /// NAT-PMP, or UPnP IGD and offer the mapped address, design document 05.
+    /// Hosts of brokered sessions turn it on. Relay only leaves it out.
+    pub port_mapping: bool,
 }
 
 /// A STUN or TURN server, design document 19.
@@ -88,10 +93,10 @@ pub struct IceServer {
 /// design document 19.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CandidatePolicy {
-    /// Host, server-reflexive, and relayed candidates.
+    /// Host, server-reflexive, port-mapped, and relayed candidates.
     #[default]
     All,
-    /// Host and server-reflexive candidates.
+    /// Host, server-reflexive, and port-mapped candidates.
     DirectOnly,
     /// Relayed candidates.
     RelayOnly,
@@ -277,7 +282,11 @@ impl Transport {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let servers = relay::start_gathering(&config, &command_tx)?;
-        let engine = engine::Engine::new(&config, sockets, servers, event_tx)?;
+        let port_mapping = (config.port_mapping && config.candidate_policy != CandidatePolicy::RelayOnly)
+            .then(|| portmap::start(&local_addresses, &command_tx))
+            .transpose()?;
+        let gatherers = servers + usize::from(port_mapping.is_some());
+        let engine = engine::Engine::new(&config, sockets, gatherers, port_mapping, event_tx)?;
         let thread = std::thread::Builder::new().name("arc-transport".into()).spawn(move || engine.run(command_rx))?;
         Ok(Transport { commands: command_tx, events: event_rx, local_addresses, thread: Some(thread) })
     }

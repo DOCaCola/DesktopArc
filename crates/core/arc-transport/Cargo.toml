@@ -12,6 +12,9 @@ arc-proto.workspace = true
 crossbeam-channel.workspace = true
 data-encoding.workspace = true
 if-addrs.workspace = true
+igd-next.workspace = true
+netdev.workspace = true
+rand.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
 stun-proto.workspace = true
@@ -28,3 +31,6 @@ windows.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 str0m = { workspace = true, features = ["apple-crypto"] }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
