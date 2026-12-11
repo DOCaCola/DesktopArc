@@ -138,6 +138,9 @@ struct Computer: Identifiable, Codable, Hashable {
     var sound: SoundSettings?
     /// SF Symbol of the computer in the computer list, nil for the symbol of its platform.
     var icon: String?
+    /// When the fields that other Macs share last changed, for the sync of
+    /// the computer list. Nil for computers no change touched since sync existed.
+    var modified: Date?
 
     init(name: String, address: String, port: UInt16) {
         self.name = name
@@ -145,6 +148,16 @@ struct Computer: Identifiable, Codable, Hashable {
         self.port = port
         userName = ""
         isPaired = false
+    }
+
+    /// The computer without what belongs to this Mac alone, its pairing,
+    /// its last connection, and its last presence on this Mac's network.
+    var sharedFields: Computer {
+        var shared = self
+        shared.isPaired = false
+        shared.lastConnected = nil
+        shared.lastSeen = nil
+        return shared
     }
 }
 
@@ -154,25 +167,41 @@ struct SharedKeyboardProfile: Identifiable, Codable, Hashable {
     var id = UUID()
     var name: String
     var settings: KeyboardSettings
+    /// When the profile last changed, for the sync of the computer list.
+    var modified: Date?
 }
 
-/// Saved computers, kept in the user defaults.
+/// Saved computers, kept in the user defaults and synced to other Macs
+/// through `ComputerSync`.
 @MainActor
 @Observable
 final class ComputerStore {
     private static let defaultsKey = "computers"
     private static let keyboardProfilesKey = "keyboardProfiles"
+    private static let deletionsKey = "computerDeletions"
     private static let recentAddressesKey = "recentAddresses"
     private static let recentAddressLimit = 10
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "computers")
 
     private(set) var computers: [Computer] = []
     private(set) var keyboardProfiles: [SharedKeyboardProfile] = []
+    /// When computers and keyboard profiles were deleted, by their IDs, so
+    /// the sync removes them on other Macs too.
+    private(set) var deletions: [String: Date] = [:]
     /// Addresses of Quick Connect sessions, the latest first.
     private(set) var recentAddresses: [String]
+    /// Called after every change of the computers, the profiles, or the deletions.
+    @ObservationIgnored var onChange: (() -> Void)?
 
     init() {
         recentAddresses = UserDefaults.standard.stringArray(forKey: Self.recentAddressesKey) ?? []
+        if let data = UserDefaults.standard.data(forKey: Self.deletionsKey) {
+            do {
+                deletions = try JSONDecoder().decode([String: Date].self, from: data)
+            } catch {
+                Self.logger.error("Deleted computers could not be read: \(error)")
+            }
+        }
         if let data = UserDefaults.standard.data(forKey: Self.keyboardProfilesKey) {
             do {
                 keyboardProfiles = try JSONDecoder().decode([SharedKeyboardProfile].self, from: data)
@@ -191,9 +220,12 @@ final class ComputerStore {
 
     func save(_ computer: Computer) {
         if let index = computers.firstIndex(where: { $0.id == computer.id }) {
+            let before = computers[index]
             computers[index] = computer
+            stampIfShared(index, before: before)
         } else {
             computers.append(computer)
+            computers[computers.count - 1].modified = .now
         }
         persist()
     }
@@ -202,8 +234,19 @@ final class ComputerStore {
     /// meantime stay. A computer the user deleted stays deleted.
     func update(_ id: Computer.ID, _ change: (inout Computer) -> Void) {
         guard let index = computers.firstIndex(where: { $0.id == id }) else { return }
+        let before = computers[index]
         change(&computers[index])
+        stampIfShared(index, before: before)
         persist()
+    }
+
+    /// Dates a change that other Macs see, so the sync prefers it.
+    private func stampIfShared(_ index: Int, before: Computer) {
+        var after = computers[index].sharedFields
+        after.modified = before.modified
+        if after != before.sharedFields {
+            computers[index].modified = .now
+        }
     }
 
     /// Saved computers by their last connection, the latest first.
@@ -217,6 +260,7 @@ final class ComputerStore {
         copy.id = UUID()
         copy.name = "\(computer.name) Copy"
         copy.lastConnected = nil
+        copy.modified = .now
         let index = computers.firstIndex { $0.id == computer.id }!
         computers.insert(copy, at: index + 1)
         persist()
@@ -224,11 +268,16 @@ final class ComputerStore {
 
     func remove(_ computer: Computer) {
         computers.removeAll { $0.id == computer.id }
+        deletions[computer.id.uuidString] = .now
         persist()
+        Self.deletePassword(of: computer.id)
+    }
+
+    private static func deletePassword(of id: Computer.ID) {
         do {
-            try PasswordStore.deletePassword(for: computer.id)
+            try PasswordStore.deletePassword(for: id)
         } catch {
-            Self.logger.error("Password of a removed computer could not be deleted: \(error)")
+            logger.error("Password of a removed computer could not be deleted: \(error)")
         }
     }
 
@@ -254,6 +303,7 @@ final class ComputerStore {
         let profileID = computers.first { $0.id == computerID }?.keyboardProfileID
         if let index = keyboardProfiles.firstIndex(where: { $0.id == profileID }) {
             keyboardProfiles[index].settings = settings
+            keyboardProfiles[index].modified = .now
             persistKeyboardProfiles()
         } else {
             update(computerID) { $0.keyboard = settings }
@@ -261,6 +311,8 @@ final class ComputerStore {
     }
 
     func saveKeyboardProfile(_ profile: SharedKeyboardProfile) {
+        var profile = profile
+        profile.modified = .now
         if let index = keyboardProfiles.firstIndex(where: { $0.id == profile.id }) {
             keyboardProfiles[index] = profile
         } else {
@@ -276,18 +328,61 @@ final class ComputerStore {
             computers[index].keyboardProfileID = nil
         }
         keyboardProfiles.removeAll { $0.id == profile.id }
+        deletions[profile.id.uuidString] = .now
         persist()
         persistKeyboardProfiles()
     }
 
+    /// What the sync shares with other Macs.
+    var synced: SyncedComputers {
+        SyncedComputers(computers: computers.map(\.sharedFields), keyboardProfiles: keyboardProfiles, deletions: deletions)
+    }
+
+    /// Takes the list that the sync merged from this Mac's and the other
+    /// Macs' changes. Computers keep what belongs to this Mac alone, and the
+    /// passwords of computers that another Mac deleted go too.
+    func applySynced(_ synced: SyncedComputers) {
+        let merged = synced.computers.map { computer in
+            var merged = computer
+            let local = computers.first { $0.id == computer.id }
+            merged.isPaired = local?.isPaired ?? false
+            merged.lastConnected = local?.lastConnected
+            merged.lastSeen = local?.lastSeen
+            return merged
+        }
+        guard merged != computers || synced.keyboardProfiles != keyboardProfiles || synced.deletions != deletions else {
+            return
+        }
+        let mergedIDs = Set(merged.map(\.id))
+        for computer in computers where !mergedIDs.contains(computer.id) {
+            Self.deletePassword(of: computer.id)
+        }
+        computers = merged
+        keyboardProfiles = synced.keyboardProfiles
+        deletions = synced.deletions
+        writeComputers()
+        writeKeyboardProfiles()
+    }
+
     private func persistKeyboardProfiles() {
+        writeKeyboardProfiles()
+        onChange?()
+    }
+
+    private func persist() {
+        writeComputers()
+        onChange?()
+    }
+
+    private func writeKeyboardProfiles() {
         // Encoding plain strings and numbers cannot fail.
         UserDefaults.standard.set(try! JSONEncoder().encode(keyboardProfiles), forKey: Self.keyboardProfilesKey)
     }
 
-    private func persist() {
+    private func writeComputers() {
         // Encoding plain strings and numbers cannot fail.
         UserDefaults.standard.set(try! JSONEncoder().encode(computers), forKey: Self.defaultsKey)
+        UserDefaults.standard.set(try! JSONEncoder().encode(deletions), forKey: Self.deletionsKey)
         ComputerSpotlight.index(computers)
     }
 }

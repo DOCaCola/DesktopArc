@@ -39,7 +39,7 @@ struct DesktopArcApp: App {
             }
         }
         Settings {
-            SettingsView(computers: appDelegate.computers)
+            SettingsView(computers: appDelegate.computers, sync: appDelegate.sync)
         }
     }
 }
@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let dockMenuLimit = 8
 
     let computers: ComputerStore
+    let sync: ComputerSync
     let nearby = NearbyComputers()
     let windows: SessionWindows
     let computerList = ComputerListState()
@@ -59,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startLogging()
         AppSettings.registerDefaults()
         computers = ComputerStore()
+        sync = ComputerSync(store: computers)
         windows = SessionWindows(computers: computers, nearby: nearby)
         super.init()
     }
