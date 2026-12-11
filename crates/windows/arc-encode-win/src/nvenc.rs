@@ -88,16 +88,19 @@ fn zeroed<T>() -> T {
     unsafe { std::mem::zeroed() }
 }
 
-/// The driver's function list, loaded once per process.
-struct Api(NV_ENCODE_API_FUNCTION_LIST);
+/// The driver's function list and the entry point that fills it, loaded once per process.
+struct Api {
+    functions: NV_ENCODE_API_FUNCTION_LIST,
+    create_instance: CreateInstance,
+}
 
 // The list holds function pointers into the driver, which every thread may call.
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
-fn api() -> Result<&'static NV_ENCODE_API_FUNCTION_LIST, EncodeError> {
+fn api() -> Result<&'static Api, EncodeError> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
-    API.get_or_init(load).as_ref().map(|api| &api.0).map_err(|reason| EncodeError::NvencUnavailable(reason.clone()))
+    API.get_or_init(load).as_ref().map_err(|reason| EncodeError::NvencUnavailable(reason.clone()))
 }
 
 type GetMaxSupportedVersion = unsafe extern "system" fn(*mut u32) -> NVENCSTATUS;
@@ -126,13 +129,19 @@ fn load() -> Result<Api, String> {
             version & 0xf
         ));
     }
+    Ok(Api { functions: instance(create_instance)?, create_instance })
+}
+
+/// Fills a function list for this API version, which also makes it the
+/// version of the driver library for the whole process.
+fn instance(create_instance: CreateInstance) -> Result<NV_ENCODE_API_FUNCTION_LIST, String> {
     let mut functions: NV_ENCODE_API_FUNCTION_LIST = zeroed();
     functions.version = FUNCTION_LIST_VER;
     let status = unsafe { create_instance(&mut functions) };
     if status != NV_ENC_SUCCESS {
         return Err(format!("NvEncodeAPICreateInstance failed with status {status}"));
     }
-    Ok(Api(functions))
+    Ok(functions)
 }
 
 /// An encode session on a D3D11 device.
@@ -144,6 +153,12 @@ struct Session {
 impl Session {
     fn open(device: &ID3D11Device) -> Result<Session, EncodeError> {
         let api = api()?;
+        // NVIDIA's Media Foundation encoders set the driver library's API
+        // version to their own when they activate in this process, after
+        // which sessions of this version fail to open with
+        // NV_ENC_ERR_INVALID_VERSION. Creating an instance sets it back.
+        instance(api.create_instance).map_err(EncodeError::NvencUnavailable)?;
+        let api = &api.functions;
         let mut params: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS = zeroed();
         params.version = OPEN_ENCODE_SESSION_EX_PARAMS_VER;
         params.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;

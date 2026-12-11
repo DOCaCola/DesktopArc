@@ -37,14 +37,20 @@ const RESPONSE: u8 = 0x80;
 const UDP: u8 = 17;
 
 enum Protocol {
-    Pcp { nonce: [u8; 12] },
-    NatPmp,
+    /// Routers answer renewals and deletions only from the source port of
+    /// the request that created the mapping, so the mapping keeps its socket.
+    Pcp {
+        socket: UdpSocket,
+        nonce: [u8; 12],
+    },
+    NatPmp {
+        socket: UdpSocket,
+    },
     Upnp(igd_next::Gateway),
 }
 
 struct Mapping {
     protocol: Protocol,
-    gateway: Ipv4Addr,
     local: SocketAddrV4,
     external: SocketAddrV4,
     /// Seconds the router granted, 0 for a mapping without expiry.
@@ -116,12 +122,19 @@ fn create(locals: &[SocketAddrV4]) -> Result<Mapping, String> {
         .find(|local| IpAddr::V4(*local.ip()) == source)
         .ok_or_else(|| format!("no ICE socket on {source}, the address that reaches the gateway {gateway}"))?;
 
-    let pcp = match pcp_map(gateway, local, rand::random(), LEASE, None) {
-        Ok(mapping) => return Ok(mapping),
+    let socket = server_socket(gateway, local)?;
+    let nonce = rand::random();
+    let pcp = match pcp_map(&socket, local, nonce, LEASE, None) {
+        Ok((external, lifetime)) => {
+            return Ok(Mapping { protocol: Protocol::Pcp { socket, nonce }, local, external, lifetime });
+        }
         Err(error) => error,
     };
-    let nat_pmp = match nat_pmp_map(gateway, local, LEASE, local.port()) {
-        Ok(mapping) => return Ok(mapping),
+    let socket = server_socket(gateway, local)?;
+    let nat_pmp = match nat_pmp_map(&socket, local, LEASE, local.port()) {
+        Ok((external, lifetime)) => {
+            return Ok(Mapping { protocol: Protocol::NatPmp { socket }, local, external, lifetime });
+        }
         Err(error) => error,
     };
     let upnp = match upnp_map(local) {
@@ -129,6 +142,13 @@ fn create(locals: &[SocketAddrV4]) -> Result<Mapping, String> {
         Err(error) => error,
     };
     Err(format!("the router at {gateway} made no mapping (PCP: {pcp}, NAT-PMP: {nat_pmp}, UPnP: {upnp})"))
+}
+
+/// A socket on the ICE socket's address that talks to the gateway's PCP and NAT-PMP port.
+fn server_socket(gateway: Ipv4Addr, local: SocketAddrV4) -> Result<UdpSocket, String> {
+    let socket = UdpSocket::bind((*local.ip(), 0)).map_err(|error| error.to_string())?;
+    socket.connect((gateway, SERVER_PORT)).map_err(|error| error.to_string())?;
+    Ok(socket)
 }
 
 /// A mapping on a router that itself sits behind another NAT reaches no peer.
@@ -141,16 +161,16 @@ fn check_public(address: Ipv4Addr) -> Result<(), String> {
 }
 
 /// Sends a request to the gateway's PCP and NAT-PMP port and returns the
-/// first answer, resending while none arrives.
-fn exchange(gateway: Ipv4Addr, local: SocketAddrV4, request: &[u8]) -> Result<Vec<u8>, String> {
-    let socket = UdpSocket::bind((*local.ip(), 0)).map_err(|error| error.to_string())?;
-    socket.connect((gateway, SERVER_PORT)).map_err(|error| error.to_string())?;
+/// first answer to its opcode, resending while none arrives. Late answers
+/// to earlier requests on the socket carry another opcode or repeat an
+/// answer to the same request.
+fn exchange(socket: &UdpSocket, request: &[u8]) -> Result<Vec<u8>, String> {
     let mut buffer = [0u8; 1100];
     for wait in ANSWER_WAITS {
         socket.send(request).map_err(|error| error.to_string())?;
         socket.set_read_timeout(Some(wait)).map_err(|error| error.to_string())?;
         match socket.recv(&mut buffer) {
-            Ok(length) if length >= 4 && buffer[1] & RESPONSE != 0 => return Ok(buffer[..length].to_vec()),
+            Ok(length) if length >= 4 && buffer[1] == request[1] | RESPONSE => return Ok(buffer[..length].to_vec()),
             Ok(_) => {}
             Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
@@ -175,20 +195,21 @@ fn pcp_request(local: SocketAddrV4, nonce: [u8; 12], lifetime: u32, suggested: S
     request
 }
 
-/// Creates, renews with `suggested`, or deletes with a lifetime of 0, a PCP mapping.
+/// Creates, renews with `suggested`, or deletes with a lifetime of 0, a PCP
+/// mapping, and returns the external address with the granted lifetime.
 fn pcp_map(
-    gateway: Ipv4Addr,
+    socket: &UdpSocket,
     local: SocketAddrV4,
     nonce: [u8; 12],
     lifetime: u32,
     suggested: Option<SocketAddrV4>,
-) -> Result<Mapping, String> {
+) -> Result<(SocketAddrV4, u32), String> {
     let suggested = suggested.unwrap_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-    let answer = exchange(gateway, local, &pcp_request(local, nonce, lifetime, suggested))?;
+    let answer = exchange(socket, &pcp_request(local, nonce, lifetime, suggested))?;
     if answer[0] != PCP_VERSION {
         return Err(format!("the router answered with version {}", answer[0]));
     }
-    if answer.len() < 60 || answer[1] != PCP_MAP | RESPONSE || answer[24..36] != nonce {
+    if answer.len() < 60 || answer[24..36] != nonce {
         return Err("the router's answer does not match the request".into());
     }
     if answer[3] != 0 {
@@ -201,17 +222,11 @@ fn pcp_map(
     if lifetime > 0 {
         check_public(address)?;
     }
-    Ok(Mapping {
-        protocol: Protocol::Pcp { nonce },
-        gateway,
-        local,
-        external: SocketAddrV4::new(address, port),
-        lifetime: granted,
-    })
+    Ok((SocketAddrV4::new(address, port), granted))
 }
 
-fn nat_pmp_result(answer: &[u8], opcode: u8, length: usize) -> Result<(), String> {
-    if answer[0] != NAT_PMP_VERSION || answer[1] != opcode | RESPONSE || answer.len() < length {
+fn nat_pmp_result(answer: &[u8], length: usize) -> Result<(), String> {
+    if answer[0] != NAT_PMP_VERSION || answer.len() < length {
         return Err("the router's answer does not match the request".into());
     }
     match u16::from_be_bytes([answer[2], answer[3]]) {
@@ -220,10 +235,16 @@ fn nat_pmp_result(answer: &[u8], opcode: u8, length: usize) -> Result<(), String
     }
 }
 
-/// Creates, renews, or deletes with a lifetime of 0, a NAT-PMP mapping.
-fn nat_pmp_map(gateway: Ipv4Addr, local: SocketAddrV4, lifetime: u32, suggested_port: u16) -> Result<Mapping, String> {
-    let answer = exchange(gateway, local, &[NAT_PMP_VERSION, NAT_PMP_EXTERNAL_ADDRESS])?;
-    nat_pmp_result(&answer, NAT_PMP_EXTERNAL_ADDRESS, 12)?;
+/// Creates, renews, or deletes with a lifetime of 0, a NAT-PMP mapping, and
+/// returns the external address with the granted lifetime.
+fn nat_pmp_map(
+    socket: &UdpSocket,
+    local: SocketAddrV4,
+    lifetime: u32,
+    suggested_port: u16,
+) -> Result<(SocketAddrV4, u32), String> {
+    let answer = exchange(socket, &[NAT_PMP_VERSION, NAT_PMP_EXTERNAL_ADDRESS])?;
+    nat_pmp_result(&answer, 12)?;
     let address = Ipv4Addr::new(answer[8], answer[9], answer[10], answer[11]);
     if lifetime > 0 {
         check_public(address)?;
@@ -232,17 +253,11 @@ fn nat_pmp_map(gateway: Ipv4Addr, local: SocketAddrV4, lifetime: u32, suggested_
     request.extend(local.port().to_be_bytes());
     request.extend(suggested_port.to_be_bytes());
     request.extend(lifetime.to_be_bytes());
-    let answer = exchange(gateway, local, &request)?;
-    nat_pmp_result(&answer, NAT_PMP_MAP_UDP, 16)?;
+    let answer = exchange(socket, &request)?;
+    nat_pmp_result(&answer, 16)?;
     let port = u16::from_be_bytes([answer[10], answer[11]]);
     let granted = u32::from_be_bytes(answer[12..16].try_into().expect("four bytes"));
-    Ok(Mapping {
-        protocol: Protocol::NatPmp,
-        gateway,
-        local,
-        external: SocketAddrV4::new(address, port),
-        lifetime: granted,
-    })
+    Ok((SocketAddrV4::new(address, port), granted))
 }
 
 fn upnp_map(local: SocketAddrV4) -> Result<Mapping, String> {
@@ -257,17 +272,7 @@ fn upnp_map(local: SocketAddrV4) -> Result<Mapping, String> {
     };
     check_public(address)?;
     let (port, lifetime) = upnp_add(&gateway, local)?;
-    let router = match gateway.addr {
-        SocketAddr::V4(v4) => *v4.ip(),
-        SocketAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
-    };
-    Ok(Mapping {
-        protocol: Protocol::Upnp(gateway),
-        gateway: router,
-        local,
-        external: SocketAddrV4::new(address, port),
-        lifetime,
-    })
+    Ok(Mapping { protocol: Protocol::Upnp(gateway), local, external: SocketAddrV4::new(address, port), lifetime })
 }
 
 /// Maps the local port to the same external port, or to one the router
@@ -300,7 +305,7 @@ impl Protocol {
     fn name(&self) -> &'static str {
         match self {
             Protocol::Pcp { .. } => "PCP",
-            Protocol::NatPmp => "NAT-PMP",
+            Protocol::NatPmp { .. } => "NAT-PMP",
             Protocol::Upnp(_) => "UPnP",
         }
     }
@@ -309,9 +314,9 @@ impl Protocol {
 impl Mapping {
     /// Asks for the same external address again with a fresh lease.
     fn renew(&mut self) -> Result<(), String> {
-        let renewed = match &self.protocol {
-            Protocol::Pcp { nonce } => pcp_map(self.gateway, self.local, *nonce, LEASE, Some(self.external))?,
-            Protocol::NatPmp => nat_pmp_map(self.gateway, self.local, LEASE, self.external.port())?,
+        let (external, lifetime) = match &self.protocol {
+            Protocol::Pcp { socket, nonce } => pcp_map(socket, self.local, *nonce, LEASE, Some(self.external))?,
+            Protocol::NatPmp { socket } => nat_pmp_map(socket, self.local, LEASE, self.external.port())?,
             Protocol::Upnp(gateway) => {
                 gateway
                     .add_port(
@@ -326,17 +331,17 @@ impl Mapping {
                 return Ok(());
             }
         };
-        if renewed.external != self.external {
-            tracing::warn!(old = %self.external, new = %renewed.external, "the router moved the port mapping");
+        if external != self.external {
+            tracing::warn!(old = %self.external, new = %external, "the router moved the port mapping");
         }
-        self.lifetime = renewed.lifetime;
+        self.lifetime = lifetime;
         Ok(())
     }
 
     fn delete(&self) -> Result<(), String> {
         match &self.protocol {
-            Protocol::Pcp { nonce } => pcp_map(self.gateway, self.local, *nonce, 0, None).map(drop),
-            Protocol::NatPmp => nat_pmp_map(self.gateway, self.local, 0, 0).map(drop),
+            Protocol::Pcp { socket, nonce } => pcp_map(socket, self.local, *nonce, 0, None).map(drop),
+            Protocol::NatPmp { socket } => nat_pmp_map(socket, self.local, 0, 0).map(drop),
             Protocol::Upnp(gateway) => {
                 gateway.remove_port(PortMappingProtocol::UDP, self.external.port()).map_err(|error| error.to_string())
             }
@@ -367,13 +372,15 @@ mod tests {
         assert!(check_public(Ipv4Addr::new(100, 128, 0, 1)).is_ok());
     }
 
-    /// Answers one PCP request and one NAT-PMP mapping on the loopback
-    /// interface like a router whose public address is 203.0.113.7.
-    fn fake_router() -> std::thread::JoinHandle<()> {
+    /// Answers PCP and NAT-PMP requests on the loopback interface like a
+    /// router whose public address is 203.0.113.7, and returns the source
+    /// of each request.
+    fn fake_router(requests: usize) -> std::thread::JoinHandle<Vec<SocketAddr>> {
         let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, SERVER_PORT)).expect("port 5351 is free");
         std::thread::spawn(move || {
             let mut buffer = [0u8; 1100];
-            for _ in 0..3 {
+            let mut peers = Vec::new();
+            for _ in 0..requests {
                 let (length, peer) = server.recv_from(&mut buffer).unwrap();
                 let request = &buffer[..length];
                 let mut answer = Vec::new();
@@ -398,20 +405,27 @@ mod tests {
                     _ => panic!("unexpected request {request:?}"),
                 }
                 server.send_to(&answer, peer).unwrap();
+                peers.push(peer);
             }
+            peers
         })
     }
 
     #[test]
     fn mappings_parse_router_answers() {
-        let router = fake_router();
+        let router = fake_router(4);
         let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40401);
-        let pcp = pcp_map(Ipv4Addr::LOCALHOST, local, [3; 12], LEASE, None).unwrap();
-        assert_eq!(pcp.external, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 40999));
-        assert_eq!(pcp.lifetime, 300);
-        let nat_pmp = nat_pmp_map(Ipv4Addr::LOCALHOST, local, LEASE, local.port()).unwrap();
-        assert_eq!(nat_pmp.external, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 41000));
-        assert_eq!(nat_pmp.lifetime, LEASE);
-        router.join().unwrap();
+        let socket = server_socket(Ipv4Addr::LOCALHOST, local).unwrap();
+        let (external, lifetime) = pcp_map(&socket, local, [3; 12], LEASE, None).unwrap();
+        assert_eq!(external, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 40999));
+        assert_eq!(lifetime, 300);
+        let pcp = Mapping { protocol: Protocol::Pcp { socket, nonce: [3; 12] }, local, external, lifetime };
+        pcp.delete().unwrap();
+        let socket = server_socket(Ipv4Addr::LOCALHOST, local).unwrap();
+        let (external, lifetime) = nat_pmp_map(&socket, local, LEASE, local.port()).unwrap();
+        assert_eq!(external, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 41000));
+        assert_eq!(lifetime, LEASE);
+        let peers = router.join().unwrap();
+        assert_eq!(peers[0], peers[1], "the PCP mapping is deleted from the socket that created it");
     }
 }

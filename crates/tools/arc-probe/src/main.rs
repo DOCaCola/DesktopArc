@@ -5,7 +5,8 @@
 //! received video to a file. It prints the host's clipboard text and can
 //! put text on the host's clipboard, and it sends files to the host and
 //! receives the host's files, also as files on the clipboard. It can
-//! connect a game controller that holds no buttons.
+//! connect a game controller, press its buttons, move its sticks and
+//! triggers, and unplug it.
 //!
 //! The password comes from the `ARC_PASSWORD` environment variable, so it
 //! stays out of the command line and the shell history.
@@ -37,11 +38,14 @@ use arc_client::{
     VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_FILE_LIST, MIME_TEXT};
+use arc_proto::gamepad;
 use clap::Parser;
 use crossbeam_channel::{RecvTimeoutError, Sender};
 
 /// Time each step before streaming may take.
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time between the controller inputs of --gamepad.
+const GAMEPAD_STEP: Duration = Duration::from_secs(1);
 
 #[derive(Parser)]
 struct Args {
@@ -169,8 +173,11 @@ struct Args {
     #[arg(long)]
     paste_files: Option<PathBuf>,
     /// Connects an Xbox controller at index 0 with no buttons held and its
-    /// sticks centered, and prints the host's answer and rumble. Needs a
-    /// session that owns input and a host that creates virtual controllers.
+    /// sticks centered, and prints the host's answer and rumble. Once the
+    /// video streams, it presses buttons and moves the sticks and triggers
+    /// one step a second, releases everything, and unplugs the controller.
+    /// Needs a session that owns input and a host that creates virtual
+    /// controllers.
     #[arg(long, conflicts_with = "observe")]
     gamepad: bool,
     /// Signs in this account at the host's sign-in screen, or unlocks it at
@@ -576,6 +583,8 @@ fn main() -> anyhow::Result<()> {
     let mut drop_at: Option<Instant> = None;
     let mut pause_at: Option<Instant> = None;
     let mut resume_at: Option<Instant> = None;
+    let mut gamepad_at: Option<Instant> = None;
+    let mut gamepad_steps = gamepad_sequence().into_iter();
     let mut first_display = 0;
     let mut leaving = false;
     // A failed sign-in, reported once the session has closed and said goodbye to the host.
@@ -583,7 +592,7 @@ fn main() -> anyhow::Result<()> {
     // Grows while the person at the host decides on an attended request.
     let mut step_timeout = STEP_TIMEOUT;
     let outcome = loop {
-        let next = [stop_at, drop_at, pause_at, resume_at].into_iter().flatten().min();
+        let next = [stop_at, drop_at, pause_at, resume_at, gamepad_at].into_iter().flatten().min();
         let wait = next.map_or(step_timeout, |at| at.saturating_duration_since(Instant::now()));
         let state = match states.recv_timeout(wait) {
             Ok(state) => state,
@@ -604,6 +613,21 @@ fn main() -> anyhow::Result<()> {
                 println!("resuming display {first_display}");
                 resume_at = None;
                 session.set_video_paused(first_display, false);
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) if gamepad_at.is_some_and(|at| at <= Instant::now()) => {
+                match gamepad_steps.next() {
+                    Some((step, input)) => {
+                        println!("controller 0: {step}");
+                        session.send_gamepad(input);
+                        gamepad_at = Some(Instant::now() + GAMEPAD_STEP);
+                    }
+                    None => {
+                        println!("controller 0: unplugged");
+                        session.gamepad_disconnected(0);
+                        gamepad_at = None;
+                    }
+                }
                 continue;
             }
             Err(RecvTimeoutError::Timeout) if !leaving => {
@@ -714,6 +738,9 @@ fn main() -> anyhow::Result<()> {
                     first_display = displays.first().map_or(0, |display| display.display);
                     if let (true, Some(display)) = (args.move_pointer, displays.first()) {
                         move_pointer(&session, display);
+                    }
+                    if args.gamepad {
+                        gamepad_at = Some(Instant::now() + GAMEPAD_STEP);
                     }
                     if args.remove_access {
                         println!("removing the probe's access");
@@ -837,6 +864,36 @@ fn send_tone(session_id: u64) -> (Arc<AtomicBool>, std::thread::JoinHandle<usize
         taken
     });
     (stop, sender)
+}
+
+/// The inputs of the controller at index 0 that --gamepad sends one step
+/// apart, each with what the host should see.
+fn gamepad_sequence() -> Vec<(&'static str, GamepadInput)> {
+    let neutral = GamepadInput {
+        index: 0,
+        buttons: 0,
+        left_x: 0,
+        left_y: 0,
+        right_x: 0,
+        right_y: 0,
+        left_trigger: 0,
+        right_trigger: 0,
+        motion: None,
+        touches: Vec::new(),
+    };
+    vec![
+        ("A pressed", GamepadInput { buttons: gamepad::SOUTH, ..neutral.clone() }),
+        ("B pressed", GamepadInput { buttons: gamepad::EAST, ..neutral.clone() }),
+        (
+            "D-pad up and left shoulder pressed",
+            GamepadInput { buttons: gamepad::DPAD_UP | gamepad::LEFT_SHOULDER, ..neutral.clone() },
+        ),
+        ("left stick full right", GamepadInput { left_x: i16::MAX, ..neutral.clone() }),
+        ("right stick full up", GamepadInput { right_y: i16::MAX, ..neutral.clone() }),
+        ("left trigger full", GamepadInput { left_trigger: u16::MAX, ..neutral.clone() }),
+        ("right trigger half", GamepadInput { right_trigger: u16::MAX / 2, ..neutral.clone() }),
+        ("everything released", neutral),
+    ]
 }
 
 /// Moves the pointer from a quarter to three quarters of the width along the middle.
