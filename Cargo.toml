@@ -11,6 +11,7 @@ members = [
     "crates/core/arc-discovery",
     "crates/core/arc-transport",
     "crates/core/arc-session",
+    "crates/core/arc-broker-proto",
     "crates/core/arc-client",
     "crates/windows/arc-ipc-win",
     "crates/windows/arc-display-vdd",
@@ -42,6 +43,7 @@ arc-stats = { path = "crates/core/arc-stats" }
 arc-discovery = { path = "crates/core/arc-discovery" }
 arc-transport = { path = "crates/core/arc-transport" }
 arc-session = { path = "crates/core/arc-session" }
+arc-broker-proto = { path = "crates/core/arc-broker-proto" }
 arc-client = { path = "crates/core/arc-client" }
 arc-ipc-win = { path = "crates/windows/arc-ipc-win" }
 arc-display-vdd = { path = "crates/windows/arc-display-vdd" }
