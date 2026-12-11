@@ -617,9 +617,11 @@ fn main() -> anyhow::Result<()> {
             SessionState::Streaming { displays, notice } => {
                 for display in &displays {
                     println!(
-                        "streaming display {}: {:?} {}x{} @ {} mHz from {}",
+                        "streaming display {}: {:?} {:?}{} {}x{} @ {} mHz from {}",
                         display.display,
                         display.codec,
+                        display.color_format,
+                        if display.hdr { " HDR" } else { "" },
                         display.width,
                         display.height,
                         display.refresh_mhz,
