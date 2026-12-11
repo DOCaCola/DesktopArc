@@ -21,4 +21,4 @@ VDD control and the display topology. Design reference is [03 Virtual display dr
 - [ ] Host and virtual displays mode, Phase 2
 - [ ] Shared VDD installations, open question 6
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
-- [ ] Test. On a Windows 11 host with VDD 26.12.3, one and two VDD monitors become the only active displays and the restore brings the earlier topology back. Kept displays, replaced displays, the limit of four, and privacy mode wait for a host where no other program enforces its own display topology
+- [x] Test. On a Windows 11 host with VDD 26.12.3, one and two VDD monitors become the only active displays, the physical monitors stay off for the session, and the restore brings the earlier topology back 60 seconds after the session. A kept display stays past that delay, a later session with another size replaces it, two kept displays become one for a one display session, the host refuses five displays with the limit of four, and with `keep_virtual_displays = false` the host offers no keeping and restores after the delay
