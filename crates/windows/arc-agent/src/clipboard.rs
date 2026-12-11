@@ -7,6 +7,7 @@
 //! completes a waiting paste through `WM_RENDERFORMAT`.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,15 +18,18 @@ use arc_clipboard::{
 use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::clipboard_message::Body as ClipboardBody;
 use crossbeam_channel::{Receiver, RecvTimeoutError};
-use windows::Win32::Foundation::GlobalFree;
+use windows::Win32::Foundation::{CloseHandle, GlobalFree};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetOpenClipboardWindow,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::w;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW};
+use windows::core::{PWSTR, w};
 
 use crate::Shared;
 use crate::image;
@@ -254,6 +258,7 @@ impl Clipboard {
         let Some(sequence) = self.placed.as_ref().map(|placed| placed.sequence) else {
             return;
         };
+        tracing::info!(mime, app = requesting_app(), "an app asked for delayed clipboard data");
         for action in self.sync.format_needed(sequence, mime) {
             self.apply(action);
         }
@@ -414,5 +419,33 @@ impl Clipboard {
                 let _ = GlobalFree(Some(memory));
             }
         }
+    }
+}
+
+/// The executable name of the app that holds the clipboard open. During
+/// `WM_RENDERFORMAT` that is the app that asked for the delayed format.
+fn requesting_app() -> String {
+    let Ok(window) = (unsafe { GetOpenClipboardWindow() }) else {
+        return "an app that opened the clipboard without a window".into();
+    };
+    let mut process_id = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+    let unknown = format!("process {process_id}");
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }) else {
+        return unknown;
+    };
+    let mut path = [0u16; 1024];
+    let mut length = path.len() as u32;
+    let queried =
+        unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length) };
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    match queried {
+        Ok(()) => {
+            let path = String::from_utf16_lossy(&path[..length as usize]);
+            Path::new(&path).file_name().map_or(unknown, |name| name.to_string_lossy().into_owned())
+        }
+        Err(_) => unknown,
     }
 }
