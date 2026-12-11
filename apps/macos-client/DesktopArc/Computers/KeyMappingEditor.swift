@@ -3,28 +3,82 @@
 import AppKit
 import SwiftUI
 
+/// For example "Left Win + Shift + S", from HID usages of the host's keyboard.
+func combinationTitle(_ usages: [UInt16], host: Platform) -> String {
+    usages.map { keyName(usage: $0, platform: host.hostPlatform) ?? "Key \($0)" }.joined(separator: " + ")
+}
+
 extension KeyMapping {
     /// For example "Caps Lock → Left Ctrl" or "F13 → Left Win + Shift + S".
     func title(host: Platform) -> String {
         let source = keyName(usage: from, platform: .mac) ?? "Key \(from)"
-        let targets = to.map { keyName(usage: $0, platform: host.hostPlatform) ?? "Key \($0)" }
-        return "\(source) → \(targets.joined(separator: " + "))"
+        return "\(source) → \(combinationTitle(to, host: host))"
+    }
+}
+
+/// Modifier toggles and a key list that edit a key combination of the host,
+/// modifiers first in a fixed order and the key last.
+struct KeyCombinationFields: View {
+    /// Modifiers the combination can hold, as left-hand keys.
+    static let modifiers: [UInt16] = [0xE0, 0xE1, 0xE2, 0xE3]
+
+    @Binding var combination: [UInt16]
+    let host: Platform
+
+    var body: some View {
+        HStack {
+            ForEach(Self.modifiers, id: \.self) { modifier in
+                Toggle(modifierTitle(modifier), isOn: modifierBinding(modifier))
+                    .toggleStyle(.button)
+            }
+            Picker("Key", selection: key) {
+                ForEach(remapTargetKeys(), id: \.self) { usage in
+                    Text(keyName(usage: usage, platform: host.hostPlatform) ?? "Key \(usage)").tag(usage)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 140)
+        }
+    }
+
+    /// "Ctrl" or "Control" and so on, from the name of the left-hand key.
+    private func modifierTitle(_ usage: UInt16) -> String {
+        String(keyName(usage: usage, platform: host.hostPlatform)!.dropFirst("Left ".count))
+    }
+
+    private var key: Binding<UInt16> {
+        Binding(
+            get: { combination.last! },
+            set: { combination = combination.dropLast() + [$0] }
+        )
+    }
+
+    private func modifierBinding(_ usage: UInt16) -> Binding<Bool> {
+        Binding(
+            get: { combination.dropLast().contains(usage) },
+            set: { isOn in
+                var modifiers = Set(combination.dropLast())
+                if isOn {
+                    modifiers.insert(usage)
+                } else {
+                    modifiers.remove(usage)
+                }
+                // Modifiers go down first, in a fixed order.
+                combination = Self.modifiers.filter(modifiers.contains) + [combination.last!]
+            }
+        )
     }
 }
 
 /// Edits one key mapping. The Mac key comes from a key press, and the
 /// target from a list, which covers keys that Mac keyboards lack.
 struct KeyMappingEditor: View {
-    /// Modifiers the target can hold, as left-hand keys.
-    private static let targetModifiers: [UInt16] = [0xE0, 0xE1, 0xE2, 0xE3]
-
     let host: Platform
     let onSave: (KeyMapping) -> Void
 
     @State private var mapping: KeyMapping
     @State private var source: UInt16?
-    @State private var modifiers: Set<UInt16>
-    @State private var target: UInt16
+    @State private var target: [UInt16]
     @Environment(\.dismiss) private var dismiss
 
     init(mapping: KeyMapping?, host: Platform, onSave: @escaping (KeyMapping) -> Void) {
@@ -33,8 +87,7 @@ struct KeyMappingEditor: View {
         // A new mapping gets its source from the first key press.
         _mapping = State(initialValue: mapping ?? KeyMapping(from: 0, to: []))
         _source = State(initialValue: mapping?.from)
-        _modifiers = State(initialValue: Set(mapping?.to.dropLast() ?? []))
-        _target = State(initialValue: mapping?.to.last ?? remapTargetKeys()[0])
+        _target = State(initialValue: mapping?.to ?? [remapTargetKeys()[0]])
     }
 
     var body: some View {
@@ -49,17 +102,7 @@ struct KeyMappingEditor: View {
                     .frame(width: 180, height: 24)
                 }
                 LabeledContent("Sends") {
-                    HStack {
-                        ForEach(Self.targetModifiers, id: \.self) { modifier in
-                            Toggle(modifierTitle(modifier), isOn: modifierBinding(modifier))
-                                .toggleStyle(.button)
-                        }
-                    }
-                }
-                Picker("Key", selection: $target) {
-                    ForEach(remapTargetKeys(), id: \.self) { usage in
-                        Text(keyName(usage: usage, platform: host.hostPlatform) ?? "Key \(usage)").tag(usage)
-                    }
+                    KeyCombinationFields(combination: $target, host: host)
                 }
             }
             HStack {
@@ -67,8 +110,7 @@ struct KeyMappingEditor: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                 Button("Save") {
                     mapping.from = source!
-                    // Modifiers go down first, in a fixed order.
-                    mapping.to = Self.targetModifiers.filter(modifiers.contains) + [target]
+                    mapping.to = target
                     onSave(mapping)
                     dismiss()
                 }
@@ -77,25 +119,77 @@ struct KeyMappingEditor: View {
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: 560)
+    }
+}
+
+/// Edits a Send Keys entry of the user, its title and the key combinations
+/// it sends in order.
+struct CustomSendKeysEditor: View {
+    /// A combination in the editor, identified while steps are added and removed.
+    private struct Step: Identifiable {
+        let id = UUID()
+        var combination: [UInt16]
     }
 
-    /// "Ctrl" or "Control" and so on, from the name of the left-hand key.
-    private func modifierTitle(_ usage: UInt16) -> String {
-        String(keyName(usage: usage, platform: host.hostPlatform)!.dropFirst("Left ".count))
+    let host: Platform
+    let onSave: (CustomSendKeys) -> Void
+
+    @State private var entry: CustomSendKeys
+    @State private var steps: [Step]
+    @Environment(\.dismiss) private var dismiss
+
+    init(entry: CustomSendKeys?, host: Platform, onSave: @escaping (CustomSendKeys) -> Void) {
+        self.host = host
+        self.onSave = onSave
+        let entry = entry ?? CustomSendKeys(title: "", steps: [[remapTargetKeys()[0]]])
+        _entry = State(initialValue: entry)
+        _steps = State(initialValue: entry.steps.map { Step(combination: $0) })
     }
 
-    private func modifierBinding(_ usage: UInt16) -> Binding<Bool> {
-        Binding(
-            get: { modifiers.contains(usage) },
-            set: { isOn in
-                if isOn {
-                    modifiers.insert(usage)
-                } else {
-                    modifiers.remove(usage)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Send Keys Entry")
+                .font(.headline)
+            Form {
+                TextField("Title", text: $entry.title)
+                Section("Sends in order") {
+                    ForEach($steps) { $step in
+                        HStack {
+                            KeyCombinationFields(combination: $step.combination, host: host)
+                            Button("Remove", systemImage: "minus.circle") {
+                                steps.removeAll { $0.id == step.id }
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .disabled(steps.count == 1)
+                        }
+                    }
+                    Button("Add Key Combination") {
+                        steps.append(Step(combination: [remapTargetKeys()[0]]))
+                    }
                 }
             }
-        )
+            .formStyle(.grouped)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Save") {
+                    entry.title = title
+                    entry.steps = steps.map(\.combination)
+                    onSave(entry)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(title.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 600)
+    }
+
+    private var title: String {
+        entry.title.trimmingCharacters(in: .whitespaces)
     }
 }
 

@@ -15,7 +15,8 @@ HID usage tables and the host-side translation to Windows scan codes. Design ref
 ## Later
 
 - [ ] Shortcut conversions for a Windows client on a Mac host
-- [ ] User-defined Send keys entries and sequences of combinations, stored per computer by the clients
+- [x] User-defined Send keys entries and sequences of combinations, stored per computer by the clients. The Mac client keeps them in the keyboard settings and sends each combination with `send_key_combination`
+- [ ] Client shortcuts bound to Send keys entries
 - [ ] Character layout of the client keyboard, Phase 2
 - [x] macOS virtual key code table for the Mac client and Mac host
 - [x] Tests that every usage in the table round-trips

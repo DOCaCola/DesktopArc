@@ -541,6 +541,8 @@ private struct ComputerEditor: View {
     @State private var templateID: Computer.ID?
     /// The mapping in the editor sheet, a new one without an existing mapping.
     @State private var editedMapping: EditedMapping?
+    /// The Send Keys entry in the editor sheet, a new one without an existing entry.
+    @State private var editedSendKeys: EditedSendKeys?
     @Environment(\.dismiss) private var dismiss
 
     init(
@@ -704,6 +706,21 @@ private struct ComputerEditor: View {
                     }
                     Button("Add Key Mapping…") { editedMapping = EditedMapping(mapping: nil) }
                 }
+                Section("Send Keys Menu") {
+                    ForEach(keyboard.customSendKeys ?? []) { entry in
+                        HStack {
+                            Text(entry.title)
+                            Spacer()
+                            Button("Edit…") { editedSendKeys = EditedSendKeys(entry: entry) }
+                            Button("Remove", systemImage: "minus.circle") {
+                                keyboard.customSendKeys?.removeAll { $0.id == entry.id }
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    Button("Add Send Keys Entry…") { editedSendKeys = EditedSendKeys(entry: nil) }
+                }
                 Section("Mouse") {
                     ForEach(ClickModifier.allCases, id: \.self) { modifier in
                         Picker("\(modifier.title)-click", selection: clickButton(for: modifier)) {
@@ -756,6 +773,17 @@ private struct ComputerEditor: View {
                 } else {
                     keyboard.mappings.append(mapping)
                 }
+            }
+        }
+        .sheet(item: $editedSendKeys) { edited in
+            CustomSendKeysEditor(entry: edited.entry, host: host) { entry in
+                var entries = keyboard.customSendKeys ?? []
+                if let index = entries.firstIndex(where: { $0.id == entry.id }) {
+                    entries[index] = entry
+                } else {
+                    entries.append(entry)
+                }
+                keyboard.customSendKeys = entries
             }
         }
     }
@@ -908,6 +936,11 @@ private struct ComputerEditor: View {
 private struct EditedMapping: Identifiable {
     let id = UUID()
     let mapping: KeyMapping?
+}
+
+private struct EditedSendKeys: Identifiable {
+    let id = UUID()
+    let entry: CustomSendKeys?
 }
 
 /// The symbol of a host's platform.
