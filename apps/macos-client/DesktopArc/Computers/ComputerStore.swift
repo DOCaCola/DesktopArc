@@ -54,6 +54,7 @@ struct Computer: Identifiable, Codable, Hashable {
     /// The `id` key of the host's local network advertisement, learned at
     /// the first sign-in, which matches a nearby host to this computer.
     var hostID: String?
+    var lastConnected: Date?
 
     init(name: String, address: String, port: UInt16) {
         self.name = name
@@ -93,6 +94,22 @@ final class ComputerStore {
         } else {
             computers.append(computer)
         }
+        persist()
+    }
+
+    /// Saved computers by their last connection, the latest first.
+    var recentComputers: [Computer] {
+        computers.filter { $0.lastConnected != nil }.sorted { $0.lastConnected! > $1.lastConnected! }
+    }
+
+    /// Adds a copy with a new identity after the original.
+    func duplicate(_ computer: Computer) {
+        var copy = computer
+        copy.id = UUID()
+        copy.name = "\(computer.name) Copy"
+        copy.lastConnected = nil
+        let index = computers.firstIndex { $0.id == computer.id }!
+        computers.insert(copy, at: index + 1)
         persist()
     }
 

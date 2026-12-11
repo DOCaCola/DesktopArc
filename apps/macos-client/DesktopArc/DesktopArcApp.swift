@@ -4,28 +4,64 @@ import SwiftUI
 
 @main
 struct DesktopArcApp: App {
-    @State private var computers = ComputerStore()
-    @State private var windows = SessionWindows()
-    @State private var computerList = ComputerListState()
-
-    init() {
-        AppSettings.registerDefaults()
-    }
+    @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
 
     var body: some Scene {
         Window("DesktopArc", id: "computers") {
-            ComputerListView(computers: computers, windows: windows, state: computerList)
+            ComputerListView(computers: appDelegate.computers, windows: appDelegate.windows, state: appDelegate.computerList)
         }
         .commands {
             CommandGroup(after: .newItem) {
-                ConnectToAddressCommand(state: computerList)
-                Button("Play Stream Capture…") { windows.openStreamCapture() }
+                ConnectToAddressCommand(state: appDelegate.computerList)
+                Menu("Open Recent") {
+                    ForEach(appDelegate.computers.recentComputers) { computer in
+                        Button(computer.name) { appDelegate.windows.connect(to: computer, isSaved: true) }
+                    }
+                }
+                .disabled(appDelegate.computers.recentComputers.isEmpty)
+                Button("Play Stream Capture…") { appDelegate.windows.openStreamCapture() }
                     .keyboardShortcut("o")
             }
-            SessionCommands(windows: windows)
+            SessionCommands(windows: appDelegate.windows)
         }
         Settings {
             SettingsView()
+        }
+    }
+}
+
+/// Owns the app's models, because the Dock menu needs them outside of any scene.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// The Dock menu lists this many recent computers.
+    private static let dockMenuLimit = 8
+
+    let computers: ComputerStore
+    let windows: SessionWindows
+    let computerList = ComputerListState()
+
+    override init() {
+        AppSettings.registerDefaults()
+        computers = ComputerStore()
+        windows = SessionWindows(computers: computers)
+        super.init()
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        for computer in computers.recentComputers.prefix(Self.dockMenuLimit) {
+            let item = NSMenuItem(title: computer.name, action: #selector(connectFromDockMenu), keyEquivalent: "")
+            item.target = self
+            item.representedObject = computer.id
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func connectFromDockMenu(_ sender: NSMenuItem) {
+        let id = sender.representedObject as! UUID
+        if let computer = computers.computers.first(where: { $0.id == id }) {
+            windows.connect(to: computer, isSaved: true)
         }
     }
 }

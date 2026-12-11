@@ -14,6 +14,7 @@ protocol VideoWindowController: NSWindowController {
 @MainActor
 @Observable
 final class SessionWindows: NSObject {
+    @ObservationIgnored private let computers: ComputerStore
     @ObservationIgnored private var controllers: [NSWindowController] = []
     /// The video window the user works in.
     private(set) var keyVideoWindow: VideoWindowController?
@@ -22,7 +23,8 @@ final class SessionWindows: NSObject {
         keyVideoWindow as? SessionWindowController
     }
 
-    override init() {
+    init(computers: ComputerStore) {
+        self.computers = computers
         super.init()
         NotificationCenter.default.addObserver(
             self,
@@ -38,9 +40,9 @@ final class SessionWindows: NSObject {
     }
 
     /// Opens a session. Sessions of saved computers save the computer after
-    /// each sign-in and change, and Quick Connect sessions once the user adds them.
-    func connect(to computer: Computer, isSaved: Bool, save: @escaping (Computer) -> Void) {
-        let controller = SessionWindowController(computer: computer, isSaved: isSaved, save: save)
+    /// each sign-in and change, and sessions to a typed address once the user adds them.
+    func connect(to computer: Computer, isSaved: Bool) {
+        let controller = SessionWindowController(computer: computer, isSaved: isSaved, computers: computers)
         controller.onClose = { [weak self, weak controller] in
             self?.windowClosed(controller)
         }
