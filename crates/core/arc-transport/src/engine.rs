@@ -16,8 +16,8 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use crate::admission::SendBudget;
 use crate::sockets::{HostSockets, Packet};
 use crate::{
-    AudioPacket, Command, MediaOffer, ReceivedVideo, TransportConfig, TransportError, TransportEvent, VideoCodec,
-    VideoFrame,
+    AudioPacket, Command, MediaOffer, ReceivedAudio, ReceivedVideo, TransportConfig, TransportError, TransportEvent,
+    VideoCodec, VideoFrame,
 };
 
 /// Owner of the `Rtc` instance on the transport thread.
@@ -283,6 +283,10 @@ impl Engine {
         let codec = match data.params.spec().codec {
             Codec::H264 => VideoCodec::H264,
             Codec::H265 => VideoCodec::Hevc,
+            Codec::Opus => {
+                self.emit(TransportEvent::Audio(ReceivedAudio { contiguous: data.contiguous, data: data.data }));
+                return;
+            }
             _ => return,
         };
         self.emit(TransportEvent::Video(ReceivedVideo {

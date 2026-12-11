@@ -17,4 +17,4 @@ Opus encoding and decoding with 10 ms frames. Design reference is [13 Audio and 
 - [ ] Microphone with in-band forward error correction, Phase 2
 - [ ] Multichannel sound
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
-- [ ] Test
+- [x] Test the decoder with host sound through arc-client and arc-probe

@@ -94,6 +94,14 @@ pub struct ReceivedVideo {
     pub data: Arc<[u8]>,
 }
 
+/// One Opus packet of host sound, on clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedAudio {
+    /// False when packets were lost since the previous one.
+    pub contiguous: bool,
+    pub data: Arc<[u8]>,
+}
+
 pub(crate) enum Command {
     CreateChannelOffer { reply: Sender<Result<String, TransportError>> },
     AcceptOffer { sdp: String, reply: Sender<Result<String, TransportError>> },
@@ -122,6 +130,8 @@ pub enum TransportEvent {
     },
     /// A video access unit arrived, on clients.
     Video(ReceivedVideo),
+    /// A packet of host sound arrived, on clients.
+    Audio(ReceivedAudio),
     /// New estimate from transport-wide congestion control.
     BitrateEstimate {
         kbps: u32,

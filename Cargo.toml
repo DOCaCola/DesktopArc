@@ -61,6 +61,7 @@ prost = "0.13"
 prost-build = "0.13"
 protox = "0.7"
 rand = "0.8"
+rtrb = "0.4"
 rcgen = { version = "0.13", default-features = false, features = ["pem"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 serde = { version = "1", features = ["derive"] }
