@@ -11,6 +11,7 @@
 //! encoders produce Annex B access units.
 
 mod convert;
+mod cuda;
 mod media_foundation;
 mod nvenc;
 #[rustfmt::skip]
@@ -43,6 +44,10 @@ pub enum EncodeError {
     NvencUnavailable(String),
     #[error("NVENC failed while {step} with status {status}")]
     Nvenc { step: &'static str, status: i32 },
+    #[error("CUDA is unavailable: {0}")]
+    CudaUnavailable(String),
+    #[error("CUDA failed while {step} with status {status}")]
+    Cuda { step: &'static str, status: i32 },
     #[error("Intel VPL is unavailable: {0}")]
     VplUnavailable(String),
     #[error("Intel VPL failed while {step} with status {status}")]
