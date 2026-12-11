@@ -15,6 +15,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 [dependencies]
 anyhow.workspace = true
 arc-discovery.workspace = true
+arc-audio.workspace = true
 arc-identity.workspace = true
 arc-keymap.workspace = true
 arc-proto.workspace = true
@@ -22,6 +23,7 @@ arc-session.workspace = true
 arc-transport.workspace = true
 crossbeam-channel.workspace = true
 futures-util.workspace = true
+rtrb.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

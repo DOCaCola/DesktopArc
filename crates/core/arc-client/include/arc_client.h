@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-// Video sink of the DesktopArc client core. The rest of the API comes from
-// the UniFFI bindings.
+// Video sink and sound output of the DesktopArc client core. The rest of the
+// API comes from the UniFFI bindings.
 
 #ifndef ARC_CLIENT_H
 #define ARC_CLIENT_H
@@ -27,6 +27,14 @@ typedef void (*ArcVideoCallback)(void *context, uint32_t display, uint32_t codec
 // receives no more frames. The session removes its sink before it reports
 // the closed state. The callback must not call this function.
 void arc_client_set_video_sink(uint64_t session_id, ArcVideoCallback callback, void *context);
+
+// Fills frames stereo frames of out (2 * frames floats, interleaved, 48 kHz)
+// with the session's host sound and the rest with silence, and returns the
+// number of frames that carry sound. Call it from the audio output's render
+// callback. It takes no locks the session thread holds while decoding and
+// allocates nothing. Sound starts after a playout delay of 20 to 80 ms that
+// adapts to underruns. Unknown or ended sessions give silence.
+size_t arc_client_read_audio(uint64_t session_id, float *out, size_t frames);
 
 #ifdef __cplusplus
 }

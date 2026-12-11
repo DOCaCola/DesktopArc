@@ -83,7 +83,9 @@ impl HostLoop {
                 }
             }
             TransportEvent::Closed => self.end_session("the connection closed"),
-            TransportEvent::Video(_) => tracing::debug!("the client sent video, which hosts ignore"),
+            TransportEvent::Video(_) | TransportEvent::Audio(_) => {
+                tracing::debug!("the client sent media, which hosts ignore until the microphone arrives")
+            }
         }
     }
 

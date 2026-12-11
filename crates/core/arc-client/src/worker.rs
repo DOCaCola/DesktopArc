@@ -36,12 +36,13 @@ use arc_session::signaling::{Signal, encode_device_key, sign_description, verify
 use arc_transport::{ReceivedVideo, Transport, TransportConfig, TransportEvent, VideoCodec};
 use crossbeam_channel::{Receiver, RecvTimeoutError, select};
 
+use crate::audio::SoundReceiver;
 use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
-    AccessRole, Bandwidth, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo, HostPlatform,
-    LockKeyState, QualityPreference, SessionDelegate, SessionState, SignInOption, StreamStatistics,
+    AccessRole, AudioSettings, Bandwidth, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo,
+    HostPlatform, LockKeyState, QualityPreference, SessionDelegate, SessionState, SignInOption, StreamStatistics,
     StreamedDisplayInfo, VideoCodecKind, VideoSettings,
 };
 
@@ -82,6 +83,7 @@ pub(crate) enum Request {
     FocusCapsLock(bool),
     Keyframe(u32),
     VideoSettings(VideoSettings),
+    AudioSettings(AudioSettings),
     DropConnection,
     Disconnect,
 }
@@ -144,6 +146,7 @@ struct Worker {
     stream_settings: StreamSettings,
     /// What reached the client per display since the host's last statistics.
     received: HashMap<u32, Received>,
+    sound: SoundReceiver,
 }
 
 /// Frames, bytes, and keyframe requests of one display since a point in time.
@@ -211,6 +214,7 @@ impl Worker {
             chosen_profile: None,
             stream_settings: StreamSettings::default(),
             received: HashMap::new(),
+            sound: SoundReceiver::new(id)?,
         })
     }
 
@@ -303,6 +307,7 @@ impl Worker {
                     self.chosen_profile = Some(profile);
                 }
                 Ok(Request::VideoSettings(settings)) => apply_video_settings(&mut self.stream_settings, settings),
+                Ok(Request::AudioSettings(settings)) => apply_audio_settings(&mut self.stream_settings, settings),
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => return Ok(()),
                 Err(RecvTimeoutError::Disconnected) => bail!("the client released the session"),
@@ -372,6 +377,12 @@ impl Worker {
                     self.send_control(Body::StreamSettings(self.stream_settings.clone()))?;
                 }
             }
+            Request::AudioSettings(settings) => {
+                apply_audio_settings(&mut self.stream_settings, settings);
+                if self.resume_token.is_some() {
+                    self.send_control(Body::StreamSettings(self.stream_settings.clone()))?;
+                }
+            }
             Request::Disconnect => bail!("the client disconnected"),
             Request::DropConnection => {
                 return Err(ConnectionLost("the client dropped the connection to test reconnecting".into()).into());
@@ -426,6 +437,7 @@ impl Worker {
             TransportEvent::ChannelClosed(channel) => tracing::debug!(channel = channel.label(), "data channel closed"),
             TransportEvent::ChannelData(channel, data) => self.channel_data(channel, &data)?,
             TransportEvent::Video(video) => self.video(video),
+            TransportEvent::Audio(audio) => self.sound.receive(audio.contiguous, &audio.data),
             TransportEvent::Closed => bail!("the connection closed"),
             // Hosts send these events, which concern outgoing media.
             TransportEvent::KeyframeRequest { .. }
@@ -681,6 +693,12 @@ fn apply_video_settings(stream: &mut StreamSettings, settings: VideoSettings) {
         QualityPreference::Sharpness => arc_proto::v1::QualityPreference::Sharpness,
     } as i32;
     stream.frame_rate_limit = settings.frame_rate_limit;
+}
+
+/// Puts the client's sound settings into the stream settings for the host.
+fn apply_audio_settings(stream: &mut StreamSettings, settings: AudioSettings) {
+    stream.audio_enabled = settings.enabled;
+    stream.high_audio_quality = settings.high_quality;
 }
 
 /// Opens the signaling connection and the transport, and sends the hello and

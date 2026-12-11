@@ -13,6 +13,7 @@
 //! state. Signing in accepts the host, and the client stores the hex
 //! fingerprint as the pin for later sessions.
 
+pub mod audio;
 mod input;
 mod key;
 mod nearby;
@@ -394,6 +395,15 @@ pub struct VideoSettings {
     pub frame_rate_limit: u32,
 }
 
+/// Host sound settings, design document 13. The host captures its default
+/// output device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AudioSettings {
+    pub enabled: bool,
+    /// 256 kbps in place of 128 kbps.
+    pub high_quality: bool,
+}
+
 /// One display's stream over the last second, for the statistics overlay.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct StreamStatistics {
@@ -539,6 +549,12 @@ impl ClientSession {
     /// during the session, design document 13.
     pub fn set_video_settings(&self, settings: VideoSettings) {
         self.request(Request::VideoSettings(settings));
+    }
+
+    /// Turns host sound on or off. The client plays it by pulling samples
+    /// through `arc_client_read_audio`, declared in `include/arc_client.h`.
+    pub fn set_audio_settings(&self, settings: AudioSettings) {
+        self.request(Request::AudioSettings(settings));
     }
 
     pub fn disconnect(&self) {

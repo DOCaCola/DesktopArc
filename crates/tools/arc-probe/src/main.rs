@@ -11,14 +11,17 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use arc_client::audio::arc_client_read_audio;
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
-    Bandwidth, ClientConfig, ClientSession, CursorImage, CursorPlacement, LockKeyState, QualityPreference,
-    SessionDelegate, SessionState, StreamStatistics, StreamedDisplayInfo, VideoSettings, device_fingerprint,
+    AudioSettings, Bandwidth, ClientConfig, ClientSession, CursorImage, CursorPlacement, LockKeyState,
+    QualityPreference, SessionDelegate, SessionState, StreamStatistics, StreamedDisplayInfo, VideoSettings,
+    device_fingerprint,
 };
 use clap::Parser;
 use crossbeam_channel::{RecvTimeoutError, Sender};
@@ -66,6 +69,10 @@ struct Args {
     /// Frames per second at most.
     #[arg(long, default_value_t = 0)]
     frame_rate_limit: u32,
+    /// Turns host sound on and writes it to this file as 48 kHz stereo
+    /// 32-bit float, pulled in 10 ms blocks like an audio output.
+    #[arg(long)]
+    sound: Option<PathBuf>,
 }
 
 /// Forwards states to the main thread and prints cursor updates.
@@ -191,6 +198,15 @@ fn main() -> anyhow::Result<()> {
         quality: QualityPreference::Balanced,
         frame_rate_limit: args.frame_rate_limit,
     });
+    let sound = args
+        .sound
+        .as_ref()
+        .map(|path| {
+            session.set_audio_settings(AudioSettings { enabled: true, high_quality: false });
+            File::create(path).with_context(|| format!("{} cannot be created", path.display()))
+        })
+        .transpose()?
+        .map(|file| pull_sound(session.id(), file));
 
     let mut stop_at: Option<Instant> = None;
     let mut drop_at: Option<Instant> = None;
@@ -290,10 +306,45 @@ fn main() -> anyhow::Result<()> {
         stats.bytes as f64 * 8.0 / 1000.0 / seconds.max(0.001)
     );
     outcome?;
+    if let Some((stop, puller)) = sound {
+        stop.store(true, Ordering::Relaxed);
+        let (blocks, blocks_with_sound, peak) = puller.join().expect("the sound thread does not panic")?;
+        println!("sound: {blocks} blocks of 10 ms, {blocks_with_sound} with sound, peak {peak:.3}");
+    }
     if stats.frames == 0 {
         bail!("no video arrived");
     }
     Ok(())
+}
+
+type SoundSummary = anyhow::Result<(u32, u32, f32)>;
+
+/// Pulls 10 ms of sound every 10 ms, as an audio output's render callback
+/// would, until told to stop. Reports the blocks, those with sound, and the peak.
+fn pull_sound(session_id: u64, mut file: File) -> (Arc<AtomicBool>, std::thread::JoinHandle<SoundSummary>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let puller = std::thread::spawn(move || {
+        let mut block = [0f32; 960];
+        let (mut blocks, mut blocks_with_sound, mut peak) = (0, 0, 0f32);
+        let start = Instant::now();
+        while !stopped.load(Ordering::Relaxed) {
+            // The buffer holds 480 stereo frames.
+            let frames = unsafe { arc_client_read_audio(session_id, block.as_mut_ptr(), 480) };
+            blocks += 1;
+            if frames > 0 {
+                blocks_with_sound += 1;
+            }
+            peak = block.iter().fold(peak, |peak, sample| peak.max(sample.abs()));
+            let bytes: Vec<u8> = block.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+            file.write_all(&bytes)?;
+            std::thread::sleep(
+                (start + Duration::from_millis(10 * blocks as u64)).saturating_duration_since(Instant::now()),
+            );
+        }
+        Ok((blocks, blocks_with_sound, peak))
+    });
+    (stop, puller)
 }
 
 /// Moves the pointer from a quarter to three quarters of the width along the middle.

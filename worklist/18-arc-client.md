@@ -30,7 +30,9 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [ ] Test the Command shortcut conversion, cursor shapes under the real pointer, and display switching with the macOS client
 - [ ] Leave virtual machine bridge interfaces out of ICE gathering
 - [ ] Clipboard sharing
-- [ ] Sound and microphone tracks
+- [x] Host sound through `set_audio_settings` and `arc_client_read_audio`, decoded with Opus into a 500 ms ring buffer per session. The playout delay starts at 20 ms, grows by 10 ms per underrun up to 80 ms and shrinks again after 30 s without one. Tested with arc-probe against the Windows host
+- [ ] Choice of the host sound endpoint, which needs a protocol message that lists the endpoints
+- [ ] Microphone track, Phase 2
 - [ ] Virtual display requests and display changes during a session
 - [x] Video settings (bandwidth mode, quality preference, frame rate limit) sent after every sign-in and at once during a session, and statistics per display through `on_statistics`, with the host's encoder figures and what reached the client. Tested with a fixed 4 Mbit/s and a 30 fps limit
 - [ ] ICE restart when the network changes during a session, so a reconnect is needed only when the host is unreachable
