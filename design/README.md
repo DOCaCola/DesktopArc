@@ -28,6 +28,7 @@ The research behind these documents was checked on 3 December 2026, and for loca
 | [16 File transfer](16-file-transfer.md) | Sending files and folders in both directions, dropping on the session window, files on the clipboard, the `files` channel with its send window and hashes, path checks, the arc-user helper, permissions |
 | [17 Pen input](17-pen-input.md) | Stylus and tablet input with pressure, tilt, rotation, barrel button, and eraser, the `pen` channel records, tablet events on the Mac, synthetic pen injection on Windows |
 | [18 Shared sessions](18-shared-sessions.md) | Several clients in one host session, joining, taking control, the participant list, the `presence` channel for the pointers of people without control |
+| [19 Broker and accounts](19-broker-and-accounts.md) | Accounts, device enrollment with a code or a QR code, the broker connection, presence, brokered signaling, relay credentials, connection modes, proxies, running a broker |
 
 ## Proposed decisions
 
@@ -59,6 +60,8 @@ The research behind these documents was checked on 3 December 2026, and for loca
 | D24 | Pen samples use the 20-byte input records on a reliable `pen` channel, with pressure, tilt, and rotation packed into the code and value fields. Mac clients send tablet events as pen records to hosts whose hello offers pen input, and Windows hosts inject them through a synthetic pen device | Proposed | [17](17-pen-input.md) |
 | D25 | Clients without an account on the host can ask the person signed in there to allow a session. The host shows the request in a dialog, the person allows control, watching only, or nothing, and the session gets the controller or viewer role. The method is on by default, declines count toward the rate limit, and it never pairs the device | Proposed | [06](06-security.md) |
 | D26 | Game controllers travel as full state records on an unordered `gamepad` channel, repeated every 100 ms, with button bits in SDL3's order. Hosts that create virtual controllers say so in their hello and answer each arrival with a status, and rumble and light come back as feedback that the client stops after 250 ms without news. The Mac client reads controllers through the GameController framework and plays rumble through Core Haptics | Proposed | [11](11-keyboard-cursor-and-game-mode.md) |
+| D27 | Devices enroll in an account through the OAuth 2.0 device authorization grant with their device key bound to the request, and sign in to the broker with that key. The broker forwards direct-mode signals between client and host, so device keys keep signing the DTLS fingerprints end to end | Proposed | [19](19-broker-and-accounts.md) |
+| D28 | The broker is a self-hostable Rust service with an SQLite database, and it hands out coturn credentials from a shared secret that stay valid for 24 hours | Proposed, open questions 4 and 13 | [19](19-broker-and-accounts.md) |
 
 ## Working assumptions
 
