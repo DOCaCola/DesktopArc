@@ -634,6 +634,7 @@ private struct ComputerEditor: View {
     @State private var fileTransfer: FileTransferSettings
     @State private var sound: SoundSettings
     @State private var display: DisplaySettings
+    @State private var startsObserving: Bool
     /// Tags separated by commas, as the user types them. With several
     /// computers, the tags that saving adds to each.
     @State private var tagsText: String
@@ -667,6 +668,7 @@ private struct ComputerEditor: View {
         _fileTransfer = State(initialValue: computer.fileTransfer ?? FileTransferSettings())
         _sound = State(initialValue: computer.sound ?? SoundSettings())
         _display = State(initialValue: computer.display ?? DisplaySettings())
+        _startsObserving = State(initialValue: computer.startsObserving ?? false)
         _tagsText = State(initialValue: edited.count > 1 ? "" : (computer.tags ?? []).joined(separator: ", "))
     }
 
@@ -718,6 +720,12 @@ private struct ComputerEditor: View {
                             copySettings(from: templates.first { $0.id == id })
                         }
                     }
+                }
+                Section("Connection") {
+                    Toggle("Start sessions in observe mode", isOn: $startsObserving)
+                    Text("In observe mode a session shows the remote computer without sending keys, clicks, or the clipboard. Session > Observe Only switches it during a session, also with Control-Option-Command-O.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
                 Section("Video") {
                     StreamSettingsPickers(settings: $stream, screenRate: NSScreen.main?.maximumFramesPerSecond ?? 60)
@@ -993,6 +1001,7 @@ private struct ComputerEditor: View {
         fileTransfer = template?.fileTransfer ?? FileTransferSettings()
         sound = template?.sound ?? SoundSettings()
         display = template?.display ?? DisplaySettings()
+        startsObserving = template?.startsObserving ?? false
         tagsText = (template?.tags ?? []).joined(separator: ", ")
     }
 
@@ -1007,6 +1016,7 @@ private struct ComputerEditor: View {
         computer.fileTransfer = fileTransfer
         computer.sound = sound
         computer.display = display
+        computer.startsObserving = startsObserving
     }
 
     private func save() {

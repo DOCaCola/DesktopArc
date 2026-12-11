@@ -45,7 +45,7 @@ final class SessionMenuState {
     /// The window is in full screen, in its own Space or on the current desktop.
     var isFullScreen = false
     /// The session asks the host for view only, so it sends no input.
-    var isObserving = UserDefaults.standard.bool(forKey: AppSettings.startsObserving)
+    var isObserving: Bool
     /// The host takes this session's input, reported after sign-in and on every change.
     var ownsInput = false
     /// The clients of a shared session, design document 18, including this one.
@@ -77,6 +77,7 @@ final class SessionMenuState {
 
     init(
         isSaved: Bool,
+        isObserving: Bool,
         stream: StreamSettings,
         clipboard: ClipboardSettings,
         fileTransfer: FileTransferSettings,
@@ -84,6 +85,7 @@ final class SessionMenuState {
         display: DisplaySettings
     ) {
         self.isSaved = isSaved
+        self.isObserving = isObserving
         self.stream = stream
         self.clipboard = clipboard
         self.fileTransfer = fileTransfer
@@ -265,6 +267,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         self.gameControllers = gameControllers
         menuState = SessionMenuState(
             isSaved: isSaved,
+            isObserving: computer.startsObserving == true,
             stream: computer.stream ?? StreamSettings(),
             clipboard: computer.clipboard ?? ClipboardSettings(),
             fileTransfer: computer.fileTransfer ?? FileTransferSettings(),
