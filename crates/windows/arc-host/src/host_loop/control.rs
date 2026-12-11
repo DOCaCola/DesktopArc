@@ -542,6 +542,7 @@ impl HostLoop {
             Event::LocalInputAgeMs(age_ms) => {
                 self.last_local_input = Instant::now().checked_sub(Duration::from_millis(age_ms as u64))
             }
+            Event::ClientFileList(list) => self.client_files(list),
         }
     }
 

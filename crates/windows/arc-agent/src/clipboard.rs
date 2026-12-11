@@ -10,6 +10,11 @@
 //! agent runs as SYSTEM and does not see the formats File Explorer puts on
 //! the clipboard, so the arc-user helper reads the paths and lists the
 //! files. The list comes back here and joins the copy's offer.
+//!
+//! The client's copied files take the other way. The agent fetches the
+//! client's file list right after the offer and passes it on, and the
+//! helper puts the files on the clipboard as virtual files for the user's
+//! apps. The files' names stay as text until then.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -154,7 +159,20 @@ impl Clipboard {
     fn apply(&mut self, action: SyncAction) {
         match action {
             SyncAction::Send(message) => self.shared.events.send(Event::Clipboard(message)),
-            SyncAction::PlaceDelayed { sequence, mimes, sensitive } => self.place(sequence, mimes, sensitive),
+            SyncAction::PlaceDelayed { sequence, mimes, sensitive } => {
+                let files = mimes.iter().any(|mime| mime == MIME_FILE_LIST);
+                self.place(sequence, mimes, sensitive);
+                // The helper needs the list to offer the files, even for an on-demand offer.
+                if files {
+                    for action in self.sync.format_needed(sequence, MIME_FILE_LIST) {
+                        self.apply(action);
+                    }
+                }
+            }
+            SyncAction::FormatReady { sequence, mime, data } if mime == MIME_FILE_LIST => {
+                tracing::info!(sequence, "the client copied files");
+                self.shared.events.send(Event::ClientFileList(data));
+            }
             SyncAction::FormatReady { sequence, mime, data } => {
                 if let Some(placed) = self.placed.as_mut().filter(|placed| placed.sequence == sequence) {
                     placed.received.insert(mime, data);

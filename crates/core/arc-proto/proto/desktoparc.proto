@@ -1051,6 +1051,9 @@ message AgentEvent {
     // ago. Sent once after the agent starts and after new local input, at
     // most once a second. Input the agent injected does not count.
     uint32 local_input_age_ms = 18;
+    // The client copied files. An encoded FileList of the client, which the
+    // helper offers to the host's apps as virtual files.
+    bytes client_file_list = 19;
   }
 }
 
@@ -1101,6 +1104,9 @@ message UserCommand {
     // Closes the dialog of this request without an answer, as when the
     // request timed out or the client left.
     uint64 close_approval = 8;
+    // Puts the client's copied files on the clipboard as virtual files. An
+    // encoded FileList of the client.
+    bytes place_client_files = 9;
   }
 }
 

@@ -67,6 +67,16 @@ impl HostLoop {
         }
     }
 
+    /// The client copied files. The helper offers them to the host's apps
+    /// when files may come from the client and its clipboard.
+    pub(super) fn client_files(&mut self, list: Vec<u8>) {
+        let placed = self.user_session.is_some() && self.config.clipboard_from_client && self.file_policy().allowed;
+        tracing::info!(placed, "the client copied files");
+        if placed {
+            self.user.send(UserCommand::PlaceClientFiles(list));
+        }
+    }
+
     /// Files travel only for a signed-in client that owns input, in the
     /// directions the host settings allow. The size limit applies to files
     /// the client sends.
