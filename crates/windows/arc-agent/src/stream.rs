@@ -4,8 +4,9 @@
 //!
 //! Each display runs on its own thread with its own D3D11 device on the
 //! adapter that owns the output. The thread keeps the newest captured frame
-//! until the frame rate limit and the service's send budget let it through,
-//! so a paused or limited stream always encodes the latest picture.
+//! until the frame rate limit, the quality preference and the service's send
+//! budget let it through, so a paused or limited stream always encodes the
+//! latest picture.
 //!
 //! Once the screen stops changing, the thread encodes the last picture again
 //! as one refinement frame, so text turns sharp. A keyframe request while the
@@ -25,7 +26,8 @@ use arc_ipc_win::ring::{FrameRecord, RecordKind};
 use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::cursor_message::Body as CursorBody;
 use arc_proto::v1::{
-    Codec, CursorMessage, CursorPosition, CursorShape, EncoderStatistics, ErrorCode, StreamStarted, StreamTarget,
+    Codec, CursorMessage, CursorPosition, CursorShape, EncoderStatistics, ErrorCode, QualityPreference, StreamStarted,
+    StreamTarget,
 };
 use arc_stats::RollingWindow;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -48,6 +50,7 @@ pub enum StreamCommand {
     Keyframe,
     Pause(bool),
     FrameRateLimit(u32),
+    Quality(QualityPreference),
     Stop,
 }
 
@@ -70,8 +73,11 @@ impl StreamHandle {
             codec: Codec::try_from(encoder.codec).unwrap_or(Codec::H264),
             bitrate_kbps: encoder.bitrate_kbps,
             frame_rate_limit: encoder.frame_rate_limit,
+            quality: QualityPreference::try_from(encoder.quality).unwrap_or(QualityPreference::Balanced),
             refresh_mhz,
             scale_percent,
+            pixels: 0,
+            opened_frame_rate: 0,
             paused: false,
             force_keyframe: true,
             last_encode: None,
@@ -106,8 +112,14 @@ struct Stream {
     bitrate_kbps: u32,
     /// 0 follows the display's refresh rate.
     frame_rate_limit: u32,
+    quality: QualityPreference,
     refresh_mhz: u32,
     scale_percent: u32,
+    /// Pixels of the captured output, set when an encoder opens.
+    pixels: u64,
+    /// The frame rate the encoder opened with, which its rate control spreads
+    /// the bitrate over.
+    opened_frame_rate: u32,
     /// The service's send budget ran out.
     paused: bool,
     force_keyframe: bool,
@@ -227,14 +239,16 @@ impl Stream {
     }
 
     fn open_encoder(
-        &self,
+        &mut self,
         duplicator: &Duplicator,
         candidates: &[Candidate],
         start: usize,
     ) -> Option<(Box<dyn VideoEncoder>, usize)> {
         let (width, height) = duplicator.size();
+        self.pixels = width as u64 * height as u64;
+        self.opened_frame_rate = self.encoder_frame_rate();
         let settings =
-            EncoderSettings { width, height, frame_rate: self.encoder_frame_rate(), bitrate_kbps: self.bitrate_kbps };
+            EncoderSettings { width, height, frame_rate: self.opened_frame_rate, bitrate_kbps: self.encoder_bitrate() };
         for (index, candidate) in candidates.iter().enumerate().skip(start) {
             match arc_encode_win::open(
                 candidate,
@@ -265,7 +279,29 @@ impl Stream {
     }
 
     fn frame_interval(&self) -> Option<Duration> {
-        (self.frame_rate_limit > 0).then(|| Duration::from_micros(1_000_000 / self.frame_rate_limit as u64))
+        let rate = self.paced_frame_rate();
+        (self.frame_rate_limit > 0 || rate < self.encoder_frame_rate())
+            .then(|| Duration::from_micros(1_000_000 / rate as u64))
+    }
+
+    /// The frame rate after the frame rate limit and the quality preference.
+    fn paced_frame_rate(&self) -> u32 {
+        quality_frame_rate(self.quality, self.bitrate_kbps, self.pixels, self.encoder_frame_rate())
+    }
+
+    /// The rate for the encoder. Its rate control gives each frame the
+    /// bitrate divided by the frame rate it opened with, so a stream paced
+    /// below that rate asks for proportionally more, and each paced frame
+    /// gets its share of the target bitrate.
+    fn encoder_bitrate(&self) -> u32 {
+        (self.bitrate_kbps as u64 * self.opened_frame_rate as u64 / self.paced_frame_rate() as u64) as u32
+    }
+
+    fn apply_encoder_bitrate(&self, encoder: &mut dyn VideoEncoder) {
+        let kbps = self.encoder_bitrate();
+        if let Err(error) = encoder.set_bitrate(kbps) {
+            tracing::warn!(%error, kbps, "bitrate change failed");
+        }
     }
 
     /// The frame the encoder takes next and how it codes it. Nothing goes to
@@ -326,13 +362,16 @@ impl Stream {
         loop {
             match commands.try_recv() {
                 Ok(StreamCommand::Stop) | Err(TryRecvError::Disconnected) => return false,
-                Ok(StreamCommand::Bitrate(kbps)) => {
-                    self.bitrate_kbps = kbps;
-                    if let Err(error) = encoder.set_bitrate(kbps) {
-                        tracing::warn!(%error, kbps, "bitrate change failed");
+                Ok(command) => {
+                    let changes_rate = matches!(
+                        command,
+                        StreamCommand::Bitrate(_) | StreamCommand::FrameRateLimit(_) | StreamCommand::Quality(_)
+                    );
+                    self.store(command);
+                    if changes_rate {
+                        self.apply_encoder_bitrate(encoder);
                     }
                 }
-                Ok(other) => self.store(other),
                 Err(TryRecvError::Empty) => return true,
             }
         }
@@ -359,6 +398,7 @@ impl Stream {
                 self.frame_rate_limit = limit;
                 self.next_frame_due = None;
             }
+            StreamCommand::Quality(quality) => self.quality = quality,
             StreamCommand::Stop => {}
         }
     }
@@ -475,5 +515,49 @@ impl Stream {
             encoder_name: self.encoder_name.clone(),
         }));
         self.last_report = Instant::now();
+    }
+}
+
+/// The frame rate the quality preference allows at this bitrate, design
+/// document 13. Smoothness keeps the full rate. Balanced and Sharpness lower
+/// the frame rate once a frame at the full rate would get fewer bits per pixel
+/// than they want, down to 30 and 15 fps.
+fn quality_frame_rate(quality: QualityPreference, bitrate_kbps: u32, pixels: u64, full_rate: u32) -> u32 {
+    let (bits_per_pixel, lowest_rate) = match quality {
+        QualityPreference::Smoothness => return full_rate,
+        QualityPreference::Unspecified | QualityPreference::Balanced => (0.04, 30),
+        QualityPreference::Sharpness => (0.1, 15),
+    };
+    let affordable = bitrate_kbps as f64 * 1000.0 / (pixels as f64 * bits_per_pixel);
+    (affordable as u32).clamp(lowest_rate.min(full_rate), full_rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const QHD: u64 = 2560 * 1440;
+
+    #[test]
+    fn smoothness_keeps_the_full_rate() {
+        assert_eq!(quality_frame_rate(QualityPreference::Smoothness, 500, QHD, 60), 60);
+    }
+
+    #[test]
+    fn balanced_lowers_the_rate_down_to_30() {
+        assert_eq!(quality_frame_rate(QualityPreference::Balanced, 20_000, QHD, 60), 60);
+        assert_eq!(quality_frame_rate(QualityPreference::Balanced, 6_000, QHD, 60), 40);
+        assert_eq!(quality_frame_rate(QualityPreference::Balanced, 1_000, QHD, 60), 30);
+    }
+
+    #[test]
+    fn sharpness_lowers_the_rate_down_to_15() {
+        assert_eq!(quality_frame_rate(QualityPreference::Sharpness, 10_000, QHD, 60), 27);
+        assert_eq!(quality_frame_rate(QualityPreference::Sharpness, 1_000, QHD, 60), 15);
+    }
+
+    #[test]
+    fn the_lowest_rate_stays_below_a_lower_limit() {
+        assert_eq!(quality_frame_rate(QualityPreference::Sharpness, 1_000, QHD, 10), 10);
     }
 }

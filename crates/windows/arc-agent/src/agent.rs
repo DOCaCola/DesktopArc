@@ -14,8 +14,8 @@ use arc_proto::framing::read_message;
 use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::{
-    AgentCommand, AgentReady, ApplyTopology, CodecCapability, DisplayMode, ErrorCode, StartAudio, StartMicrophone,
-    StartStream, StreamTarget, TopologyApplied,
+    AgentCommand, AgentReady, ApplyTopology, CodecCapability, DisplayMode, ErrorCode, QualityPreference, StartAudio,
+    StartMicrophone, StartStream, StreamTarget, TopologyApplied,
 };
 use crossbeam_channel::Sender;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -136,6 +136,12 @@ impl Agent {
             Command::FrameRateLimit(limit) => {
                 for stream in self.streams.values() {
                     stream.send(StreamCommand::FrameRateLimit(limit));
+                }
+            }
+            Command::QualityPreference(quality) => {
+                let quality = QualityPreference::try_from(quality).unwrap_or(QualityPreference::Balanced);
+                for stream in self.streams.values() {
+                    stream.send(StreamCommand::Quality(quality));
                 }
             }
             Command::Input(records) | Command::Pointer(records) => {

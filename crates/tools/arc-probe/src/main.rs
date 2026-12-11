@@ -76,6 +76,10 @@ struct Args {
     /// Frames per second at most.
     #[arg(long, default_value_t = 0)]
     frame_rate_limit: u32,
+    /// What the host gives up first when bandwidth runs short, balanced,
+    /// smoothness or sharpness.
+    #[arg(long, value_parser = parse_quality, default_value = "balanced")]
+    quality: QualityPreference,
     /// Turns host sound on and writes it to this file as 48 kHz stereo
     /// 32-bit float, pulled in 10 ms blocks like an audio output.
     #[arg(long)]
@@ -317,7 +321,7 @@ fn main() -> anyhow::Result<()> {
     arc_client_set_video_sink(session.id(), Some(on_video), std::ptr::null_mut());
     session.set_video_settings(VideoSettings {
         bandwidth: args.fixed_kbps.map_or(Bandwidth::Automatic, |kbps| Bandwidth::Fixed { kbps }),
-        quality: QualityPreference::Balanced,
+        quality: args.quality,
         frame_rate_limit: args.frame_rate_limit,
     });
     let sound = args
@@ -568,4 +572,13 @@ fn parse_size(text: &str) -> Result<(u32, u32), String> {
     let (width, height) = text.split_once('x').ok_or("the size needs the form WIDTHxHEIGHT")?;
     let number = |part: &str| part.parse::<u32>().map_err(|error| format!("{part}: {error}"));
     Ok((number(width)?, number(height)?))
+}
+
+fn parse_quality(text: &str) -> Result<QualityPreference, String> {
+    match text {
+        "balanced" => Ok(QualityPreference::Balanced),
+        "smoothness" => Ok(QualityPreference::Smoothness),
+        "sharpness" => Ok(QualityPreference::Sharpness),
+        other => Err(format!("{other}: use balanced, smoothness or sharpness")),
+    }
 }

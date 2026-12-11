@@ -622,6 +622,8 @@ message AgentCommand {
     bool stop_microphone = 24;
     // One mono Opus packet of the client microphone.
     bytes microphone_packet = 25;
+    // The client changed the quality preference during a session.
+    QualityPreference quality_preference = 26;
   }
 }
 

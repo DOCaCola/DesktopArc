@@ -305,6 +305,9 @@ impl HostLoop {
         if current.frame_rate_limit != previous.frame_rate_limit {
             self.agent.send(Command::FrameRateLimit(current.frame_rate_limit));
         }
+        if current.quality != previous.quality {
+            self.agent.send(Command::QualityPreference(current.quality));
+        }
         let audio_changed = current.audio_enabled != previous.audio_enabled
             || current.audio_endpoint_id != previous.audio_endpoint_id
             || current.high_audio_quality != previous.high_audio_quality;
