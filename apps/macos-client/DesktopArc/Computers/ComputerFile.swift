@@ -11,24 +11,26 @@ struct ComputerFile: Codable {
 }
 
 extension ComputerStore {
-    /// Pairings belong to this Mac's device key, and connection dates to its own use.
+    /// Pairings belong to this Mac's device key, and connection and presence dates to its own use.
     func exportedFile() -> ComputerFile {
         ComputerFile(computers: computers.map { computer in
             var exported = computer
             exported.isPaired = false
             exported.lastConnected = nil
+            exported.lastSeen = nil
             return exported
         })
     }
 
     /// Adds the file's computers. A computer that is already in the list,
     /// for example from an earlier import, takes the file's settings and
-    /// keeps its pairing and last connection on this Mac.
+    /// keeps its pairing, last connection, and last presence on this Mac.
     func importFile(_ file: ComputerFile) {
         for var computer in file.computers {
             if let existing = computers.first(where: { $0.id == computer.id }) {
                 computer.isPaired = existing.isPaired
                 computer.lastConnected = existing.lastConnected
+                computer.lastSeen = existing.lastSeen
             }
             save(computer)
         }

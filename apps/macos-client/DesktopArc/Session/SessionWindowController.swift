@@ -87,6 +87,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// The session's copy of the computer. A saved computer takes what the
     /// session learns at sign-in and the keyboard settings the session changes.
     private var computer: Computer
+    var computerID: Computer.ID { computer.id }
     private let computers: ComputerStore
     private let nearby: NearbyComputers
     /// The address of the current connection attempt.

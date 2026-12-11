@@ -16,6 +16,19 @@ private enum ListItem: Hashable {
     case nearby(String)
 }
 
+/// How the computer list shows its computers.
+enum ComputerListStyle: String {
+    case list
+    case icons
+}
+
+/// The computers in the editor sheet. With several, the editor changes
+/// only their settings.
+private struct EditedComputers: Identifiable {
+    let id = UUID()
+    let computers: [Computer]
+}
+
 struct ComputerListView: View {
     let computers: ComputerStore
     let nearby: NearbyComputers
@@ -23,11 +36,14 @@ struct ComputerListView: View {
     @Bindable var state: ComputerListState
 
     @State private var selection: Set<ListItem> = []
+    /// The item a Shift-click in the icon view selects from.
+    @State private var selectionAnchor: ListItem?
     @State private var filter: ComputerFilter? = .all
-    @State private var editedComputer: Computer?
+    @State private var edited: EditedComputers?
     @State private var searchText = ""
     @AppStorage(AppSettings.showsNearbyComputers) private var showsNearbyComputers = true
     @AppStorage("computerSort") private var sort = ComputerSort.name
+    @AppStorage("computerListStyle") private var style = ComputerListStyle.list
 
     var body: some View {
         NavigationSplitView {
@@ -40,10 +56,13 @@ struct ComputerListView: View {
                 nearby.start()
             } else {
                 nearby.stop()
-                if filter == .nearby {
+                if filter?.needsNearbyComputers == true {
                     filter = .all
                 }
             }
+        }
+        .onChange(of: nearby.hosts) { previous, current in
+            markSeen(previous + current)
         }
         .onDisappear {
             nearby.stop()
@@ -54,8 +73,8 @@ struct ComputerListView: View {
                 filter = .all
             }
         }
-        .sheet(item: $editedComputer) { computer in
-            ComputerEditor(computer: computer) { computers.save($0) }
+        .sheet(item: $edited) { edited in
+            ComputerEditor(computers: edited.computers, templates: computers.computers) { $0.forEach(computers.save) }
         }
         .sheet(isPresented: $state.isConnectingToAddress) {
             ConnectToAddressView(recentAddresses: computers.recentAddresses) { connect(to: $0) }
@@ -71,9 +90,14 @@ struct ComputerListView: View {
                 .tag(ComputerFilter.favorites)
             Label("Recent", systemImage: "clock")
                 .tag(ComputerFilter.recent)
+            Label("Connected", systemImage: "play.display")
+                .tag(ComputerFilter.connected)
             if showsNearbyComputers {
                 Label("Nearby", systemImage: "dot.radiowaves.left.and.right")
                     .tag(ComputerFilter.nearby)
+                Label("Offline", systemImage: "moon.zzz")
+                    .tag(ComputerFilter.offline)
+                    .help("Computers that do not answer on the local network")
             }
             if !tagTree.isEmpty {
                 Section("Tags") {
@@ -96,16 +120,72 @@ struct ComputerListView: View {
     }
 
     private var computerList: some View {
-        List(selection: $selection) {
-            if let address = typedAddress {
-                Button {
-                    connect(to: address)
-                } label: {
-                    Label("Connect to \(address.text)", systemImage: "arrow.right.circle")
-                }
-                .buttonStyle(.plain)
-                .selectionDisabled()
+        Group {
+            switch style {
+            case .list: rows
+            case .icons: icons
             }
+        }
+        .searchable(text: $searchText, placement: .toolbar, prompt: "Search or enter an address")
+        .onSubmit(of: .search) {
+            if shownComputers.isEmpty, shownNearbyHosts.isEmpty, let address = typedAddress {
+                connect(to: address)
+            }
+        }
+        .overlay {
+            if computers.computers.isEmpty, nearbyOnlyHosts.isEmpty, searchText.isEmpty {
+                ContentUnavailableView {
+                    Label("No Computers", systemImage: "desktopcomputer")
+                } description: {
+                    Text("Add a computer by its IP address or host name.")
+                } actions: {
+                    Button("Add Computer…") { edited = EditedComputers(computers: [newComputer()]) }
+                    Button("Connect to Address…") { state.isConnectingToAddress = true }
+                }
+            } else if shownComputers.isEmpty, shownNearbyHosts.isEmpty, typedAddress == nil {
+                ContentUnavailableView("No Matching Computers", systemImage: "line.3.horizontal.decrease.circle")
+            }
+        }
+        .toolbar {
+            Picker("View", selection: $style) {
+                Label("List", systemImage: "list.bullet").tag(ComputerListStyle.list)
+                Label("Icons", systemImage: "square.grid.2x2").tag(ComputerListStyle.icons)
+            }
+            .pickerStyle(.segmented)
+            .help("Show the computers as a list or as icons")
+            Menu("Sort By", systemImage: "arrow.up.arrow.down") {
+                Picker("Sort By", selection: $sort) {
+                    ForEach(ComputerSort.allCases, id: \.self) { order in
+                        Text(order.title).tag(order)
+                    }
+                }
+                .pickerStyle(.inline)
+            }
+            Button("Connect to Address", systemImage: "bolt.horizontal") { state.isConnectingToAddress = true }
+            Button("Add Computer", systemImage: "plus") { edited = EditedComputers(computers: [newComputer()]) }
+            Button("Connect", systemImage: "play.fill") {
+                connect(selection)
+            }
+            .disabled(selection.isEmpty)
+        }
+    }
+
+    @ViewBuilder
+    private var connectToTypedAddress: some View {
+        if let address = typedAddress {
+            Button {
+                connect(to: address)
+            } label: {
+                Label("Connect to \(address.text)", systemImage: "arrow.right.circle")
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var rows: some View {
+        List(selection: $selection) {
+            connectToTypedAddress
+                .selectionDisabled()
             if !shownComputers.isEmpty {
                 Section("Computers") {
                     ForEach(shownComputers, content: savedRow)
@@ -117,76 +197,123 @@ struct ComputerListView: View {
                 }
             }
         }
-        .searchable(text: $searchText, placement: .toolbar, prompt: "Search or enter an address")
-        .onSubmit(of: .search) {
-            if shownComputers.isEmpty, shownNearbyHosts.isEmpty, let address = typedAddress {
-                connect(to: address)
-            }
-        }
         .contextMenu(forSelectionType: ListItem.self) { items in
-            let chosen = savedComputers(in: items)
-            let hosts = nearbyHosts(in: items)
-            if !items.isEmpty {
-                Button("Connect") { connect(items) }
-                Button("Connect in New Tab") { connect(items, asTabs: true) }
-            }
-            if !hosts.isEmpty {
-                Button("Add to Computers") { hosts.forEach(add) }
-            }
-            if !chosen.isEmpty {
-                let areFavorites = chosen.allSatisfy { $0.isFavorite == true }
-                Button(areFavorites ? "Remove from Favorites" : "Add to Favorites") {
-                    setFavorite(!areFavorites, for: chosen)
-                }
-                Button("Edit…") { editedComputer = chosen.first }
-                    .disabled(items.count > 1)
-                Button("Duplicate") { chosen.forEach(computers.duplicate) }
-                Divider()
-                Button("Delete", role: .destructive) { chosen.forEach(computers.remove) }
-            }
+            menu(for: items)
         } primaryAction: { items in
             connect(items)
         }
-        .overlay {
-            if computers.computers.isEmpty, nearbyOnlyHosts.isEmpty, searchText.isEmpty {
-                ContentUnavailableView {
-                    Label("No Computers", systemImage: "desktopcomputer")
-                } description: {
-                    Text("Add a computer by its IP address or host name.")
-                } actions: {
-                    Button("Add Computer…") { editedComputer = newComputer() }
-                    Button("Connect to Address…") { state.isConnectingToAddress = true }
-                }
-            } else if shownComputers.isEmpty, shownNearbyHosts.isEmpty, typedAddress == nil {
-                ContentUnavailableView("No Matching Computers", systemImage: "line.3.horizontal.decrease.circle")
-            }
-        }
-        .toolbar {
-            Menu("Sort By", systemImage: "arrow.up.arrow.down") {
-                Picker("Sort By", selection: $sort) {
-                    ForEach(ComputerSort.allCases, id: \.self) { order in
-                        Text(order.title).tag(order)
+    }
+
+    /// The computers as icons in a grid. A click selects, Command-click and
+    /// Shift-click extend the selection as in the Finder, and a double click connects.
+    private var icons: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                connectToTypedAddress
+                if !shownComputers.isEmpty {
+                    iconSection("Computers") {
+                        ForEach(shownComputers) { computer in
+                            tile(.saved(computer.id), name: computer.name, platform: computer.platform) {
+                                presenceMarker(for: computer)
+                            }
+                        }
                     }
                 }
-                .pickerStyle(.inline)
+                if !shownNearbyHosts.isEmpty {
+                    iconSection("Nearby") {
+                        ForEach(shownNearbyHosts, id: \.name) { host in
+                            tile(.nearby(host.name), name: host.name, platform: host.platform.map(Platform.init)) {
+                                newerClientMarker(for: host)
+                            }
+                        }
+                    }
+                }
             }
-            Button("Connect to Address", systemImage: "bolt.horizontal") { state.isConnectingToAddress = true }
-            Button("Add Computer", systemImage: "plus") { editedComputer = newComputer() }
-            Button("Connect", systemImage: "play.fill") {
-                connect(selection)
+            .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            selection = []
+        }
+    }
+
+    private func iconSection(_ title: String, @ViewBuilder tiles: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(.secondary)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120, maximum: 160), alignment: .top)], alignment: .leading, spacing: 12) {
+                tiles()
             }
-            .disabled(selection.isEmpty)
+        }
+    }
+
+    private func tile(_ item: ListItem, name: String, platform: Platform?, @ViewBuilder marker: () -> some View) -> some View {
+        ComputerTile(name: name, platform: platform, isSelected: selection.contains(item), marker: marker)
+            .onTapGesture(count: 2) {
+                connect([item])
+            }
+            .simultaneousGesture(TapGesture().onEnded { select(item) })
+            .contextMenu {
+                menu(for: selection.contains(item) ? selection : [item])
+            }
+    }
+
+    /// Selects an item of the icon view for a click with the modifiers the user holds.
+    private func select(_ item: ListItem) {
+        let modifiers = NSEvent.modifierFlags
+        if modifiers.contains(.command) {
+            if selection.remove(item) == nil {
+                selection.insert(item)
+            }
+        } else if modifiers.contains(.shift), let anchor = selectionAnchor,
+                  let start = shownItems.firstIndex(of: anchor), let end = shownItems.firstIndex(of: item) {
+            selection.formUnion(shownItems[min(start, end)...max(start, end)])
+            return
+        } else {
+            selection = [item]
+        }
+        selectionAnchor = item
+    }
+
+    /// The items in the order the list shows them.
+    private var shownItems: [ListItem] {
+        shownComputers.map { ListItem.saved($0.id) } + shownNearbyHosts.map { ListItem.nearby($0.name) }
+    }
+
+    @ViewBuilder
+    private func menu(for items: Set<ListItem>) -> some View {
+        let chosen = savedComputers(in: items)
+        let hosts = nearbyHosts(in: items)
+        let connected = chosen.filter { windows.sessionComputerIDs.contains($0.id) }
+        if !items.isEmpty {
+            Button("Connect") { connect(items) }
+            Button("Connect in New Tab") { connect(items, asTabs: true) }
+        }
+        if !connected.isEmpty {
+            Button("Disconnect") { connected.forEach { windows.disconnect($0.id) } }
+        }
+        if !hosts.isEmpty {
+            Button("Add to Computers") { hosts.forEach(add) }
+        }
+        if !chosen.isEmpty {
+            let areFavorites = chosen.allSatisfy { $0.isFavorite == true }
+            Button(areFavorites ? "Remove from Favorites" : "Add to Favorites") {
+                setFavorite(!areFavorites, for: chosen)
+            }
+            Button(chosen.count > 1 ? "Edit \(chosen.count) Computers…" : "Edit…") {
+                edited = EditedComputers(computers: chosen)
+            }
+            Button("Duplicate") { chosen.forEach(computers.duplicate) }
+            Divider()
+            Button("Delete", role: .destructive) { chosen.forEach(computers.remove) }
         }
     }
 
     private func savedRow(_ computer: Computer) -> some View {
         ComputerRow(name: computer.name, address: HostAddress(host: computer.address, port: computer.port), platform: computer.platform) {
-            if let host = nearby.host(matching: computer) {
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .foregroundStyle(.green)
-                    .help("On the local network at \(host.connectAddress)")
-                    .accessibilityLabel("On the local network")
-            }
+            presenceMarker(for: computer)
             if let lastConnected = computer.lastConnected {
                 Text(lastConnected, format: .relative(presentation: .named))
                     .font(.callout)
@@ -200,19 +327,48 @@ struct ComputerListView: View {
     private func nearbyRow(_ host: NearbyHostInfo) -> some View {
         let address = HostAddress(host: host.connectAddress, port: host.port)
         return ComputerRow(name: host.name, address: address, platform: host.platform.map(Platform.init)) {
-            if host.needsNewerClient {
-                Label("Needs a newer DesktopArc", systemImage: "exclamationmark.triangle")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
+            newerClientMarker(for: host)
         }
         .tag(ListItem.nearby(host.name))
+    }
+
+    /// Whether the computer answers on the local network, or when it last did.
+    @ViewBuilder
+    private func presenceMarker(for computer: Computer) -> some View {
+        if let host = nearby.host(matching: computer) {
+            Image(systemName: "dot.radiowaves.left.and.right")
+                .foregroundStyle(.green)
+                .help("On the local network at \(host.connectAddress)")
+                .accessibilityLabel("On the local network")
+        } else if showsNearbyComputers, let lastSeen = computer.lastSeen {
+            Image(systemName: "dot.radiowaves.left.and.right")
+                .foregroundStyle(.tertiary)
+                .help("Last seen on the local network \(lastSeen.formatted(.relative(presentation: .named)))")
+                .accessibilityLabel("Not on the local network")
+        }
+    }
+
+    @ViewBuilder
+    private func newerClientMarker(for host: NearbyHostInfo) -> some View {
+        if host.needsNewerClient {
+            Label("Needs a newer DesktopArc", systemImage: "exclamationmark.triangle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// Notes the time for saved computers whose hosts appeared on or left the local network.
+    private func markSeen(_ hosts: [NearbyHostInfo]) {
+        let hostIDs = Set(hosts.compactMap(\.id))
+        for computer in computers.computers where computer.hostID.map(hostIDs.contains) == true {
+            computers.update(computer.id) { $0.lastSeen = .now }
+        }
     }
 
     private var shownComputers: [Computer] {
         let filter = filter ?? .all
         let filtered = computers.computers.filter { computer in
-            filter.includes(computer, nearby: nearby)
+            filter.includes(computer, nearby: nearby, sessions: windows)
                 && (searchText.isEmpty || computer.name.localizedStandardContains(searchText)
                     || computer.address.localizedStandardContains(searchText))
         }
@@ -332,27 +488,47 @@ private struct ConnectToAddressView: View {
 }
 
 private struct ComputerEditor: View {
-    @State var computer: Computer
-    let onSave: (Computer) -> Void
+    /// With several computers, the editor changes their settings and adds
+    /// tags, and leaves their names and addresses alone.
+    let edited: [Computer]
+    /// Saved computers whose settings a new computer can start from.
+    let templates: [Computer]
+    let onSave: ([Computer]) -> Void
 
+    @State private var computer: Computer
     @State private var keyboard: KeyboardSettings
     @State private var stream: StreamSettings
     @State private var clipboard: ClipboardSettings
     @State private var sound: SoundSettings
-    /// Tags separated by commas, as the user types them.
+    /// Tags separated by commas, as the user types them. With several
+    /// computers, the tags that saving adds to each.
     @State private var tagsText: String
+    /// The saved computer whose settings a new computer copies.
+    @State private var templateID: Computer.ID?
     /// The mapping in the editor sheet, a new one without an existing mapping.
     @State private var editedMapping: EditedMapping?
     @Environment(\.dismiss) private var dismiss
 
-    init(computer: Computer, onSave: @escaping (Computer) -> Void) {
+    init(computers edited: [Computer], templates: [Computer], onSave: @escaping ([Computer]) -> Void) {
+        let computer = edited[0]
+        self.edited = edited
+        self.templates = templates
+        self.onSave = onSave
         _computer = State(initialValue: computer)
         _keyboard = State(initialValue: computer.keyboard ?? KeyboardSettings())
         _stream = State(initialValue: computer.stream ?? StreamSettings())
         _clipboard = State(initialValue: computer.clipboard ?? ClipboardSettings())
         _sound = State(initialValue: computer.sound ?? SoundSettings())
-        _tagsText = State(initialValue: (computer.tags ?? []).joined(separator: ", "))
-        self.onSave = onSave
+        _tagsText = State(initialValue: edited.count > 1 ? "" : (computer.tags ?? []).joined(separator: ", "))
+    }
+
+    private var editsSeveral: Bool {
+        edited.count > 1
+    }
+
+    /// A computer that is not in the computer list yet.
+    private var isNew: Bool {
+        !templates.contains { $0.id == computer.id }
     }
 
     /// Names target keys for the host's platform, or for Windows before the first sign-in.
@@ -363,11 +539,32 @@ private struct ComputerEditor: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                TextField("Address", text: $computer.address, prompt: Text("IP address or host name"))
-                TextField("Port", value: $computer.port, format: .number.grouping(.never))
-                TextField("Name", text: $computer.name, prompt: Text("Same as the address"))
-                Toggle("Favorite", isOn: isFavorite)
-                TextField("Tags", text: $tagsText, prompt: Text("Home, Work/Servers"))
+                if editsSeveral {
+                    Section {
+                        TextField("Add tags", text: $tagsText, prompt: Text("Home, Work/Servers"))
+                    } header: {
+                        Text("\(edited.count) Computers")
+                    } footer: {
+                        Text("The settings below start from \(computer.name). Saving gives all \(edited.count) computers these settings.")
+                    }
+                } else {
+                    TextField("Address", text: $computer.address, prompt: Text("IP address or host name"))
+                    TextField("Port", value: $computer.port, format: .number.grouping(.never))
+                    TextField("Name", text: $computer.name, prompt: Text("Same as the address"))
+                    Toggle("Favorite", isOn: isFavorite)
+                    TextField("Tags", text: $tagsText, prompt: Text("Home, Work/Servers"))
+                    if isNew, !templates.isEmpty {
+                        Picker("Copy settings from", selection: $templateID) {
+                            Text("None").tag(Computer.ID?.none)
+                            ForEach(templates) { template in
+                                Text(template.name).tag(Computer.ID?.some(template.id))
+                            }
+                        }
+                        .onChange(of: templateID) { _, id in
+                            copySettings(from: templates.first { $0.id == id })
+                        }
+                    }
+                }
                 Section("Video") {
                     StreamSettingsPickers(settings: $stream, screenRate: NSScreen.main?.maximumFramesPerSecond ?? 60)
                 }
@@ -463,20 +660,44 @@ private struct ComputerEditor: View {
         )
     }
 
+    /// Takes the settings and tags of a template, or the defaults without one.
+    private func copySettings(from template: Computer?) {
+        keyboard = template?.keyboard ?? KeyboardSettings()
+        stream = template?.stream ?? StreamSettings()
+        clipboard = template?.clipboard ?? ClipboardSettings()
+        sound = template?.sound ?? SoundSettings()
+        tagsText = (template?.tags ?? []).joined(separator: ", ")
+    }
+
+    private func applySettings(to computer: inout Computer) {
+        computer.keyboard = keyboard
+        computer.stream = stream
+        computer.clipboard = clipboard
+        computer.sound = sound
+    }
+
     private func save() {
+        let tags = TagNode.tags(parsing: tagsText)
+        if editsSeveral {
+            onSave(edited.map { original in
+                var saved = original
+                applySettings(to: &saved)
+                let existingTags = original.tags ?? []
+                let allTags = existingTags + tags.filter { !existingTags.contains($0) }
+                saved.tags = allTags.isEmpty ? nil : allTags
+                return saved
+            })
+            return
+        }
         var saved = computer
         saved.address = address
-        saved.keyboard = keyboard
-        saved.stream = stream
-        saved.clipboard = clipboard
-        saved.sound = sound
-        let tags = TagNode.tags(parsing: tagsText)
+        applySettings(to: &saved)
         saved.tags = tags.isEmpty ? nil : tags
         saved.name = computer.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if saved.name.isEmpty {
             saved.name = address
         }
-        onSave(saved)
+        onSave([saved])
     }
 }
 
@@ -484,6 +705,47 @@ private struct ComputerEditor: View {
 private struct EditedMapping: Identifiable {
     let id = UUID()
     let mapping: KeyMapping?
+}
+
+/// The symbol of a host's platform.
+private func platformIconName(_ platform: Platform?) -> String {
+    switch platform {
+    case .mac: "desktopcomputer"
+    case .windows: "pc"
+    case nil: "display"
+    }
+}
+
+/// A computer in the icon view, with a large icon for its platform, its
+/// name, and a marker beside the name.
+private struct ComputerTile<Marker: View>: View {
+    let name: String
+    let platform: Platform?
+    let isSelected: Bool
+    @ViewBuilder let marker: Marker
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: platformIconName(platform))
+                .font(.system(size: 44))
+                .foregroundStyle(.secondary)
+                .frame(height: 56)
+                .accessibilityHidden(true)
+            HStack(spacing: 4) {
+                Text(name)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                marker
+                    .labelStyle(.iconOnly)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity)
+        .background(isSelected ? Color.accentColor.opacity(0.25) : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
 }
 
 /// A computer with an icon for its platform, its name and address, and an accessory at the end.
@@ -495,7 +757,7 @@ private struct ComputerRow<Accessory: View>: View {
 
     var body: some View {
         HStack {
-            Image(systemName: iconName)
+            Image(systemName: platformIconName(platform))
                 .font(.title2)
                 .foregroundStyle(.secondary)
                 .frame(width: 28)
@@ -510,13 +772,5 @@ private struct ComputerRow<Accessory: View>: View {
             accessory
         }
         .padding(.vertical, 4)
-    }
-
-    private var iconName: String {
-        switch platform {
-        case .mac: "desktopcomputer"
-        case .windows: "pc"
-        case nil: "display"
-        }
     }
 }

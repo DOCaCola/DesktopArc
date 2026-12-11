@@ -7,17 +7,23 @@ enum ComputerFilter: Hashable {
     case all
     case favorites
     case recent
+    /// Computers with an open session window.
+    case connected
     case nearby
+    /// Saved computers that do not answer on the local network.
+    case offline
     /// A tag together with the tags nested in it, so Work includes Work/Servers.
     case tag(String)
 
     @MainActor
-    func includes(_ computer: Computer, nearby: NearbyComputers) -> Bool {
+    func includes(_ computer: Computer, nearby: NearbyComputers, sessions: SessionWindows) -> Bool {
         switch self {
         case .all: true
         case .favorites: computer.isFavorite == true
         case .recent: computer.lastConnected != nil
+        case .connected: sessions.sessionComputerIDs.contains(computer.id)
         case .nearby: nearby.host(matching: computer) != nil
+        case .offline: nearby.host(matching: computer) == nil
         case .tag(let tag): (computer.tags ?? []).contains { $0 == tag || $0.hasPrefix(tag + "/") }
         }
     }
@@ -25,6 +31,11 @@ enum ComputerFilter: Hashable {
     /// Nearby hosts that are not in the computer list show under All and Nearby.
     var includesUnsavedHosts: Bool {
         self == .all || self == .nearby
+    }
+
+    /// Filters that need the local network browser.
+    var needsNearbyComputers: Bool {
+        self == .nearby || self == .offline
     }
 }
 
