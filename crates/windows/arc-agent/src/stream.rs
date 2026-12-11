@@ -38,6 +38,9 @@ use crate::Shared;
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const CAPTURE_WAIT_MS: u32 = 100;
 const REOPEN_DELAY: Duration = Duration::from_secs(1);
+/// How long an output may stay missing before its stream ends. Outputs
+/// disappear briefly during mode changes.
+const OUTPUT_GONE_AFTER: Duration = Duration::from_secs(5);
 /// Time without a new frame before the refinement frame.
 const REFINEMENT_DELAY: Duration = Duration::from_millis(250);
 /// Cursor shapes the client keeps, design document 11.
@@ -162,10 +165,24 @@ impl Stream {
         }
         let display_id = self.target.display;
         let mut candidate_index = 0;
+        let mut output_missing_since: Option<Instant> = None;
         loop {
             let duplicator = match Duplicator::open(&self.target.device_name, self.bit_depth > 8) {
-                Ok(duplicator) => duplicator,
+                Ok(duplicator) => {
+                    output_missing_since = None;
+                    duplicator
+                }
                 Err(error) => {
+                    if matches!(error, CaptureError::NoOutput(_))
+                        && output_missing_since.get_or_insert_with(Instant::now).elapsed() >= OUTPUT_GONE_AFTER
+                    {
+                        self.shared.events.error(
+                            ErrorCode::DisplayUnavailable,
+                            display_id,
+                            "the display was removed while streaming",
+                        );
+                        return;
+                    }
                     tracing::warn!(%error, display = display_id, "desktop duplication did not open");
                     if self.wait_for_commands(&commands, REOPEN_DELAY) {
                         return;

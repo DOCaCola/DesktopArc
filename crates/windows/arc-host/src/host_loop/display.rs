@@ -37,6 +37,9 @@ const DEFAULT_REFRESH_MHZ: u32 = 60_000;
 const LOCAL_RESTORE_NOTICE: &str =
     "Someone at the host turned its monitors back on, so the session shows a host monitor.";
 
+const VIRTUAL_DISPLAY_REMOVED_NOTICE: &str =
+    "Another program on the host removed the virtual display, so the session shows a host monitor.";
+
 impl HostLoop {
     /// VDD's device node when virtual displays are installed and turned on
     /// in the settings, or the reason the host offers none.
@@ -314,10 +317,16 @@ impl HostLoop {
         }
         tracing::info!("local restore shortcut pressed");
         self.audit.record("local_restore", json!({}));
+        self.leave_virtual_displays(LOCAL_RESTORE_NOTICE);
+    }
+
+    /// Restores the saved topology. A running session continues on the
+    /// primary host monitor with the notice.
+    fn leave_virtual_displays(&mut self, notice: &str) {
         self.restore_at = None;
         let after = match self.session.as_mut().filter(|session| session.lead().is_some()) {
             Some(session) => {
-                session.notice = LOCAL_RESTORE_NOTICE.into();
+                session.notice = notice.into();
                 session.flow = Flow::Idle;
                 if let Some(request) = session.request.as_mut() {
                     request.keep_after_disconnect = false;
@@ -331,6 +340,31 @@ impl HostLoop {
         };
         self.restoring = None;
         self.begin_restore(after);
+    }
+
+    /// The agent lost a display it streams or starts. Without its virtual display the
+    /// session moves to the host monitors, and in host displays mode the
+    /// other displays stream on.
+    pub(super) fn display_lost(&mut self, display_id: u32) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        tracing::info!(display = display_id, mode = ?session.mode, "a streamed display was lost");
+        if session.mode == DisplayMode::VirtualDisplaysOnly {
+            self.leave_virtual_displays(VIRTUAL_DISPLAY_REMOVED_NOTICE);
+            return;
+        }
+        session.flow = Flow::Streaming;
+        session.targets.retain(|target| target.display != display_id);
+        session.streamed.retain(|streamed| streamed.display != display_id);
+        for client in session.clients.iter().filter(|client| client.receiving) {
+            client.send(Body::DisplayStatus(display_status(
+                session.mode,
+                &session.streamed,
+                &client.mids,
+                String::new(),
+            )));
+        }
     }
 
     /// Starts capture and encoding of the targets with the best codec that
