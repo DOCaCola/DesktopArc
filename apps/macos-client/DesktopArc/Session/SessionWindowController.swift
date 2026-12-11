@@ -147,6 +147,14 @@ extension LockKeyState {
 final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation,
     NSMenuDelegate, VideoWindowController
 {
+    /// Where a connection attempt goes.
+    private enum Route: Equatable {
+        /// A direct-mode connection to the host name or IP address.
+        case address(String)
+        /// A brokered session with the host of this device ID in the account.
+        case account(deviceID: String)
+    }
+
     /// Records when each step of a connection happens, so slow steps show
     /// up in the unified log with their timestamps.
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "session")
@@ -166,8 +174,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     var computerID: Computer.ID { computer.id }
     private let computers: ComputerStore
     private let nearby: NearbyComputers
-    /// The address of the current connection attempt.
-    private var address = ""
+    private let account: AccountModel
+    /// Where the current connection attempt goes.
+    private var route = Route.address("")
     private let decoders: DisplayDecoders
     /// Display numbers of the stream that runs.
     private var streamedDisplays: [UInt32] = []
@@ -231,12 +240,14 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         isSaved: Bool,
         computers: ComputerStore,
         nearby: NearbyComputers,
+        account: AccountModel,
         fileTransfers: FileTransferList,
         gameControllers: GameControllers
     ) {
         self.computer = computer
         self.computers = computers
         self.nearby = nearby
+        self.account = account
         self.fileTransfers = fileTransfers
         self.gameControllers = gameControllers
         menuState = SessionMenuState(
@@ -285,7 +296,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         if isSaved {
             restoreFrame()
         }
-        connect(to: computer.address)
+        connectToComputer()
     }
 
     @available(*, unavailable)
@@ -347,34 +358,52 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         window.initialFirstResponder = videoView
     }
 
-    private static func deviceKeyPath() throws -> String {
-        let directory = try FileManager.default
-            .url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appending(path: "DesktopArc", directoryHint: .isDirectory)
-        return directory.appending(path: "client-device-key").path(percentEncoded: false)
-    }
-
     /// Each saved computer's window opens where and as large as it was last time.
     private func restoreFrame() {
         window?.setFrameAutosaveName("Session \(computer.id.uuidString)")
     }
 
-    private func connect(to address: String) {
+    /// Connects to the computer's address, or through the account for a
+    /// computer of the account that has no address.
+    private func connectToComputer() {
+        guard computer.address.isEmpty else {
+            connect(.address(computer.address))
+            return
+        }
+        guard let host = account.host(matching: computer) else {
+            showStatus("\(computer.name) has no address, and your account lists no such computer. Sign in to the account in Settings > Account.")
+            return
+        }
+        connect(.account(deviceID: host.deviceId))
+    }
+
+    private func connect(_ route: Route) {
         showStatus(connectingStatus)
         wakeButton.isHidden = true
-        self.address = address
+        self.route = route
         virtualDisplaySize = nil
         stopClipboard()
         let keyPath: String
         do {
-            keyPath = try Self.deviceKeyPath()
+            keyPath = try DeviceIdentity.keyPath()
         } catch {
             showStatus(error.localizedDescription)
             return
         }
+        let host: String
+        switch route {
+        case .address(let address):
+            host = address
+        case .account:
+            guard account.account != nil else {
+                showStatus("This Mac is no longer signed in to the account that lists \(computer.name).")
+                return
+            }
+            host = computer.name
+        }
         speakers = SessionAudio.speakers()
         let config = ClientConfig(
-            host: address,
+            host: host,
             port: computer.port,
             keyPath: keyPath,
             deviceName: Host.current().localizedName ?? "Mac",
@@ -393,10 +422,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         transfers.onUpdate = { [weak self] item, update in
             self?.showFileTransfer(item, update)
         }
-        let session = ClientSession.connect(
-            config: config,
-            delegate: SessionEvents(controller: self, hostClipboard: hostClipboard, transfers: transfers)
-        )
+        let events = SessionEvents(controller: self, hostClipboard: hostClipboard, transfers: transfers)
+        let session = switch route {
+        case .address:
+            ClientSession.connect(config: config, delegate: events)
+        case .account(let deviceID):
+            ClientSession.connectBrokered(config: config, account: account.account!, hostDeviceId: deviceID, delegate: events)
+        }
         Self.logger.notice("Session \(session.id()) connecting")
         // The decoders live as long as this controller, which removes the
         // sink before it lets go of the session.
@@ -427,14 +459,27 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// tries the advertised address once. Returns whether it started that connection.
     private func connectToAdvertisedAddress() -> Bool {
         guard let session, menuState.isSaved,
-              let advertised = nearby.host(matching: computer)?.connectAddress, advertised != address
+              let advertised = nearby.host(matching: computer)?.connectAddress, Route.address(advertised) != route
         else {
             return false
         }
         Self.logger.notice("Trying the address the host advertises on the local network")
         // The failed session sends no more frames.
         arc_client_set_video_sink(session.id(), nil, nil)
-        connect(to: advertised)
+        connect(.address(advertised))
+        return true
+    }
+
+    /// A computer that did not answer at its address and is online in the
+    /// account connects through the account. Returns whether it started that connection.
+    private func connectThroughAccount() -> Bool {
+        guard let session, case .address = route, let host = account.host(matching: computer), host.online else {
+            return false
+        }
+        Self.logger.notice("Connecting through the account")
+        // The failed session sends no more frames.
+        arc_client_set_video_sink(session.id(), nil, nil)
+        connect(.account(deviceID: host.deviceId))
         return true
     }
 
@@ -446,7 +491,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     @objc private func wakeAndConnect() {
         guard computer.wake() else { return }
         wakeDeadline = .now + Self.wakeTimeout
-        connect(to: computer.address)
+        connectToComputer()
     }
 
     /// A host that is still starting up after a wake request gets another
@@ -462,7 +507,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 return
             }
             guard let self else { return }
-            connect(to: computer.address)
+            connectToComputer()
         }
         return true
     }
@@ -558,7 +603,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showStatus("Reconnecting to \(computer.name)…")
         case .closed(let end, let reason):
             Self.logger.notice("Closed: \(reason, privacy: .public)")
-            if end == .hostUnreachable, connectToAdvertisedAddress() || connectWhileWaking() {
+            if end == .hostUnreachable, connectToAdvertisedAddress() || connectThroughAccount() || connectWhileWaking() {
                 return
             }
             let wasWaking = wakeDeadline != nil
@@ -611,7 +656,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .hostBusy: "\(name) is in a session with another device."
         case .replaced: "This Mac connected to \(name) again, and the new connection took over the session."
         case .hostShutdown: "\(name) shut down."
-        case .hostUnreachable: "\(name) did not answer at \(address), port \(computer.port). Check that it is on and that DesktopArc runs there."
+        case .hostUnreachable:
+            switch route {
+            case .address(let address):
+                "\(name) did not answer at \(address), port \(computer.port). Check that it is on and that DesktopArc runs there."
+            case .account:
+                "\(name) could not be reached through your account, because \(reason)."
+            }
         case .hostKeyChanged: "\(name) presented a different identity."
         case .connectionLost: "The connection to \(name) was lost."
         case .clientOutdated: "\(name) needs a newer version of DesktopArc on this Mac."
@@ -841,7 +892,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             if menuState.isSaved {
                 computers.update(computer.id) { $0.pinnedFingerprint = presented }
             }
-            connect(to: address)
+            connect(route)
         }
     }
 

@@ -27,14 +27,14 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::signaling::{Signaling, host_key_changed};
 use crate::worker::SessionEnded;
-use crate::{ClientError, SessionEnd};
+use crate::{ClientError, HostPlatform, SessionEnd};
 
 /// How long a client waits for the broker's answer to `connect`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The platform name devices report to the broker.
 fn platform() -> &'static str {
-    if cfg!(target_os = "macos") { "macOS" } else { "Windows" }
+    if cfg!(target_os = "macos") { "macos" } else { "windows" }
 }
 
 fn broker_error(error: impl std::fmt::Display) -> ClientError {
@@ -186,11 +186,14 @@ pub enum AccountStatus {
 pub struct AccountHost {
     pub device_id: String,
     pub name: String,
-    pub platform: String,
+    /// Nil for a platform this version does not know.
+    pub platform: Option<HostPlatform>,
     /// Hex fingerprint of the host's key, which matches the fingerprint of
     /// the same host found nearby or added by address.
     pub fingerprint: String,
     pub fingerprint_display: String,
+    /// Short ID of the host's key, which matches the `id` of the host found nearby.
+    pub short_id: String,
     pub online: bool,
     /// Unix seconds when an offline host was last connected to the broker.
     pub last_seen: Option<u64>,
@@ -216,9 +219,14 @@ fn account_host(entry: &HostEntry) -> Option<AccountHost> {
     Some(AccountHost {
         device_id: entry.device_id.clone(),
         name: entry.name.clone(),
-        platform: entry.platform.clone(),
+        platform: match entry.platform.as_str() {
+            "macos" => Some(HostPlatform::Mac),
+            "windows" => Some(HostPlatform::Windows),
+            _ => None,
+        },
         fingerprint: fingerprint.to_hex(),
         fingerprint_display: fingerprint.display_groups(),
+        short_id: fingerprint.short_id(),
         online: entry.online,
         last_seen: entry.last_seen,
         users: entry.users.clone(),
@@ -236,8 +244,8 @@ struct AccountState {
     next_request: u32,
 }
 
-fn lock(state: &Mutex<AccountState>) -> MutexGuard<'_, AccountState> {
-    state.lock().expect("an account operation panicked")
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("an account operation panicked")
 }
 
 /// The STUN and TURN servers and the candidates of a brokered session.
@@ -247,14 +255,52 @@ pub(crate) struct SessionIce {
     pub proxy: Option<String>,
 }
 
+/// The Settings > Network choices of the account.
+struct AccountNetwork {
+    mode: BrokerConnectionMode,
+    proxy: Option<String>,
+}
+
+/// What a link needs besides the proxy, kept for the link that replaces it.
+struct LinkIdentity {
+    address: BrokerAddress,
+    key: Arc<dyn DeviceKey>,
+    name: String,
+}
+
 /// What sessions share with the account. Sessions keep it alive, so a
 /// session outlives the account object the app releases.
 pub(crate) struct AccountShared {
-    link: Arc<Link>,
+    /// Replaced when the proxy changes. Dropping a link closes its connection.
+    link: Arc<Mutex<Link>>,
     state: Arc<Mutex<AccountState>>,
-    mode: BrokerConnectionMode,
-    proxy: Option<String>,
+    network: Mutex<AccountNetwork>,
+    identity: LinkIdentity,
+    delegate: Arc<dyn AccountDelegate>,
     runtime: tokio::runtime::Runtime,
+}
+
+/// Starts a link and the task that hands its events to the account and its delegate.
+fn start_link(
+    runtime: &tokio::runtime::Runtime,
+    identity: &LinkIdentity,
+    proxy: Option<String>,
+    state: &Arc<Mutex<AccountState>>,
+    delegate: &Arc<dyn AccountDelegate>,
+) -> Link {
+    let settings = LinkSettings {
+        address: identity.address.clone(),
+        proxy,
+        key: identity.key.clone(),
+        name: identity.name.clone(),
+        platform: platform().to_string(),
+    };
+    let resume_state = state.clone();
+    let resume_ids = move || lock(&resume_state).sessions.keys().cloned().collect();
+    let (link, events) = Link::start(runtime.handle(), settings, resume_ids);
+    delegate.on_status(AccountStatus::Connecting);
+    runtime.spawn(dispatch(events, state.clone(), delegate.clone()));
+    link
 }
 
 impl AccountShared {
@@ -285,7 +331,11 @@ impl AccountShared {
             state.pending.insert(request_id, answer_tx);
             request_id
         };
-        self.link.send(ToBroker::Connect { request_id, host: host.to_string(), mode: self.mode.protocol() });
+        let (mode, proxy) = {
+            let network = lock(&self.network);
+            (network.mode, network.proxy.clone())
+        };
+        lock(&self.link).send(ToBroker::Connect { request_id, host: host.to_string(), mode: mode.protocol() });
         let answer = tokio::time::timeout(CONNECT_TIMEOUT, answer).await;
         lock(&self.state).pending.remove(&request_id);
         let unreachable = || failed(SessionEnd::HostUnreachable, "the broker did not answer".into());
@@ -323,18 +373,14 @@ impl AccountShared {
             while let Some(signal) = outgoing_rx.recv().await {
                 let bye = matches!(signal, Signal::Bye { .. });
                 let signal = serde_json::to_value(&signal).expect("signals serialize");
-                link.send(ToBroker::Signal { session_id: session_id.clone(), signal });
+                lock(&link).send(ToBroker::Signal { session_id: session_id.clone(), signal });
                 if bye {
                     break;
                 }
             }
             lock(&state).sessions.remove(&session_id);
         });
-        let ice = SessionIce {
-            servers: ice_servers(&relays),
-            policy: self.mode.candidate_policy(),
-            proxy: self.proxy.clone(),
-        };
+        let ice = SessionIce { servers: ice_servers(&relays), policy: mode.candidate_policy(), proxy };
         Ok((Signaling::new(host_key, incoming, outgoing, task, true), ice))
     }
 }
@@ -367,34 +413,39 @@ impl BrokerAccount {
         settings: BrokerSettings,
         delegate: Arc<dyn AccountDelegate>,
     ) -> Result<Arc<BrokerAccount>, ClientError> {
-        let link_settings = LinkSettings {
-            address: settings.address()?,
-            proxy: settings.proxy.clone(),
-            key: settings.key()?,
-            name: settings.device_name.clone(),
-            platform: platform().to_string(),
-        };
+        let identity = LinkIdentity { address: settings.address()?, key: settings.key()?, name: settings.device_name };
         let runtime = runtime()?;
         let state = Arc::new(Mutex::new(AccountState::default()));
-        let resume_state = state.clone();
-        let resume_ids = move || lock(&resume_state).sessions.keys().cloned().collect();
-        let (link, events) = Link::start(runtime.handle(), link_settings, resume_ids);
-        delegate.on_status(AccountStatus::Connecting);
-        runtime.spawn(dispatch(events, state.clone(), delegate));
+        let link = start_link(&runtime, &identity, settings.proxy.clone(), &state, &delegate);
         let shared = AccountShared {
-            link: Arc::new(link),
+            link: Arc::new(Mutex::new(link)),
             state,
-            mode: settings.connection_mode,
-            proxy: settings.proxy,
+            network: Mutex::new(AccountNetwork { mode: settings.connection_mode, proxy: settings.proxy }),
+            identity,
+            delegate,
             runtime,
         };
         Ok(Arc::new(BrokerAccount { shared: Arc::new(shared) }))
     }
 
+    /// Applies the Settings > Network choices. The connection mode applies
+    /// to the next sessions. A new proxy replaces the link, and running
+    /// sessions resume through the new connection.
+    pub fn set_network(&self, connection_mode: BrokerConnectionMode, proxy: Option<String>) {
+        let shared = &self.shared;
+        let mut network = lock(&shared.network);
+        network.mode = connection_mode;
+        if network.proxy != proxy {
+            network.proxy = proxy.clone();
+            *lock(&shared.link) = start_link(&shared.runtime, &shared.identity, proxy, &shared.state, &shared.delegate);
+        }
+    }
+
     /// Removes this device from the account. The app releases the object
-    /// and forgets the account afterwards.
+    /// once the status turns to `Removed`, which the broker confirms by
+    /// closing the link.
     pub fn sign_out(&self) {
-        self.shared.link.send(ToBroker::Leave);
+        lock(&self.shared.link).send(ToBroker::Leave);
     }
 }
 

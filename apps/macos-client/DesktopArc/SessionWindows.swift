@@ -16,6 +16,7 @@ protocol VideoWindowController: NSWindowController {
 final class SessionWindows: NSObject {
     @ObservationIgnored private let computers: ComputerStore
     @ObservationIgnored private let nearby: NearbyComputers
+    @ObservationIgnored private let account: AccountModel
     @ObservationIgnored let fileTransfers: FileTransferList
     @ObservationIgnored private let gameControllers = GameControllers()
     @ObservationIgnored private var fileTransfersWindow: FileTransfersWindowController?
@@ -31,9 +32,10 @@ final class SessionWindows: NSObject {
         keyVideoWindow as? SessionWindowController
     }
 
-    init(computers: ComputerStore, nearby: NearbyComputers, fileTransfers: FileTransferList) {
+    init(computers: ComputerStore, nearby: NearbyComputers, account: AccountModel, fileTransfers: FileTransferList) {
         self.computers = computers
         self.nearby = nearby
+        self.account = account
         self.fileTransfers = fileTransfers
         super.init()
         NotificationCenter.default.addObserver(
@@ -75,6 +77,7 @@ final class SessionWindows: NSObject {
             isSaved: isSaved,
             computers: computers,
             nearby: nearby,
+            account: account,
             fileTransfers: fileTransfers,
             gameControllers: gameControllers
         )

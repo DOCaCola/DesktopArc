@@ -12,11 +12,13 @@ enum ComputerFilter: Hashable {
     case nearby
     /// Saved computers that do not answer on the local network.
     case offline
+    /// Computers of the broker account.
+    case account
     /// A tag together with the tags nested in it, so Work includes Work/Servers.
     case tag(String)
 
     @MainActor
-    func includes(_ computer: Computer, nearby: NearbyComputers, sessions: SessionWindows) -> Bool {
+    func includes(_ computer: Computer, nearby: NearbyComputers, account: AccountModel, sessions: SessionWindows) -> Bool {
         switch self {
         case .all: true
         case .favorites: computer.isFavorite == true
@@ -24,6 +26,7 @@ enum ComputerFilter: Hashable {
         case .connected: sessions.sessionComputerIDs.contains(computer.id)
         case .nearby: nearby.host(matching: computer) != nil
         case .offline: nearby.host(matching: computer) == nil
+        case .account: account.host(matching: computer) != nil
         case .tag(let tag): (computer.tags ?? []).contains { $0 == tag || $0.hasPrefix(tag + "/") }
         }
     }
@@ -31,6 +34,11 @@ enum ComputerFilter: Hashable {
     /// Nearby hosts that are not in the computer list show under All and Nearby.
     var includesUnsavedHosts: Bool {
         self == .all || self == .nearby
+    }
+
+    /// Hosts of the account that are not in the computer list show under All and Account.
+    var includesAccountHosts: Bool {
+        self == .all || self == .account
     }
 
     /// Filters that need the local network browser.

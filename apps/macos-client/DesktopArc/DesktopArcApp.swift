@@ -11,6 +11,7 @@ struct DesktopArcApp: App {
             ComputerListView(
                 computers: appDelegate.computers,
                 nearby: appDelegate.nearby,
+                account: appDelegate.account,
                 windows: appDelegate.windows,
                 state: appDelegate.computerList
             )
@@ -44,7 +45,7 @@ struct DesktopArcApp: App {
             }
         }
         Settings {
-            SettingsView(computers: appDelegate.computers, sync: appDelegate.sync)
+            SettingsView(computers: appDelegate.computers, sync: appDelegate.sync, account: appDelegate.account)
         }
     }
 }
@@ -58,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let computers: ComputerStore
     let sync: ComputerSync
     let nearby = NearbyComputers()
+    let account = AccountModel()
     let fileTransfers = FileTransferList()
     let windows: SessionWindows
     let computerList = ComputerListState()
@@ -69,8 +71,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         HostClipboard.removeCachedFiles()
         computers = ComputerStore()
         sync = ComputerSync(store: computers)
-        windows = SessionWindows(computers: computers, nearby: nearby, fileTransfers: fileTransfers)
+        windows = SessionWindows(computers: computers, nearby: nearby, account: account, fileTransfers: fileTransfers)
         super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        account.start()
     }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
