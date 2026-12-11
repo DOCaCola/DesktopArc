@@ -72,7 +72,12 @@ final class VideoView: NSView {
         didSet {
             hostModifierKeys = []
             updateKeyMonitor()
+            updateSystemShortcutTap()
         }
+    }
+    /// System shortcuts such as Command-Tab go to the host while the window is key.
+    var capturesSystemShortcuts = false {
+        didSet { updateSystemShortcutTap() }
     }
     /// Display index of the shown host display in input records.
     var display: UInt32 = 0
@@ -90,6 +95,7 @@ final class VideoView: NSView {
     /// so moving the pointer pans across the whole video.
     private var panAnchor = CGPoint(x: 0.5, y: 0.5)
     private var keyMonitor: Any?
+    private var systemShortcutTap: SystemShortcutTap?
     /// Key codes of the modifier keys the host holds down.
     private var hostModifierKeys: Set<UInt16> = []
     private var trackingArea: NSTrackingArea?
@@ -253,13 +259,35 @@ final class VideoView: NSView {
         }
         guard session != nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
-            let handled = MainActor.assumeIsolated { self?.handleKeyEvent(event) ?? false }
+            let handled = MainActor.assumeIsolated {
+                guard let self, event.window === self.window else { return false }
+                return self.handleKeyEvent(event)
+            }
             return handled ? nil : event
         }
     }
 
+    /// Installs the event tap for system shortcuts while a session runs in
+    /// the key window, and removes it otherwise. The window's controller
+    /// calls this when the window becomes or stops being key.
+    func updateSystemShortcutTap() {
+        let capturesNow = capturesSystemShortcuts && session != nil && window?.isKeyWindow == true
+        if capturesNow, systemShortcutTap == nil {
+            // Without the Accessibility permission there is no tap, and the
+            // local monitor still sends all other keys.
+            systemShortcutTap = SystemShortcutTap { [weak self] event in
+                self?.handleKeyEvent(event) ?? false
+            }
+        } else if !capturesNow {
+            systemShortcutTap?.invalidate()
+            systemShortcutTap = nil
+        }
+    }
+
+    /// Sends a key event from the local monitor or the event tap to the
+    /// host, and returns whether it did.
     private func handleKeyEvent(_ event: NSEvent) -> Bool {
-        guard let session, let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil else {
+        guard let session, let window, window.isKeyWindow, window.attachedSheet == nil else {
             return false
         }
         if event.type == .keyDown, performAppShortcut(event) {

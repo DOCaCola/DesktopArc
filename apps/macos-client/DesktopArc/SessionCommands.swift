@@ -74,6 +74,9 @@ private struct SessionMenu: View {
         .disabled(state?.keyLayout == nil)
         Toggle("Convert Mac Shortcuts", isOn: convertsShortcuts)
             .disabled(state?.keyLayout != .mac || state?.hostPlatform != .windows)
+        Toggle("Send System Shortcuts", isOn: capturesSystemShortcuts)
+            .keyboardShortcut("s", modifiers: appShortcutModifiers)
+            .disabled(session == nil)
         Divider()
         Button("Add to Computers") { session?.addToComputers() }
             .disabled(!isStreaming || state?.isSaved != false)
@@ -108,6 +111,13 @@ private struct SessionMenu: View {
                 keyboard.convertsShortcuts = converts
                 session.setKeyboard(keyboard)
             }
+        )
+    }
+
+    private var capturesSystemShortcuts: Binding<Bool> {
+        Binding(
+            get: { state?.capturesSystemShortcuts ?? false },
+            set: { session?.setCapturesSystemShortcuts($0) }
         )
     }
 }

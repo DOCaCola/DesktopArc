@@ -26,6 +26,8 @@ enum PanningMode: String, CaseIterable {
 enum AppSettings {
     /// Shortcuts with Control, Option, and Command run the app's menu items during sessions.
     static let appShortcutsInSessions = "appShortcutsInSessions"
+    /// New sessions send system shortcuts such as Command-Tab to the host.
+    static let systemShortcutsInSessions = "systemShortcutsInSessions"
     /// Raw value of a `PanningMode`.
     static let panning = "panning"
     /// The computer list shows DesktopArc hosts on the local network.
@@ -34,6 +36,7 @@ enum AppSettings {
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
             appShortcutsInSessions: true,
+            systemShortcutsInSessions: false,
             panning: PanningMode.continuous.rawValue,
             showsNearbyComputers: true,
         ])
@@ -42,6 +45,7 @@ enum AppSettings {
 
 struct SettingsView: View {
     @AppStorage(AppSettings.appShortcutsInSessions) private var appShortcutsInSessions = true
+    @AppStorage(AppSettings.systemShortcutsInSessions) private var systemShortcutsInSessions = false
     @AppStorage(AppSettings.panning) private var panning = PanningMode.continuous
     @AppStorage(AppSettings.showsNearbyComputers) private var showsNearbyComputers = true
 
@@ -53,6 +57,15 @@ struct SettingsView: View {
             Section("Keyboard") {
                 Toggle("Use DesktopArc shortcuts during sessions", isOn: $appShortcutsInSessions)
                 Text("Shortcuts with Control-Option-Command, such as Control-Option-Command-0 for Actual Size, control DesktopArc. All other keys go to the remote computer.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Toggle("Send system shortcuts such as Command-Tab to the remote computer", isOn: $systemShortcutsInSessions)
+                    .onChange(of: systemShortcutsInSessions) { _, sends in
+                        if sends {
+                            SystemShortcutTap.requestPermission()
+                        }
+                    }
+                Text("Applies to new sessions. The Session menu turns it on and off for each session, also with Control-Option-Command-S. DesktopArc needs the Accessibility permission for it.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }

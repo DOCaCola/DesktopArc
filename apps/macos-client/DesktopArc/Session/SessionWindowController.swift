@@ -20,6 +20,8 @@ final class SessionMenuState {
     var sendKeys: [SendKeysGroup] = []
     /// The host's lock keys, reported after sign-in and on every change.
     var lockKeys: LockKeyState?
+    /// System shortcuts such as Command-Tab go to the host.
+    var capturesSystemShortcuts = UserDefaults.standard.bool(forKey: AppSettings.systemShortcutsInSessions)
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
@@ -108,6 +110,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         window.title = computer.name
         window.collectionBehavior.insert(.fullScreenPrimary)
         super.init(window: window)
+        videoView.capturesSystemShortcuts = menuState.capturesSystemShortcuts
         window.delegate = self
         configureContent(of: window)
         configureToolbar(of: window)
@@ -522,6 +525,16 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         restoreFrame()
     }
 
+    /// Turning system shortcuts on asks for the Accessibility permission,
+    /// which the event tap needs.
+    func setCapturesSystemShortcuts(_ captures: Bool) {
+        if captures {
+            SystemShortcutTap.requestPermission()
+        }
+        menuState.capturesSystemShortcuts = captures
+        videoView.capturesSystemShortcuts = captures
+    }
+
     private func showStatus(_ text: String) {
         statusLabel.stringValue = text
         statusLabel.isHidden = false
@@ -537,12 +550,14 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         if menuState.isStreaming {
             sendFocusCapsLock()
         }
+        videoView.updateSystemShortcutTap()
     }
 
     func windowDidResignKey(_ notification: Notification) {
         // The host must not keep keys or buttons down that the Mac released
         // while another window had focus.
         videoView.releaseAll()
+        videoView.updateSystemShortcutTap()
     }
 
     func windowWillClose(_ notification: Notification) {
