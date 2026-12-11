@@ -8,6 +8,7 @@ The WebRTC peer connection on str0m, with UDP sockets in the host's ICE port ran
 - [x] Run loop on its own thread that follows str0m's drain-to-timeout rule
 - [x] Answer to the client's first offer, which carries data channels only
 - [x] Renegotiation that adds one video track per display and one audio track
+- [x] The audio track is two-way, and clients write their microphone to it. Host sound over the two-way track tested with arc-probe
 - [x] Data channels by label, with their delivery settings from the protocol
 - [x] Video writes with H.264 and HEVC payload types and 90 kHz media time, and Opus writes
 - [x] Keyframe requests from PLI and FIR as events

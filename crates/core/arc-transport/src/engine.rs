@@ -192,9 +192,10 @@ impl Engine {
             video_mids.push((display, mid));
         }
         let audio_mid = audio.then(|| {
+            // Two-way, so the client's microphone travels back on the same track.
             change.add_media(
                 MediaKind::Audio,
-                Direction::SendOnly,
+                Direction::SendRecv,
                 Some("host-sound".into()),
                 Some("host-sound".into()),
                 None,
@@ -351,6 +352,10 @@ impl Engine {
             }
             Event::MediaAdded(added) => {
                 self.remote_mids.insert(added.mid.to_string(), added.mid);
+                // The host's sound track, which the client writes its microphone to.
+                if added.kind == MediaKind::Audio {
+                    self.audio_mid = Some(added.mid);
+                }
             }
             Event::MediaData(data) => self.received_media(data),
             Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {

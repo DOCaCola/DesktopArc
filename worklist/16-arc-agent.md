@@ -28,7 +28,7 @@ The session agent in the console session. Design references are [03](../design/0
 
 - [ ] A 30 fps limit gives 27 to 28 frames per second, probably because capture pacing waits in whole Windows timer ticks
 
-- [ ] Microphone playback into a virtual audio cable, Phase 2
+- [x] Microphone playback into a virtual audio cable, with at most 60 ms buffered, and VB-CABLE found by its device interface name. Not tested, because this PC has no VB-CABLE and no client sends a microphone yet
 - [ ] Several displays at once, Phase 2
 - [ ] Full-screen window signal and per-app capture lists for game mode, Phase 2
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean

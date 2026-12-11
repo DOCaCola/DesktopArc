@@ -95,7 +95,7 @@ pub struct ReceivedVideo {
     pub data: Arc<[u8]>,
 }
 
-/// One Opus packet of host sound, on clients.
+/// One Opus packet, host sound on clients and the client microphone on hosts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceivedAudio {
     /// False when packets were lost since the previous one.
@@ -131,7 +131,7 @@ pub enum TransportEvent {
     },
     /// A video access unit arrived, on clients.
     Video(ReceivedVideo),
-    /// A packet of host sound arrived, on clients.
+    /// An Opus packet arrived, host sound on clients and the microphone on hosts.
     Audio(ReceivedAudio),
     /// New estimate from transport-wide congestion control.
     BitrateEstimate {

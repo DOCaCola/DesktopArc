@@ -18,7 +18,7 @@ use arc_proto::v1::control_message::Body;
 use arc_proto::v1::{
     AgentError, AgentReady, ClipboardMessage, ControlMessage, DisplayMode, DisplayOffer, EncoderStatistics, ErrorCode,
     ErrorReport, HostLogTail, HostStatistics, InputRecords, LocalRestoreShortcut, PauseCapture, RequestKeyframe, Role,
-    StartAudio, StreamSettings, VideoPause, clipboard_message,
+    StartAudio, StartMicrophone, StreamSettings, VideoPause, clipboard_message,
 };
 use arc_session::bandwidth::{desired_kbps, per_display_kbps, session_target_kbps};
 use arc_session::signaling::{ByeReason, Signal};
@@ -99,9 +99,12 @@ impl HostLoop {
                 session.path = path;
             }
             TransportEvent::Closed => self.end_session(ByeReason::ConnectionLost, "the connection closed"),
-            TransportEvent::Video(_) | TransportEvent::Audio(_) => {
-                tracing::debug!("the client sent media, which hosts ignore until the microphone arrives")
+            TransportEvent::Audio(audio) => {
+                if self.session.as_ref().is_some_and(|session| session.microphone) {
+                    self.agent.send(Command::MicrophonePacket(audio.data.to_vec()));
+                }
             }
+            TransportEvent::Video(_) => tracing::debug!("the client sent video, which hosts ignore"),
         }
     }
 
@@ -196,6 +199,10 @@ impl HostLoop {
         if may_control != could_control && self.session.is_some() {
             self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(may_control)));
         }
+        // So does the microphone, design document 13.
+        if could_control && !may_control {
+            self.microphone(false);
+        }
     }
 
     fn host_action(&mut self, action: HostAction) {
@@ -234,6 +241,7 @@ impl HostLoop {
             HostAction::VideoPause(pause) => self.video_pause(pause),
             HostAction::RemoveAccess => self.remove_access(),
             HostAction::SendLogs => self.send_logs(),
+            HostAction::Microphone(on) => self.microphone(on),
             HostAction::End(report) => {
                 let message = report.message.clone();
                 let reason = ByeReason::for_report(&report);
@@ -557,6 +565,41 @@ impl HostLoop {
                 }
             }
         }
+    }
+
+    /// Has the agent play the client's microphone into the cable from the
+    /// host settings, or else into the VB-CABLE the agent found, or stops it.
+    pub(super) fn microphone(&mut self, on: bool) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if !on {
+            if session.microphone {
+                session.microphone = false;
+                self.agent.send(Command::StopMicrophone(true));
+                tracing::info!("microphone off");
+            }
+            return;
+        }
+        let cable = self.audio_endpoints.as_ref().and_then(|endpoints| endpoints.microphone_cable.as_ref());
+        let endpoint_id = match (self.config.microphone_endpoint_id.as_str(), cable) {
+            ("", Some(cable)) => cable.render_id.clone(),
+            ("", None) => {
+                self.send_error(
+                    ErrorCode::DeviceUnavailable,
+                    "this host has no virtual audio cable for the microphone",
+                );
+                return;
+            }
+            (configured, _) => configured.to_string(),
+        };
+        session.microphone = true;
+        self.audit.record(
+            "microphone_on",
+            json!({ "device": session.fingerprint_hex(), "account": session.host.account(), "endpoint": endpoint_id }),
+        );
+        tracing::info!(endpoint = %endpoint_id, "microphone on");
+        self.agent.send(Command::StartMicrophone(StartMicrophone { endpoint_id }));
     }
 }
 

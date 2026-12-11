@@ -5,9 +5,9 @@
 //! The arc-host service starts one agent in the active console session with
 //! a SYSTEM token. The agent tracks the input desktop, applies the display
 //! topology, captures and encodes the streamed displays, injects input,
-//! captures sound, and shares the clipboard. Commands arrive on one named
-//! pipe and events leave on another, and encoded media goes through the
-//! shared-memory ring.
+//! captures sound, plays the client microphone into a cable, and shares the
+//! clipboard. Commands arrive on one named pipe and events leave on another,
+//! and encoded media goes through the shared-memory ring.
 
 mod agent;
 mod audio;
@@ -16,6 +16,7 @@ mod hints;
 mod hook;
 mod image;
 mod input;
+mod microphone;
 mod monitors;
 mod stream;
 mod window;

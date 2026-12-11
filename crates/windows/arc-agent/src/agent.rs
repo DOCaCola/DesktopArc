@@ -14,8 +14,8 @@ use arc_proto::framing::read_message;
 use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::{
-    AgentCommand, AgentReady, ApplyTopology, CodecCapability, DisplayMode, ErrorCode, StartAudio, StartStream,
-    StreamTarget, TopologyApplied,
+    AgentCommand, AgentReady, ApplyTopology, CodecCapability, DisplayMode, ErrorCode, StartAudio, StartMicrophone,
+    StartStream, StreamTarget, TopologyApplied,
 };
 use crossbeam_channel::Sender;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -23,6 +23,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 
 use crate::audio::AudioCapture;
 use crate::input::InputCommand;
+use crate::microphone::MicrophonePlayback;
 use crate::stream::{StreamCommand, StreamHandle};
 use crate::window::{WindowCommand, WindowHandle};
 use crate::{Shared, audio, hints, hook, input, monitors, window};
@@ -36,6 +37,7 @@ pub struct Agent {
     window: WindowHandle,
     streams: HashMap<u32, StreamHandle>,
     audio: Option<AudioCapture>,
+    microphone: Option<MicrophonePlayback>,
 }
 
 impl Agent {
@@ -46,7 +48,7 @@ impl Agent {
         hints::start(shared.clone(), window.clone())?;
         audio::watch_endpoints(shared.clone())?;
         hook::start(shared.clone())?;
-        Ok(Agent { shared, input, window, streams: HashMap::new(), audio: None })
+        Ok(Agent { shared, input, window, streams: HashMap::new(), audio: None, microphone: None })
     }
 
     pub fn send_ready(&self) {
@@ -111,6 +113,7 @@ impl Agent {
     pub fn stop(&mut self) {
         self.stop_streams();
         self.audio = None;
+        self.microphone = None;
         input::release_and_wait(&self.input);
     }
 
@@ -143,6 +146,13 @@ impl Agent {
             Command::ResetInput(_) => self.send_input(InputCommand::Reset),
             Command::StartAudio(start) => self.start_audio(start),
             Command::StopAudio(_) => self.audio = None,
+            Command::StartMicrophone(start) => self.start_microphone(start),
+            Command::StopMicrophone(_) => self.microphone = None,
+            Command::MicrophonePacket(packet) => {
+                if let Some(microphone) = &self.microphone {
+                    microphone.play(packet);
+                }
+            }
             Command::ClipboardSettings(settings) => self.window.send(WindowCommand::Settings(settings)),
             Command::Clipboard(message) => self.window.send(WindowCommand::Remote(message)),
             Command::LocalRestoreShortcut(shortcut) => {
@@ -308,5 +318,11 @@ impl Agent {
         // Dropping the running capture stops it before the new one opens its device.
         self.audio = None;
         self.audio = Some(AudioCapture::start(self.shared.clone(), start.endpoint_id, start.bitrate_kbps));
+    }
+
+    fn start_microphone(&mut self, start: StartMicrophone) {
+        // Dropping the running playback stops it before the new one opens its device.
+        self.microphone = None;
+        self.microphone = Some(MicrophonePlayback::start(start.endpoint_id));
     }
 }
