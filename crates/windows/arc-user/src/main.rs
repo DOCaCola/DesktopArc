@@ -117,8 +117,14 @@ impl Helper {
                     continue;
                 }
                 TransferEvent::Progress { .. } => continue,
-                TransferEvent::Started { id, names, total_bytes } => {
-                    tracing::info!(?id, items = names.len(), total_bytes, "transfer started");
+                TransferEvent::Started { id, names, total_bytes, skipped } => {
+                    tracing::info!(
+                        ?id,
+                        items = names.len(),
+                        total_bytes,
+                        skipped_links = skipped.len(),
+                        "transfer started"
+                    );
                     report(id, FileTransferStage::Started, names.len() as u32, total_bytes, String::new())
                 }
                 TransferEvent::Finished { id, .. } => {

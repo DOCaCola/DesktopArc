@@ -93,14 +93,15 @@ fn is_pointer_input(kind: InputKind) -> bool {
     )
 }
 
-/// Windows refuses injection into a desktop the thread is not attached to.
-/// After a desktop switch the thread follows the input desktop and tries once more.
+/// Windows refuses injection into a desktop the thread is not attached to,
+/// for keys and the mouse as well as for the pen. After a desktop switch the
+/// thread follows the input desktop and tries once more.
 fn with_retry(injector: &mut Injector, mut apply: impl FnMut(&mut Injector) -> Result<(), InputError>) {
     let error = match apply(injector) {
         Ok(()) => return,
         Err(error) => error,
     };
-    if !matches!(error, InputError::Blocked { .. }) {
+    if !matches!(error, InputError::Blocked { .. } | InputError::PenRefused(_)) {
         tracing::warn!(%error, "input injection failed");
         return;
     }

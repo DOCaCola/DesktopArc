@@ -7,16 +7,23 @@
 //! display, which the injector maps onto the virtual desktop. The injector
 //! remembers held keys and buttons so a session can release them when the
 //! client gives up input or disconnects.
+//!
+//! Pen records go to a synthetic pen device, design document 17, which the
+//! injector creates with the first pen record of a session.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use arc_keymap::windows::{WindowsKey, key_for_usage};
-use arc_proto::input::{InputKind, InputRecord, button, sequence_after, wheel_axis};
+use arc_proto::input::{InputKind, InputRecord, button, pen, sequence_after, wheel_axis};
 use arc_proto::v1::LockKeys;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::UI::Controls::{
+    CreateSyntheticPointerDevice, HSYNTHETICPOINTERDEVICE, POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO,
+    POINTER_TYPE_INFO_0,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, LASTINPUTINFO, MOUSE_EVENT_FLAGS,
@@ -25,9 +32,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK,
     VK_SCROLL,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+use windows::Win32::UI::Input::Pointer::{
+    InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP,
+    POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
+    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
+};
+use windows::core::Owned;
 
 /// Scan code of Caps Lock.
 const CAPS_LOCK_SCAN: u16 = 0x3A;
@@ -50,6 +64,9 @@ pub enum InputError {
     /// and tries again.
     #[error("SendInput injected {sent} of {expected} events")]
     Blocked { sent: u32, expected: u32 },
+    /// Windows refused a pen sample, which also happens on another desktop.
+    #[error("pen injection failed: {0}")]
+    PenRefused(windows::core::Error),
     #[error("Windows call failed: {0}")]
     Windows(#[from] windows::core::Error),
 }
@@ -60,6 +77,17 @@ struct RelativeTotals {
     epoch: u16,
     x: u16,
     y: u16,
+}
+
+/// The session's synthetic pen and its state after the last sample.
+#[derive(Debug)]
+struct Pen {
+    device: Owned<HSYNTHETICPOINTERDEVICE>,
+    in_range: bool,
+    /// The tip or the eraser touches the tablet.
+    touching: bool,
+    /// Where the last sample put the pen, in virtual desktop pixels.
+    location: POINT,
 }
 
 /// Applies input records of one session.
@@ -74,6 +102,7 @@ pub struct Injector {
     /// The last pointer record was relative motion, so the client captures
     /// the mouse and button records leave the cursor where the game put it.
     relative_mode: bool,
+    pen: Option<Pen>,
 }
 
 impl Injector {
@@ -116,13 +145,16 @@ impl Injector {
             InputKind::Wheel => self.wheel(record.code, record.value),
             InputKind::Text => self.text(record.value as u32),
             InputKind::ReleaseAll => self.release_all(),
+            InputKind::Pen => self.pen(record),
+            InputKind::PenLeave => self.pen_leave(),
         }
     }
 
-    /// Releases every key and button this injector holds down. The lists
-    /// stay until the release went in, so a retry after a desktop switch
-    /// releases the same keys.
+    /// Lifts the pen and releases every key and button this injector holds
+    /// down. The lists stay until the release went in, so a retry after a
+    /// desktop switch releases the same keys.
     pub fn release_all(&mut self) -> Result<(), InputError> {
+        self.pen_leave()?;
         let mut inputs: Vec<INPUT> = self.held_keys.iter().rev().map(|&key| key_input(key, false)).collect();
         for &code in &self.held_buttons {
             if let Some((flags, data)) = button_flags(code, false) {
@@ -135,12 +167,14 @@ impl Injector {
         Ok(())
     }
 
-    /// Clears the state of a session that ended, after releasing held input.
+    /// Clears the state of a session that ended, after releasing held input,
+    /// and removes the session's pen device.
     pub fn reset(&mut self) -> Result<(), InputError> {
         let released = self.release_all();
         self.last_pointer_sequence = None;
         self.relative = None;
         self.relative_mode = false;
+        self.pen = None;
         released
     }
 
@@ -248,9 +282,7 @@ impl Injector {
     /// Maps a position from 0 to 65535 across a display to the normalized
     /// coordinates of `MOUSEEVENTF_VIRTUALDESK`.
     fn virtual_desk_position(&self, display: u8, x: u16, y: u16) -> Option<(i32, i32)> {
-        let rect = self.displays.get(&display)?;
-        let pixel_x = rect.left as i64 + x as i64 * (rect.right - rect.left - 1).max(0) as i64 / 65535;
-        let pixel_y = rect.top as i64 + y as i64 * (rect.bottom - rect.top - 1).max(0) as i64 / 65535;
+        let pixel = self.desktop_pixel(display, x, y)?;
         let (left, top, width, height) = unsafe {
             (
                 GetSystemMetrics(SM_XVIRTUALSCREEN) as i64,
@@ -259,9 +291,96 @@ impl Injector {
                 GetSystemMetrics(SM_CYVIRTUALSCREEN) as i64,
             )
         };
-        let normalized_x = (pixel_x - left) * 65535 / (width - 1).max(1);
-        let normalized_y = (pixel_y - top) * 65535 / (height - 1).max(1);
+        let normalized_x = (pixel.x as i64 - left) * 65535 / (width - 1).max(1);
+        let normalized_y = (pixel.y as i64 - top) * 65535 / (height - 1).max(1);
         Some((normalized_x as i32, normalized_y as i32))
+    }
+
+    /// The virtual desktop pixel of a position on a streamed display.
+    fn desktop_pixel(&self, display: u8, x: u16, y: u16) -> Option<POINT> {
+        let rect = self.displays.get(&display)?;
+        let pixel_x = rect.left as i64 + x as i64 * (rect.right - rect.left - 1).max(0) as i64 / 65535;
+        let pixel_y = rect.top as i64 + y as i64 * (rect.bottom - rect.top - 1).max(0) as i64 / 65535;
+        Some(POINT { x: pixel_x as i32, y: pixel_y as i32 })
+    }
+
+    /// Injects one pen sample. The pointer flags follow the contact from the
+    /// last sample to this one, as hovering, down, update while touching, or up.
+    fn pen(&mut self, record: &InputRecord) -> Result<(), InputError> {
+        let Some(location) = self.desktop_pixel(record.display, record.x, record.y) else {
+            return Ok(());
+        };
+        let pen = match self.pen.take() {
+            Some(pen) => pen,
+            None => Pen::create()?,
+        };
+        let pen = self.pen.insert(pen);
+        let touching = record.buttons & (pen::TOUCHING | pen::ERASING) != 0;
+        let flags = match (pen.touching, touching) {
+            (false, true) => POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            (true, true) => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            (true, false) => POINTER_FLAG_UP | POINTER_FLAG_INRANGE,
+            (false, false) => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE,
+        };
+        pen.location = location;
+        pen.inject(flags, Some(record))?;
+        pen.in_range = true;
+        pen.touching = touching;
+        Ok(())
+    }
+
+    /// Lifts the pen when it touches and takes it out of range.
+    fn pen_leave(&mut self) -> Result<(), InputError> {
+        let Some(pen) = self.pen.as_mut().filter(|pen| pen.in_range) else {
+            return Ok(());
+        };
+        if pen.touching {
+            pen.inject(POINTER_FLAG_UP | POINTER_FLAG_INRANGE, None)?;
+            pen.touching = false;
+        }
+        pen.inject(POINTER_FLAG_UPDATE, None)?;
+        pen.in_range = false;
+        Ok(())
+    }
+}
+
+impl Pen {
+    fn create() -> Result<Pen, InputError> {
+        let device = unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)? };
+        Ok(Pen { device: unsafe { Owned::new(device) }, in_range: false, touching: false, location: POINT::default() })
+    }
+
+    /// Injects a sample at the pen's location. Samples without a record lift
+    /// the pen or take it out of range, with no pressure, tilt, or buttons.
+    fn inject(&self, flags: POINTER_FLAGS, record: Option<&InputRecord>) -> Result<(), InputError> {
+        let mut info = POINTER_PEN_INFO {
+            pointerInfo: POINTER_INFO {
+                pointerType: PT_PEN,
+                pointerFlags: flags,
+                ptPixelLocation: self.location,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if let Some(record) = record {
+            let (tilt_x, tilt_y, rotation) = pen::unpack_value(record.value);
+            let buttons =
+                [(pen::BARREL, PEN_FLAG_BARREL), (pen::INVERTED, PEN_FLAG_INVERTED), (pen::ERASING, PEN_FLAG_ERASER)];
+            info.penFlags = buttons
+                .into_iter()
+                .filter(|(bit, _)| record.buttons & bit != 0)
+                .fold(0, |flags, (_, flag)| flags | flag);
+            info.penMask = PEN_MASK_PRESSURE | PEN_MASK_ROTATION | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+            // Windows refuses samples outside these ranges.
+            info.pressure = record.code.min(pen::MAX_PRESSURE) as u32;
+            info.rotation = rotation as u32 % 360;
+            info.tiltX = tilt_x.clamp(-90, 90) as i32;
+            info.tiltY = tilt_y.clamp(-90, 90) as i32;
+        }
+        let sample = POINTER_TYPE_INFO { r#type: PT_PEN, Anonymous: POINTER_TYPE_INFO_0 { penInfo: info } };
+        let result = unsafe { InjectSyntheticPointerInput(*self.device, &[sample]) };
+        LAST_INJECTION_TICK.store(unsafe { GetTickCount() }, Ordering::Relaxed);
+        result.map_err(InputError::PenRefused)
     }
 }
 

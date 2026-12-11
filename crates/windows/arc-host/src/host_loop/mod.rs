@@ -347,7 +347,7 @@ impl HostLoop {
             max_displays: MAX_DISPLAYS,
             instance_id: self.instance_id,
             mac_addresses: crate::discovery::wake_mac_addresses(),
-            pen_input: false,
+            pen_input: true,
         };
         let host = HostSession::new(info, self.host_fingerprint, client_key, connection.peer.ip());
         Ok(Session {
