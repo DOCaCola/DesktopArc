@@ -26,9 +26,10 @@ use arc_proto::channel::Channel;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
-    ChromaFormat, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition, DisplayMode, DisplayRequest,
-    DisplayStatus, FocusLockKeys, HostAccountCredentials, HostMonitor, PairedDeviceProof, Platform, Role,
-    SecureAttention, SignIn, SignInMethod, StreamedDisplay, cursor_message,
+    BandwidthMode, ChromaFormat, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition, DisplayMode,
+    DisplayRequest, DisplayStatus, FocusLockKeys, HostAccountCredentials, HostMonitor, HostStatistics,
+    PairedDeviceProof, Platform, Role, SecureAttention, SignIn, SignInMethod, StreamSettings, StreamedDisplay,
+    cursor_message,
 };
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{Signal, encode_device_key, sign_description, verify_description};
@@ -39,8 +40,9 @@ use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
-    AccessRole, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo, HostPlatform, LockKeyState,
-    SessionDelegate, SessionState, SignInOption, StreamedDisplayInfo, VideoCodecKind,
+    AccessRole, Bandwidth, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo, HostPlatform,
+    LockKeyState, QualityPreference, SessionDelegate, SessionState, SignInOption, StreamStatistics,
+    StreamedDisplayInfo, VideoCodecKind, VideoSettings,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -79,6 +81,7 @@ pub(crate) enum Request {
     SecureAttention,
     FocusCapsLock(bool),
     Keyframe(u32),
+    VideoSettings(VideoSettings),
     DropConnection,
     Disconnect,
 }
@@ -137,6 +140,24 @@ struct Worker {
     keyboard: keymap::Keyboard,
     /// The profile the client set, which replaces the default for the host's platform.
     chosen_profile: Option<keymap::KeyboardProfile>,
+    /// The settings the host gets after every sign-in.
+    stream_settings: StreamSettings,
+    /// What reached the client per display since the host's last statistics.
+    received: HashMap<u32, Received>,
+}
+
+/// Frames, bytes, and keyframe requests of one display since a point in time.
+struct Received {
+    since: Instant,
+    frames: u32,
+    bytes: u64,
+    keyframe_requests: u32,
+}
+
+impl Received {
+    fn new() -> Received {
+        Received { since: Instant::now(), frames: 0, bytes: 0, keyframe_requests: 0 }
+    }
 }
 
 impl Worker {
@@ -188,6 +209,8 @@ impl Worker {
             input: InputEncoder::default(),
             keyboard: keymap::Keyboard::new(client, client),
             chosen_profile: None,
+            stream_settings: StreamSettings::default(),
+            received: HashMap::new(),
         })
     }
 
@@ -249,6 +272,7 @@ impl Worker {
                     self.display_mids.clear();
                     self.awaiting_keyframe.clear();
                     self.keyframe_requested_at.clear();
+                    self.received.clear();
                     self.input = InputEncoder::default();
                     self.keyboard.release_all();
                     self.resuming = true;
@@ -278,6 +302,7 @@ impl Worker {
                     self.keyboard.set_profile(profile.clone());
                     self.chosen_profile = Some(profile);
                 }
+                Ok(Request::VideoSettings(settings)) => apply_video_settings(&mut self.stream_settings, settings),
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => return Ok(()),
                 Err(RecvTimeoutError::Disconnected) => bail!("the client released the session"),
@@ -340,6 +365,12 @@ impl Worker {
                 self.awaiting_keyframe.insert(display);
                 self.keyframe_requested_at.remove(&display);
                 self.ask_for_keyframe(display);
+            }
+            Request::VideoSettings(settings) => {
+                apply_video_settings(&mut self.stream_settings, settings);
+                if self.resume_token.is_some() {
+                    self.send_control(Body::StreamSettings(self.stream_settings.clone()))?;
+                }
             }
             Request::Disconnect => bail!("the client disconnected"),
             Request::DropConnection => {
@@ -514,6 +545,7 @@ impl Worker {
                 self.account = result.account_name;
                 self.role = access_role(result.role);
                 self.resume_token = Some(result.resume_token);
+                self.send_control(Body::StreamSettings(self.stream_settings.clone()))?;
             }
             Body::SignInResult(result) if self.resuming => {
                 bail!("the host did not resume the session: {}", result.message)
@@ -543,6 +575,7 @@ impl Worker {
                 scroll_lock: keys.scroll_lock,
             }),
             Body::Error(report) => self.delegate.on_error(report.message),
+            Body::Statistics(statistics) => self.statistics(statistics),
             other => tracing::debug!(?other, "control message not handled"),
         }
         Ok(())
@@ -568,6 +601,9 @@ impl Worker {
         else {
             return;
         };
+        let received = self.received.entry(display).or_insert_with(Received::new);
+        received.frames += 1;
+        received.bytes += video.data.len() as u64;
         if video.keyframe {
             self.awaiting_keyframe.remove(&display);
         } else if !video.contiguous || self.awaiting_keyframe.contains(&display) {
@@ -602,10 +638,49 @@ impl Worker {
             return;
         };
         self.keyframe_requested_at.insert(display, now);
+        self.received.entry(display).or_insert_with(Received::new).keyframe_requests += 1;
         if let Err(error) = self.transport.request_keyframe(mid.clone()) {
             tracing::debug!(%error, %mid, "keyframe request not sent");
         }
     }
+
+    /// Adds what reached the client since the previous report to the host's statistics.
+    fn statistics(&mut self, host: HostStatistics) {
+        let received = self.received.insert(host.display, Received::new()).unwrap_or_else(Received::new);
+        let seconds = received.since.elapsed().as_secs_f32();
+        let received_fps = if seconds > 0.0 { received.frames as f32 / seconds } else { 0.0 };
+        let received_kbps = if seconds > 0.0 { (received.bytes as f32 * 8.0 / 1000.0 / seconds) as u32 } else { 0 };
+        self.delegate.on_statistics(StreamStatistics {
+            display: host.display,
+            encoder: host.encoder_name,
+            target_kbps: host.target_kbps,
+            estimate_kbps: host.estimate_kbps,
+            sent_kbps: host.actual_kbps,
+            encoded_frames: host.frame_rate,
+            encode_p50_us: host.encode_p50_us,
+            encode_p95_us: host.encode_p95_us,
+            received_fps,
+            received_kbps,
+            keyframe_requests: received.keyframe_requests,
+        });
+    }
+}
+
+/// Puts the client's video settings into the stream settings for the host.
+fn apply_video_settings(stream: &mut StreamSettings, settings: VideoSettings) {
+    let (mode, kbps) = match settings.bandwidth {
+        Bandwidth::Automatic => (BandwidthMode::Automatic, 0),
+        Bandwidth::AutomaticWithLimit { kbps } => (BandwidthMode::AutomaticWithLimit, kbps),
+        Bandwidth::Fixed { kbps } => (BandwidthMode::Fixed, kbps),
+    };
+    stream.bandwidth_mode = mode as i32;
+    stream.bandwidth_kbps = kbps;
+    stream.quality = match settings.quality {
+        QualityPreference::Balanced => arc_proto::v1::QualityPreference::Balanced,
+        QualityPreference::Smoothness => arc_proto::v1::QualityPreference::Smoothness,
+        QualityPreference::Sharpness => arc_proto::v1::QualityPreference::Sharpness,
+    } as i32;
+    stream.frame_rate_limit = settings.frame_rate_limit;
 }
 
 /// Opens the signaling connection and the transport, and sends the hello and

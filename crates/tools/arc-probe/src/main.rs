@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
-    ClientConfig, ClientSession, CursorImage, CursorPlacement, LockKeyState, SessionDelegate, SessionState,
-    StreamedDisplayInfo, device_fingerprint,
+    Bandwidth, ClientConfig, ClientSession, CursorImage, CursorPlacement, LockKeyState, QualityPreference,
+    SessionDelegate, SessionState, StreamStatistics, StreamedDisplayInfo, VideoSettings, device_fingerprint,
 };
 use clap::Parser;
 use crossbeam_channel::{RecvTimeoutError, Sender};
@@ -60,6 +60,12 @@ struct Args {
     /// Drops the connection this many seconds after video starts, as a network failure would, to test reconnecting.
     #[arg(long)]
     drop_after: Option<u64>,
+    /// Holds the video at this rate in kbit/s.
+    #[arg(long)]
+    fixed_kbps: Option<u32>,
+    /// Frames per second at most.
+    #[arg(long, default_value_t = 0)]
+    frame_rate_limit: u32,
 }
 
 /// Forwards states to the main thread and prints cursor updates.
@@ -102,6 +108,21 @@ impl SessionDelegate for Printer {
 
     fn on_error(&self, message: String) {
         println!("host error: {message}");
+    }
+
+    fn on_statistics(&self, statistics: StreamStatistics) {
+        println!(
+            "statistics display {}: target {} kbit/s, estimate {}, sent {}, received {} at {:.1} frames/s, encoded {} frames, encode p50 {} us, keyframe requests {}",
+            statistics.display,
+            statistics.target_kbps,
+            statistics.estimate_kbps,
+            statistics.sent_kbps,
+            statistics.received_kbps,
+            statistics.received_fps,
+            statistics.encoded_frames,
+            statistics.encode_p50_us,
+            statistics.keyframe_requests
+        );
     }
 }
 
@@ -165,6 +186,11 @@ fn main() -> anyhow::Result<()> {
     };
     let session = ClientSession::connect(config, Arc::new(Printer { states: states_tx }));
     arc_client_set_video_sink(session.id(), Some(on_video), std::ptr::null_mut());
+    session.set_video_settings(VideoSettings {
+        bandwidth: args.fixed_kbps.map_or(Bandwidth::Automatic, |kbps| Bandwidth::Fixed { kbps }),
+        quality: QualityPreference::Balanced,
+        frame_rate_limit: args.frame_rate_limit,
+    });
 
     let mut stop_at: Option<Instant> = None;
     let mut drop_at: Option<Instant> = None;
