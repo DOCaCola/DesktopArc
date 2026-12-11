@@ -248,6 +248,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// in accepts the host and pins its key.
     private func awaitSignIn(host: HostIdentity, options: [SignInOption]) {
         computer.pinnedFingerprint = host.fingerprint
+        computer.hostID = host.shortId
         menuState.hostPlatform = host.platform
         menuState.keyboard = computer.keyboard ?? KeyboardSettings(defaultKeyboardProfile(host: host.platform))
         menuState.sendKeys = sendKeysMenu(host: host.platform)
