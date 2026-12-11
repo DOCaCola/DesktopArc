@@ -4,7 +4,8 @@ import AppKit
 import OSLog
 import UniformTypeIdentifiers
 
-/// The app's log of this run, saved as a text file the user attaches to a bug report.
+/// The app's log of this run and the crash reports the user chose to
+/// keep, saved as a text file the user attaches to a bug report.
 @MainActor
 enum Diagnostics {
     private static let subsystem = "org.desktoparc.client"
@@ -21,7 +22,8 @@ enum Diagnostics {
         }
     }
 
-    /// The app and system versions, then every log entry of the app since it started.
+    /// The app and system versions, every log entry of the app since it
+    /// started, then the latest crash reports.
     private static func report() throws -> String {
         let bundle = Bundle.main
         let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as! String
@@ -36,6 +38,9 @@ enum Diagnostics {
         for case let entry as OSLogEntryLog in entries {
             let time = entry.date.formatted(.iso8601.time(includingFractionalSeconds: true))
             lines.append("\(time) [\(entry.category)] \(entry.composedMessage)")
+        }
+        for report in try CrashReports.latest() {
+            lines += ["", "Crash report \(report.name)", report.text]
         }
         return lines.joined(separator: "\n") + "\n"
     }

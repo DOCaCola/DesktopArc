@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     override init() {
         startLogging()
         AppSettings.registerDefaults()
+        CrashReports.shared.start()
         computers = ComputerStore()
         sync = ComputerSync(store: computers)
         windows = SessionWindows(computers: computers, nearby: nearby)
