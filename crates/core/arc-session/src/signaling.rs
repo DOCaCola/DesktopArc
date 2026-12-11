@@ -30,6 +30,14 @@ pub enum Signal {
         sdp: String,
         signature: String,
     },
+    /// One ICE candidate that a side found after its offer or answer, an SDP
+    /// `candidate:` attribute value, or None at the end of its candidates.
+    /// Brokered sessions trickle candidates, design document 19. Candidates
+    /// carry no signature, because the signed DTLS fingerprints already keep
+    /// a forged path from reaching the session.
+    Candidate {
+        candidate: Option<String>,
+    },
     Bye {
         reason: ByeReason,
         /// Details for logs and for the user.
