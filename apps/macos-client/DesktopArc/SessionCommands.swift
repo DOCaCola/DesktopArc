@@ -55,7 +55,12 @@ private struct SessionMenu: View {
             ForEach(Array((state?.sendKeys ?? []).enumerated()), id: \.offset) { _, group in
                 Section(group.title) {
                     ForEach(Array(group.entries.enumerated()), id: \.offset) { _, entry in
-                        Button(entry.title) { session?.send(entry.action) }
+                        if let isOn = state?.lockKeys?.isOn(entry.action) {
+                            // A toggle shows the host's lock key state as a checkmark.
+                            Toggle(entry.title, isOn: Binding(get: { isOn }, set: { _ in session?.send(entry.action) }))
+                        } else {
+                            Button(entry.title) { session?.send(entry.action) }
+                        }
                     }
                 }
             }
