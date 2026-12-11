@@ -79,6 +79,11 @@ final class SessionMenuState {
     var allMonitorIndexes: [UInt32] {
         monitors.prefix(SessionWindowController.maxDisplays).map(\.index)
     }
+
+    /// The host reported its sound outputs without a cable for the microphone.
+    var lacksMicrophoneCable: Bool {
+        hostAudioEndpoints != nil && hostMicrophoneCable == nil
+    }
 }
 
 /// A sign-in the window started without the sign-in sheet.
@@ -1108,7 +1113,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         return VirtualDisplaySize(
             width: UInt32(pixels.width) & ~1,
             height: UInt32(pixels.height) & ~1,
-            refreshMhz: UInt32(screen.maximumFramesPerSecond * 1000),
+            refreshMhz: UInt32((menuState.display.refreshRate ?? screen.maximumFramesPerSecond) * 1000),
             scalePercent: UInt32(menuState.display.scalePercent ?? Int(offer.defaultScalePercent))
         )
     }

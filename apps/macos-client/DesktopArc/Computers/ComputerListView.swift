@@ -626,6 +626,7 @@ private struct ComputerEditor: View {
                 }
                 Section("Display") {
                     DisplaySettingsPickers(settings: $display)
+                    CustomVirtualSizeFields(settings: $display)
                     Text("A virtual display needs a host that offers one. Sessions with other hosts show the host's monitors.")
                         .font(.callout)
                         .foregroundStyle(.secondary)

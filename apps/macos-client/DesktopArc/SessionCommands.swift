@@ -139,10 +139,11 @@ private struct SessionMenu: View {
             }
         ))
         .keyboardShortcut("u", modifiers: appShortcutModifiers)
-        .disabled(session == nil)
+        // Without a cable on the host the microphone can only go off, design document 13.
+        .disabled(session == nil || (state?.lacksMicrophoneCable == true && state?.sound.usesMicrophone != true))
         if let cable = state?.hostMicrophoneCable {
             Text("Apps on the remote computer record the microphone from \(cable.captureName)")
-        } else if state?.hostAudioEndpoints != nil {
+        } else if state?.lacksMicrophoneCable == true {
             Text("The remote computer has no virtual audio cable for the microphone")
         }
         Divider()
