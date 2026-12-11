@@ -35,6 +35,7 @@ use arc_identity::DeviceKey;
 use arc_keymap::names;
 use arc_keymap::profile as keymap;
 use arc_keymap::send_keys;
+use arc_proto::v1::{DisplayMode, DisplayRequest, VirtualDisplaySizing, VirtualDisplaySpec};
 use crossbeam_channel::Sender;
 
 use crate::clipboard::ClipboardRequest;
@@ -267,6 +268,11 @@ pub struct ClientConfig {
     pub clipboard: ClipboardOptions,
     /// The session starts view-only. `ClientSession::set_observing` changes it.
     pub start_observing: bool,
+    /// This device's screens, the first one being the screen the session
+    /// window opens on. The host offers virtual display sizes that match
+    /// them, and `request_virtual_display(None)` sizes the display like the
+    /// first one.
+    pub screens: Vec<ClientScreenInfo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -313,6 +319,47 @@ pub struct HostMonitorInfo {
     pub is_virtual: bool,
 }
 
+/// A screen of the client device, design document 03.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ClientScreenInfo {
+    /// Size in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// Backing scale factor times 100, so 200 for a Retina screen.
+    pub scale_percent: u32,
+    /// Refresh rate in millihertz, 120000 for a 120 Hz screen.
+    pub refresh_mhz: u32,
+    /// Position in the client's screen layout, in pixels.
+    pub x: i32,
+    pub y: i32,
+    /// Pixel size of a full-screen window, which leaves out the menu bar
+    /// strip beside a notch. The same as the screen size without a notch.
+    pub fullscreen_width: u32,
+    pub fullscreen_height: u32,
+}
+
+/// What the host can do with virtual displays, in the signed-in state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VirtualDisplayOffer {
+    /// The largest size in pixels the host creates. Larger requests shrink to it.
+    pub max_width: u32,
+    pub max_height: u32,
+    /// The Windows scale factor the host suggests, 100 to 300.
+    pub default_scale_percent: u32,
+}
+
+/// A virtual display of a chosen size, design document 03.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VirtualDisplaySize {
+    /// Size in pixels. The host rounds odd values down to even ones.
+    pub width: u32,
+    pub height: u32,
+    /// Refresh rate in millihertz, 0 for 60 Hz.
+    pub refresh_mhz: u32,
+    /// Windows scale factor, 100 to 300.
+    pub scale_percent: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum VideoCodecKind {
     H264,
@@ -353,6 +400,8 @@ pub enum SessionState {
         /// The host's adapter addresses for Wake-on-LAN, as six
         /// colon-separated hex bytes. Clients save them with the computer.
         mac_addresses: Vec<String>,
+        /// None when the host has no virtual display driver or has it turned off.
+        virtual_display: Option<VirtualDisplayOffer>,
     },
     /// Video runs for these displays. Sent again when a display changes, for
     /// example when the host switched encoders.
@@ -653,7 +702,39 @@ impl ClientSession {
     /// display number in `StreamedDisplayInfo`, input, and cursor updates.
     /// An empty list streams the host's primary monitor.
     pub fn request_host_displays(&self, monitor_indexes: Vec<u32>) {
-        self.request(Request::HostDisplays(monitor_indexes));
+        self.request(Request::Display(DisplayRequest {
+            mode: DisplayMode::HostDisplays as i32,
+            host_monitor_indexes: monitor_indexes,
+            ..Default::default()
+        }));
+    }
+
+    /// Streams one virtual display while the host's physical monitors are
+    /// off, in the signed-in state or during a session. None sizes the
+    /// display like the first screen in `ClientConfig.screens`. The host
+    /// turns its monitors back on when the session ends or when the client
+    /// requests host displays. The display number is 0.
+    pub fn request_virtual_display(&self, size: Option<VirtualDisplaySize>) {
+        let (sizing, virtual_displays) = match size {
+            None => (VirtualDisplaySizing::Matched, Vec::new()),
+            Some(size) => (
+                VirtualDisplaySizing::Fixed,
+                vec![VirtualDisplaySpec {
+                    width_px: size.width,
+                    height_px: size.height,
+                    refresh_mhz: size.refresh_mhz,
+                    scale_percent: size.scale_percent,
+                    x: 0,
+                    y: 0,
+                }],
+            ),
+        };
+        self.request(Request::Display(DisplayRequest {
+            mode: DisplayMode::VirtualDisplaysOnly as i32,
+            sizing: sizing as i32,
+            virtual_displays,
+            ..Default::default()
+        }));
     }
 
     /// A key of the HID keyboard page (0x07) went down or up. The session's

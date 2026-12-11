@@ -22,7 +22,7 @@ use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
     AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientSession, ClipboardData, ClipboardOptions,
     CodecPreference, CursorImage, CursorPlacement, HostAudioEndpoint, LockKeyState, QualityPreference, SessionDelegate,
-    SessionState, StreamStatistics, StreamedDisplayInfo, VideoSettings, device_fingerprint,
+    SessionState, StreamStatistics, StreamedDisplayInfo, VideoSettings, VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_TEXT};
 use clap::Parser;
@@ -82,6 +82,10 @@ struct Args {
     /// place of the host's default.
     #[arg(long, requires = "sound")]
     sound_endpoint: Option<String>,
+    /// Streams one virtual display of this size, such as 1920x1080, in
+    /// place of host monitors. Needs the virtual display driver on the host.
+    #[arg(long, value_parser = parse_size, conflicts_with = "monitors")]
+    virtual_display: Option<(u32, u32)>,
     /// Puts this text on the host's clipboard after the sign-in.
     #[arg(long)]
     clipboard: Option<String>,
@@ -282,6 +286,7 @@ fn main() -> anyhow::Result<()> {
             sync_sensitive: false,
         },
         start_observing: args.observe,
+        screens: Vec::new(),
     };
     let printer = Arc::new(Printer { states: states_tx, session: OnceLock::new(), clipboard: args.clipboard.clone() });
     let session = ClientSession::connect(config, printer.clone());
@@ -370,8 +375,9 @@ fn main() -> anyhow::Result<()> {
                 session.disconnect();
                 break Err(anyhow::anyhow!("sign-in failed: {message} (retry after {retry_after_seconds} s)"));
             }
-            SessionState::SignedIn { account, role, monitors, mac_addresses } => {
+            SessionState::SignedIn { account, role, monitors, mac_addresses, virtual_display } => {
                 println!("signed in as {account} ({role:?}), Wake-on-LAN addresses {mac_addresses:?}");
+                println!("virtual displays: {virtual_display:?}");
                 for monitor in &monitors {
                     println!(
                         "  monitor {}: {} {}x{} at {},{}{}",
@@ -384,7 +390,15 @@ fn main() -> anyhow::Result<()> {
                         if monitor.primary { ", primary" } else { "" }
                     );
                 }
-                session.request_host_displays(args.monitors.clone());
+                match args.virtual_display {
+                    Some((width, height)) => session.request_virtual_display(Some(VirtualDisplaySize {
+                        width,
+                        height,
+                        refresh_mhz: 0,
+                        scale_percent: 100,
+                    })),
+                    None => session.request_host_displays(args.monitors.clone()),
+                }
             }
             SessionState::Streaming { displays, notice } => {
                 for display in &displays {
@@ -485,4 +499,11 @@ fn move_pointer(session: &ClientSession, display: &StreamedDisplayInfo) {
         session.send_pointer(display.display, 16_384 + step * 1_638, 32_768);
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Reads a size written as WIDTHxHEIGHT.
+fn parse_size(text: &str) -> Result<(u32, u32), String> {
+    let (width, height) = text.split_once('x').ok_or("the size needs the form WIDTHxHEIGHT")?;
+    let number = |part: &str| part.parse::<u32>().map_err(|error| format!("{part}: {error}"));
+    Ok((number(width)?, number(height)?))
 }

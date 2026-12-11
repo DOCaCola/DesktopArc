@@ -33,7 +33,8 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] Host sound through `set_audio_settings` and `arc_client_read_audio`, decoded with Opus into a ring buffer per session. The playout delay starts at 20 ms, grows by 10 ms per underrun up to 80 ms and shrinks again after 30 s without one. Tested with arc-probe against the Windows host
 - [x] Choice of the host sound endpoint through `AudioSettings.endpoint_id`, with the host's list in `on_host_audio_endpoints`
 - [ ] Microphone track, Phase 2
-- [ ] Virtual display requests and display changes during a session
+- [x] Client screens in the hello, the host's virtual display offer in the signed-in state, and `request_virtual_display` for one matched or fixed virtual display. Tested only against a host without the virtual display driver, which refuses the request
+- [ ] Test a virtual display with the driver installed, and display changes during a session
 - [x] Video settings (bandwidth mode, quality preference, frame rate limit) sent after every sign-in and at once during a session, and statistics per display through `on_statistics`, with the host's encoder figures and what reached the client. Tested with a fixed 4 Mbit/s and a 30 fps limit
 - [x] An end reason in the closed state for every session end, with both fingerprints when the host key changed. Tested with a wrong pin, a closed port, a busy host, and a disconnect
 - [x] `set_video_paused` for hidden windows, repeated after a reconnect. Tested with arc-probe, the host encoded no frames during the pause and resumed with a keyframe
