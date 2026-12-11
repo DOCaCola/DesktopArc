@@ -126,6 +126,9 @@ message Hello {
   // Host only. Random for each start of the host service, so a client that
   // resumes can tell that the host restarted.
   uint64 instance_id = 10;
+  // Host only. The host injects the pen records of the pen channel, design
+  // document 17. Clients send pens to other hosts as a mouse.
+  bool pen_input = 11;
 }
 
 message SignIn {

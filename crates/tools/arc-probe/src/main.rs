@@ -435,9 +435,9 @@ fn main() -> anyhow::Result<()> {
                     "sign-in failed, {failure:?}: {message} (retry after {retry_after_seconds} s)"
                 ));
             }
-            SessionState::SignedIn { account, role, monitors, mac_addresses, virtual_display } => {
+            SessionState::SignedIn { account, role, monitors, mac_addresses, virtual_display, pen_input } => {
                 println!("signed in as {account} ({role:?}), Wake-on-LAN addresses {mac_addresses:?}");
-                println!("virtual displays: {virtual_display:?}");
+                println!("virtual displays: {virtual_display:?}, pen input: {pen_input}");
                 for monitor in &monitors {
                     println!(
                         "  monitor {}: {} {}x{} at {},{}{}",

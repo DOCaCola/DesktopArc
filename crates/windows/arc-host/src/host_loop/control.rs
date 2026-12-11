@@ -172,6 +172,7 @@ impl HostLoop {
             Channel::Input | Channel::Pointer => self.input(channel, data),
             Channel::Clipboard => self.clipboard_from_client(data),
             Channel::Files => tracing::debug!(bytes = data.len(), "file transfer is not implemented on this host yet"),
+            Channel::Pen => tracing::debug!(bytes = data.len(), "pen input is not implemented on this host yet"),
             Channel::Cursor | Channel::CursorPos => {
                 tracing::debug!(channel = channel.label(), "the client sent on a host channel")
             }

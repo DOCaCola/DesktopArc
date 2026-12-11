@@ -210,6 +210,8 @@ struct Worker {
     connection: u64,
     /// The host's instance ID from its first hello, which changes when the host restarts.
     host_instance: Option<u64>,
+    /// The host's hello offered pen input.
+    host_pen_input: bool,
     /// The addresses the media flows between, from the transport.
     route: Option<Route>,
 }
@@ -292,6 +294,7 @@ impl Worker {
             files,
             connection: 0,
             host_instance: None,
+            host_pen_input: false,
             route: None,
         })
     }
@@ -741,7 +744,7 @@ impl Worker {
                 self.clipboard_actions(actions)?;
             }
             Channel::Files => self.files.host_message(data),
-            Channel::Input | Channel::Pointer => {
+            Channel::Input | Channel::Pointer | Channel::Pen => {
                 tracing::debug!(channel = channel.label(), "the host sent on a client channel")
             }
         }
@@ -766,6 +769,7 @@ impl Worker {
                     self.keyboard.set_profile(profile.clone());
                 }
                 self.sign_in_options = hello.sign_in_methods.into_iter().filter_map(sign_in_option).collect();
+                self.host_pen_input = hello.pen_input;
             }
             Body::SignInChallenge(_) if self.resuming => {
                 let token = self.resume_token.clone().expect("a resuming session has a resume token");
@@ -819,6 +823,7 @@ impl Worker {
                         monitors: offer.monitors.into_iter().map(monitor_info).collect(),
                         mac_addresses: self.host_mac_addresses.clone(),
                         virtual_display,
+                        pen_input: self.host_pen_input,
                     });
                 }
             },

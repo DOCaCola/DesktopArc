@@ -31,6 +31,8 @@ pub struct HostInfo {
     pub instance_id: u64,
     /// Adapter addresses for Wake-on-LAN, sent to clients that signed in.
     pub mac_addresses: Vec<String>,
+    /// The host injects pen records, design document 17.
+    pub pen_input: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +229,7 @@ impl HostSession {
             sign_in_methods: self.info.sign_in_methods.iter().map(|method| *method as i32).collect(),
             max_displays: self.info.max_displays,
             instance_id: self.info.instance_id,
+            pen_input: self.info.pen_input,
         };
         vec![
             HostAction::Send(Body::Hello(host_hello)),

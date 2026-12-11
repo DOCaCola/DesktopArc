@@ -88,7 +88,7 @@ The spikes confirm or correct these numbers. Glass-to-glass latency is the time 
 | Observe mode and view-only sharing | 2 | Input ownership model from screen-relay |
 | Screen sharing links | 4 | Scoped, expiring grants |
 | Privacy mode | 1 on Windows hosts, 3 on Mac hosts after spike S7 | Virtual displays only mode turns off the host's own monitors for the session |
-| Pen and touch | 4 | Pen and touch from Windows clients, synthetic pointer injection on Windows hosts |
+| Pen and touch | 4 | Pen from Mac and Windows clients, touch from Windows clients, synthetic pointer injection on Windows hosts ([17](17-pen-input.md)) |
 | Browser, iPhone, iPad, and Android clients | Unplanned | |
 | Relays, relay-only, and direct-only modes | 2 | coturn and ICE policies |
 | Direct connections without a cloud service | 1 | Direct mode with a pinned host key |

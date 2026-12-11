@@ -59,6 +59,8 @@ final class SessionMenuState {
     var isMicrophoneSending = false
     /// The host knows this Mac as a paired device, so it can remove that access.
     var isPaired = false
+    /// The host injects pen input, reported at sign-in.
+    var hostTakesPen = false
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
@@ -451,7 +453,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 automaticSignIn = nil
                 presentSignIn(message: text)
             }
-        case .signedIn(_, _, let monitors, let macAddresses, let virtualDisplay):
+        case .signedIn(_, _, let monitors, let macAddresses, let virtualDisplay, let penInput):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
             if let signInModel, menuState.isSaved {
                 storePassword(from: signInModel)
@@ -464,6 +466,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             menuState.isPaired = computer.isPaired
             saveSignIn()
             menuState.virtualDisplayOffer = virtualDisplay
+            menuState.hostTakesPen = penInput
+            updatePenInput()
             showMonitors(monitors)
         case .streaming(let displays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
@@ -1463,6 +1467,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menuState.keyboard = settings
         session?.setKeyboardProfile(profile: settings.profile(host: hostPlatform))
         setClickMappings(settings.clickMappings ?? [])
+        updatePenInput()
         if menuState.isSaved {
             computers.storeKeyboardSettings(settings, of: computer.id)
         } else {
@@ -1473,6 +1478,15 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func setClickMappings(_ mappings: [ClickMapping]) {
         for view in arrangementView.videoViews {
             view.clickMappings = mappings
+        }
+    }
+
+    /// Pens reach the host as pens while it takes them and the computer's
+    /// settings do not send them as a mouse, design document 17.
+    private func updatePenInput() {
+        let sendsPen = menuState.hostTakesPen && menuState.keyboard?.sendsPenAsMouse != true
+        for view in arrangementView.videoViews {
+            view.sendsPen = sendsPen
         }
     }
 
