@@ -795,6 +795,7 @@ impl Worker {
                 let signature = sign_description(&self.key, PeerRole::Client, &answer)?;
                 self.signaling.send(Signal::Answer { sdp: answer, signature })?;
             }
+            Signal::Candidate { candidate } => self.transport.add_remote_candidate(candidate)?,
             Signal::Bye { reason, message } => {
                 let end = match reason {
                     ByeReason::Ended => SessionEnd::EndedByHost,

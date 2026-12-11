@@ -84,6 +84,14 @@ impl HostLoop {
     pub(super) fn signal(&mut self, id: ClientId, signal: Signal) {
         match signal {
             Signal::Answer { sdp, signature } => self.answer(id, sdp, signature),
+            Signal::Candidate { candidate } => {
+                let Some(client) = self.session.as_ref().and_then(|session| session.client(id)) else {
+                    return;
+                };
+                if let Err(error) = client.transport.add_remote_candidate(candidate) {
+                    tracing::warn!(client = id, "the client's candidate was not added: {error}");
+                }
+            }
             Signal::Bye { reason, message } => {
                 self.end_client(id, ByeReason::Ended, &format!("the client ended the session ({reason:?}): {message}"))
             }
