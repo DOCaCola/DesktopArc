@@ -32,5 +32,5 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [ ] Clipboard sharing
 - [ ] Sound and microphone tracks
 - [ ] Virtual display requests and display changes during a session
-- [ ] Statistics overlay data
+- [x] Video settings (bandwidth mode, quality preference, frame rate limit) sent after every sign-in and at once during a session, and statistics per display through `on_statistics`, with the host's encoder figures and what reached the client. Tested with a fixed 4 Mbit/s and a 30 fps limit
 - [ ] ICE restart when the network changes during a session, so a reconnect is needed only when the host is unreachable

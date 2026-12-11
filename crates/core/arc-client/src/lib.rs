@@ -363,6 +363,61 @@ pub struct LockKeyState {
     pub scroll_lock: bool,
 }
 
+/// How the host sets the video bitrate, design document 13.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Bandwidth {
+    /// The encoders follow the bandwidth estimate, between 1 and 50 Mbps.
+    Automatic,
+    /// As automatic, never above the limit.
+    AutomaticWithLimit { kbps: u32 },
+    /// The encoders hold this rate, from 1 to 150 Mbps.
+    Fixed { kbps: u32 },
+}
+
+/// What the encoder gives up first when bandwidth runs short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum QualityPreference {
+    Balanced,
+    /// Keeps the frame rate, for games.
+    Smoothness,
+    /// Keeps image quality, for text and design work.
+    Sharpness,
+}
+
+/// The video part of the stream settings, which apply per computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VideoSettings {
+    pub bandwidth: Bandwidth,
+    pub quality: QualityPreference,
+    /// Frames per second at most, 0 for no limit. The setting Match display
+    /// passes the refresh rate of the client's screen.
+    pub frame_rate_limit: u32,
+}
+
+/// One display's stream over the last second, for the statistics overlay.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct StreamStatistics {
+    pub display: u32,
+    pub encoder: String,
+    /// The rate the host's encoder aims for.
+    pub target_kbps: u32,
+    /// The host's bandwidth estimate for the whole session.
+    pub estimate_kbps: u32,
+    /// The rate the host sent.
+    pub sent_kbps: u32,
+    /// Frames the host encoded.
+    pub encoded_frames: u32,
+    pub encode_p50_us: u32,
+    pub encode_p95_us: u32,
+    /// Frame rate that reached this client since the previous report.
+    pub received_fps: f32,
+    /// Bitrate that reached this client since the previous report.
+    pub received_kbps: u32,
+    /// Keyframes this client asked for since the previous report, after lost
+    /// frames, on a new track, or after `request_keyframe`.
+    pub keyframe_requests: u32,
+}
+
 /// Receives the session's progress on the session's thread.
 #[uniffi::export(with_foreign)]
 pub trait SessionDelegate: Send + Sync {
@@ -375,6 +430,8 @@ pub trait SessionDelegate: Send + Sync {
     fn on_lock_keys(&self, state: LockKeyState);
     /// The host reported an error that leaves the session running.
     fn on_error(&self, message: String);
+    /// Arrives once a second for each streamed display.
+    fn on_statistics(&self, statistics: StreamStatistics);
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -475,6 +532,13 @@ impl ClientSession {
     /// stop reaching the video sink until the keyframe arrives.
     pub fn request_keyframe(&self, display: u32) {
         self.request(Request::Keyframe(display));
+    }
+
+    /// Sets bandwidth, quality preference, and frame rate limit. The session
+    /// sends them after sign-in and after every reconnect, and at once
+    /// during the session, design document 13.
+    pub fn set_video_settings(&self, settings: VideoSettings) {
+        self.request(Request::VideoSettings(settings));
     }
 
     pub fn disconnect(&self) {
