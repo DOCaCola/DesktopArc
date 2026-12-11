@@ -39,7 +39,7 @@ struct DesktopArcApp: App {
             }
         }
         Settings {
-            SettingsView()
+            SettingsView(computers: appDelegate.computers)
         }
     }
 }

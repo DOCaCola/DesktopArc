@@ -75,7 +75,12 @@ struct ComputerListView: View {
             }
         }
         .sheet(item: $edited) { edited in
-            ComputerEditor(computers: edited.computers, templates: computers.computers) { $0.forEach(computers.save) }
+            ComputerEditor(
+                computers: edited.computers,
+                templates: computers.computers,
+                keyboardProfiles: computers.keyboardProfiles,
+                onSaveProfile: computers.saveKeyboardProfile
+            ) { $0.forEach(computers.save) }
         }
         .sheet(isPresented: $state.isConnectingToAddress) {
             ConnectToAddressView(recentAddresses: computers.recentAddresses) { connect(to: $0) }
@@ -497,10 +502,19 @@ private struct ComputerEditor: View {
     let edited: [Computer]
     /// Saved computers whose settings a new computer can start from.
     let templates: [Computer]
+    let keyboardProfiles: [SharedKeyboardProfile]
+    let onSaveProfile: (SharedKeyboardProfile) -> Void
     let onSave: ([Computer]) -> Void
 
     @State private var computer: Computer
+    /// The keyboard and mouse settings in the editor, of the chosen shared
+    /// profile or of the computers themselves.
     @State private var keyboard: KeyboardSettings
+    @State private var keyboardProfileID: SharedKeyboardProfile.ID?
+    /// Profiles shared in this editor, saved with the computer.
+    @State private var newProfiles: [SharedKeyboardProfile] = []
+    @State private var isNamingProfile = false
+    @State private var profileName = ""
     @State private var stream: StreamSettings
     @State private var clipboard: ClipboardSettings
     @State private var sound: SoundSettings
@@ -513,13 +527,23 @@ private struct ComputerEditor: View {
     @State private var editedMapping: EditedMapping?
     @Environment(\.dismiss) private var dismiss
 
-    init(computers edited: [Computer], templates: [Computer], onSave: @escaping ([Computer]) -> Void) {
+    init(
+        computers edited: [Computer],
+        templates: [Computer],
+        keyboardProfiles: [SharedKeyboardProfile],
+        onSaveProfile: @escaping (SharedKeyboardProfile) -> Void,
+        onSave: @escaping ([Computer]) -> Void
+    ) {
         let computer = edited[0]
         self.edited = edited
         self.templates = templates
+        self.keyboardProfiles = keyboardProfiles
+        self.onSaveProfile = onSaveProfile
         self.onSave = onSave
+        let profile = keyboardProfiles.first { $0.id == computer.keyboardProfileID }
         _computer = State(initialValue: computer)
-        _keyboard = State(initialValue: computer.keyboard ?? KeyboardSettings())
+        _keyboard = State(initialValue: profile?.settings ?? computer.keyboard ?? KeyboardSettings())
+        _keyboardProfileID = State(initialValue: profile?.id)
         _stream = State(initialValue: computer.stream ?? StreamSettings())
         _clipboard = State(initialValue: computer.clipboard ?? ClipboardSettings())
         _sound = State(initialValue: computer.sound ?? SoundSettings())
@@ -591,6 +615,22 @@ private struct ComputerEditor: View {
                     SoundSettingsPickers(settings: $sound)
                 }
                 Section("Keyboard") {
+                    Picker("Settings", selection: profileSelection) {
+                        Text("For this computer").tag(SharedKeyboardProfile.ID?.none)
+                        ForEach(allProfiles) { profile in
+                            Text(profile.name).tag(SharedKeyboardProfile.ID?.some(profile.id))
+                        }
+                    }
+                    if let profile = allProfiles.first(where: { $0.id == keyboardProfileID }) {
+                        Text("Changes to the keyboard and mouse settings apply to every computer that uses \(profile.name).")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("Share as Profile…") {
+                            profileName = ""
+                            isNamingProfile = true
+                        }
+                    }
                     Picker("Key layout", selection: $keyboard.layout) {
                         Text("Automatic").tag(Platform?.none)
                         Text("Mac (Control, Option, Command)").tag(Platform?.some(.mac))
@@ -643,6 +683,18 @@ private struct ComputerEditor: View {
             .padding()
         }
         .frame(width: 460)
+        .alert("Share as Profile", isPresented: $isNamingProfile) {
+            TextField("Name", text: $profileName)
+            Button("Share") {
+                let profile = SharedKeyboardProfile(name: profileName.trimmingCharacters(in: .whitespaces), settings: keyboard)
+                newProfiles.append(profile)
+                keyboardProfileID = profile.id
+            }
+            .disabled(profileName.trimmingCharacters(in: .whitespaces).isEmpty)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Other computers can then use these keyboard and mouse settings, and a change applies to all of them.")
+        }
         .sheet(item: $editedMapping) { edited in
             KeyMappingEditor(mapping: edited.mapping, host: host) { mapping in
                 if let index = keyboard.mappings.firstIndex(where: { $0.id == mapping.id }) {
@@ -679,6 +731,21 @@ private struct ComputerEditor: View {
         )
     }
 
+    private var allProfiles: [SharedKeyboardProfile] {
+        keyboardProfiles + newProfiles
+    }
+
+    /// Choosing a profile shows its settings, and choosing none shows the computer's own.
+    private var profileSelection: Binding<SharedKeyboardProfile.ID?> {
+        Binding(
+            get: { keyboardProfileID },
+            set: { id in
+                keyboardProfileID = id
+                keyboard = allProfiles.first { $0.id == id }?.settings ?? computer.keyboard ?? KeyboardSettings()
+            }
+        )
+    }
+
     /// The button a click with the modifier sends, nil for a click with the modifier held.
     private func clickButton(for modifier: ClickModifier) -> Binding<UInt16?> {
         Binding(
@@ -696,7 +763,8 @@ private struct ComputerEditor: View {
 
     /// Takes the settings and tags of a template, or the defaults without one.
     private func copySettings(from template: Computer?) {
-        keyboard = template?.keyboard ?? KeyboardSettings()
+        keyboardProfileID = keyboardProfiles.first { $0.id == template?.keyboardProfileID }?.id
+        keyboard = keyboardProfiles.first { $0.id == keyboardProfileID }?.settings ?? template?.keyboard ?? KeyboardSettings()
         stream = template?.stream ?? StreamSettings()
         clipboard = template?.clipboard ?? ClipboardSettings()
         sound = template?.sound ?? SoundSettings()
@@ -704,13 +772,21 @@ private struct ComputerEditor: View {
     }
 
     private func applySettings(to computer: inout Computer) {
-        computer.keyboard = keyboard
+        computer.keyboardProfileID = keyboardProfileID
+        // A computer on a shared profile keeps its own settings for when it leaves the profile.
+        if keyboardProfileID == nil {
+            computer.keyboard = keyboard
+        }
         computer.stream = stream
         computer.clipboard = clipboard
         computer.sound = sound
     }
 
     private func save() {
+        if var profile = allProfiles.first(where: { $0.id == keyboardProfileID }) {
+            profile.settings = keyboard
+            onSaveProfile(profile)
+        }
         let tags = TagNode.tags(parsing: tagsText)
         if editsSeveral {
             onSave(edited.map { original in

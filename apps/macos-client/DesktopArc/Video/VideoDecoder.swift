@@ -4,35 +4,67 @@ import AVFoundation
 import CoreMedia
 import os
 import Synchronization
+import VideoToolbox
 
-/// Turns access units in Annex B format into sample buffers in AVCC format
-/// and hands them to a display layer's renderer, which decodes them with
-/// VideoToolbox and shows each frame as soon as it is decoded.
+/// Turns access units in Annex B format into sample buffers in AVCC format,
+/// decodes them with VideoToolbox, and hands each frame to the presenter
+/// as soon as it is decoded. It measures how long each frame takes.
 ///
 /// The core calls `decode` on its own thread, so the decoder keeps its state
-/// behind a lock and reports to the main actor.
+/// behind a lock and reports to the main actor. VideoToolbox returns frames
+/// on a thread of its own, which touches only the presenter, the timings,
+/// and the failure flag.
 final class VideoDecoder: Sendable {
-    private struct State {
+    /// Only used while the lock holds it, so its Core Foundation objects
+    /// never cross threads unguarded.
+    private struct State: @unchecked Sendable {
         var formatDescription: CMVideoFormatDescription?
+        var session: VTDecompressionSession?
         var waitingForKeyframe = true
+    }
+
+    /// Decode times of the last second, for the statistics.
+    private struct Timings {
+        var samples: [(finished: ContinuousClock.Instant, duration: Duration)] = []
     }
 
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "video")
 
-    /// Only touched while `state` is locked.
-    nonisolated(unsafe) private let renderer: AVSampleBufferVideoRenderer
+    private let presenter: VideoPresenter
     private let onVideoSize: @MainActor @Sendable (CGSize) -> Void
     private let onKeyframeNeeded: @MainActor @Sendable () -> Void
     private let state = Mutex(State())
+    private let timings = Mutex(Timings())
+    /// A frame failed to decode, so decoding waits for the next keyframe.
+    private let decodingFailed = Atomic(false)
 
     init(
-        renderer: AVSampleBufferVideoRenderer,
+        presenter: VideoPresenter,
         onVideoSize: @escaping @MainActor @Sendable (CGSize) -> Void,
         onKeyframeNeeded: @escaping @MainActor @Sendable () -> Void
     ) {
-        self.renderer = renderer
+        self.presenter = presenter
         self.onVideoSize = onVideoSize
         self.onKeyframeNeeded = onKeyframeNeeded
+    }
+
+    deinit {
+        state.withLock { state in
+            if let session = state.session {
+                VTDecompressionSessionInvalidate(session)
+            }
+        }
+    }
+
+    /// The median and the 95th percentile of the decode times of the last second.
+    func decodeTimes() -> (median: Duration, p95: Duration)? {
+        timings.withLock { timings in
+            let oldest = ContinuousClock.now - .seconds(1)
+            timings.samples.removeAll { $0.finished < oldest }
+            let durations = timings.samples.map(\.duration).sorted()
+            guard !durations.isEmpty else { return nil }
+            return (durations[durations.count / 2], durations[durations.count * 95 / 100])
+        }
     }
 
     /// Decodes one complete access unit. The buffer only needs to stay valid
@@ -40,11 +72,8 @@ final class VideoDecoder: Sendable {
     /// into the sample buffer.
     func decode(_ accessUnit: UnsafeRawBufferPointer, codec: VideoCodecID, keyframe: Bool, captureMicroseconds: UInt64) {
         state.withLock { state in
-            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
-                Self.logger.error("Decoding failed: \(String(describing: self.renderer.error))")
-                renderer.flush()
+            if decodingFailed.exchange(false, ordering: .relaxed) {
                 state.waitingForKeyframe = true
-                notifyMain { $0.onKeyframeNeeded() }
             }
 
             let units = AnnexB.nalUnits(in: accessUnit)
@@ -53,7 +82,11 @@ final class VideoDecoder: Sendable {
                 let parameterSets = zip(units, types).filter { codec.isParameterSet($0.1) }.map(\.0)
                 updateFormat(&state, codec: codec, parameterSets: parameterSets.map { UnsafeRawBufferPointer(rebasing: accessUnit[$0]) })
             }
-            guard !state.waitingForKeyframe, let formatDescription = state.formatDescription else { return }
+            guard !state.waitingForKeyframe, let formatDescription = state.formatDescription,
+                  let session = state.session
+            else {
+                return
+            }
 
             let sampleUnits = zip(units, types)
                 .filter { !codec.isParameterSet($0.1) && !codec.isAccessUnitDelimiter($0.1) }
@@ -64,8 +97,34 @@ final class VideoDecoder: Sendable {
                 keyframe: keyframe,
                 captureMicroseconds: captureMicroseconds
             ) else { return }
-            renderer.enqueue(sampleBuffer)
+            let started = ContinuousClock.now
+            let status = VTDecompressionSessionDecodeFrame(
+                session,
+                sampleBuffer: sampleBuffer,
+                flags: ._EnableAsynchronousDecompression,
+                infoFlagsOut: nil
+            ) { [self] status, _, imageBuffer, _, _ in
+                frameDecoded(status: status, imageBuffer: imageBuffer, started: started)
+            }
+            if status != noErr {
+                Self.logger.error("A frame was not decoded: \(status)")
+                state.waitingForKeyframe = true
+                notifyMain { $0.onKeyframeNeeded() }
+            }
         }
+    }
+
+    /// Runs on a thread of VideoToolbox.
+    private func frameDecoded(status: OSStatus, imageBuffer: CVImageBuffer?, started: ContinuousClock.Instant) {
+        guard status == noErr, let imageBuffer else {
+            Self.logger.error("Decoding failed: \(status)")
+            decodingFailed.store(true, ordering: .relaxed)
+            notifyMain { $0.onKeyframeNeeded() }
+            return
+        }
+        let finished = ContinuousClock.now
+        timings.withLock { $0.samples.append((finished, finished - started)) }
+        presenter.present(imageBuffer)
     }
 
     private func updateFormat(_ state: inout State, codec: VideoCodecID, parameterSets: [UnsafeRawBufferPointer]) {
@@ -75,6 +134,12 @@ final class VideoDecoder: Sendable {
         let previous = state.formatDescription
         state.formatDescription = formatDescription
         state.waitingForKeyframe = false
+        if state.session.map({ !VTDecompressionSessionCanAcceptFormatDescription($0, formatDescription: formatDescription) }) ?? true {
+            if let session = state.session {
+                VTDecompressionSessionInvalidate(session)
+            }
+            state.session = Self.makeSession(formatDescription: formatDescription)
+        }
         let dimensions = CMVideoFormatDescriptionGetDimensions(formatDescription)
         if previous.map(CMVideoFormatDescriptionGetDimensions).map({ $0.width != dimensions.width || $0.height != dimensions.height }) ?? true {
             let size = CGSize(width: Int(dimensions.width), height: Int(dimensions.height))
@@ -86,6 +151,30 @@ final class VideoDecoder: Sendable {
         DispatchQueue.main.async { [self] in
             MainActor.assumeIsolated { action(self) }
         }
+    }
+
+    /// A hardware decoder that puts out BGRA frames the presenter can copy with Metal.
+    private static func makeSession(formatDescription: CMVideoFormatDescription) -> VTDecompressionSession? {
+        let imageAttributes: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey: true,
+        ]
+        let specification: [CFString: Any] = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true]
+        var session: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: formatDescription,
+            decoderSpecification: specification as CFDictionary,
+            imageBufferAttributes: imageAttributes as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &session
+        )
+        guard status == noErr, let session else {
+            logger.error("No decoder for the stream: \(status)")
+            return nil
+        }
+        VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        return session
     }
 
     private static func makeFormatDescription(
@@ -187,8 +276,6 @@ final class VideoDecoder: Sendable {
 
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true)! as NSArray
         let sampleAttachments = attachments[0] as! NSMutableDictionary
-        // Frames show as soon as they are decoded, without a jitter buffer.
-        sampleAttachments[kCMSampleAttachmentKey_DisplayImmediately] = true
         sampleAttachments[kCMSampleAttachmentKey_NotSync] = !keyframe
         return sampleBuffer
     }

@@ -49,6 +49,9 @@ enum AppSettings {
     static let fullScreenShowsName = "fullScreenShowsName"
     /// New sessions start as view only, without input to the host.
     static let startsObserving = "startsObserving"
+    /// Frames reach the screen without waiting for the next refresh, which
+    /// lowers latency and may tear.
+    static let presentsWithoutVerticalSync = "presentsWithoutVerticalSync"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -63,6 +66,7 @@ enum AppSettings {
             fullScreenHidesMenuBar: false,
             fullScreenShowsName: true,
             startsObserving: false,
+            presentsWithoutVerticalSync: false,
         ])
     }
 }
@@ -95,13 +99,15 @@ enum FullScreenMode: String, CaseIterable {
 }
 
 struct SettingsView: View {
+    let computers: ComputerStore
+
     var body: some View {
         TabView {
             Tab("General", systemImage: "gearshape") {
                 GeneralSettings()
             }
             Tab("Keyboard and Mouse", systemImage: "keyboard") {
-                KeyboardAndMouseSettings()
+                KeyboardAndMouseSettings(computers: computers)
             }
             Tab("Zoom and Panning", systemImage: "plus.magnifyingglass") {
                 ZoomSettings()
@@ -122,6 +128,7 @@ private struct GeneralSettings: View {
     @AppStorage(AppSettings.showsNearbyComputers) private var showsNearbyComputers = true
     @AppStorage(AppSettings.sharesUniversalClipboard) private var sharesUniversalClipboard = false
     @AppStorage(AppSettings.startsObserving) private var startsObserving = false
+    @AppStorage(AppSettings.presentsWithoutVerticalSync) private var presentsWithoutVerticalSync = false
 
     var body: some View {
         Form {
@@ -129,6 +136,12 @@ private struct GeneralSettings: View {
             Section {
                 Toggle("Start sessions in observe mode", isOn: $startsObserving)
                 Text("In observe mode a session shows the remote computer without sending keys, clicks, or the clipboard. Session > Observe Only switches each session, also with Control-Option-Command-O.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Video") {
+                Toggle("Show frames without waiting for the display refresh", isOn: $presentsWithoutVerticalSync)
+                Text("Lowers latency by up to one refresh interval, mostly in full screen, and the picture may tear. Applies to new sessions.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -166,6 +179,7 @@ private struct GeneralSettings: View {
 }
 
 private struct KeyboardAndMouseSettings: View {
+    let computers: ComputerStore
     @AppStorage(AppSettings.appShortcutsInSessions) private var appShortcutsInSessions = true
     @AppStorage(AppSettings.systemShortcutsInSessions) private var systemShortcutsInSessions = false
     @AppStorage(AppSettings.pinchSensitivity) private var pinchSensitivity = 1.0
@@ -199,7 +213,42 @@ private struct KeyboardAndMouseSettings: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            Section("Shared Keyboard Profiles") {
+                if computers.keyboardProfiles.isEmpty {
+                    Text("Share as Profile in a computer's settings lets other computers use its keyboard and mouse settings.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(computers.keyboardProfiles) { profile in
+                    HStack {
+                        TextField("Name", text: name(of: profile))
+                            .labelsHidden()
+                        Text(usage(of: profile))
+                            .foregroundStyle(.secondary)
+                        Button("Delete", systemImage: "minus.circle") { computers.removeKeyboardProfile(profile) }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .help("Computers that use the profile keep its settings as their own")
+                    }
+                }
+            }
         }
+    }
+
+    private func name(of profile: SharedKeyboardProfile) -> Binding<String> {
+        Binding(
+            get: { profile.name },
+            set: { name in
+                var renamed = profile
+                renamed.name = name
+                computers.saveKeyboardProfile(renamed)
+            }
+        )
+    }
+
+    private func usage(of profile: SharedKeyboardProfile) -> String {
+        let count = computers.computers.count { $0.keyboardProfileID == profile.id }
+        return count == 1 ? "1 computer" : "\(count) computers"
     }
 }
 
