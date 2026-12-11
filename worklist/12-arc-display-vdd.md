@@ -11,7 +11,7 @@ VDD control and the display topology. Design reference is [03 Virtual display dr
 - [x] Named pipe client for `PING` and `RELOAD_DRIVER`
 - [x] Monitor enumeration with size, refresh rate, position, primary flag, and scale
 - [x] Topology save to `display-restore.json` and restore, with the database configuration after a reboot
-- [x] Virtual displays only topology, modes, positions, and primary display
+- [x] Virtual displays only topology, modes, positions, and primary display. The paths go to `SetDisplayConfig` in the virtual mode aware layout with `SDC_USE_SUPPLIED_DISPLAY_CONFIG` and `SDC_ALLOW_CHANGES`, because `SDC_TOPOLOGY_SUPPLIED` fails with `ERROR_GEN_FAILURE` for a topology the display database never saw. A topology that another program sets back before the call returns ends in `TopologyReverted`
 - [x] Scale factor per display through the display configuration calls
 - [x] Identification of VDD outputs by their adapter
 
@@ -21,4 +21,4 @@ VDD control and the display topology. Design reference is [03 Virtual display dr
 - [ ] Host and virtual displays mode, Phase 2
 - [ ] Shared VDD installations, open question 6
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
-- [ ] Test
+- [ ] Test. On a Windows 11 host with VDD 26.12.3, one and two VDD monitors become the only active displays and the restore brings the earlier topology back. Kept displays, replaced displays, the limit of four, and privacy mode wait for a host where no other program enforces its own display topology
