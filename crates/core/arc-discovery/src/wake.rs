@@ -26,10 +26,8 @@ const MAGIC_PACKET_LEN: usize = 6 + 16 * 6;
 /// the others still get the packets. The call fails when an address does
 /// not parse or no interface sent any packet.
 pub fn wake(mac_addresses: &[String]) -> Result<(), DiscoveryError> {
-    let packets = mac_addresses
-        .iter()
-        .map(|text| parse_mac_address(text).map(magic_packet))
-        .collect::<Result<Vec<_>, _>>()?;
+    let packets =
+        mac_addresses.iter().map(|text| parse_mac_address(text).map(magic_packet)).collect::<Result<Vec<_>, _>>()?;
     let mut sent_on_any = false;
     for (name, address, broadcast) in broadcast_interfaces()? {
         match send_packets(address, broadcast, &packets) {
@@ -102,7 +100,9 @@ mod tests {
 
     #[test]
     fn rejects_malformed_addresses() {
-        for text in ["", "00:1a:2b:3c:4d", "00:1a:2b:3c:4d:ef:01", "0:1a:2b:3c:4d:ef", "00:1a:2b:3c:4d:eg", "+0:1a:2b:3c:4d:ef"] {
+        for text in
+            ["", "00:1a:2b:3c:4d", "00:1a:2b:3c:4d:ef:01", "0:1a:2b:3c:4d:ef", "00:1a:2b:3c:4d:eg", "+0:1a:2b:3c:4d:ef"]
+        {
             assert!(parse_mac_address(text).is_err(), "{text}");
         }
     }
