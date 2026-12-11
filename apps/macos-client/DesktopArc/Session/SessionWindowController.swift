@@ -260,6 +260,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         super.init(window: window)
         window.session = self
         videoView.capturesSystemShortcuts = menuState.capturesSystemShortcuts
+        applyColorMatching()
         videoView.onMouseCaptureChange = { [weak self] captures in
             self?.mouseCaptureChanged(captures)
         }
@@ -1040,6 +1041,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menuState.stream = settings
         computer.stream = settings
         applyVideoSettings()
+        applyColorMatching()
         if menuState.isSaved {
             computers.update(computer.id) { $0.stream = settings }
         }
@@ -1049,6 +1051,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func applyVideoSettings() {
         menuState.screenRate = (window?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 60
         session?.setVideoSettings(settings: menuState.stream.videoSettings(screenRate: menuState.screenRate))
+    }
+
+    /// Color passthrough leaves the host's colors as they are on every display of the session.
+    private func applyColorMatching() {
+        for view in arrangementView.videoViews {
+            view.presenter.matchesColors = menuState.stream.colorPassthrough != true
+        }
     }
 
     /// Applies the settings to the session and keeps them for the computer.
