@@ -18,6 +18,8 @@ final class SessionMenuState {
     var keyboard: KeyboardSettings?
     /// Send keys entries for the host's platform, known once the host answered.
     var sendKeys: [SendKeysGroup] = []
+    /// The host's lock keys, reported after sign-in and on every change.
+    var lockKeys: LockKeyState?
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
@@ -30,6 +32,19 @@ final class SessionMenuState {
 private enum AutomaticSignIn {
     case pairedDevice
     case savedPassword
+}
+
+extension LockKeyState {
+    /// Whether the lock key that a Send keys entry toggles is on, nil for other entries.
+    func isOn(_ action: SendKeysAction) -> Bool? {
+        guard case .keys(let usages) = action, usages.count == 1 else { return nil }
+        switch usages[0] {
+        case 0x39: return capsLock
+        case 0x53: return numLock
+        case 0x47: return scrollLock
+        default: return nil
+        }
+    }
 }
 
 /// One window per connection: it connects, verifies the host on first use,
@@ -199,6 +214,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             videoView.display = display.display
             videoView.videoSize = CGSize(width: Int(display.width), height: Int(display.height))
             window?.makeFirstResponder(videoView)
+            if window?.isKeyWindow == true {
+                sendFocusCapsLock()
+            }
             if !notice.isEmpty {
                 showMessage(notice)
             }
@@ -240,6 +258,19 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     fileprivate func setCursorVisible(_ visible: Bool) {
         videoView.setCursorVisible(visible)
+    }
+
+    fileprivate func showLockKeys(_ state: LockKeyState) {
+        menuState.lockKeys = state
+        for item in sendKeysToolbarMenu.items {
+            let isOn = (item.representedObject as? SendKeysAction).flatMap(state.isOn)
+            item.state = isOn == true ? .on : .off
+        }
+    }
+
+    /// The host sets its Caps Lock to the Mac's, which may have changed while another window had focus.
+    private func sendFocusCapsLock() {
+        session?.sendFocusCapsLock(capsLock: NSEvent.modifierFlags.contains(.capsLock))
     }
 
     /// Paired Macs sign in without a password, and saved computers with the
@@ -446,6 +477,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     // MARK: - Window
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        if menuState.isStreaming {
+            sendFocusCapsLock()
+        }
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         // The host must not keep keys or buttons down that the Mac released
         // while another window had focus.
@@ -605,6 +642,10 @@ private final class SessionEvents: SessionDelegate {
     func onCursorPosition(position: CursorPlacement) {
         let visible = position.visible
         deliver { $0.setCursorVisible(visible) }
+    }
+
+    func onLockKeys(state: LockKeyState) {
+        deliver { $0.showLockKeys(state) }
     }
 
     func onError(message: String) {
