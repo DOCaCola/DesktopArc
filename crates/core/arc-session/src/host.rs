@@ -10,14 +10,17 @@ use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
     ClockReply, CodecCapability, ControlMessage, DisplayRequest, ErrorCode, ErrorReport, FocusLockKeys, FrameTimes,
-    Hello, InputOwnership, Platform, Role, SignIn, SignInChallenge, SignInFailure, SignInMethod, SignInResult,
-    StreamSettings, VideoPause,
+    GamepadArrived, GamepadKind, GamepadStatus, Hello, InputOwnership, Platform, Role, SignIn, SignInChallenge,
+    SignInFailure, SignInMethod, SignInResult, StreamSettings, VideoPause,
 };
 use rand::RngCore;
 
 use crate::paired::{PairedDevice, PairedDeviceStore};
 use crate::resume::{ResumeGrant, ResumeTokens};
 use crate::signin::{AuthError, Authenticator, RateLimiter, VerifiedAccount};
+
+/// Controllers per session, design document 11.
+pub const MAX_GAMEPADS: u32 = 4;
 
 /// What the host announces in its hello.
 #[derive(Clone, Debug)]
@@ -33,6 +36,8 @@ pub struct HostInfo {
     pub mac_addresses: Vec<String>,
     /// The host injects pen records, design document 17.
     pub pen_input: bool,
+    /// The host creates virtual game controllers, design document 11.
+    pub gamepad_input: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +133,11 @@ pub enum HostAction {
     /// The client turns its microphone on or off. Only a session that owns
     /// input gets to turn it on.
     Microphone(bool),
+    /// The input owner's controller connected. The host creates a virtual
+    /// controller and answers with `GamepadStatus`.
+    GamepadArrived(GamepadArrived),
+    /// The input owner's controller with this index disconnected.
+    GamepadRemoved(u32),
     /// End the session after sending this report.
     End(ErrorReport),
 }
@@ -264,6 +274,7 @@ impl HostSession {
             max_displays: self.info.max_displays,
             instance_id: self.info.instance_id,
             pen_input: self.info.pen_input,
+            gamepad_input: self.info.gamepad_input,
         };
         vec![
             HostAction::Send(Body::Hello(host_hello)),
@@ -485,6 +496,24 @@ impl HostSession {
             Body::Microphone(_) => vec![HostAction::Send(Body::Error(ErrorReport {
                 code: ErrorCode::NotPermitted as i32,
                 message: "the microphone needs a session that owns input".into(),
+                update_side: String::new(),
+            }))],
+            Body::GamepadArrived(arrived) if arrived.index >= MAX_GAMEPADS => {
+                vec![invalid("controller indexes run from 0 to 3")]
+            }
+            Body::GamepadArrived(arrived) if !self.info.gamepad_input => {
+                vec![HostAction::Send(Body::GamepadStatus(GamepadStatus {
+                    index: arrived.index,
+                    attached: false,
+                    emulated: GamepadKind::Generic as i32,
+                    message: "this host does not create game controllers".into(),
+                }))]
+            }
+            Body::GamepadArrived(arrived) if self.may_control() => vec![HostAction::GamepadArrived(arrived)],
+            Body::GamepadRemoved(removed) if self.may_control() => vec![HostAction::GamepadRemoved(removed.index)],
+            Body::GamepadArrived(_) | Body::GamepadRemoved(_) => vec![HostAction::Send(Body::Error(ErrorReport {
+                code: ErrorCode::NotPermitted as i32,
+                message: "game controllers need a session that owns input".into(),
                 update_side: String::new(),
             }))],
             Body::SecureAttention(_) | Body::FocusLockKeys(_) => vec![HostAction::Send(Body::Error(ErrorReport {

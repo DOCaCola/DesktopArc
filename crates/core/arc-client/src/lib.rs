@@ -16,6 +16,7 @@
 pub mod audio;
 mod clipboard;
 mod files;
+mod gamepad;
 mod input;
 mod key;
 #[cfg(target_os = "macos")]
@@ -303,6 +304,90 @@ pub struct PenSample {
     /// The eraser end points at the tablet.
     pub inverted: bool,
 }
+/// The make of a game controller, design document 11.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum GamepadKind {
+    Generic,
+    Xbox,
+    PlayStation,
+    Nintendo,
+}
+
+/// A client controller for `ClientSession::gamepad_connected`.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct GamepadInfo {
+    /// 0 to 3, unique among the connected controllers.
+    pub index: u32,
+    pub kind: GamepadKind,
+    pub name: String,
+    /// The controller has a gyroscope and an accelerometer.
+    pub motion: bool,
+    pub touchpad: bool,
+    pub rumble: bool,
+    /// Rumble motors in the triggers.
+    pub trigger_rumble: bool,
+    /// A light bar whose color the host can set.
+    pub light: bool,
+}
+
+/// Motion axes point right, up, and toward the player for a controller
+/// held level in front of the player.
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct GamepadMotion {
+    /// Radians per second, counterclockwise around each axis.
+    pub gyro_x: f32,
+    pub gyro_y: f32,
+    pub gyro_z: f32,
+    /// Meters per second squared, gravity included.
+    pub accel_x: f32,
+    pub accel_y: f32,
+    pub accel_z: f32,
+}
+
+/// A finger on a controller's touchpad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct GamepadTouch {
+    /// 0 or 1.
+    pub finger: u8,
+    /// 0 to 65535 across the touchpad.
+    pub x: u16,
+    /// 0 to 65535 down the touchpad.
+    pub y: u16,
+}
+
+/// The full state of a client controller.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct GamepadInput {
+    pub index: u32,
+    /// Bits in the order of design document 11 and `arc_proto::gamepad`,
+    /// starting with the bottom face button.
+    pub buttons: u32,
+    /// Positive to the right and up.
+    pub left_x: i16,
+    pub left_y: i16,
+    pub right_x: i16,
+    pub right_y: i16,
+    pub left_trigger: u16,
+    pub right_trigger: u16,
+    /// For controllers that connected with motion.
+    pub motion: Option<GamepadMotion>,
+    /// At most two fingers.
+    pub touches: Vec<GamepadTouch>,
+}
+
+/// What a game on the host asks of a controller. All zero motors stop it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct GamepadFeedback {
+    pub index: u32,
+    /// 0 to 65535 for the large motor in the left grip.
+    pub low_frequency: u16,
+    /// 0 to 65535 for the small motor in the right grip.
+    pub high_frequency: u16,
+    pub left_trigger: u16,
+    pub right_trigger: u16,
+    /// The light bar's color as 0xRRGGBB, None to leave it.
+    pub light: Option<u32>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SignInOption {
@@ -470,6 +555,9 @@ pub enum SessionState {
         /// The host injects pen input from `ClientSession::send_pen`. Clients
         /// send pens to other hosts as a mouse.
         pen_input: bool,
+        /// The host creates virtual game controllers for the controllers of
+        /// `ClientSession::gamepad_connected` while the session owns input.
+        gamepad_input: bool,
     },
     /// Video runs for these displays. Sent again when a display changes, for
     /// example when the host switched encoders.
@@ -776,6 +864,13 @@ pub trait SessionDelegate: Send + Sync {
     /// minute ahead. Input withdraws an idle timeout, which arrives again
     /// with `withdrawn` set so the app hides the warning.
     fn on_session_end_warning(&self, reason: SessionEndWarningReason, seconds_left: u32, withdrawn: bool);
+    /// The host created a virtual controller for the client's controller
+    /// at `index`, emulating `emulated`, or could not, which `message` explains.
+    fn on_gamepad_status(&self, index: u32, attached: bool, emulated: GamepadKind, message: String);
+    /// A game on the host set the rumble or the light of a controller. The
+    /// session sends all-zero motors when the host's feedback stops for 250
+    /// ms, when the controller disconnects, and when the session loses input.
+    fn on_gamepad_feedback(&self, feedback: GamepadFeedback);
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -922,6 +1017,24 @@ impl ClientSession {
     /// The pen left the range of the tablet.
     pub fn send_pen_leave(&self, display: u32) {
         self.request(Request::Input(InputEvent::PenLeave { display }));
+    }
+
+    /// A game controller connected, design document 11. The session passes
+    /// it to hosts whose signed-in state sets `gamepad_input` while it owns
+    /// input, also after reconnecting. Calling it again with the same index
+    /// replaces the controller.
+    pub fn gamepad_connected(&self, info: GamepadInfo) {
+        self.request(Request::GamepadConnected(info));
+    }
+
+    pub fn gamepad_disconnected(&self, index: u32) {
+        self.request(Request::GamepadDisconnected(index));
+    }
+
+    /// A connected controller's state changed. The session repeats the
+    /// latest state every 100 ms.
+    pub fn send_gamepad(&self, input: GamepadInput) {
+        self.request(Request::Gamepad(input));
     }
 
     /// Scrolls by `delta` in units of 1/120 notch. Axis 0 is vertical with

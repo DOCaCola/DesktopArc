@@ -87,6 +87,9 @@ struct KeyboardSettings: Codable, Hashable {
     /// Pens and tablets reach the host as a mouse, also when the host takes
     /// pen input. Nil means false.
     var sendsPenAsMouse: Bool?
+    /// Game controllers reach hosts that create virtual controllers while
+    /// the session window is the last one the user worked in. Nil means true.
+    var sendsGameControllers: Bool?
 
     func layout(host: HostPlatform) -> Platform {
         layout ?? Platform(defaultKeyboardProfile(host: host).layout)

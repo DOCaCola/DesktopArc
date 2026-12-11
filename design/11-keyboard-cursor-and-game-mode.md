@@ -171,14 +171,21 @@ Game controller support is optional and follows in Phase 4 or later, after spike
 
 ### On the clients
 
-Both clients read controllers through SDL3's gamepad API, which maps hundreds of controller models to one layout and reads the gyro, accelerometer, and touchpad of PlayStation controllers. SDL3 uses the zlib license, which fits MPL 2.0, and a Rust crate in the core wraps it for both clients. The native alternatives are the GameController framework on the Mac and GameInput on Windows, and spike S12 compares them. ([SDL](https://github.com/libsdl-org/SDL))
+The Mac client reads controllers through the GameController framework, which ships with macOS, maps Xbox, PlayStation, Nintendo, and MFi controllers to one extended gamepad layout, and drives their motors through Core Haptics. It passes the buttons, sticks, triggers, and motion sensors. Buttons that macOS keeps for itself, such as the Home button, go to the host while a session has the controller. Touchpad points stay on the Mac for now, because the framework reports the touchpad as a direction pad without a sign of whether a finger rests on it. The touchpad's click goes to the host.
+
+The Windows client reads controllers through SDL3's gamepad API, which maps hundreds of controller models to one layout and reads the gyro, accelerometer, and touchpad of PlayStation controllers. SDL3 uses the zlib license, which fits MPL 2.0. GameInput is the native alternative, and spike S12 compares them. ([SDL](https://github.com/libsdl-org/SDL))
+
+The controllers go to the session window the user worked in last, and each computer can keep them on the client. The app hands them on when another session window comes to the front. The GameController framework delivers input only while the app is active, so leaving the app sends every controller at rest.
 
 ### Protocol
 
-- A `gamepad` data channel, unordered without retransmissions, carries a full state record per controller whenever its state changes, and repeats the latest state every 100 ms. A lost record costs nothing, and a lost button release cannot leave a button stuck.
-- A state record holds the controller index, a sequence number, 32 button bits, two sticks as signed 16-bit axes, two triggers as unsigned 16-bit values, and optionally gyro, accelerometer, and up to two touchpad points.
-- Controllers arriving and leaving travel on the control channel with their index, type, and name. Sessions support up to four controllers.
-- Rumble, trigger effects, and light bar colors travel from host to client on the same channel as state records that repeat every 100 ms while active.
+- Hosts that create virtual controllers set `gamepad_input` in their hello. Clients pass controllers only to those hosts and only while the session owns input.
+- A `gamepad` data channel, unordered without retransmissions, carries a `GamepadState` per controller whenever its state changes, and the client repeats the latest state every 100 ms. A lost record costs nothing, and a lost button release cannot leave a button stuck. The sequence counts the records of all controllers, and the host ignores records older than the newest it applied.
+- A state holds the controller index, a sequence number, 32 button bits, two sticks from -32768 to 32767 with positive values to the right and up, two triggers from 0 to 65535, and optionally the gyro in radians per second, the accelerometer in meters per second squared with gravity, and up to two touchpad points. Motion axes point right, up, and toward the player for a controller held level.
+- The button bits follow SDL3's gamepad buttons, so the Windows client passes SDL's button numbers on as bit positions. `arc_proto::gamepad` lists them, from the bottom face button at bit 0 to the touchpad click at bit 20.
+- `GamepadArrived` on the control channel announces a controller with its index from 0 to 3, its kind (Xbox, PlayStation, Nintendo, or another), its name, and whether it has motion sensors, a touchpad, rumble, trigger rumble, and a light bar. The client sends one for every connected controller whenever it gains input, also after reconnecting, and `GamepadRemoved` when one disconnects. The host removes every virtual controller on its own when the session loses input or ends.
+- The host answers each arrival with `GamepadStatus`, which says whether a virtual controller exists for the index, which kind games see, and why it failed otherwise. Hosts without virtual controllers answer that they create none.
+- `GamepadFeedback` goes from host to client on the same channel, with the large and small grip motors, the trigger motors from 0 to 65535, and an optional light bar color. The host sends it on every change and repeats it every 100 ms while a motor runs. The client stops the motors when no feedback came for 250 ms, when the controller disconnects, and when the session loses input, so a lost stop record cannot leave a controller shaking.
 
 ### Virtual controllers on Windows hosts
 

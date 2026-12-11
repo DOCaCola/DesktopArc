@@ -17,6 +17,7 @@ final class SessionWindows: NSObject {
     @ObservationIgnored private let computers: ComputerStore
     @ObservationIgnored private let nearby: NearbyComputers
     @ObservationIgnored let fileTransfers: FileTransferList
+    @ObservationIgnored private let gameControllers = GameControllers()
     @ObservationIgnored private var fileTransfersWindow: FileTransfersWindowController?
     @ObservationIgnored private var controllers: [NSWindowController] = []
     /// The computers with an open session window, once for each window.
@@ -48,6 +49,7 @@ final class SessionWindows: NSObject {
         keyVideoWindow = window.windowController as? VideoWindowController
         if let session = window.windowController as? SessionWindowController {
             lastSession = session
+            gameControllers.target = session
         }
     }
 
@@ -73,7 +75,8 @@ final class SessionWindows: NSObject {
             isSaved: isSaved,
             computers: computers,
             nearby: nearby,
-            fileTransfers: fileTransfers
+            fileTransfers: fileTransfers,
+            gameControllers: gameControllers
         )
         controller.onClose = { [weak self, weak controller] in
             self?.windowClosed(controller)
@@ -144,6 +147,9 @@ final class SessionWindows: NSObject {
         updateSessionComputerIDs()
         if keyVideoWindow === controller {
             keyVideoWindow = nil
+        }
+        if gameControllers.target === controller {
+            gameControllers.target = nil
         }
     }
 }

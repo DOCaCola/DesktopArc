@@ -176,6 +176,8 @@ private struct SessionMenu: View {
             .disabled(state?.keyboard == nil)
         Toggle("Send Pen as Mouse", isOn: sendsPenAsMouse)
             .disabled(state?.keyboard == nil || state?.hostTakesPen != true)
+        Toggle("Send Game Controllers", isOn: sendsGameControllers)
+            .disabled(state?.keyboard == nil || state?.hostTakesGameControllers != true)
         Toggle("Full Screen", isOn: Binding(
             get: { state?.isFullScreen ?? false },
             set: { _ in session?.toggleFullScreen() }
@@ -255,6 +257,17 @@ private struct SessionMenu: View {
             set: { sendsPenAsMouse in
                 guard let session, var keyboard = session.menuState.keyboard else { return }
                 keyboard.sendsPenAsMouse = sendsPenAsMouse
+                session.setKeyboard(keyboard)
+            }
+        )
+    }
+
+    private var sendsGameControllers: Binding<Bool> {
+        Binding(
+            get: { state?.keyboard?.sendsGameControllers ?? true },
+            set: { sendsGameControllers in
+                guard let session, var keyboard = session.menuState.keyboard else { return }
+                keyboard.sendsGameControllers = sendsGameControllers
                 session.setKeyboard(keyboard)
             }
         )
