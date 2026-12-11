@@ -296,6 +296,7 @@ impl Transport {
     pub fn start(config: TransportConfig) -> Result<Transport, TransportError> {
         let sockets = sockets::bind_host_sockets(&config.ice_ports)?;
         let local_addresses = sockets.addresses();
+        tracing::info!(?local_addresses, "ICE sockets bound");
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let servers = relay::start_gathering(&config, &command_tx)?;
