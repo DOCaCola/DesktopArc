@@ -40,3 +40,11 @@ open 'desktoparc://[2001:db8::20]:40410'
 ```
 
 File > Export Computers saves the computer list as JSON, and File > Import Computers adds the computers from such a file. The file keeps names, addresses, pinned host keys, user names, and keyboard settings. Passwords stay in the keychain, and pairings stay with the Mac that paired, so another Mac signs in with a password first.
+
+## Logs
+
+The app and the client core write to the unified log under the subsystem `org.desktoparc.client`. The core writes to the category `core`, and the Info.plist keeps its info messages in the log store so they can be read after a session.
+
+```sh
+log show --info --last 10m --predicate 'subsystem == "org.desktoparc.client"'
+```

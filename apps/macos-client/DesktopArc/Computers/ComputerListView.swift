@@ -337,6 +337,8 @@ private struct ComputerEditor: View {
 
     @State private var keyboard: KeyboardSettings
     @State private var stream: StreamSettings
+    @State private var clipboard: ClipboardSettings
+    @State private var sound: SoundSettings
     /// Tags separated by commas, as the user types them.
     @State private var tagsText: String
     /// The mapping in the editor sheet, a new one without an existing mapping.
@@ -347,6 +349,8 @@ private struct ComputerEditor: View {
         _computer = State(initialValue: computer)
         _keyboard = State(initialValue: computer.keyboard ?? KeyboardSettings())
         _stream = State(initialValue: computer.stream ?? StreamSettings())
+        _clipboard = State(initialValue: computer.clipboard ?? ClipboardSettings())
+        _sound = State(initialValue: computer.sound ?? SoundSettings())
         _tagsText = State(initialValue: (computer.tags ?? []).joined(separator: ", "))
         self.onSave = onSave
     }
@@ -366,6 +370,12 @@ private struct ComputerEditor: View {
                 TextField("Tags", text: $tagsText, prompt: Text("Home, Work/Servers"))
                 Section("Video") {
                     StreamSettingsPickers(settings: $stream, screenRate: NSScreen.main?.maximumFramesPerSecond ?? 60)
+                }
+                Section("Clipboard") {
+                    ClipboardSettingsPickers(settings: $clipboard)
+                }
+                Section("Sound") {
+                    SoundSettingsPickers(settings: $sound)
                 }
                 Section("Keyboard") {
                     Picker("Key layout", selection: $keyboard.layout) {
@@ -458,6 +468,8 @@ private struct ComputerEditor: View {
         saved.address = address
         saved.keyboard = keyboard
         saved.stream = stream
+        saved.clipboard = clipboard
+        saved.sound = sound
         let tags = TagNode.tags(parsing: tagsText)
         saved.tags = tags.isEmpty ? nil : tags
         saved.name = computer.name.trimmingCharacters(in: .whitespacesAndNewlines)

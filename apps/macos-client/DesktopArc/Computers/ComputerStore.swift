@@ -118,6 +118,10 @@ struct Computer: Identifiable, Codable, Hashable {
     var tags: [String]?
     /// Computers without settings use the defaults of `StreamSettings`.
     var stream: StreamSettings?
+    /// Computers without settings use the defaults of `ClipboardSettings`.
+    var clipboard: ClipboardSettings?
+    /// Computers without settings use the defaults of `SoundSettings`.
+    var sound: SoundSettings?
 
     init(name: String, address: String, port: UInt16) {
         self.name = name

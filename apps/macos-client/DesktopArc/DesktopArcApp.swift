@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let computerList = ComputerListState()
 
     override init() {
+        startLogging()
         AppSettings.registerDefaults()
         computers = ComputerStore()
         windows = SessionWindows(computers: computers, nearby: nearby)
