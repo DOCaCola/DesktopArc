@@ -6,6 +6,10 @@
 //! candidates, and runs str0m on its own thread. The thread follows str0m's
 //! rule that every mutation is followed by draining `poll_output` until it
 //! returns a timeout. Callers talk to the thread through [`Transport`].
+//!
+//! Hosts answer the client's first offer and add media tracks in a
+//! renegotiation. Clients create the first offer with every data channel,
+//! answer the renegotiation, and receive the video.
 
 mod admission;
 mod engine;
@@ -13,6 +17,7 @@ mod sockets;
 
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use arc_proto::channel::Channel;
@@ -43,7 +48,8 @@ pub enum VideoCodec {
 
 #[derive(Clone, Debug)]
 pub struct TransportConfig {
-    /// UDP ports for the ICE sockets, 40401 to 40499 by default.
+    /// UDP ports for the ICE sockets, 40401 to 40499 by default on hosts.
+    /// Clients pass `0..=0` for ports the system picks.
     pub ice_ports: RangeInclusive<u16>,
     /// Start value of the bandwidth estimate.
     pub initial_bitrate_kbps: u32,
@@ -73,13 +79,30 @@ pub struct MediaOffer {
     pub video_mids: Vec<(u32, String)>,
 }
 
+/// One video access unit the client received, in Annex B.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedVideo {
+    /// Mid of the track, which the host maps to a display in its display status.
+    pub mid: String,
+    pub codec: VideoCodec,
+    pub keyframe: bool,
+    /// False when packets were lost since the previous access unit, so the
+    /// decoder needs a keyframe.
+    pub contiguous: bool,
+    /// Host capture time in microseconds, carried as the RTP media time.
+    pub capture_us: u64,
+    pub data: Arc<[u8]>,
+}
+
 pub(crate) enum Command {
+    CreateChannelOffer { reply: Sender<Result<String, TransportError>> },
     AcceptOffer { sdp: String, reply: Sender<Result<String, TransportError>> },
     AddMedia { displays: Vec<u32>, audio: bool, reply: Sender<Result<MediaOffer, TransportError>> },
     AcceptAnswer { sdp: String, reply: Sender<Result<(), TransportError>> },
     Send { channel: Channel, data: Vec<u8> },
     WriteVideo(VideoFrame),
     WriteAudio(AudioPacket),
+    RequestKeyframe { mid: String },
     SetDesiredBitrate { desired_kbps: u32 },
     Close,
 }
@@ -88,7 +111,7 @@ pub(crate) enum Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransportEvent {
     Connected,
-    /// ICE lost the path to the client.
+    /// ICE lost the path to the peer.
     Disconnected,
     ChannelOpen(Channel),
     ChannelData(Channel, Vec<u8>),
@@ -97,6 +120,8 @@ pub enum TransportEvent {
     KeyframeRequest {
         display: u32,
     },
+    /// A video access unit arrived, on clients.
+    Video(ReceivedVideo),
     /// New estimate from transport-wide congestion control.
     BitrateEstimate {
         kbps: u32,
@@ -157,7 +182,13 @@ impl Transport {
         MediaSender { commands: self.commands.clone() }
     }
 
-    /// Accepts the client's first offer, which carries data channels only, and returns the answer.
+    /// Creates the client's first offer, which carries every data channel and no media.
+    pub fn create_channel_offer(&self) -> Result<String, TransportError> {
+        self.request(|reply| Command::CreateChannelOffer { reply })
+    }
+
+    /// Accepts an offer and returns the answer. Hosts accept the client's
+    /// first offer, and clients accept the host's renegotiation offers.
     pub fn accept_offer(&self, sdp: String) -> Result<String, TransportError> {
         self.request(|reply| Command::AcceptOffer { sdp, reply })
     }
@@ -173,6 +204,11 @@ impl Transport {
 
     pub fn send(&self, channel: Channel, data: Vec<u8>) -> Result<(), TransportError> {
         self.commands.send(Command::Send { channel, data }).map_err(|_| TransportError::Stopped)
+    }
+
+    /// Asks the host for a keyframe on a received video track with a PLI.
+    pub fn request_keyframe(&self, mid: String) -> Result<(), TransportError> {
+        self.commands.send(Command::RequestKeyframe { mid }).map_err(|_| TransportError::Stopped)
     }
 
     /// Tells the bandwidth estimator the rate the encoders could use, which it

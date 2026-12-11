@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! The client side of a DesktopArc session, design documents 04 and 05.
+//!
+//! The native clients call this crate through UniFFI. [`ClientSession::connect`]
+//! starts a thread that opens the host's TLS WebSocket, runs the WebRTC
+//! transport, and reports every step to the [`SessionDelegate`]. Video skips
+//! UniFFI and reaches the client through the C callback that
+//! [`video::arc_client_set_video_sink`] registers, declared in
+//! `include/arc_client.h`.
+//!
+//! On first use the session reports the host's fingerprint with the sign-in
+//! state. Signing in accepts the host, and the client stores the hex
+//! fingerprint as the pin for later sessions.
+
+mod input;
+mod key;
+mod signaling;
+pub mod video;
+mod worker;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crossbeam_channel::Sender;
+
+use crate::input::InputEvent;
+use crate::worker::Request;
+
+uniffi::setup_scaffolding!();
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ClientConfig {
+    /// Host name or IP address.
+    pub host: String,
+    /// Signaling port, 40400 by default.
+    pub port: u16,
+    /// File with this device's private key, created on first use.
+    pub key_path: String,
+    pub device_name: String,
+    /// Hex fingerprint of the host key from an earlier session. A host with
+    /// another key fails the TLS handshake.
+    pub pinned_fingerprint: Option<String>,
+    /// The client decodes HEVC as well as H.264.
+    pub hevc: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SignInOption {
+    /// User name and password of an account on the host.
+    HostAccount,
+    /// A device the host paired at an earlier sign-in.
+    PairedDevice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AccessRole {
+    Owner,
+    Controller,
+    Viewer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct HostIdentity {
+    pub name: String,
+    /// Hex form, which the client stores as the pin.
+    pub fingerprint: String,
+    /// Ten groups of four hex digits, the form the host shows for comparison.
+    pub fingerprint_display: String,
+    /// The `id` key of the host's local network advertisement.
+    pub short_id: String,
+    /// No pin was configured, so the user compares the fingerprint before signing in.
+    pub first_use: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct HostMonitorInfo {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub scale_percent: u32,
+    pub x: i32,
+    pub y: i32,
+    pub primary: bool,
+    pub is_virtual: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum VideoCodecKind {
+    H264,
+    Hevc,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct StreamedDisplayInfo {
+    /// Display index for input, cursor updates, and the video sink.
+    pub display: u32,
+    pub codec: VideoCodecKind,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub is_virtual: bool,
+    /// Host encoder name for the statistics overlay.
+    pub encoder: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SessionState {
+    Connecting,
+    /// The host waits for a sign-in. Calling a sign-in method accepts the host.
+    AwaitingSignIn {
+        host: HostIdentity,
+        options: Vec<SignInOption>,
+    },
+    /// The sign-in was refused. Another attempt is possible after `retry_after_seconds`.
+    SignInFailed {
+        message: String,
+        retry_after_seconds: u32,
+    },
+    /// Signed in. The client requests a display next.
+    SignedIn {
+        account: String,
+        role: AccessRole,
+        monitors: Vec<HostMonitorInfo>,
+    },
+    /// Video runs for these displays. Sent again when a display changes, for
+    /// example when the host switched encoders.
+    Streaming {
+        displays: Vec<StreamedDisplayInfo>,
+        /// Message for the user, for example after the host switched back to its own displays.
+        notice: String,
+    },
+    Closed {
+        reason: String,
+    },
+}
+
+/// A cursor shape. The host sends its pixels once, and later only its hash.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct CursorImage {
+    /// Stable for the same pixels, size, and hotspot, so clients can cache the shape by it.
+    pub hash: u64,
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: i32,
+    pub hotspot_y: i32,
+    /// Width times height pixels, 4 bytes each, in A, R, G, B order.
+    pub argb: Vec<u8>,
+    /// One bit per pixel, most significant bit first, rows padded to whole
+    /// bytes. Set bits invert the screen. Empty when nothing inverts.
+    pub inversion_mask: Vec<u8>,
+    /// Scale the host drew the shape for, times 100.
+    pub scale_percent: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct CursorPlacement {
+    pub display: u32,
+    /// 0 to 65535 across the display.
+    pub x: u32,
+    /// 0 to 65535 down the display.
+    pub y: u32,
+    pub visible: bool,
+}
+
+/// Receives the session's progress on the session's thread.
+#[uniffi::export(with_foreign)]
+pub trait SessionDelegate: Send + Sync {
+    fn on_state(&self, state: SessionState);
+    fn on_cursor_image(&self, image: CursorImage);
+    /// The host switched to a shape the client received before.
+    fn on_cursor_cached(&self, hash: u64);
+    fn on_cursor_position(&self, position: CursorPlacement);
+    /// The host reported an error that leaves the session running.
+    fn on_error(&self, message: String);
+}
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One connection to a host. Releasing the object ends the session.
+#[derive(uniffi::Object)]
+pub struct ClientSession {
+    id: u64,
+    requests: Sender<Request>,
+}
+
+#[uniffi::export]
+impl ClientSession {
+    /// Starts connecting and returns at once. Progress arrives at the delegate.
+    #[uniffi::constructor]
+    pub fn connect(config: ClientConfig, delegate: Arc<dyn SessionDelegate>) -> Arc<ClientSession> {
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let (requests, receiver) = crossbeam_channel::unbounded();
+        worker::spawn(id, config, delegate, receiver);
+        Arc::new(ClientSession { id, requests })
+    }
+
+    /// Identifies the session to `arc_client_set_video_sink`.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Signs in with an account on the host. `pair_device` asks the host to
+    /// remember this device, so later sessions can sign in without a password.
+    pub fn sign_in(&self, user_name: String, password: String, pair_device: bool) {
+        self.request(Request::SignInHostAccount { user_name, password, pair_device });
+    }
+
+    /// Signs in as a device the host paired before.
+    pub fn sign_in_paired_device(&self) {
+        self.request(Request::SignInPairedDevice);
+    }
+
+    /// Streams one of the host's monitors, by its index in the signed-in state.
+    pub fn request_host_display(&self, monitor_index: u32) {
+        self.request(Request::HostDisplay(monitor_index));
+    }
+
+    /// A key of the HID keyboard page (0x07) went down or up.
+    pub fn send_key(&self, usage: u16, down: bool) {
+        self.request(Request::Input(InputEvent::Key { usage, down }));
+    }
+
+    /// Moves the host pointer to a position from 0 to 65535 across and down the display.
+    pub fn send_pointer(&self, display: u32, x: u16, y: u16) {
+        self.request(Request::Input(InputEvent::Pointer { display, x, y }));
+    }
+
+    /// Presses or releases a mouse button at a position on the display.
+    /// Buttons are 1 left, 2 right, 3 middle, 4 back, and 5 forward.
+    pub fn send_button(&self, display: u32, button: u16, down: bool, x: u16, y: u16) {
+        self.request(Request::Input(InputEvent::Button { display, button, down, x, y }));
+    }
+
+    /// Scrolls by `delta` in units of 1/120 notch. Axis 0 is vertical with
+    /// positive values away from the user, axis 1 is horizontal with positive values to the right.
+    pub fn send_wheel(&self, display: u32, axis: u16, delta: i32) {
+        self.request(Request::Input(InputEvent::Wheel { display, axis, delta }));
+    }
+
+    /// Releases every key and button the host holds for this client, for
+    /// example when the session window loses focus.
+    pub fn release_all(&self) {
+        self.request(Request::Input(InputEvent::ReleaseAll));
+    }
+
+    /// Sends Ctrl+Alt+Del.
+    pub fn secure_attention(&self) {
+        self.request(Request::SecureAttention);
+    }
+
+    /// Asks for a keyframe after the decoder failed. Frames of the display
+    /// stop reaching the video sink until the keyframe arrives.
+    pub fn request_keyframe(&self, display: u32) {
+        self.request(Request::Keyframe(display));
+    }
+
+    pub fn disconnect(&self) {
+        self.request(Request::Disconnect);
+    }
+}
+
+impl ClientSession {
+    /// A session that already closed ignores requests.
+    fn request(&self, request: Request) {
+        let _ = self.requests.send(request);
+    }
+}

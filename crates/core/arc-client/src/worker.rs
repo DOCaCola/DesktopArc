@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! The session thread, which owns the signaling connection and the
+//! transport, design document 05.
+//!
+//! It sends the hello and the first offer with every data channel, answers
+//! the host's renegotiation offers that add the video tracks, and turns
+//! control, cursor, and video messages into delegate calls and video sink
+//! frames. Requests from the client arrive on a channel, so every change to
+//! the session happens on this thread.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, anyhow, bail};
+use arc_identity::{DeviceKey, Fingerprint, PeerRole, SoftwareKey};
+use arc_proto::Message;
+use arc_proto::channel::Channel;
+use arc_proto::v1::control_message::Body;
+use arc_proto::v1::sign_in::Method;
+use arc_proto::v1::{
+    ChromaFormat, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition, DisplayMode, DisplayRequest,
+    DisplayStatus, HostAccountCredentials, HostMonitor, PairedDeviceProof, Platform, Role, SecureAttention, SignIn,
+    SignInMethod, StreamedDisplay, cursor_message,
+};
+use arc_session::signaling::{Signal, encode_device_key, sign_description, verify_description};
+use arc_transport::{ReceivedVideo, Transport, TransportConfig, TransportEvent, VideoCodec};
+use crossbeam_channel::{Receiver, select};
+
+use crate::input::{InputEncoder, InputEvent};
+use crate::signaling::{self, Signaling};
+use crate::video::{self, Frame};
+use crate::{
+    AccessRole, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo, SessionDelegate,
+    SessionState, SignInOption, StreamedDisplayInfo, VideoCodecKind,
+};
+
+/// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
+const INITIAL_BITRATE_KBPS: u32 = 5_000;
+
+/// Least time between two keyframe requests for one display.
+const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
+
+/// Time the bye gets to reach the host when the session ends.
+const BYE_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(crate) enum Request {
+    SignInHostAccount { user_name: String, password: String, pair_device: bool },
+    SignInPairedDevice,
+    HostDisplay(u32),
+    Input(InputEvent),
+    SecureAttention,
+    Keyframe(u32),
+    Disconnect,
+}
+
+pub(crate) fn spawn(id: u64, config: ClientConfig, delegate: Arc<dyn SessionDelegate>, requests: Receiver<Request>) {
+    std::thread::Builder::new()
+        .name(format!("arc-client-{id}"))
+        .spawn(move || {
+            delegate.on_state(SessionState::Connecting);
+            let reason = match Worker::connect(id, &config, delegate.clone(), requests) {
+                Ok(mut worker) => {
+                    let end = worker.run();
+                    worker.say_goodbye(&end);
+                    format!("{end:#}")
+                }
+                Err(error) => format!("{error:#}"),
+            };
+            video::remove_sink(id);
+            delegate.on_state(SessionState::Closed { reason });
+        })
+        .expect("the session thread starts");
+}
+
+struct Worker {
+    id: u64,
+    delegate: Arc<dyn SessionDelegate>,
+    requests: Receiver<Request>,
+    key: SoftwareKey,
+    device_name: String,
+    hevc: bool,
+    first_use: bool,
+    // Declared before the runtime, so the signaling task's handles drop while the runtime still runs.
+    signaling: Signaling,
+    runtime: tokio::runtime::Runtime,
+    transport: Transport,
+    host_fingerprint: Fingerprint,
+    host_name: String,
+    sign_in_options: Vec<SignInOption>,
+    challenge: Vec<u8>,
+    account: String,
+    role: AccessRole,
+    /// Video track mid of each streamed display.
+    display_mids: HashMap<u32, String>,
+    /// Displays whose frames wait for a keyframe after loss or a new track.
+    awaiting_keyframe: HashSet<u32>,
+    keyframe_requested_at: HashMap<u32, Instant>,
+    input: InputEncoder,
+}
+
+impl Worker {
+    /// Opens the signaling connection and sends the hello and the first offer.
+    fn connect(
+        id: u64,
+        config: &ClientConfig,
+        delegate: Arc<dyn SessionDelegate>,
+        requests: Receiver<Request>,
+    ) -> anyhow::Result<Worker> {
+        let pinned = config
+            .pinned_fingerprint
+            .as_deref()
+            .map(|hex| Fingerprint::from_hex(hex).context("the pinned fingerprint is no valid fingerprint"))
+            .transpose()?;
+        let key = crate::key::load_or_create(Path::new(&config.key_path))?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let signaling = runtime.block_on(signaling::connect(&config.host, config.port, pinned))?;
+        let transport =
+            Transport::start(TransportConfig { ice_ports: 0..=0, initial_bitrate_kbps: INITIAL_BITRATE_KBPS })?;
+
+        signaling.send(Signal::Hello {
+            device_key: encode_device_key(key.verifying_key()),
+            device_name: config.device_name.clone(),
+            protocol_major: arc_proto::PROTOCOL_MAJOR,
+        })?;
+        let offer = transport.create_channel_offer()?;
+        let signature = sign_description(&key, PeerRole::Client, &offer)?;
+        signaling.send(Signal::Offer { sdp: offer, signature })?;
+
+        Ok(Worker {
+            id,
+            delegate,
+            requests,
+            key,
+            device_name: config.device_name.clone(),
+            hevc: config.hevc,
+            first_use: pinned.is_none(),
+            host_fingerprint: Fingerprint::of(&signaling.host_key),
+            signaling,
+            runtime,
+            transport,
+            host_name: String::new(),
+            sign_in_options: Vec::new(),
+            challenge: Vec::new(),
+            account: String::new(),
+            role: AccessRole::Viewer,
+            display_mids: HashMap::new(),
+            awaiting_keyframe: HashSet::new(),
+            keyframe_requested_at: HashMap::new(),
+            input: InputEncoder::default(),
+        })
+    }
+
+    /// Runs until the session ends and returns the reason.
+    fn run(&mut self) -> anyhow::Error {
+        let requests = self.requests.clone();
+        let signals = self.signaling.incoming.clone();
+        let events = self.transport.events().clone();
+        loop {
+            let step = select! {
+                recv(requests) -> request => match request {
+                    Ok(request) => self.request(request),
+                    Err(_) => Err(anyhow!("the client released the session")),
+                },
+                recv(signals) -> signal => match signal {
+                    Ok(signal) => self.signal(signal),
+                    Err(_) => Err(anyhow!("the host closed the signaling connection")),
+                },
+                recv(events) -> event => match event {
+                    Ok(event) => self.transport_event(event),
+                    Err(_) => Err(anyhow!("the transport stopped")),
+                },
+            };
+            if let Err(end) = step {
+                return end;
+            }
+        }
+    }
+
+    /// Tells the host why the session ends and waits briefly until the bye is out.
+    fn say_goodbye(&mut self, reason: &anyhow::Error) {
+        if self.signaling.send(Signal::Bye { reason: format!("{reason:#}") }).is_ok() {
+            let task = &mut self.signaling.task;
+            let _ = self.runtime.block_on(async { tokio::time::timeout(BYE_TIMEOUT, task).await });
+        }
+    }
+
+    fn request(&mut self, request: Request) -> anyhow::Result<()> {
+        match request {
+            Request::SignInHostAccount { user_name, password, pair_device } => {
+                let credentials = HostAccountCredentials { user_name, password, pair_device };
+                self.send_control(Body::SignIn(SignIn { method: Some(Method::HostAccount(credentials)) }))?;
+            }
+            Request::SignInPairedDevice => {
+                let signature = arc_identity::sign_challenge(&self.key, &self.host_fingerprint, &self.challenge)?;
+                let proof = PairedDeviceProof { signature };
+                self.send_control(Body::SignIn(SignIn { method: Some(Method::PairedDevice(proof)) }))?;
+            }
+            Request::HostDisplay(monitor_index) => {
+                self.send_control(Body::DisplayRequest(DisplayRequest {
+                    mode: DisplayMode::HostDisplays as i32,
+                    host_monitor_indexes: vec![monitor_index],
+                    ..Default::default()
+                }))?;
+            }
+            Request::Input(event) => {
+                let (channel, record) = self.input.encode(event);
+                self.transport.send(channel, record.to_vec())?;
+            }
+            Request::SecureAttention => self.send_control(Body::SecureAttention(SecureAttention {}))?,
+            Request::Keyframe(display) => {
+                self.awaiting_keyframe.insert(display);
+                self.keyframe_requested_at.remove(&display);
+                self.ask_for_keyframe(display);
+            }
+            Request::Disconnect => bail!("the client disconnected"),
+        }
+        Ok(())
+    }
+
+    fn signal(&mut self, signal: Signal) -> anyhow::Result<()> {
+        match signal {
+            Signal::Answer { sdp, signature } => {
+                verify_description(&self.signaling.host_key, PeerRole::Host, &sdp, &signature)
+                    .context("the host's answer")?;
+                self.transport.accept_answer(sdp)?;
+            }
+            Signal::Offer { sdp, signature } => {
+                verify_description(&self.signaling.host_key, PeerRole::Host, &sdp, &signature)
+                    .context("the host's offer")?;
+                let answer = self.transport.accept_offer(sdp)?;
+                let signature = sign_description(&self.key, PeerRole::Client, &answer)?;
+                self.signaling.send(Signal::Answer { sdp: answer, signature })?;
+            }
+            Signal::Bye { reason } => bail!("the host ended the session: {reason}"),
+            Signal::Hello { .. } => tracing::warn!("the host sent a hello during the session"),
+        }
+        Ok(())
+    }
+
+    fn transport_event(&mut self, event: TransportEvent) -> anyhow::Result<()> {
+        match event {
+            TransportEvent::Connected => tracing::info!("peer connection established"),
+            TransportEvent::Disconnected => bail!("the connection to the host was lost"),
+            TransportEvent::ChannelOpen(Channel::Control) => self.send_hello()?,
+            TransportEvent::ChannelOpen(channel) => tracing::debug!(channel = channel.label(), "data channel open"),
+            TransportEvent::ChannelClosed(channel) => tracing::debug!(channel = channel.label(), "data channel closed"),
+            TransportEvent::ChannelData(channel, data) => self.channel_data(channel, &data)?,
+            TransportEvent::Video(video) => self.video(video),
+            TransportEvent::Closed => bail!("the connection closed"),
+            // Hosts send these events, which concern outgoing media.
+            TransportEvent::KeyframeRequest { .. }
+            | TransportEvent::BitrateEstimate { .. }
+            | TransportEvent::CaptureAdmission { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn send_hello(&self) -> anyhow::Result<()> {
+        let decoder = |codec: Codec| CodecCapability {
+            codec: codec as i32,
+            chroma: ChromaFormat::ChromaFormat420 as i32,
+            bit_depth: 8,
+            ..Default::default()
+        };
+        let mut codecs = vec![decoder(Codec::H264)];
+        if self.hevc {
+            codecs.push(decoder(Codec::Hevc));
+        }
+        let platform = if cfg!(target_os = "macos") { Platform::Macos } else { Platform::Windows };
+        self.send_control(Body::Hello(arc_proto::v1::Hello {
+            protocol_major: arc_proto::PROTOCOL_MAJOR,
+            protocol_minor: arc_proto::PROTOCOL_MINOR,
+            platform: platform as i32,
+            device_name: self.device_name.clone(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            codecs,
+            ..Default::default()
+        }))
+    }
+
+    fn send_control(&self, body: Body) -> anyhow::Result<()> {
+        let message = ControlMessage { body: Some(body) };
+        Ok(self.transport.send(Channel::Control, message.encode_to_vec())?)
+    }
+
+    fn channel_data(&mut self, channel: Channel, data: &[u8]) -> anyhow::Result<()> {
+        match channel {
+            Channel::Control => {
+                let message =
+                    ControlMessage::decode(data).context("a control message from the host does not decode")?;
+                if let Some(body) = message.body {
+                    self.control(body);
+                }
+            }
+            Channel::Cursor => {
+                let message = CursorMessage::decode(data).context("a cursor message from the host does not decode")?;
+                match message.body {
+                    Some(cursor_message::Body::Shape(shape)) => self.delegate.on_cursor_image(CursorImage {
+                        hash: shape.hash,
+                        width: shape.width,
+                        height: shape.height,
+                        hotspot_x: shape.hotspot_x,
+                        hotspot_y: shape.hotspot_y,
+                        argb: shape.argb,
+                        inversion_mask: shape.inversion_mask,
+                        scale_percent: shape.scale_percent,
+                    }),
+                    Some(cursor_message::Body::ShapeHash(hash)) => self.delegate.on_cursor_cached(hash),
+                    None => {}
+                }
+            }
+            Channel::CursorPos => {
+                let position =
+                    CursorPosition::decode(data).context("a cursor position from the host does not decode")?;
+                self.delegate.on_cursor_position(CursorPlacement {
+                    display: position.display,
+                    x: position.x,
+                    y: position.y,
+                    visible: position.visible && !position.suppressed,
+                });
+            }
+            Channel::Clipboard => tracing::debug!("clipboard sharing is not built into the client yet"),
+            Channel::Input | Channel::Pointer => {
+                tracing::debug!(channel = channel.label(), "the host sent on a client channel")
+            }
+        }
+        Ok(())
+    }
+
+    fn control(&mut self, body: Body) {
+        match body {
+            Body::Hello(hello) => {
+                self.host_name = hello.device_name;
+                self.sign_in_options = hello.sign_in_methods.into_iter().filter_map(sign_in_option).collect();
+            }
+            Body::SignInChallenge(challenge) => {
+                self.challenge = challenge.challenge;
+                let host = HostIdentity {
+                    name: self.host_name.clone(),
+                    fingerprint: self.host_fingerprint.to_hex(),
+                    fingerprint_display: self.host_fingerprint.display_groups(),
+                    short_id: self.host_fingerprint.short_id(),
+                    first_use: self.first_use,
+                };
+                self.delegate.on_state(SessionState::AwaitingSignIn { host, options: self.sign_in_options.clone() });
+            }
+            // The display offer that follows a successful sign-in completes the signed-in state.
+            Body::SignInResult(result) if result.success => {
+                self.account = result.account_name;
+                self.role = access_role(result.role);
+            }
+            Body::SignInResult(result) => self.delegate.on_state(SessionState::SignInFailed {
+                message: result.message,
+                retry_after_seconds: result.retry_after_seconds,
+            }),
+            Body::DisplayOffer(offer) => self.delegate.on_state(SessionState::SignedIn {
+                account: self.account.clone(),
+                role: self.role,
+                monitors: offer.monitors.into_iter().map(monitor_info).collect(),
+            }),
+            Body::DisplayStatus(status) => self.display_status(status),
+            Body::Error(report) => self.delegate.on_error(report.message),
+            other => tracing::debug!(?other, "control message not handled"),
+        }
+    }
+
+    /// Maps the video tracks to displays. A display on a new track waits for a keyframe.
+    fn display_status(&mut self, status: DisplayStatus) {
+        let previous = std::mem::take(&mut self.display_mids);
+        for streamed in &status.displays {
+            if previous.get(&streamed.display) != Some(&streamed.mid) {
+                self.awaiting_keyframe.insert(streamed.display);
+            }
+            self.display_mids.insert(streamed.display, streamed.mid.clone());
+        }
+        let displays = status.displays.into_iter().map(streamed_info).collect();
+        self.delegate.on_state(SessionState::Streaming { displays, notice: status.notice });
+    }
+
+    /// Passes an access unit to the video sink. After loss, frames wait for
+    /// the next keyframe, so the decoder never sees a broken reference chain.
+    fn video(&mut self, video: ReceivedVideo) {
+        let Some(display) = self.display_mids.iter().find_map(|(display, mid)| (*mid == video.mid).then_some(*display))
+        else {
+            return;
+        };
+        if video.keyframe {
+            self.awaiting_keyframe.remove(&display);
+        } else if !video.contiguous || self.awaiting_keyframe.contains(&display) {
+            self.awaiting_keyframe.insert(display);
+            self.ask_for_keyframe(display);
+            return;
+        }
+        let codec = match video.codec {
+            VideoCodec::H264 => Codec::H264,
+            VideoCodec::Hevc => Codec::Hevc,
+        };
+        let frame = Frame {
+            display,
+            codec: codec as u32,
+            keyframe: video.keyframe,
+            capture_us: video.capture_us,
+            data: &video.data,
+        };
+        video::deliver(self.id, frame);
+    }
+
+    /// Sends a PLI for the display's track, at most once per `KEYFRAME_RETRY`.
+    fn ask_for_keyframe(&mut self, display: u32) {
+        let now = Instant::now();
+        if self.keyframe_requested_at.get(&display).is_some_and(|at| now.duration_since(*at) < KEYFRAME_RETRY) {
+            return;
+        }
+        let Some(mid) = self.display_mids.get(&display) else {
+            return;
+        };
+        self.keyframe_requested_at.insert(display, now);
+        if let Err(error) = self.transport.request_keyframe(mid.clone()) {
+            tracing::debug!(%error, %mid, "keyframe request not sent");
+        }
+    }
+}
+
+fn sign_in_option(method: i32) -> Option<SignInOption> {
+    match SignInMethod::try_from(method).ok()? {
+        SignInMethod::HostAccount => Some(SignInOption::HostAccount),
+        SignInMethod::PairedDevice => Some(SignInOption::PairedDevice),
+        SignInMethod::AttendedApproval | SignInMethod::Unspecified => None,
+    }
+}
+
+fn access_role(role: i32) -> AccessRole {
+    match Role::try_from(role) {
+        Ok(Role::Owner) => AccessRole::Owner,
+        Ok(Role::Controller) => AccessRole::Controller,
+        _ => AccessRole::Viewer,
+    }
+}
+
+fn monitor_info(monitor: HostMonitor) -> HostMonitorInfo {
+    HostMonitorInfo {
+        index: monitor.index,
+        name: monitor.friendly_name,
+        width: monitor.width_px,
+        height: monitor.height_px,
+        refresh_mhz: monitor.refresh_mhz,
+        scale_percent: monitor.scale_percent,
+        x: monitor.x,
+        y: monitor.y,
+        primary: monitor.primary,
+        is_virtual: monitor.is_virtual,
+    }
+}
+
+fn streamed_info(streamed: StreamedDisplay) -> StreamedDisplayInfo {
+    let codec = match Codec::try_from(streamed.codec) {
+        Ok(Codec::Hevc) => VideoCodecKind::Hevc,
+        _ => VideoCodecKind::H264,
+    };
+    StreamedDisplayInfo {
+        display: streamed.display,
+        codec,
+        width: streamed.width_px,
+        height: streamed.height_px,
+        refresh_mhz: streamed.refresh_mhz,
+        is_virtual: streamed.is_virtual,
+        encoder: streamed.encoder_name,
+    }
+}

@@ -11,6 +11,12 @@ rust-version.workspace = true
 arc-proto.workspace = true
 crossbeam-channel.workspace = true
 if-addrs.workspace = true
-str0m.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+# str0m's DTLS and SRTP run on the operating system's crypto library.
+[target.'cfg(windows)'.dependencies]
+str0m = { workspace = true, features = ["wincrypto"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+str0m = { workspace = true, features = ["apple-crypto"] }

@@ -3,20 +3,21 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use arc_proto::channel::Channel;
+use arc_proto::channel::{Channel, Delivery};
 use crossbeam_channel::{Receiver, Sender, select};
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
-use str0m::channel::ChannelId;
+use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::format::Codec;
-use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
+use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::admission::SendBudget;
 use crate::sockets::{HostSockets, Packet};
 use crate::{
-    AudioPacket, Command, MediaOffer, TransportConfig, TransportError, TransportEvent, VideoCodec, VideoFrame,
+    AudioPacket, Command, MediaOffer, ReceivedVideo, TransportConfig, TransportError, TransportEvent, VideoCodec,
+    VideoFrame,
 };
 
 /// Owner of the `Rtc` instance on the transport thread.
@@ -28,6 +29,8 @@ pub(crate) struct Engine {
     channel_ids: HashMap<Channel, ChannelId>,
     display_mids: HashMap<u32, Mid>,
     audio_mid: Option<Mid>,
+    /// Media the peer added, by the text form of its mid.
+    remote_mids: HashMap<String, Mid>,
     pending_offer: Option<SdpPendingOffer>,
     budget: SendBudget,
 }
@@ -58,6 +61,7 @@ impl Engine {
             channel_ids: HashMap::new(),
             display_mids: HashMap::new(),
             audio_mid: None,
+            remote_mids: HashMap::new(),
             pending_offer: None,
             budget: SendBudget::new(config.initial_bitrate_kbps, now),
         })
@@ -121,6 +125,9 @@ impl Engine {
 
     fn command(&mut self, command: Command) -> Result<(), TransportError> {
         match command {
+            Command::CreateChannelOffer { reply } => {
+                let _ = reply.send(self.create_channel_offer());
+            }
             Command::AcceptOffer { sdp, reply } => {
                 let _ = reply.send(self.accept_offer(&sdp));
             }
@@ -133,6 +140,7 @@ impl Engine {
             Command::Send { channel, data } => self.send(channel, &data)?,
             Command::WriteVideo(frame) => self.write_video(frame)?,
             Command::WriteAudio(packet) => self.write_audio(packet)?,
+            Command::RequestKeyframe { mid } => self.request_keyframe(&mid)?,
             Command::SetDesiredBitrate { desired_kbps } => {
                 self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(desired_kbps as u64));
             }
@@ -145,6 +153,25 @@ impl Engine {
         let offer = SdpOffer::from_sdp_string(sdp).map_err(rtc_error)?;
         let answer = self.rtc.sdp_api().accept_offer(offer).map_err(rtc_error)?;
         Ok(answer.to_sdp_string())
+    }
+
+    fn create_channel_offer(&mut self) -> Result<String, TransportError> {
+        let mut change = self.rtc.sdp_api();
+        for channel in Channel::ALL {
+            let (ordered, reliability) = match channel.delivery() {
+                Delivery::Reliable => (true, Reliability::Reliable),
+                Delivery::Unreliable => (false, Reliability::MaxRetransmits { retransmits: 0 }),
+            };
+            change.add_channel_with_config(ChannelConfig {
+                label: channel.label().to_string(),
+                ordered,
+                reliability,
+                ..Default::default()
+            });
+        }
+        let (offer, pending) = change.apply().ok_or_else(|| TransportError::Rtc("offer without changes".into()))?;
+        self.pending_offer = Some(pending);
+        Ok(offer.to_sdp_string())
     }
 
     fn add_media(&mut self, displays: &[u32], audio: bool) -> Result<MediaOffer, TransportError> {
@@ -238,6 +265,32 @@ impl Engine {
         writer.write(pt, Instant::now(), media_time, packet.data).map_err(rtc_error)
     }
 
+    fn request_keyframe(&mut self, mid: &str) -> Result<(), TransportError> {
+        let Some(&mid) = self.remote_mids.get(mid) else {
+            return Ok(());
+        };
+        let Some(mut writer) = self.rtc.writer(mid) else {
+            return Ok(());
+        };
+        writer.request_keyframe(None, KeyframeRequestKind::Pli).map_err(rtc_error)
+    }
+
+    fn received_media(&mut self, data: MediaData) {
+        let codec = match data.params.spec().codec {
+            Codec::H264 => VideoCodec::H264,
+            Codec::H265 => VideoCodec::Hevc,
+            _ => return,
+        };
+        self.emit(TransportEvent::Video(ReceivedVideo {
+            mid: data.mid.to_string(),
+            codec,
+            keyframe: data.is_keyframe(),
+            contiguous: data.contiguous,
+            capture_us: data.time.as_micros(),
+            data: data.data,
+        }));
+    }
+
     /// Drains `poll_output` until str0m returns its next deadline.
     fn drain(&mut self) -> Result<Instant, TransportError> {
         loop {
@@ -283,6 +336,10 @@ impl Engine {
                     self.emit(TransportEvent::KeyframeRequest { display });
                 }
             }
+            Event::MediaAdded(added) => {
+                self.remote_mids.insert(added.mid.to_string(), added.mid);
+            }
+            Event::MediaData(data) => self.received_media(data),
             Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
                 let kbps = (estimate.as_u64() / 1000) as u32;
                 self.budget.set_rate(kbps, Instant::now());

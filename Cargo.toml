@@ -10,6 +10,7 @@ members = [
     "crates/core/arc-discovery",
     "crates/core/arc-transport",
     "crates/core/arc-session",
+    "crates/core/arc-client",
     "crates/windows/arc-ipc-win",
     "crates/windows/arc-display-vdd",
     "crates/windows/arc-capture-dxgi",
@@ -17,6 +18,8 @@ members = [
     "crates/windows/arc-input-win",
     "crates/windows/arc-agent",
     "crates/windows/arc-host",
+    "crates/tools/uniffi-bindgen",
+    "crates/tools/arc-probe",
 ]
 
 [workspace.package]
@@ -36,6 +39,7 @@ arc-stats = { path = "crates/core/arc-stats" }
 arc-discovery = { path = "crates/core/arc-discovery" }
 arc-transport = { path = "crates/core/arc-transport" }
 arc-session = { path = "crates/core/arc-session" }
+arc-client = { path = "crates/core/arc-client" }
 arc-ipc-win = { path = "crates/windows/arc-ipc-win" }
 arc-display-vdd = { path = "crates/windows/arc-display-vdd" }
 arc-capture-dxgi = { path = "crates/windows/arc-capture-dxgi" }
@@ -62,7 +66,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "aws_l
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-str0m = { version = "0.26", default-features = false, features = ["wincrypto"] }
+str0m = { version = "0.26", default-features = false }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
@@ -71,7 +75,10 @@ toml = "0.8"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# uniffi-bindgen-cs 0.12 generates C# for UniFFI 0.32, design document 04.
+uniffi = { version = "0.32", default-features = false }
 windows-service = "0.8"
+x509-cert = "0.2"
 
 [workspace.dependencies.windows]
 version = "0.61"
