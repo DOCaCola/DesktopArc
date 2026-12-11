@@ -110,6 +110,8 @@ struct Computer: Identifiable, Codable, Hashable {
     var isPaired: Bool
     /// Computers without settings use the defaults of `KeyboardSettings`.
     var keyboard: KeyboardSettings?
+    /// A shared keyboard profile that replaces `keyboard` while it exists.
+    var keyboardProfileID: UUID?
     /// The `id` key of the host's local network advertisement, learned at
     /// the first sign-in, which matches a nearby host to this computer.
     var hostID: String?
@@ -140,21 +142,38 @@ struct Computer: Identifiable, Codable, Hashable {
     }
 }
 
+/// Keyboard and mouse settings that several computers use, so a change
+/// applies to all of them.
+struct SharedKeyboardProfile: Identifiable, Codable, Hashable {
+    var id = UUID()
+    var name: String
+    var settings: KeyboardSettings
+}
+
 /// Saved computers, kept in the user defaults.
 @MainActor
 @Observable
 final class ComputerStore {
     private static let defaultsKey = "computers"
+    private static let keyboardProfilesKey = "keyboardProfiles"
     private static let recentAddressesKey = "recentAddresses"
     private static let recentAddressLimit = 10
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "computers")
 
     private(set) var computers: [Computer] = []
+    private(set) var keyboardProfiles: [SharedKeyboardProfile] = []
     /// Addresses of Quick Connect sessions, the latest first.
     private(set) var recentAddresses: [String]
 
     init() {
         recentAddresses = UserDefaults.standard.stringArray(forKey: Self.recentAddressesKey) ?? []
+        if let data = UserDefaults.standard.data(forKey: Self.keyboardProfilesKey) {
+            do {
+                keyboardProfiles = try JSONDecoder().decode([SharedKeyboardProfile].self, from: data)
+            } catch {
+                Self.logger.error("Keyboard profiles could not be read: \(error)")
+            }
+        }
         guard let data = UserDefaults.standard.data(forKey: Self.defaultsKey) else { return }
         do {
             computers = try JSONDecoder().decode([Computer].self, from: data)
@@ -212,6 +231,52 @@ final class ComputerStore {
         recentAddresses.insert(address.text, at: 0)
         recentAddresses = Array(recentAddresses.prefix(Self.recentAddressLimit))
         UserDefaults.standard.set(recentAddresses, forKey: Self.recentAddressesKey)
+    }
+
+    /// The keyboard settings a session of the computer applies.
+    func keyboardSettings(for computer: Computer) -> KeyboardSettings {
+        keyboardProfile(computer.keyboardProfileID)?.settings ?? computer.keyboard ?? KeyboardSettings()
+    }
+
+    func keyboardProfile(_ id: SharedKeyboardProfile.ID?) -> SharedKeyboardProfile? {
+        keyboardProfiles.first { $0.id == id }
+    }
+
+    /// Keeps keyboard settings that a session changed, in the shared profile
+    /// the saved computer uses now or else in the computer.
+    func storeKeyboardSettings(_ settings: KeyboardSettings, of computerID: Computer.ID) {
+        let profileID = computers.first { $0.id == computerID }?.keyboardProfileID
+        if let index = keyboardProfiles.firstIndex(where: { $0.id == profileID }) {
+            keyboardProfiles[index].settings = settings
+            persistKeyboardProfiles()
+        } else {
+            update(computerID) { $0.keyboard = settings }
+        }
+    }
+
+    func saveKeyboardProfile(_ profile: SharedKeyboardProfile) {
+        if let index = keyboardProfiles.firstIndex(where: { $0.id == profile.id }) {
+            keyboardProfiles[index] = profile
+        } else {
+            keyboardProfiles.append(profile)
+        }
+        persistKeyboardProfiles()
+    }
+
+    /// Computers that used the profile keep its settings as their own.
+    func removeKeyboardProfile(_ profile: SharedKeyboardProfile) {
+        for index in computers.indices where computers[index].keyboardProfileID == profile.id {
+            computers[index].keyboard = profile.settings
+            computers[index].keyboardProfileID = nil
+        }
+        keyboardProfiles.removeAll { $0.id == profile.id }
+        persist()
+        persistKeyboardProfiles()
+    }
+
+    private func persistKeyboardProfiles() {
+        // Encoding plain strings and numbers cannot fail.
+        UserDefaults.standard.set(try! JSONEncoder().encode(keyboardProfiles), forKey: Self.keyboardProfilesKey)
     }
 
     private func persist() {

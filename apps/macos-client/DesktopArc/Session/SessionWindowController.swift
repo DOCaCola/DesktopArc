@@ -140,7 +140,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         let videoView = VideoView()
         self.videoView = videoView
         decoder = VideoDecoder(
-            renderer: videoView.displayLayer.sampleBufferRenderer,
+            presenter: videoView.presenter,
             onVideoSize: { [weak videoView] size in videoView?.videoSize = size },
             onKeyframeNeeded: { [weak videoView] in videoView?.requestKeyframe() }
         )
@@ -563,8 +563,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             "Received \(Self.mbps(statistics.receivedKbps)), sent \(Self.mbps(statistics.sentKbps))",
             "Target \(Self.mbps(statistics.targetKbps)), estimate \(Self.mbps(statistics.estimateKbps))",
             String(format: "Encode %.1f ms median, %.1f ms at 95%%", Double(statistics.encodeP50Us) / 1000, Double(statistics.encodeP95Us) / 1000),
-            "Keyframe requests \(statistics.keyframeRequests)",
         ]
+        if let decode = decoder.decodeTimes() {
+            lines.append(String(format: "Decode %.1f ms median, %.1f ms at 95%%", Self.milliseconds(decode.median), Self.milliseconds(decode.p95)))
+        }
+        lines.append("Keyframe requests \(statistics.keyframeRequests)")
         // Design document 13 warns after 2 seconds of congestion.
         if congestedSeconds > 2 {
             lines.append("The network carries less than the fixed rate")
@@ -574,6 +577,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     private static func mbps(_ kbps: UInt32) -> String {
         String(format: "%.1f Mbps", Double(kbps) / 1000)
+    }
+
+    private static func milliseconds(_ duration: Duration) -> Double {
+        Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
     }
 
     func setShowsStatistics(_ shows: Bool) {
@@ -643,7 +650,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         computer.hostID = host.shortId
         computer.platform = Platform(host.platform)
         menuState.hostPlatform = host.platform
-        let keyboard = computer.keyboard ?? KeyboardSettings()
+        let keyboard = computers.keyboardSettings(for: computer)
         menuState.keyboard = keyboard
         // The profile depends on the host's platform, and keys reach the host only once video runs.
         session?.setKeyboardProfile(profile: keyboard.profile(host: host.platform))
@@ -821,11 +828,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     func setKeyboard(_ settings: KeyboardSettings) {
         guard let hostPlatform = menuState.hostPlatform else { return }
         menuState.keyboard = settings
-        computer.keyboard = settings
         session?.setKeyboardProfile(profile: settings.profile(host: hostPlatform))
         videoView.clickMappings = settings.clickMappings ?? []
         if menuState.isSaved {
-            computers.update(computer.id) { $0.keyboard = settings }
+            computers.storeKeyboardSettings(settings, of: computer.id)
+        } else {
+            computer.keyboard = settings
         }
     }
 

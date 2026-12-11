@@ -18,12 +18,12 @@ enum VideoScaling: Equatable {
     case zoom(CGFloat)
 }
 
-/// Hosts the display layer at the place of the video in a `VideoView`,
+/// Hosts the video layer at the place of the video in a `VideoView`,
 /// which handles all mouse events itself.
 private final class VideoLayerView: NSView {
-    init(displayLayer: CALayer) {
+    init(videoLayer: CALayer) {
         super.init(frame: .zero)
-        layer = displayLayer
+        layer = videoLayer
         wantsLayer = true
     }
 
@@ -65,7 +65,7 @@ final class VideoView: NSView {
     /// Zoom levels that Zoom In and Zoom Out step through.
     private static let zoomLevels: [CGFloat] = [0.25, 0.33, 0.5, 0.67, 0.75, 1, 1.25, 1.5, 2, 3, 4]
 
-    let displayLayer = AVSampleBufferDisplayLayer()
+    let presenter = VideoPresenter()
 
     /// Receives input while it is set.
     var session: ClientSession? {
@@ -118,9 +118,9 @@ final class VideoView: NSView {
     private var hostCursor = NSCursor.arrow
 
     override init(frame frameRect: NSRect) {
-        videoLayerView = VideoLayerView(displayLayer: displayLayer)
+        videoLayerView = VideoLayerView(videoLayer: presenter.layer)
         super.init(frame: frameRect)
-        displayLayer.videoGravity = .resizeAspect
+        presenter.waitsForVerticalSync = !UserDefaults.standard.bool(forKey: AppSettings.presentsWithoutVerticalSync)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         addSubview(videoLayerView)

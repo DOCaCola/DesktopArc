@@ -16,7 +16,7 @@ final class StreamCaptureWindowController: NSWindowController, NSWindowDelegate,
         let videoView = VideoView()
         self.videoView = videoView
         let decoder = VideoDecoder(
-            renderer: videoView.displayLayer.sampleBufferRenderer,
+            presenter: videoView.presenter,
             onVideoSize: { [weak videoView] size in videoView?.videoSize = size },
             // The capture repeats its keyframes as it loops.
             onKeyframeNeeded: {}

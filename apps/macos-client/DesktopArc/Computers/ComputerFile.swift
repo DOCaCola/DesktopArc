@@ -8,9 +8,12 @@ import UniformTypeIdentifiers
 struct ComputerFile: Codable {
     var version = 1
     var computers: [Computer]
+    /// Nil in files from before shared keyboard profiles.
+    var keyboardProfiles: [SharedKeyboardProfile]?
 
-    init(computers: [Computer]) {
+    init(computers: [Computer], keyboardProfiles: [SharedKeyboardProfile]) {
         self.computers = computers
+        self.keyboardProfiles = keyboardProfiles
     }
 
     init(data: Data) throws {
@@ -23,19 +26,23 @@ struct ComputerFile: Codable {
 extension ComputerStore {
     /// Pairings belong to this Mac's device key, and connection and presence dates to its own use.
     func exportedFile() -> ComputerFile {
-        ComputerFile(computers: computers.map { computer in
+        let exported = computers.map { computer in
             var exported = computer
             exported.isPaired = false
             exported.lastConnected = nil
             exported.lastSeen = nil
             return exported
-        })
+        }
+        return ComputerFile(computers: exported, keyboardProfiles: keyboardProfiles)
     }
 
     /// Adds the file's computers. A computer that is already in the list,
     /// for example from an earlier import, takes the file's settings and
     /// keeps its pairing, last connection, and last presence on this Mac.
     func importFile(_ file: ComputerFile) {
+        for profile in file.keyboardProfiles ?? [] {
+            saveKeyboardProfile(profile)
+        }
         for var computer in file.computers {
             if let existing = computers.first(where: { $0.id == computer.id }) {
                 computer.isPaired = existing.isPaired
