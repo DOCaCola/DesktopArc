@@ -83,12 +83,13 @@ impl Drop for HostSockets {
 }
 
 /// Binds a socket in the ICE port range on every local IPv4 address and
-/// every global IPv6 address, design document 05.
+/// every global IPv6 address, design document 05. Interfaces of virtual
+/// machines on this computer stay out.
 pub(crate) fn bind_host_sockets(ports: &RangeInclusive<u16>) -> Result<HostSockets, TransportError> {
     let mut sockets = Vec::new();
     for interface in if_addrs::get_if_addrs()? {
         let ip = interface.ip();
-        if !usable(ip) {
+        if !usable(ip) || virtual_machine_interface(&interface.name) {
             continue;
         }
         match ports.clone().find_map(|port| UdpSocket::bind(SocketAddr::new(ip, port)).ok()) {
@@ -107,5 +108,49 @@ fn usable(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local(),
         // Global unicast, 2000::/3.
         IpAddr::V6(v6) => v6.segments()[0] & 0xe000 == 0x2000,
+    }
+}
+
+/// Interfaces through which virtual machines reach this computer. Their
+/// addresses lead nowhere for a peer on another computer and only add
+/// candidate pairs that fail. The Virtualization framework and vmnet number
+/// their bridges from 100, and bridge0 is the Thunderbolt bridge between
+/// computers, which stays.
+#[cfg(target_os = "macos")]
+fn virtual_machine_interface(name: &str) -> bool {
+    let bridge_number = name.strip_prefix("bridge").and_then(|number| number.parse::<u32>().ok());
+    bridge_number.is_some_and(|number| number >= 100)
+        || ["vmenet", "vmnet", "vboxnet"].iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Interfaces through which virtual machines reach this computer, by their
+/// friendly names. An external Hyper-V switch carries the computer's own
+/// network as a vEthernet adapter, so only the internal switches of Hyper-V
+/// and WSL and the host-only adapters of other hypervisors stay out.
+#[cfg(windows)]
+fn virtual_machine_interface(name: &str) -> bool {
+    name == "vEthernet (Default Switch)"
+        || name.starts_with("vEthernet (WSL")
+        || name.starts_with("VMware Network Adapter")
+        || name.starts_with("VirtualBox Host-Only")
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn virtual_machine_interface(_name: &str) -> bool {
+    false
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::virtual_machine_interface;
+
+    #[test]
+    fn skips_virtual_machine_bridges_on_macos() {
+        for name in ["bridge100", "bridge110", "vmenet0", "vmnet8", "vboxnet0"] {
+            assert!(virtual_machine_interface(name), "{name}");
+        }
+        for name in ["en0", "bridge0", "utun3", "bridgeX"] {
+            assert!(!virtual_machine_interface(name), "{name}");
+        }
     }
 }

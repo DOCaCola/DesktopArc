@@ -28,7 +28,7 @@ The client core that the native clients call through UniFFI, plus the command-li
 ## Later
 
 - [ ] Test the Command shortcut conversion, cursor shapes under the real pointer, and display switching with the macOS client
-- [ ] Leave virtual machine bridge interfaces out of ICE gathering
+- [x] Leave virtual machine bridge interfaces out of ICE gathering, in arc-transport for both roles. macOS skips bridge100 and up, vmenet, vmnet, and vboxnet. Windows skips the Default Switch and WSL vEthernet adapters and host-only adapters by friendly name
 - [ ] Clipboard sharing
 - [x] Host sound through `set_audio_settings` and `arc_client_read_audio`, decoded with Opus into a ring buffer per session. The playout delay starts at 20 ms, grows by 10 ms per underrun up to 80 ms and shrinks again after 30 s without one. Tested with arc-probe against the Windows host
 - [x] Choice of the host sound endpoint through `AudioSettings.endpoint_id`, with the host's list in `on_host_audio_endpoints`
