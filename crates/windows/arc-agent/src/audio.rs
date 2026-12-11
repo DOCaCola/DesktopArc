@@ -14,12 +14,13 @@ use std::time::{Duration, Instant};
 use arc_audio::{HOST_SOUND_KBPS, OpusEncoder, SAMPLE_RATE};
 use arc_ipc_win::ring::{FrameRecord, RecordKind};
 use arc_proto::v1::agent_event::Body as Event;
-use arc_proto::v1::{AudioEndpoint, AudioEndpoints};
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use arc_proto::v1::{AudioEndpoint, AudioEndpoints, MicrophoneCable};
+use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_FriendlyName, PKEY_DeviceInterface_FriendlyName};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, IAudioCaptureClient,
-    IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, EDataFlow,
+    IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture,
+    eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
@@ -38,9 +39,13 @@ const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How often the agent looks for added, removed, or renamed render endpoints.
 const ENDPOINT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Device interface names of virtual audio cables for the client
+/// microphone. VB-CABLE calls its interface "VB-Audio Virtual Cable", and its
+/// A+B and C+D packs "VB-Audio Cable A" and so on.
+const CABLE_INTERFACE_PREFIXES: [&str; 2] = ["VB-Audio Virtual Cable", "VB-Audio Cable "];
 
-/// Reports the active render endpoints to the service once, and again
-/// whenever they change, so clients can offer them.
+/// Reports the active render endpoints and the microphone cable to the
+/// service once, and again whenever they change, so clients can offer them.
 pub fn watch_endpoints(shared: Arc<Shared>) -> std::io::Result<()> {
     std::thread::Builder::new().name("audio-endpoints".into()).spawn(move || {
         if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
@@ -56,7 +61,7 @@ pub fn watch_endpoints(shared: Arc<Shared>) -> std::io::Result<()> {
         };
         let mut reported: Option<AudioEndpoints> = None;
         loop {
-            match render_endpoints(&enumerator) {
+            match audio_endpoints(&enumerator) {
                 Ok(endpoints) if reported.as_ref() != Some(&endpoints) => {
                     shared.events.send(Event::AudioEndpoints(endpoints.clone()));
                     reported = Some(endpoints);
@@ -70,22 +75,59 @@ pub fn watch_endpoints(shared: Arc<Shared>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The active render endpoints with their friendly names. A host without
-/// any endpoint has no default either.
-fn render_endpoints(enumerator: &IMMDeviceEnumerator) -> windows::core::Result<AudioEndpoints> {
+/// An active endpoint with its name and the name of its device interface,
+/// which both sides of a virtual cable share.
+struct NamedEndpoint {
+    id: String,
+    name: String,
+    interface: String,
+}
+
+/// The active render endpoints with their friendly names, and the first
+/// known cable whose render and capture sides are both active. The cable's
+/// render side is left out of the endpoints, so clients never hear their
+/// own microphone. A host without any endpoint has no default either.
+fn audio_endpoints(enumerator: &IMMDeviceEnumerator) -> windows::core::Result<AudioEndpoints> {
     let default_id =
         unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.and_then(|device| id_of(&device)).ok();
-    let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
-    let count = unsafe { collection.GetCount()? };
-    let mut endpoints = Vec::with_capacity(count as usize);
-    for index in 0..count {
-        let device = unsafe { collection.Item(index)? };
-        let id = id_of(&device)?;
-        let properties = unsafe { device.OpenPropertyStore(STGM_READ)? };
-        let name = unsafe { properties.GetValue(&PKEY_Device_FriendlyName)? }.to_string();
-        endpoints.push(AudioEndpoint { is_default: default_id.as_deref() == Some(id.as_str()), id, name });
+    let captures = named_endpoints(enumerator, eCapture)?;
+    let mut endpoints = Vec::new();
+    let mut microphone_cable = None;
+    for render in named_endpoints(enumerator, eRender)? {
+        let is_cable = CABLE_INTERFACE_PREFIXES.iter().any(|prefix| render.interface.starts_with(prefix));
+        let capture = captures.iter().find(|capture| capture.interface == render.interface);
+        match capture {
+            Some(capture) if is_cable && microphone_cable.is_none() => {
+                microphone_cable = Some(MicrophoneCable {
+                    render_id: render.id,
+                    render_name: render.name,
+                    capture_name: capture.name.clone(),
+                });
+            }
+            _ => endpoints.push(AudioEndpoint {
+                is_default: default_id.as_deref() == Some(render.id.as_str()),
+                id: render.id,
+                name: render.name,
+            }),
+        }
     }
-    Ok(AudioEndpoints { endpoints })
+    Ok(AudioEndpoints { endpoints, microphone_cable })
+}
+
+fn named_endpoints(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> windows::core::Result<Vec<NamedEndpoint>> {
+    let collection = unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)? };
+    let count = unsafe { collection.GetCount()? };
+    (0..count)
+        .map(|index| {
+            let device = unsafe { collection.Item(index)? };
+            let properties = unsafe { device.OpenPropertyStore(STGM_READ)? };
+            Ok(NamedEndpoint {
+                id: id_of(&device)?,
+                name: unsafe { properties.GetValue(&PKEY_Device_FriendlyName)? }.to_string(),
+                interface: unsafe { properties.GetValue(&PKEY_DeviceInterface_FriendlyName)? }.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// A running capture. Dropping it stops the capture thread.
@@ -235,7 +277,7 @@ fn send_packets(shared: &Shared, encoder: &mut OpusEncoder, samples: &[f32], cap
     }
 }
 
-fn id_of(device: &IMMDevice) -> windows::core::Result<String> {
+pub(crate) fn id_of(device: &IMMDevice) -> windows::core::Result<String> {
     unsafe {
         let id = device.GetId()?;
         let text = id.to_string().unwrap_or_default();

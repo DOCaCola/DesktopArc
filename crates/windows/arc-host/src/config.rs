@@ -31,6 +31,9 @@ pub struct HostConfig {
     pub restore_shortcut: Vec<u32>,
     /// Cisco's OpenH264 binary. Empty when it is not installed.
     pub openh264_path: String,
+    /// Render endpoint ID of a virtual audio cable for the client microphone.
+    /// Empty uses a VB-CABLE that the agent finds, design document 13.
+    pub microphone_endpoint_id: String,
 }
 
 impl Default for HostConfig {
@@ -50,6 +53,7 @@ impl Default for HostConfig {
             virtual_displays: true,
             restore_shortcut: vec![0x11, 0x12, 0x10, 0x7B],
             openh264_path: String::new(),
+            microphone_endpoint_id: String::new(),
         }
     }
 }

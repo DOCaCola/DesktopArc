@@ -51,6 +51,15 @@ The setting Play sound on offers This computer, the remote computer, or both, pe
 - The Mac client asks for the Microphone permission the first time the user turns the microphone on. On Windows, the microphone privacy setting has to allow desktop apps, and the client says so when it does not.
 - Only the client that owns input sends microphone audio, and support links start without it ([06](06-security.md)).
 
+### Protocol
+
+- The host's sound track is two-way. The host offers it as send and receive, and the client sends its microphone on the same track as mono Opus in 10 ms packets. A client with the microphone off sends nothing on it.
+- The host's list of sound outputs carries the microphone cable it found, with the ID and name of its render side and the name of its capture side. Clients show the capture side's name, because apps on the host record from it. A host without a cable sends no cable, and clients keep the microphone setting disabled.
+- The client turns the microphone on and off with a control message. The host refuses it with an error when it has no cable, when the client is view-only, or when the client does not own input. On success the host has the agent open the cable's render side.
+- The host passes each microphone packet to the agent, which decodes it and plays it into the cable with a buffer of at most 60 ms. When packets arrive faster than the cable plays them, the agent drops packets to keep that limit.
+- The microphone stops when the client turns it off, gives up input, switches to view-only, or the session ends.
+- The host settings can name a render endpoint by its ID in place of the cable found by name, for cables that the host does not recognize.
+
 ### Windows hosts
 
 Apps on the host can only record from a capture endpoint, and creating one needs a signed audio driver ([01](01-scope-and-requirements.md)). A virtual audio cable provides one. Whatever plays into the cable's render side comes out of its capture side, so the agent plays the client's microphone into the render side and apps on the host record from the capture side.
@@ -61,7 +70,7 @@ Apps on the host can only record from a capture endpoint, and creating one needs
 | Virtual Audio Driver from the VirtualDrivers project | A virtual speaker and a virtual microphone | MIT-licensed, from the same project as VDD. Its README marks it as beta and asks for test signing, so DesktopArc waits for a signed release ([Virtual Audio Driver](https://github.com/VirtualDrivers/Virtual-Audio-Driver)) |
 | Other cables the user already has | One render and one capture endpoint | Chosen by hand in the host settings |
 
-- The host settings list render and capture endpoints in pairs and recognize known cables by name, so a VB-CABLE installation pairs itself.
+- The host settings list render and capture endpoints in pairs and recognize known cables by name, so a VB-CABLE installation pairs itself. The agent pairs the two sides of a cable by the name of the device interface they share, such as VB-Audio Virtual Cable.
 - The agent plays the decoded microphone into the render side with a small WASAPI buffer.
 - Users choose the cable's capture side as the microphone in their apps. Making it the Windows default recording device for the session needs the undocumented `IPolicyConfig` interface, which spike S14 evaluates.
 - The agent leaves the cable's render endpoint out of sound capture, so the client never hears its own voice.

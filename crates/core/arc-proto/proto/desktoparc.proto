@@ -316,6 +316,8 @@ enum ErrorCode {
   ERROR_CODE_ENCODER_FAILED = 5;
   ERROR_CODE_AGENT_UNAVAILABLE = 6;
   ERROR_CODE_INVALID_MESSAGE = 7;
+  // The host lacks a device the request needs, such as a microphone cable.
+  ERROR_CODE_DEVICE_UNAVAILABLE = 8;
 }
 
 // A paired device removes its own pairing. The host ends the session after it.
@@ -334,9 +336,26 @@ message AudioEndpoint {
   bool is_default = 3;
 }
 
+// A virtual audio cable that carries the client microphone to apps on the host.
+message MicrophoneCable {
+  // The render side, which the agent plays the microphone into.
+  string render_id = 1;
+  string render_name = 2;
+  // The capture side, which apps on the host record from.
+  string capture_name = 3;
+}
+
 // The host's active render endpoints, sent after sign-in and on every change.
+// The cable's render side is left out of the endpoints.
 message AudioEndpoints {
   repeated AudioEndpoint endpoints = 1;
+  // Absent when the host has no cable.
+  MicrophoneCable microphone_cable = 2;
+}
+
+// A client turns its microphone on or off. Its packets travel on the sound track.
+message MicrophoneState {
+  bool on = 1;
 }
 
 // The end of one host log file. The host answers a LogRequest with one per file.
@@ -381,6 +400,7 @@ message ControlMessage {
     LogRequest log_request = 21;
     HostLogTail host_log = 22;
     AudioEndpoints audio_endpoints = 23;
+    MicrophoneState microphone = 24;
   }
 }
 
@@ -530,6 +550,11 @@ message StartAudio {
   uint32 bitrate_kbps = 2;
 }
 
+message StartMicrophone {
+  // The render endpoint to play the microphone into.
+  string endpoint_id = 1;
+}
+
 message ClipboardSettings {
   bool to_client = 1;
   bool from_client = 2;
@@ -571,6 +596,10 @@ message AgentCommand {
     // The session ended. Releases held input and forgets the pointer sequence
     // and the relative motion totals, which start over in the next session.
     bool reset_input = 22;
+    StartMicrophone start_microphone = 23;
+    bool stop_microphone = 24;
+    // One mono Opus packet of the client microphone.
+    bytes microphone_packet = 25;
   }
 }
 

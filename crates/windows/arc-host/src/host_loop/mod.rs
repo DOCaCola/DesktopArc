@@ -121,6 +121,8 @@ struct Session {
     statistics_at: HashMap<u32, Instant>,
     /// The connection's latest round trip, loss, and route.
     path: PathStatistics,
+    /// The agent plays the client's microphone into the cable.
+    microphone: bool,
 }
 
 impl Session {
@@ -335,6 +337,7 @@ impl HostLoop {
             notice: String::new(),
             statistics_at: HashMap::new(),
             path: PathStatistics::default(),
+            microphone: false,
         })
     }
 
@@ -352,6 +355,9 @@ impl HostLoop {
         if was_signed_in {
             self.agent.send(Command::StopStream(true));
             self.agent.send(Command::StopAudio(true));
+            if session.microphone {
+                self.agent.send(Command::StopMicrophone(true));
+            }
             self.agent.send(Command::ResetInput(true));
             self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(false)));
         }

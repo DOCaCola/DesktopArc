@@ -89,6 +89,9 @@ pub enum HostAction {
     RemoveAccess,
     /// An owner asks for the end of the host's logs.
     SendLogs,
+    /// The client turns its microphone on or off. Only a session that owns
+    /// input gets to turn it on.
+    Microphone(bool),
     /// End the session after sending this report.
     End(ErrorReport),
 }
@@ -369,6 +372,12 @@ impl HostSession {
             Body::LogRequest(_) => vec![HostAction::Send(Body::Error(ErrorReport {
                 code: ErrorCode::NotPermitted as i32,
                 message: "only owners can read the host's logs".into(),
+                update_side: String::new(),
+            }))],
+            Body::Microphone(state) if !state.on || self.may_control() => vec![HostAction::Microphone(state.on)],
+            Body::Microphone(_) => vec![HostAction::Send(Body::Error(ErrorReport {
+                code: ErrorCode::NotPermitted as i32,
+                message: "the microphone needs a session that owns input".into(),
                 update_side: String::new(),
             }))],
             Body::SecureAttention(_) | Body::FocusLockKeys(_) => vec![HostAction::Send(Body::Error(ErrorReport {
