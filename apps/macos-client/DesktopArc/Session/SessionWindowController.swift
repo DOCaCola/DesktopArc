@@ -126,6 +126,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// The window's frame and style before full screen on the current
     /// desktop, nil outside of it.
     private var desktopFullScreen: (frame: NSRect, style: NSWindow.StyleMask)?
+    /// The folder for the host's logs of the last request.
+    private var hostLogFolder: URL?
 
     init(computer: Computer, isSaved: Bool, computers: ComputerStore, nearby: NearbyComputers) {
         self.computer = computer
@@ -431,6 +433,36 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
+    /// Asks for a folder, then asks the host for the ends of its logs, which
+    /// arrive one file at a time. Only owners of the host may read them.
+    func saveHostLogs() {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Save Here"
+        panel.message = "Choose a folder for the logs of \(computer.name)."
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .OK, let folder = panel.url else { return }
+            hostLogFolder = folder
+            session?.requestHostLog()
+        }
+    }
+
+    fileprivate func saveHostLog(name: String, size: UInt64, text: String) {
+        guard let hostLogFolder else { return }
+        // The name comes from the host, so it may only name a file in the folder.
+        let fileName = URL(fileURLWithPath: name).lastPathComponent
+        do {
+            try text.write(to: hostLogFolder.appending(path: fileName), atomically: true, encoding: .utf8)
+            let part = UInt64(text.utf8.count) < size ? "the end of " : ""
+            showMessage("Saved \(part)\(fileName) from \(computer.name).")
+        } catch {
+            showMessage("\(fileName) was not saved: \(error.localizedDescription)")
+        }
+    }
+
     /// The host's key differs from the pinned one. The user compares the new
     /// fingerprint with the one the host shows and may trust it, which pins
     /// the new key and connects again.
@@ -566,6 +598,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         ]
         if let decode = decoder.decodeTimes() {
             lines.append(String(format: "Decode %.1f ms median, %.1f ms at 95%%", Self.milliseconds(decode.median), Self.milliseconds(decode.p95)))
+        }
+        if statistics.roundTripUs > 0 {
+            lines.append(String(format: "Round trip %.1f ms, %.1f%% lost", Double(statistics.roundTripUs) / 1000, statistics.lossFraction * 100))
+            videoView.inputTrail.roundTrip = .microseconds(statistics.roundTripUs)
+        }
+        if let route = statistics.route {
+            lines.append("\(route.localAddress) to \(route.remoteAddress) over \(route.protocol)")
         }
         lines.append("Keyframe requests \(statistics.keyframeRequests)")
         // Design document 13 warns after 2 seconds of congestion.
@@ -1162,6 +1201,10 @@ private final class SessionEvents: SessionDelegate {
 
     func onInputOwnership(ownsInput: Bool) {
         deliver { $0.showInputOwnership(ownsInput) }
+    }
+
+    func onHostLog(name: String, size: UInt64, text: String) {
+        deliver { $0.saveHostLog(name: name, size: size, text: text) }
     }
 
     func onError(message: String) {
