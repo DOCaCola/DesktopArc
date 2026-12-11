@@ -52,6 +52,13 @@ enum CodecSetting: String, Codable, CaseIterable {
         case .h264: "H.264"
         }
     }
+
+    var preference: CodecPreference {
+        switch self {
+        case .automatic: .automatic
+        case .h264: .h264
+        }
+    }
 }
 
 /// The video settings of a computer, design document 13.

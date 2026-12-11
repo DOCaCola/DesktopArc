@@ -73,6 +73,13 @@ private struct SessionMenu: View {
             }
         }
         .disabled(!isStreaming)
+        Group {
+            Button("Type Text…") { session?.typeText() }
+                .keyboardShortcut("t", modifiers: appShortcutModifiers)
+            Button("Type Clipboard Text") { session?.typeClipboardText() }
+                .keyboardShortcut("v", modifiers: appShortcutModifiers)
+        }
+        .disabled(!isStreaming || state?.ownsInput != true)
         Divider()
         StreamSettingsPickers(settings: stream, screenRate: state?.screenRate ?? 60)
             .disabled(session == nil)
@@ -108,6 +115,14 @@ private struct SessionMenu: View {
         Toggle("Send System Shortcuts", isOn: capturesSystemShortcuts)
             .keyboardShortcut("s", modifiers: appShortcutModifiers)
             .disabled(session == nil)
+        Toggle("Capture Mouse", isOn: Binding(
+            get: { state?.capturesMouse ?? false },
+            set: { session?.videoView.setCapturesMouse($0) }
+        ))
+        .keyboardShortcut("g", modifiers: appShortcutModifiers)
+        .disabled(!isStreaming || state?.ownsInput != true)
+        Toggle("Capture Mouse When Games Ask", isOn: capturesMouseAutomatically)
+            .disabled(state?.keyboard == nil)
         Toggle("Full Screen", isOn: Binding(
             get: { state?.isFullScreen ?? false },
             set: { _ in session?.toggleFullScreen() }
@@ -156,6 +171,17 @@ private struct SessionMenu: View {
             set: { converts in
                 guard let session, var keyboard = session.menuState.keyboard else { return }
                 keyboard.convertsShortcuts = converts
+                session.setKeyboard(keyboard)
+            }
+        )
+    }
+
+    private var capturesMouseAutomatically: Binding<Bool> {
+        Binding(
+            get: { state?.keyboard?.capturesMouseAutomatically ?? false },
+            set: { captures in
+                guard let session, var keyboard = session.menuState.keyboard else { return }
+                keyboard.capturesMouseAutomatically = captures
                 session.setKeyboard(keyboard)
             }
         )
