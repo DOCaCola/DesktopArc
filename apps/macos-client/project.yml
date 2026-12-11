@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# XcodeGen project definition. Run `xcodegen` in this directory to create
+# DesktopArc.xcodeproj. It builds the Rust core first, because Xcode needs
+# the XCFramework to exist when it plans a build.
+
+name: DesktopArc
+options:
+  bundleIdPrefix: org.desktoparc
+  preGenCommand: Scripts/build-core.sh
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEAD_CODE_STRIPPING: YES
+
+aggregateTargets:
+  ArcClientCore:
+    buildScripts:
+      - name: Build arc-client
+        script: '"$SRCROOT/Scripts/build-core.sh"'
+        basedOnDependencyAnalysis: false
+
+targets:
+  DesktopArc:
+    type: application
+    platform: macOS
+    sources:
+      - path: DesktopArc
+      - path: Build/Core/Bindings/arc_client.swift
+        optional: true
+        group: Generated
+    dependencies:
+      - target: ArcClientCore
+      - framework: Build/Core/ArcClient.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: DesktopArc
+        PRODUCT_BUNDLE_IDENTIFIER: org.desktoparc.client
+        INFOPLIST_FILE: DesktopArc/Info.plist
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        OTHER_LDFLAGS: "-liconv"
