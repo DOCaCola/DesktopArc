@@ -14,6 +14,7 @@ Video encoders on Windows hosts. Design references are [02](../design/02-streami
 - [x] AV1 through the Media Foundation hardware encoder, Main profile 4:2:0 8-bit, probed ahead of HEVC and H.264
 - [x] HEVC and AV1 Main 10 from P010 input, for encoders that list P010 in the probe, in BT.709 or with PQ and BT.2020 for HDR capture
 - [x] HEVC 4:4:4 8-bit through NVENC with bindings generated from `nvEncodeAPI.h` of Video Codec SDK 12.1. The driver's nvEncodeAPI64.dll loads at first use, the video processor converts BGRA to AYUV in BT.709, and NVENC codes the Range Extensions profile with constant bitrate, one frame of buffer, the ultra low latency tuning, preset P3, and parameter sets on every IDR frame. The probe offers it on NVIDIA adapters whose NVENC reports 4:4:4 and whose video processor writes AYUV. Untested on a Windows host
+- [x] HEVC 4:4:4 10-bit through NVENC. A compute shader, compiled at encoder start with the system's d3dcompiler_47.dll, writes Y, U, and V in studio range into an R16 texture three times the frame's height, which NVENC registers as planar 4:4:4 10-bit. BGRA frames convert in BT.709 and frames from a display in HDR mode to PQ with BT.2020 primaries, with the matching VUI. The probe offers it on NVIDIA adapters whose NVENC reports 4:4:4 and 10-bit encoding. The shader passes glslang's HLSL front end on the Mac. Untested on a Windows host
 
 ## Notes from the first end-to-end run
 
@@ -28,7 +29,7 @@ Video encoders on Windows hosts. Design references are [02](../design/02-streami
 
 ## Later
 
-- [ ] Direct NVENC for the 4:2:0 formats and for 4:4:4 10-bit, which the design prefers over the Media Foundation path for NVIDIA GPUs. NVENC serves HEVC 4:4:4 8-bit so far
+- [ ] Direct NVENC for the 4:2:0 formats, which the design prefers over the Media Foundation path for NVIDIA GPUs. NVENC serves HEVC 4:4:4 in 8 and 10 bits so far
 - [ ] AMF and Intel VPL, Phase 2
 - [ ] Reference invalidation and long-term references for loss recovery
 - [ ] Spike S2 measurements

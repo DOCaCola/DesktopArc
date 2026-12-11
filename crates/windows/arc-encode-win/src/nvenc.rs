@@ -3,10 +3,12 @@
 //! HEVC 4:4:4 through NVENC, the encoder of NVIDIA GPUs, design documents 02 and 04.
 //!
 //! The NVIDIA driver installs nvEncodeAPI64.dll, which the encoder loads at
-//! its first use. The video processor converts captured BGRA to AYUV in
-//! BT.709, and NVENC codes it with the HEVC Range Extensions profile in
-//! 4:4:4 8-bit. Media Foundation encoders take 4:2:0 input only, so they
-//! keep the 4:2:0 formats.
+//! its first use. NVENC codes with the HEVC Range Extensions profile. For
+//! 4:4:4 8-bit, the video processor converts captured BGRA to AYUV in
+//! BT.709. For 4:4:4 10-bit, a compute shader converts BGRA in BT.709, or
+//! frames from a display in HDR mode to PQ with BT.2020 primaries, into
+//! planes. Media Foundation encoders take 4:2:0 input only, so they keep
+//! the 4:2:0 formats.
 //!
 //! The encoder runs synchronously with one frame in flight, constant
 //! bitrate, no B-frames, the ultra low latency tuning, and a long GOP. IDR
@@ -30,6 +32,7 @@ use windows::core::{GUID, Interface, s, w};
 
 use crate::convert::YuvConverter;
 use crate::nvenc_sys::*;
+use crate::planar::PlanarConverter;
 use crate::{
     EncodeError, EncodedFrame, EncoderSettings, FrameKind, GOP_SECONDS, REFINEMENT_BITRATE_FACTOR, VideoEncoder,
 };
@@ -185,14 +188,15 @@ impl Drop for Session {
     }
 }
 
-/// The name of the adapter's NVENC encoder when it codes HEVC 4:4:4 and the
-/// adapter's video processor converts to AYUV, else None.
-pub fn hevc_444_encoder(adapter: LUID) -> Result<Option<String>, EncodeError> {
+/// The bit depths in which the adapter's NVENC encoder codes HEVC 4:4:4,
+/// with the encoder's name. 8-bit needs the adapter's video processor to
+/// convert to AYUV, and 10-bit needs NVENC's 10-bit support.
+pub fn hevc_444_encoders(adapter: LUID) -> Result<Vec<(u32, String)>, EncodeError> {
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1()? };
     let adapter: IDXGIAdapter1 = unsafe { factory.EnumAdapterByLuid(adapter)? };
     let description = unsafe { adapter.GetDesc1()? };
     if description.VendorId != NVIDIA_VENDOR_ID {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut device = None;
     unsafe {
@@ -213,8 +217,11 @@ pub fn hevc_444_encoder(adapter: LUID) -> Result<Option<String>, EncodeError> {
     if !session.codecs()?.contains(&CODEC_HEVC)
         || session.capability(CODEC_HEVC, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE)? == 0
     {
-        return Ok(None);
+        return Ok(Vec::new());
     }
+    let end = description.Description.iter().position(|&unit| unit == 0).unwrap_or(description.Description.len());
+    let name = format!("NVENC HEVC 4:4:4 on {}", String::from_utf16_lossy(&description.Description[..end]));
+    let mut encoders = Vec::new();
     let probe_settings = EncoderSettings {
         width: 1920,
         height: 1080,
@@ -224,12 +231,39 @@ pub fn hevc_444_encoder(adapter: LUID) -> Result<Option<String>, EncodeError> {
         chroma: ChromaFormat::ChromaFormat444,
         hdr: false,
     };
-    if !YuvConverter::supports(&device, &probe_settings)? {
-        tracing::info!("the video processor does not convert to AYUV, so NVENC offers no HEVC 4:4:4");
-        return Ok(None);
+    if YuvConverter::supports(&device, &probe_settings)? {
+        encoders.push((8, name.clone()));
+    } else {
+        tracing::info!("the video processor does not convert to AYUV, so NVENC offers no HEVC 4:4:4 8-bit");
     }
-    let end = description.Description.iter().position(|&unit| unit == 0).unwrap_or(description.Description.len());
-    Ok(Some(format!("NVENC HEVC 4:4:4 on {}", String::from_utf16_lossy(&description.Description[..end]))))
+    if session.capability(CODEC_HEVC, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE)? != 0 {
+        encoders.push((10, name));
+    }
+    Ok(encoders)
+}
+
+/// What turns captured frames into the encoder's input.
+enum Converter {
+    /// The video processor's AYUV, for 4:4:4 8-bit.
+    Ayuv(YuvConverter),
+    /// The compute shader's planes, for 4:4:4 10-bit.
+    Planar(PlanarConverter),
+}
+
+impl Converter {
+    fn convert(&mut self, frame: &ID3D11Texture2D) -> windows::core::Result<ID3D11Texture2D> {
+        match self {
+            Converter::Ayuv(converter) => converter.convert(frame),
+            Converter::Planar(converter) => converter.convert(frame),
+        }
+    }
+
+    fn buffer_format(&self) -> NV_ENC_BUFFER_FORMAT {
+        match self {
+            Converter::Ayuv(_) => NV_ENC_BUFFER_FORMAT_AYUV,
+            Converter::Planar(_) => NV_ENC_BUFFER_FORMAT_YUV444_10BIT,
+        }
+    }
 }
 
 pub struct NvencEncoder {
@@ -237,7 +271,7 @@ pub struct NvencEncoder {
     size: (u32, u32),
     frame_rate: u32,
     bitrate_kbps: u32,
-    converter: YuvConverter,
+    converter: Converter,
     /// The configuration that `reconfigure` points to, boxed so the pointer stays valid.
     config: Box<NV_ENC_CONFIG>,
     /// The parameters the encoder initialized with, inside the parameters
@@ -285,15 +319,21 @@ impl NvencEncoder {
         hevc.idrPeriod = config.gopLength;
         hevc.set_repeatSPSPPS(1);
         hevc.set_chromaFormatIDC(3);
-        hevc.set_pixelBitDepthMinus8(0);
+        hevc.set_pixelBitDepthMinus8(settings.bit_depth - 8);
         let vui = &mut hevc.hevcVUIParameters;
         vui.videoSignalTypePresentFlag = 1;
         vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
         vui.videoFullRangeFlag = 0;
         vui.colourDescriptionPresentFlag = 1;
-        vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-        vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-        vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        if settings.hdr {
+            vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
+            vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
+            vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
+        } else {
+            vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+            vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+            vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        }
 
         let (width, height) = settings.coded_size();
         let mut reconfigure: Box<NV_ENC_RECONFIGURE_PARAMS> = Box::new(zeroed());
@@ -318,8 +358,12 @@ impl NvencEncoder {
         let mut buffer: NV_ENC_CREATE_BITSTREAM_BUFFER = zeroed();
         buffer.version = CREATE_BITSTREAM_BUFFER_VER;
         nvenc!(api, nvEncCreateBitstreamBuffer(session.encoder, &mut buffer), "creating the bitstream buffer")?;
-        let converter = YuvConverter::new(device, context, settings)
-            .map_err(|source| EncodeError::Step { step: "creating the color converter", source })?;
+        let converter = if settings.bit_depth > 8 {
+            PlanarConverter::new(device, context, settings).map(Converter::Planar)
+        } else {
+            YuvConverter::new(device, context, settings).map(Converter::Ayuv)
+        }
+        .map_err(|source| EncodeError::Step { step: "creating the color converter", source })?;
         Ok(NvencEncoder {
             name: name.to_string(),
             size: (width, height),
@@ -355,7 +399,7 @@ impl NvencEncoder {
         resource.width = self.size.0;
         resource.height = self.size.1;
         resource.resourceToRegister = texture.as_raw();
-        resource.bufferFormat = NV_ENC_BUFFER_FORMAT_AYUV;
+        resource.bufferFormat = self.converter.buffer_format();
         resource.bufferUsage = NV_ENC_INPUT_IMAGE;
         nvenc!(
             self.session.api,
@@ -436,8 +480,8 @@ impl VideoEncoder for NvencEncoder {
                 0
             }
         };
-        let ayuv = self.converter.convert(frame)?;
-        let registered = self.registration(&ayuv)?;
+        let converted = self.converter.convert(frame)?;
+        let registered = self.registration(&converted)?;
         let api = self.session.api;
         let mut input: NV_ENC_MAP_INPUT_RESOURCE = zeroed();
         input.version = MAP_INPUT_RESOURCE_VER;
