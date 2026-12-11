@@ -157,6 +157,8 @@ fn transfers_wait_in_line() {
     assert_eq!(fs::read_to_string(destination.path().join("b.txt")).unwrap(), "b");
 }
 
+// The source files carry names that Windows forbids, so only Unix can create them.
+#[cfg(unix)]
 #[test]
 fn names_windows_forbids_arrive_portable_and_links_stay_behind() {
     let source = tempfile::tempdir().unwrap();

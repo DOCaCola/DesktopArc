@@ -16,6 +16,7 @@ Input injection on Windows hosts. Design references are [04](../design/04-archit
 
 ## Later
 
-- [ ] Pen and touch through synthetic pointer devices, Phase 4
+- [x] Pen through a synthetic pen device, design document 17, created with a session's first pen record and removed at session end. The pointer flags follow the contact between samples, with pressure, tilt, rotation, the barrel button, and the eraser. Releasing input lifts the pen and takes it out of range. Not tested with a tablet yet
+- [ ] Touch through a synthetic touch device, Phase 4
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
 - [ ] Test

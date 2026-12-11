@@ -170,10 +170,9 @@ impl HostLoop {
                     self.send_error(ErrorCode::InvalidMessage, format!("control message does not decode: {error}"))
                 }
             },
-            Channel::Input | Channel::Pointer => self.input(channel, data),
+            Channel::Input | Channel::Pointer | Channel::Pen => self.input(channel, data),
             Channel::Clipboard => self.clipboard_from_client(data),
             Channel::Files => self.files_from_client(data),
-            Channel::Pen => tracing::debug!(bytes = data.len(), "pen input is not implemented on this host yet"),
             Channel::Cursor | Channel::CursorPos => {
                 tracing::debug!(channel = channel.label(), "the client sent on a host channel")
             }
@@ -368,6 +367,7 @@ impl HostLoop {
             }));
         }
         let records = InputRecords { records: data };
+        // Pen samples go with the pointer records, and the agent tells them apart by their record type.
         self.agent.send(if channel == Channel::Input { Command::Input(records) } else { Command::Pointer(records) });
     }
 
