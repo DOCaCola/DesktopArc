@@ -14,8 +14,8 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
-    QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_ALLOW_PATH_ORDER_CHANGES, SDC_APPLY,
-    SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_SUPPLIED, SDC_USE_DATABASE_CURRENT, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+    QDC_VIRTUAL_MODE_AWARE, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
+    SDC_SAVE_TO_DATABASE, SDC_USE_DATABASE_CURRENT, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VIRTUAL_MODE_AWARE,
     SET_DISPLAY_CONFIG_FLAGS, SetDisplayConfig,
 };
 use windows::Win32::Foundation::{LUID, WIN32_ERROR};
@@ -23,7 +23,10 @@ use windows::Win32::Graphics::Gdi::{
     CDS_NORESET, CDS_SET_PRIMARY, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
     DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
 };
-use windows::Win32::Graphics::Gdi::{DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID};
+use windows::Win32::Graphics::Gdi::{
+    DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID,
+    DISPLAYCONFIG_PATH_SOURCE_MODE_IDX_INVALID, DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID,
+};
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::{HSTRING, PCWSTR};
 
@@ -357,13 +360,13 @@ fn virtual_targets(configuration: &Configuration, vdd_fragment: &str) -> Vec<(LU
 /// becomes primary, and the physical monitors lose their signal. Each virtual
 /// monitor gets its mode, position, and scale.
 pub fn apply_virtual_only(vdd_fragment: &str, layouts: &[VirtualLayout]) -> Result<Vec<Monitor>, DisplayError> {
-    let configuration = query(QDC_ALL_PATHS)?;
+    let configuration = query(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE)?;
     let targets = virtual_targets(&configuration, vdd_fragment);
     if targets.len() < layouts.len() {
         return Err(DisplayError::MonitorsMissing(layouts.len() - targets.len()));
     }
     let mut chosen: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
-    for &(adapter, target) in targets.iter().take(layouts.len()) {
+    for (clone_group, &(adapter, target)) in targets.iter().take(layouts.len()).enumerate() {
         let source_taken = |path: &DISPLAYCONFIG_PATH_INFO| {
             chosen.iter().any(|other| {
                 other.sourceInfo.adapterId == path.sourceInfo.adapterId && other.sourceInfo.id == path.sourceInfo.id
@@ -378,11 +381,25 @@ pub fn apply_virtual_only(vdd_fragment: &str, layouts: &[VirtualLayout]) -> Resu
             return Err(DisplayError::MonitorsMissing(layouts.len() - chosen.len()));
         };
         path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-        path.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        // In the virtual mode aware layout the source field holds the clone
+        // group in its low 16 bits and the source mode index in its high 16
+        // bits. The target field holds the desktop image index low and the
+        // target mode index high. Each display gets its own clone group and
+        // no modes, so Windows picks them.
+        path.sourceInfo.Anonymous.modeInfoIdx = (DISPLAYCONFIG_PATH_SOURCE_MODE_IDX_INVALID << 16) | clone_group as u32;
+        path.targetInfo.Anonymous.modeInfoIdx =
+            (DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID << 16) | DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID;
         chosen.push(path);
     }
-    set_config(Some(&chosen), None, SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES)?;
+    // Supplying only the topology makes Windows take the modes from its
+    // display database, and that fails with ERROR_GEN_FAILURE for a topology
+    // the database never saw, which a virtual only topology is on first use.
+    // The supplied paths with SDC_ALLOW_CHANGES work on first use too.
+    set_config(
+        Some(&chosen),
+        None,
+        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_VIRTUAL_MODE_AWARE,
+    )?;
 
     // Modes and positions go through the GDI mode calls, which pick the
     // exact refresh rate from VDD's mode list. The first display sits at the
@@ -428,5 +445,12 @@ pub fn apply_virtual_only(vdd_fragment: &str, layouts: &[VirtualLayout]) -> Resu
             tracing::warn!(%error, scale = layout.scale_percent, "scale factor not applied");
         }
     }
-    monitors(Some(vdd_fragment))
+    // Another display program, such as a remote desktop host with its own
+    // virtual monitor, can put its topology back right away.
+    let monitors = monitors(Some(vdd_fragment))?;
+    let virtual_count = monitors.iter().filter(|monitor| monitor.is_virtual).count();
+    if virtual_count < layouts.len() {
+        return Err(DisplayError::TopologyReverted(layouts.len() - virtual_count));
+    }
+    Ok(monitors)
 }
