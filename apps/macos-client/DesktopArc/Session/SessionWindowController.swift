@@ -102,6 +102,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var address = ""
     private let decoder: VideoDecoder
     private let statusLabel = NSTextField(labelWithString: "")
+    /// Offered when the host did not answer and reported adapter addresses before.
+    private let wakeButton = NSButton(title: "Wake and Connect", target: nil, action: nil)
     private let statisticsLabel = NSTextField(labelWithString: "")
     private let statisticsOverlay = OverlayView()
     /// Seconds in a row in which the network carried less than a fixed rate.
@@ -128,6 +130,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var desktopFullScreen: (frame: NSRect, style: NSWindow.StyleMask)?
     /// The folder for the host's logs of the last request.
     private var hostLogFolder: URL?
+    /// After a wake request, connection attempts that find no host repeat
+    /// until this time, because the host takes a while to start up.
+    private var wakeDeadline: ContinuousClock.Instant?
+    private var wakeRetry: Task<Void, Never>?
+    private static let wakeTimeout = Duration.seconds(120)
+    private static let wakeRetryDelay = Duration.seconds(3)
 
     init(computer: Computer, isSaved: Bool, computers: ComputerStore, nearby: NearbyComputers) {
         self.computer = computer
@@ -192,6 +200,16 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             statusLabel.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, constant: -40),
         ])
 
+        wakeButton.target = self
+        wakeButton.action = #selector(wakeAndConnect)
+        wakeButton.isHidden = true
+        wakeButton.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(wakeButton)
+        NSLayoutConstraint.activate([
+            wakeButton.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            wakeButton.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 16),
+        ])
+
         statisticsLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
         statisticsLabel.maximumNumberOfLines = 0
         statisticsLabel.stringValue = "Waiting for statistics…"
@@ -230,7 +248,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     private func connect(to address: String) {
-        showStatus("Connecting to \(computer.name)…")
+        showStatus(connectingStatus)
+        wakeButton.isHidden = true
         self.address = address
         stopClipboard()
         let keyPath: String
@@ -283,13 +302,42 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         return true
     }
 
+    private var connectingStatus: String {
+        wakeDeadline == nil ? "Connecting to \(computer.name)…" : "Waiting for \(computer.name) to wake up…"
+    }
+
+    /// Wakes the host with magic packets and connects once it answers.
+    @objc private func wakeAndConnect() {
+        guard computer.wake() else { return }
+        wakeDeadline = .now + Self.wakeTimeout
+        connect(to: computer.address)
+    }
+
+    /// A host that is still starting up after a wake request gets another
+    /// connection attempt after a pause. Returns whether it scheduled one.
+    private func connectWhileWaking() -> Bool {
+        guard let session, let wakeDeadline, ContinuousClock.now < wakeDeadline else { return false }
+        // The failed session sends no more frames.
+        arc_client_set_video_sink(session.id(), nil, nil)
+        wakeRetry = Task { [weak self] in
+            do {
+                try await Task.sleep(for: Self.wakeRetryDelay)
+            } catch {
+                return
+            }
+            guard let self else { return }
+            connect(to: computer.address)
+        }
+        return true
+    }
+
     // MARK: - Session events
 
     fileprivate func apply(_ state: SessionState) {
         switch state {
         case .connecting:
             Self.logger.notice("Connecting")
-            showStatus("Connecting to \(computer.name)…")
+            showStatus(connectingStatus)
         case .awaitingSignIn(let host, let options):
             Self.logger.notice("Host answered, awaiting sign-in")
             awaitSignIn(host: host, options: options)
@@ -307,14 +355,16 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 automaticSignIn = nil
                 presentSignIn(message: text)
             }
-        case .signedIn(_, _, let monitors):
+        case .signedIn(_, _, let monitors, let macAddresses):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
             if let signInModel, menuState.isSaved {
                 storePassword(from: signInModel)
             }
             automaticSignIn = nil
+            wakeDeadline = nil
             dismissSignIn()
             computer.lastConnected = .now
+            computer.addMACAddresses(macAddresses)
             menuState.isPaired = computer.isPaired
             saveSignIn()
             showMonitors(monitors)
@@ -354,11 +404,18 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showStatus("Reconnecting to \(computer.name)…")
         case .closed(let end, let reason):
             Self.logger.notice("Closed: \(reason, privacy: .public)")
-            if end == .hostUnreachable, connectToAdvertisedAddress() {
+            if end == .hostUnreachable, connectToAdvertisedAddress() || connectWhileWaking() {
                 return
             }
+            let wasWaking = wakeDeadline != nil
+            wakeDeadline = nil
             dismissSignIn()
-            showStatus(message(for: end, reason: reason))
+            if end == .hostUnreachable, wasWaking {
+                showStatus("\(computer.name) did not answer within two minutes of the wake request. Wake-on-LAN needs to be on in its firmware and network adapter settings, and this Mac needs to be on the same network.")
+            } else {
+                showStatus(message(for: end, reason: reason))
+            }
+            wakeButton.isHidden = !(end == .hostUnreachable && computer.canWake)
             displayPopUp.isEnabled = false
             menuState.isStreaming = false
             updateStatisticsOverlay()
@@ -887,6 +944,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             saved.pinnedFingerprint = computer.pinnedFingerprint
             saved.hostID = computer.hostID
             saved.platform = computer.platform
+            saved.macAddresses = computer.macAddresses
             saved.lastConnected = computer.lastConnected
         }
     }
@@ -1034,6 +1092,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func windowWillClose(_ notification: Notification) {
+        wakeRetry?.cancel()
         if let session {
             // No frame reaches the decoder once this returns.
             arc_client_set_video_sink(session.id(), nil, nil)

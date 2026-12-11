@@ -6,17 +6,20 @@
 //! `advertiser`. The advertiser is limited to the interface addresses that
 //! arc-host takes from networks in the Private and Domain profiles, and it
 //! sends goodbye packets when it stops. Clients find hosts with one-shot
-//! queries through [`OneShotBrowser`].
+//! queries through [`OneShotBrowser`] and wake sleeping hosts with
+//! [`wake`].
 
 #[cfg(feature = "advertiser")]
 mod advertiser;
 mod browser;
 mod record;
+mod wake;
 
 #[cfg(feature = "advertiser")]
 pub use advertiser::MdnsAdvertiser;
 pub use browser::{NearbyEvent, NearbyHost, OneShotBrowser};
 pub use record::{HostOs, ServiceRecord};
+pub use wake::wake;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DiscoveryError {
@@ -27,4 +30,8 @@ pub enum DiscoveryError {
     Io(#[from] std::io::Error),
     #[error("DNS packet error: {0}")]
     Packet(#[from] simple_dns::SimpleDnsError),
+    #[error("{0} is not an adapter address of six hex bytes")]
+    MacAddress(String),
+    #[error("no network interface sent the magic packet")]
+    NoBroadcastInterface,
 }

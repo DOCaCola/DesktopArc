@@ -8,10 +8,18 @@ use std::time::Duration;
 use arc_discovery::{HostOs, NearbyEvent, NearbyHost, OneShotBrowser};
 use tokio::sync::oneshot;
 
-use crate::HostPlatform;
+use crate::{ClientError, HostPlatform};
 
 /// Time between query rounds.
 const QUERY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Wakes a sleeping host with a magic packet for each of its adapter
+/// addresses, sent as a broadcast on every local network. It works when
+/// the Mac shares a network segment with the host.
+#[uniffi::export]
+pub fn wake_host(mac_addresses: Vec<String>) -> Result<(), ClientError> {
+    arc_discovery::wake(&mac_addresses).map_err(|error| ClientError::Wake { message: error.to_string() })
+}
 
 /// A host that answered on the local network.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

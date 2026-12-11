@@ -49,4 +49,6 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] Sync delay from 0 to 500 ms and a low-latency mode with a 10 to 40 ms jitter buffer in `AudioSettings`, and a 1 s ring buffer
 - [x] `CodecPreference` in `ClientConfig` in place of the HEVC flag
 - [x] `request_host_displays` for up to four host monitors, each on its own track, requested again after a reconnect
+- [x] `wake_host`, which the Mac client offers when a saved computer does not answer and from the computer list
+- [x] `start_logging` reads the level from `DESKTOPARC_LOG`, because a `RUST_LOG` in the login session's environment is meant for other tools and silenced the core's info messages
 - [ ] ICE restart when the network changes during a session, so a reconnect is needed only when the host is unreachable

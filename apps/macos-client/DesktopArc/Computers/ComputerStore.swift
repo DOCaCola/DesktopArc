@@ -117,6 +117,9 @@ struct Computer: Identifiable, Codable, Hashable {
     var hostID: String?
     /// The host's platform, learned at the first sign-in.
     var platform: Platform?
+    /// The host's adapter addresses for Wake-on-LAN, as six colon-separated
+    /// hex bytes, newest first, from its sign-ins and its local network advertisement.
+    var macAddresses: [String]?
     var lastConnected: Date?
     /// When the host last answered on the local network, as far as this Mac saw it.
     var lastSeen: Date?
