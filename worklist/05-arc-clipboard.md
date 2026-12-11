@@ -11,6 +11,7 @@ Clipboard offers and transfers with delayed rendering, size limits, directions, 
 - [x] Waiting for a format that is still in transfer, for delayed rendering on paste
 - [x] Line ending conversion between CRLF and LF
 - [x] CF_HTML header parsing and building
+- [x] Local copies of content the remote clipboard already holds are not offered again, which stops loops with another clipboard tool that copies between the same two computers. On-demand offers carry no content to compare, so such a loop stays possible with them
 
 ## Later
 
