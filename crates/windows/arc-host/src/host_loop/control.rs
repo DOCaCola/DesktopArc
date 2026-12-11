@@ -351,6 +351,14 @@ impl HostLoop {
     /// when input moves between clients, so the host drops what the previous
     /// client offered. The next client announces its own controllers.
     pub(super) fn control_changed(&mut self, before: Option<ClientId>, after: Option<ClientId>) {
+        // A client that starts view-only signs in with input and gives it up
+        // right after, so the audit shows it here.
+        let device = |id: Option<ClientId>| {
+            id.and_then(|id| self.session.as_ref().and_then(|session| session.client(id))).map(Client::fingerprint_hex)
+        };
+        let (from_device, to_device) = (device(before), device(after));
+        tracing::info!(from = ?before, to = ?after, "input owner changed");
+        self.audit.record("input_owner", json!({ "from_device": from_device, "to_device": to_device }));
         if let Some(before) = before {
             self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(false)));
             self.microphone(before, false);
