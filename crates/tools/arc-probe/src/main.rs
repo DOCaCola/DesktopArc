@@ -349,8 +349,8 @@ fn main() -> anyhow::Result<()> {
                 session.disconnect();
                 break Err(anyhow::anyhow!("sign-in failed: {message} (retry after {retry_after_seconds} s)"));
             }
-            SessionState::SignedIn { account, role, monitors } => {
-                println!("signed in as {account} ({role:?})");
+            SessionState::SignedIn { account, role, monitors, mac_addresses } => {
+                println!("signed in as {account} ({role:?}), Wake-on-LAN addresses {mac_addresses:?}");
                 for monitor in &monitors {
                     println!(
                         "  monitor {}: {} {}x{} at {},{}{}",

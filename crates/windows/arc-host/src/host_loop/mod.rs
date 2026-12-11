@@ -302,6 +302,7 @@ impl HostLoop {
             sign_in_methods: self.config.sign_in_methods(),
             max_displays: 1,
             instance_id: self.instance_id,
+            mac_addresses: crate::discovery::wake_mac_addresses(),
         };
         let host = HostSession::new(info, self.host_fingerprint, client_key, connection.peer.ip());
         Ok(Session {

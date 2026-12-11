@@ -36,8 +36,9 @@ sequenceDiagram
 | `v` | Protocol version, `1` | Marks hosts whose protocol version the client lacks and offers an update |
 | `id` | The first 16 bytes of the SHA-256 hash of the host's public device key, in base32 | Matches the entry to a saved computer after its name or address changes |
 | `os` | `win` or `mac` | Icon in the computer list |
+| `mac` | Addresses of the host's connected Ethernet and Wi-Fi adapters, separated by commas | Wake-on-LAN while the host sleeps |
 
-The record holds no secrets, user names, or account details. The TXT record stays under 100 bytes, which keeps a full answer with the SRV and address records in one packet.
+The record holds no secrets, user names, or account details. Every device on the network already sees the adapter addresses in `mac` through ARP and IPv6 neighbor discovery. With up to three adapters the TXT record stays under 100 bytes, which keeps a full answer with the SRV and address records in one packet.
 
 ## Hosts
 
@@ -66,6 +67,12 @@ The record holds no secrets, user names, or account details. The TXT record stay
 - A saved computer that also advertises keeps its manual address and connects to its advertised address when the manual one fails.
 
 Brokered sessions from Phase 2 on find LAN paths through ICE host candidates, whether discovery is on or off ([05](05-connectivity-and-protocol.md)).
+
+### Wake-on-LAN
+
+- Hosts report the addresses of their connected Ethernet and Wi-Fi adapters in the TXT key `mac` and in the sign-in result. Windows hosts leave out virtual switches, VPN adapters, and filter drivers, because a magic packet to them wakes nothing.
+- Clients save the addresses with the computer. When a saved computer neither advertises nor accepts a connection, the client offers to wake it and sends a magic packet for each saved address as a UDP broadcast to port 9 on every local interface.
+- A magic packet reaches only the host's own network segment, so waking works when the client is on the same network as the host. The host's firmware and adapter driver need Wake-on-LAN turned on.
 
 ## Implementation
 

@@ -36,15 +36,20 @@ pub struct ServiceRecord {
     /// Short ID of the host key, from `Fingerprint::short_id`.
     pub key_id: String,
     pub os: HostOs,
+    /// Addresses of the host's network adapters for Wake-on-LAN, written as
+    /// six colon-separated hex bytes.
+    pub mac_addresses: Vec<String>,
 }
 
 impl ServiceRecord {
-    /// TXT keys `v`, `id`, and `os`.
+    /// TXT keys `v`, `id`, `os`, and `mac`, which lists the adapter
+    /// addresses separated by commas.
     pub fn txt(&self) -> Vec<(&'static str, String)> {
         vec![
             ("v", arc_proto::PROTOCOL_MAJOR.to_string()),
             ("id", self.key_id.clone()),
             ("os", self.os.txt_value().to_string()),
+            ("mac", self.mac_addresses.join(",")),
         ]
     }
 

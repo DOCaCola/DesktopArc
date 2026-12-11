@@ -4,7 +4,7 @@ Local network advertising of `_desktoparc._tcp`. Design reference is [15 Local d
 
 ## Tasks
 
-- [x] Service record with instance name, port, and the TXT keys `v`, `id`, and `os`
+- [x] Service record with instance name, port, and the TXT keys `v`, `id`, `os`, and `mac`
 - [x] Advertiser on mdns-sd for Windows hosts
 - [x] Restriction to a given set of interface addresses, which arc-host takes from the Private and Domain network profiles
 - [x] Rename and goodbye on stop

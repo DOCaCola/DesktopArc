@@ -15,8 +15,8 @@ use arc_discovery::{MdnsAdvertiser, ServiceRecord};
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
-    IP_ADAPTER_ADDRESSES_LH,
+    FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
+    GetIfTable2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH, MIB_IF_TABLE2,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::NetworkListManager::{
@@ -53,7 +53,7 @@ impl Discovery {
                     tracing::warn!(%error, "network list failed");
                     Vec::new()
                 });
-                if let Err(error) = advertiser.set_addresses(addresses) {
+                if let Err(error) = advertiser.set_network(addresses, wake_mac_addresses()) {
                     tracing::warn!(%error, "advertising update failed");
                 }
                 advertiser.log_name_changes();
@@ -165,4 +165,36 @@ unsafe fn ip_address(address: &SOCKET_ADDRESS) -> Option<IpAddr> {
         return Some(IpAddr::V6(Ipv6Addr::from(unsafe { ipv6.sin6_addr.u.Byte })));
     }
     None
+}
+
+/// Bits of `InterfaceAndOperStatusFlags` in `MIB_IF_ROW2`.
+const HARDWARE_INTERFACE: u8 = 1 << 0;
+const FILTER_INTERFACE: u8 = 1 << 1;
+
+/// Addresses of the connected Ethernet and Wi-Fi adapters for Wake-on-LAN,
+/// as six colon-separated hex bytes. Virtual switches, VPN adapters, and
+/// filter drivers are left out, because a magic packet to them wakes nothing.
+pub fn wake_mac_addresses() -> Vec<String> {
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    if let Err(error) = unsafe { GetIfTable2(&mut table) }.ok() {
+        tracing::warn!(%error, "the adapter list failed, so Wake-on-LAN addresses are missing");
+        return Vec::new();
+    }
+    let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize) };
+    let mut addresses: Vec<String> = rows
+        .iter()
+        .filter(|row| {
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            flags & HARDWARE_INTERFACE != 0
+                && flags & FILTER_INTERFACE == 0
+                && matches!(row.Type, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211)
+                && row.OperStatus == IfOperStatusUp
+                && row.PhysicalAddressLength == 6
+        })
+        .map(|row| row.PhysicalAddress[..6].iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(":"))
+        .collect();
+    unsafe { FreeMibTable(table.cast()) };
+    addresses.sort();
+    addresses.dedup();
+    addresses
 }

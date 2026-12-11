@@ -61,6 +61,8 @@ pub struct NearbyHost {
     /// subnets first. IPv6 link-local addresses are left out, because a
     /// connection to them needs the interface index as well.
     pub addresses: Vec<IpAddr>,
+    /// TXT key `mac`, the host's adapter addresses for Wake-on-LAN.
+    pub mac_addresses: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,6 +334,9 @@ impl Answers {
                     host_name: target.clone(),
                     port: *port,
                     addresses,
+                    mac_addresses: value("mac")
+                        .map(|list| list.split(',').filter(|mac| !mac.is_empty()).map(str::to_string).collect())
+                        .unwrap_or_default(),
                 })
             })
             .collect()

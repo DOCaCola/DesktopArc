@@ -343,6 +343,9 @@ pub enum SessionState {
         account: String,
         role: AccessRole,
         monitors: Vec<HostMonitorInfo>,
+        /// The host's adapter addresses for Wake-on-LAN, as six
+        /// colon-separated hex bytes. Clients save them with the computer.
+        mac_addresses: Vec<String>,
     },
     /// Video runs for these displays. Sent again when a display changes, for
     /// example when the host switched encoders.

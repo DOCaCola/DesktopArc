@@ -154,6 +154,8 @@ struct Worker {
     sign_in_options: Vec<SignInOption>,
     challenge: Vec<u8>,
     account: String,
+    /// The host's adapter addresses for Wake-on-LAN, from the last sign-in.
+    host_mac_addresses: Vec<String>,
     role: AccessRole,
     /// Signs the session in again after a reconnect, from the last successful sign-in.
     resume_token: Option<String>,
@@ -242,6 +244,7 @@ impl Worker {
             sign_in_options: Vec::new(),
             challenge: Vec::new(),
             account: String::new(),
+            host_mac_addresses: Vec::new(),
             role: AccessRole::Viewer,
             resume_token: None,
             resuming: false,
@@ -696,6 +699,7 @@ impl Worker {
                 self.account = result.account_name;
                 self.role = access_role(result.role);
                 self.resume_token = Some(result.resume_token);
+                self.host_mac_addresses = result.mac_addresses;
                 self.send_control(Body::StreamSettings(self.stream_settings.clone()))?;
                 let actions = self.clipboard.signed_in();
                 self.clipboard_actions(actions)?;
@@ -722,6 +726,7 @@ impl Worker {
                         account: self.account.clone(),
                         role: self.role,
                         monitors: offer.monitors.into_iter().map(monitor_info).collect(),
+                        mac_addresses: self.host_mac_addresses.clone(),
                     });
                 }
             },
