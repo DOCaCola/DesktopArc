@@ -196,7 +196,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         statisticsOverlay.layer?.cornerRadius = 8
         statisticsOverlay.translatesAutoresizingMaskIntoConstraints = false
         statisticsOverlay.addSubview(statisticsLabel)
-        statisticsOverlay.isHidden = !menuState.showsStatistics
+        // Statistics show while video runs.
+        statisticsOverlay.isHidden = true
         content.addSubview(statisticsOverlay)
         NSLayoutConstraint.activate([
             statisticsLabel.leadingAnchor.constraint(equalTo: statisticsOverlay.leadingAnchor, constant: 10),
@@ -317,6 +318,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             guard let display = displays.first else { return }
             hideStatus()
             menuState.isStreaming = true
+            updateStatisticsOverlay()
             if displaySleepActivity == nil {
                 displaySleepActivity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiated, .idleDisplaySleepDisabled],
@@ -341,6 +343,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             // The last frame stays visible under the message. The core
             // resets the host's input when it reconnects.
             menuState.isStreaming = false
+            updateStatisticsOverlay()
             videoView.session = nil
             showStatus("Reconnecting to \(computer.name)…")
         case .closed(let end, let reason):
@@ -352,6 +355,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showStatus(message(for: end, reason: reason))
             displayPopUp.isEnabled = false
             menuState.isStreaming = false
+            updateStatisticsOverlay()
             menuState.monitors = []
             isVideoPaused = false
             endDisplaySleepActivity()
@@ -554,9 +558,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     func setShowsStatistics(_ shows: Bool) {
         menuState.showsStatistics = shows
-        statisticsOverlay.isHidden = !shows
+        updateStatisticsOverlay()
         // The next session starts with the overlay as the user left it.
         UserDefaults.standard.set(shows, forKey: AppSettings.showsStatistics)
+    }
+
+    private func updateStatisticsOverlay() {
+        statisticsOverlay.isHidden = !(menuState.showsStatistics && menuState.isStreaming)
     }
 
     /// Applies the settings to the session and keeps them for the computer.
