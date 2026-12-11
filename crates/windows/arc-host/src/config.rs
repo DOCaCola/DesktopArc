@@ -68,7 +68,7 @@ pub struct HostConfig {
     pub file_transfer_max_bytes: u64,
     /// The broker of the host's account, design document 19, with a
     /// `#sha256=` pin for a self-signed certificate. Empty without an
-    /// account. `arc-host broker enroll` sets it.
+    /// account. `arc-host enroll` sets it.
     pub broker_url: String,
     /// The ID the broker gave the host at enrollment.
     pub broker_device_id: String,
@@ -84,6 +84,9 @@ pub struct HostConfig {
     /// Presence tells the account's clients the names of the people in the
     /// session. Off sends only their number.
     pub presence_names: bool,
+    /// Brokered sessions ask the router for a mapping of the ICE port
+    /// through PCP, NAT-PMP, or UPnP IGD, design document 05.
+    pub port_mapping: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +132,7 @@ impl Default for HostConfig {
             connection_mode: ConnectionMode::Automatic,
             proxy_url: String::new(),
             presence_names: true,
+            port_mapping: true,
         }
     }
 }
