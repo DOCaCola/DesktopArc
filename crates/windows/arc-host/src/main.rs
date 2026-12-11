@@ -171,7 +171,8 @@ fn log_to_file(paths: &Paths) -> WorkerGuard {
     let (writer, guard) = tracing_appender::non_blocking(appender);
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("DESKTOPARC_LOG").unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_env("DESKTOPARC_LOG")
+                .unwrap_or_else(|_| arc_transport::DEFAULT_LOG_FILTER.into()),
         )
         .with_writer(writer)
         .with_ansi(false)
@@ -182,7 +183,8 @@ fn log_to_file(paths: &Paths) -> WorkerGuard {
 fn log_to_stderr() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("DESKTOPARC_LOG").unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_env("DESKTOPARC_LOG")
+                .unwrap_or_else(|_| arc_transport::DEFAULT_LOG_FILTER.into()),
         )
         .with_writer(std::io::stderr)
         .init();
