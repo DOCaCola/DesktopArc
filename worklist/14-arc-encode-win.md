@@ -23,6 +23,7 @@ Video encoders on Windows hosts. Design references are [02](../design/02-streami
 - The NVIDIA encoders ignored the GOP length and sent an IDR frame every second, because they fix it when the media types are set. All codec settings now come before the media types, and a 15 second stream at 118 frames per second had one IDR frame after the first.
 - The NVIDIA AV1 Encoder MFT on an RTX 4090 puts a sequence header in front of every keyframe, as str0m needs. A 5 second stream to arc-probe with `--codec av1` arrived as 28 frames with 2 keyframes, and with the temporal delimiters put back it decoded completely with dav1d at 1512 × 944 in Main profile.
 - The NVIDIA HEVC and AV1 Encoder MFTs list P010 input. Streams to arc-probe with `--color-format 420-10` from a 2560 × 1440 SDR display decoded with ffmpeg as HEVC Main 10 and AV1 Main in `yuv420p10le`, with BT.709 primaries, transfer, and matrix in the bitstream, which the encoders take from the media types. The HDR path with PQ and BT.2020 is untested, since no display here runs in HDR mode.
+- The macOS client decoded the HEVC Main 10 stream with VideoToolbox as 10-bit hvc1 at 2560 × 1440 in BT.709 limited range, into 10-bit pixel buffers without decode errors, with correct colors and sharp text. A banding comparison needs HDR capture, because SDR capture delivers 8-bit BGRA.
 
 ## Later
 
