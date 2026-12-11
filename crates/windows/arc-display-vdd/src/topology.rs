@@ -11,24 +11,20 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_RATIONAL,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
     QDC_VIRTUAL_MODE_AWARE, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
     SDC_SAVE_TO_DATABASE, SDC_USE_DATABASE_CURRENT, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VIRTUAL_MODE_AWARE,
     SET_DISPLAY_CONFIG_FLAGS, SetDisplayConfig,
 };
-use windows::Win32::Foundation::{LUID, WIN32_ERROR};
-use windows::Win32::Graphics::Gdi::{
-    CDS_NORESET, CDS_SET_PRIMARY, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
-    DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
-};
+use windows::Win32::Foundation::{LUID, POINTL, WIN32_ERROR};
 use windows::Win32::Graphics::Gdi::{
     DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID,
     DISPLAYCONFIG_PATH_SOURCE_MODE_IDX_INVALID, DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID,
 };
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::HSTRING;
 
 use crate::{DisplayError, Monitor};
 
@@ -401,38 +397,34 @@ pub fn apply_virtual_only(vdd_fragment: &str, layouts: &[VirtualLayout]) -> Resu
         SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_VIRTUAL_MODE_AWARE,
     )?;
 
-    // Modes and positions go through the GDI mode calls, which pick the
-    // exact refresh rate from VDD's mode list. The first display sits at the
-    // origin, which makes it primary.
-    let active = monitors(Some(vdd_fragment))?;
-    let virtual_monitors: Vec<&Monitor> = active.iter().filter(|monitor| monitor.is_virtual).collect();
+    // Sizes, positions, and refresh rates go through the same calls, since
+    // the GDI mode calls would bring back the monitors that the GDI settings
+    // still list as attached. Each source gets its size and position, the
+    // one at the origin becomes primary, and Windows picks the target timing
+    // for the size at the requested refresh rate from VDD's mode list.
+    let mut active = query(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)?;
     let origin = layouts.first().map_or((0, 0), |first| (first.x, first.y));
-    for (index, (monitor, layout)) in virtual_monitors.iter().zip(layouts).enumerate() {
-        let mut mode = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION,
-            dmPelsWidth: layout.width,
-            dmPelsHeight: layout.height,
-            dmDisplayFrequency: (layout.refresh_mhz + 500) / 1000,
-            ..Default::default()
+    for (requested, layout) in chosen.iter().zip(layouts) {
+        let Some(path) = active.paths.iter_mut().find(|path| {
+            path.targetInfo.adapterId == requested.targetInfo.adapterId && path.targetInfo.id == requested.targetInfo.id
+        }) else {
+            return Err(DisplayError::TopologyReverted(layouts.len()));
         };
-        mode.Anonymous1.Anonymous2.dmPosition.x = layout.x - origin.0;
-        mode.Anonymous1.Anonymous2.dmPosition.y = layout.y - origin.1;
-        let mut flags: CDS_TYPE = CDS_UPDATEREGISTRY | CDS_NORESET;
-        if index == 0 {
-            flags |= CDS_SET_PRIMARY;
-        }
-        let result = unsafe {
-            ChangeDisplaySettingsExW(&HSTRING::from(monitor.device_name.as_str()), Some(&mode), None, flags, None)
-        };
-        if result != DISP_CHANGE_SUCCESSFUL {
-            return Err(DisplayError::ModeChange(result.0));
-        }
+        let source_mode = (unsafe { path.sourceInfo.Anonymous.modeInfoIdx } >> 16) as usize;
+        let mode = unsafe { &mut active.modes[source_mode].Anonymous.sourceMode };
+        mode.width = layout.width;
+        mode.height = layout.height;
+        mode.position = POINTL { x: layout.x - origin.0, y: layout.y - origin.1 };
+        path.targetInfo.Anonymous.modeInfoIdx =
+            (DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID << 16) | DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID;
+        path.targetInfo.refreshRate =
+            DISPLAYCONFIG_RATIONAL { Numerator: (layout.refresh_mhz + 500) / 1000, Denominator: 1 };
     }
-    let result = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
-    if result != DISP_CHANGE_SUCCESSFUL {
-        return Err(DisplayError::ModeChange(result.0));
-    }
+    set_config(
+        Some(&active.paths),
+        Some(&active.modes),
+        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE | SDC_VIRTUAL_MODE_AWARE,
+    )?;
 
     let configuration = query(QDC_ONLY_ACTIVE_PATHS)?;
     for (path, layout) in configuration
