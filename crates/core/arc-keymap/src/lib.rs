@@ -8,6 +8,7 @@
 //! layout decides the character.
 
 pub mod macos;
+pub mod profile;
 pub mod usage;
 pub mod windows;
 

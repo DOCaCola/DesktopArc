@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use arc_identity::{DeviceKey, Fingerprint, PeerRole, SoftwareKey};
+use arc_keymap::profile::{self as keymap, KeyAction};
 use arc_proto::Message;
 use arc_proto::channel::Channel;
 use arc_proto::v1::control_message::Body;
@@ -33,8 +34,8 @@ use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
-    AccessRole, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo, SessionDelegate,
-    SessionState, SignInOption, StreamedDisplayInfo, VideoCodecKind,
+    AccessRole, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo, HostPlatform,
+    SessionDelegate, SessionState, SignInOption, StreamedDisplayInfo, VideoCodecKind,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -51,9 +52,15 @@ pub(crate) enum Request {
     SignInPairedDevice,
     HostDisplay(u32),
     Input(InputEvent),
+    KeyboardProfile(keymap::KeyboardProfile),
     SecureAttention,
     Keyframe(u32),
     Disconnect,
+}
+
+/// The platform this client runs on, for its hello and its keyboard.
+pub(crate) fn client_platform() -> keymap::Platform {
+    if cfg!(target_os = "macos") { keymap::Platform::Mac } else { keymap::Platform::Windows }
 }
 
 pub(crate) fn spawn(id: u64, config: ClientConfig, delegate: Arc<dyn SessionDelegate>, requests: Receiver<Request>) {
@@ -89,6 +96,7 @@ struct Worker {
     transport: Transport,
     host_fingerprint: Fingerprint,
     host_name: String,
+    host_platform: HostPlatform,
     sign_in_options: Vec<SignInOption>,
     challenge: Vec<u8>,
     account: String,
@@ -99,6 +107,10 @@ struct Worker {
     awaiting_keyframe: HashSet<u32>,
     keyframe_requested_at: HashMap<u32, Instant>,
     input: InputEncoder,
+    /// Turns physical keys into host keys, rebuilt when the host's hello names its platform.
+    keyboard: keymap::Keyboard,
+    /// The profile the client set, which replaces the default for the host's platform.
+    chosen_profile: Option<keymap::KeyboardProfile>,
 }
 
 impl Worker {
@@ -129,6 +141,12 @@ impl Worker {
         let signature = sign_description(&key, PeerRole::Client, &offer)?;
         signaling.send(Signal::Offer { sdp: offer, signature })?;
 
+        // Until the host's hello arrives, keys pass through as if both ran the same platform.
+        let client = client_platform();
+        let host_platform = match client {
+            keymap::Platform::Mac => HostPlatform::Mac,
+            keymap::Platform::Windows => HostPlatform::Windows,
+        };
         Ok(Worker {
             id,
             delegate,
@@ -142,6 +160,7 @@ impl Worker {
             runtime,
             transport,
             host_name: String::new(),
+            host_platform,
             sign_in_options: Vec::new(),
             challenge: Vec::new(),
             account: String::new(),
@@ -150,6 +169,8 @@ impl Worker {
             awaiting_keyframe: HashSet::new(),
             keyframe_requested_at: HashMap::new(),
             input: InputEncoder::default(),
+            keyboard: keymap::Keyboard::new(client, client),
+            chosen_profile: None,
         })
     }
 
@@ -205,9 +226,23 @@ impl Worker {
                     ..Default::default()
                 }))?;
             }
-            Request::Input(event) => {
-                let (channel, record) = self.input.encode(event);
-                self.transport.send(channel, record.to_vec())?;
+            Request::Input(InputEvent::Key { usage, down }) => {
+                let actions = self.keyboard.key(usage, down);
+                self.send_key_actions(actions)?;
+            }
+            Request::Input(event @ InputEvent::Button { down: true, .. }) => {
+                let actions = self.keyboard.button_down();
+                self.send_key_actions(actions)?;
+                self.send_input(event)?;
+            }
+            Request::Input(InputEvent::ReleaseAll) => {
+                self.keyboard.release_all();
+                self.send_input(InputEvent::ReleaseAll)?;
+            }
+            Request::Input(event) => self.send_input(event)?,
+            Request::KeyboardProfile(profile) => {
+                self.keyboard.set_profile(profile.clone());
+                self.chosen_profile = Some(profile);
             }
             Request::SecureAttention => self.send_control(Body::SecureAttention(SecureAttention {}))?,
             Request::Keyframe(display) => {
@@ -216,6 +251,22 @@ impl Worker {
                 self.ask_for_keyframe(display);
             }
             Request::Disconnect => bail!("the client disconnected"),
+        }
+        Ok(())
+    }
+
+    fn send_input(&mut self, event: InputEvent) -> anyhow::Result<()> {
+        let (channel, record) = self.input.encode(event);
+        Ok(self.transport.send(channel, record.to_vec())?)
+    }
+
+    fn send_key_actions(&mut self, actions: Vec<KeyAction>) -> anyhow::Result<()> {
+        for action in actions {
+            match action {
+                KeyAction::Down(usage) => self.send_input(InputEvent::Key { usage, down: true })?,
+                KeyAction::Up(usage) => self.send_input(InputEvent::Key { usage, down: false })?,
+                KeyAction::SecureAttention => self.send_control(Body::SecureAttention(SecureAttention {}))?,
+            }
         }
         Ok(())
     }
@@ -334,12 +385,21 @@ impl Worker {
         match body {
             Body::Hello(hello) => {
                 self.host_name = hello.device_name;
+                self.host_platform = match Platform::try_from(hello.platform) {
+                    Ok(Platform::Macos) => HostPlatform::Mac,
+                    _ => HostPlatform::Windows,
+                };
+                self.keyboard = keymap::Keyboard::new(client_platform(), self.host_platform.into());
+                if let Some(profile) = &self.chosen_profile {
+                    self.keyboard.set_profile(profile.clone());
+                }
                 self.sign_in_options = hello.sign_in_methods.into_iter().filter_map(sign_in_option).collect();
             }
             Body::SignInChallenge(challenge) => {
                 self.challenge = challenge.challenge;
                 let host = HostIdentity {
                     name: self.host_name.clone(),
+                    platform: self.host_platform,
                     fingerprint: self.host_fingerprint.to_hex(),
                     fingerprint_display: self.host_fingerprint.display_groups(),
                     short_id: self.host_fingerprint.short_id(),

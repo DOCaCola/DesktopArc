@@ -23,5 +23,6 @@ The workspace builds with Rust 1.100.1 for x86_64-pc-windows-msvc, and clippy an
 | [15](15-arc-input-win.md) | Input injection and SAS | `crates/windows/arc-input-win` | Built |
 | [16](16-arc-agent.md) | Session agent | `crates/windows/arc-agent` | Built |
 | [17](17-arc-host.md) | Windows service | `crates/windows/arc-host` | Built |
+| [18](18-arc-client.md) | Client core, probe, and bindings generator | `crates/core/arc-client`, `crates/tools` | Built |
 
 Status values are Planned, Written, Built, and Tested.

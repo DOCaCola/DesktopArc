@@ -9,6 +9,14 @@ Video encoders on Windows hosts. Design references are [02](../design/02-streami
 - [x] Media Foundation hardware encoder for H.264 and HEVC with low-latency settings, one frame in flight, no B-frames, and a long GOP
 - [x] OpenH264 fallback that loads Cisco's binary, with CPU conversion to I420
 - [x] Encoder probe per adapter in the design's order of preference, and handover to the next encoder on failure
+- [x] Coded size rounded to even dimensions, with the color conversion and OpenH264 cropping odd-sized displays
+
+## Notes from the first end-to-end run
+
+- The NVIDIA Media Foundation encoders reject the B-frame count with E_INVALIDARG, so the encoder sets the B-frame count and GOP size as optional properties and logs a refusal.
+- Errors while opening a Media Foundation encoder name the step that failed.
+- Streams from the NVIDIA H.264 and HEVC encoders decode with ffmpeg and with VideoToolbox on a Mac. They use Main profile, no B-frames, BT.709 limited range, and start with an IDR frame.
+- Text looks soft on idle screens because the first frame of a quiet screen gets the constant bitrate's budget, which the refinement frame below addresses.
 
 ## Later
 
