@@ -59,6 +59,7 @@ pub fn run(stop: Stop, session_changes: Receiver<()>) -> anyhow::Result<()> {
             port: config.signaling_port,
             key_id: key.fingerprint().short_id(),
             os: HostOs::Windows,
+            mac_addresses: Vec::new(),
         };
         Some(Discovery::start(record)?)
     } else {

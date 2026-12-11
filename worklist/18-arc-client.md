@@ -43,4 +43,5 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] `remove_my_access` with `SessionEnd::AccessRemoved`. Tested with arc-probe, and the pairing was restored from a backup afterwards
 - [x] Round trip, loss, and the media route in `StreamStatistics`. The round trip is in microseconds, so LAN values below 1 ms show
 - [x] `request_host_log` with `on_host_log`, one call per host log file. Tested with arc-probe
+- [x] The host's Wake-on-LAN addresses in `SessionState::SignedIn` and `NearbyHostInfo`
 - [ ] ICE restart when the network changes during a session, so a reconnect is needed only when the host is unreachable

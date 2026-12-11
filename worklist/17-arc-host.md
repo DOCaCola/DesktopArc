@@ -24,6 +24,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] Random instance ID for each service start, and Remove My Access with an audit entry
 - [x] Round trip and loss in the host statistics, and the media route in the host log. Tested with arc-probe on this PC, 0.23 to 0.29 ms over IPv6
 - [x] The end of the newest host and agent log for owners, with an audit entry. Tested with arc-probe
+- [x] Wake-on-LAN addresses of the connected Ethernet and Wi-Fi adapters in the TXT record and the sign-in result, without virtual, VPN, and filter adapters. Tested with arc-probe
 
 ## Decisions made while writing
 

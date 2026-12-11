@@ -17,7 +17,7 @@ pub struct MdnsAdvertiser {
 
 impl MdnsAdvertiser {
     /// Starts the responder without any interface. The host calls
-    /// [`MdnsAdvertiser::set_addresses`] once it knows which networks allow advertising.
+    /// [`MdnsAdvertiser::set_network`] once it knows which networks allow advertising.
     pub fn new(record: ServiceRecord) -> Result<MdnsAdvertiser, DiscoveryError> {
         let daemon = ServiceDaemon::new()?;
         daemon.disable_interface(IfKind::All)?;
@@ -40,12 +40,17 @@ impl MdnsAdvertiser {
         }
     }
 
-    /// Advertises on exactly these addresses. An empty list ends advertising
-    /// with goodbye packets.
-    pub fn set_addresses(&mut self, mut addresses: Vec<IpAddr>) -> Result<(), DiscoveryError> {
+    /// Advertises on exactly these addresses, with these adapter addresses
+    /// in the TXT key `mac`. An empty address list ends advertising with
+    /// goodbye packets.
+    pub fn set_network(
+        &mut self,
+        mut addresses: Vec<IpAddr>,
+        mac_addresses: Vec<String>,
+    ) -> Result<(), DiscoveryError> {
         addresses.sort();
         addresses.dedup();
-        if addresses == self.addresses {
+        if addresses == self.addresses && mac_addresses == self.record.mac_addresses {
             return Ok(());
         }
         self.unregister()?;
@@ -56,6 +61,7 @@ impl MdnsAdvertiser {
             self.daemon.enable_interface(IfKind::Addr(*address))?;
         }
         self.addresses = addresses;
+        self.record.mac_addresses = mac_addresses;
         if self.addresses.is_empty() {
             tracing::info!("local network advertising paused, no Private or Domain network");
             return Ok(());

@@ -29,6 +29,8 @@ pub struct HostInfo {
     pub max_displays: u32,
     /// Random for each start of the host, design document 05.
     pub instance_id: u64,
+    /// Adapter addresses for Wake-on-LAN, sent to clients that signed in.
+    pub mac_addresses: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,6 +324,7 @@ impl HostSession {
             retry_after_seconds: 0,
             account_name: account.name.clone(),
             resume_token: token,
+            mac_addresses: self.info.mac_addresses.clone(),
         };
         vec![
             HostAction::Send(Body::SignInResult(result)),

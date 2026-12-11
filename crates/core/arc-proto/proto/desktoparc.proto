@@ -163,6 +163,8 @@ message SignInResult {
   string account_name = 5;
   // Token that lets the client resume within 60 seconds without a new sign-in.
   string resume_token = 6;
+  // The host's adapter addresses for Wake-on-LAN, as six colon-separated hex bytes.
+  repeated string mac_addresses = 7;
 }
 
 // Sent after sign-in. Keeps the host's monitor layout from unauthenticated peers.

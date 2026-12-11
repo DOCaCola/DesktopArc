@@ -30,6 +30,8 @@ pub struct NearbyHostInfo {
     pub port: u16,
     /// IP addresses for `ClientConfig::host`, those on the client's own subnets first.
     pub addresses: Vec<String>,
+    /// The host's adapter addresses for Wake-on-LAN, as six colon-separated hex bytes.
+    pub mac_addresses: Vec<String>,
 }
 
 /// Receives the hosts on the local network. The calls come from the
@@ -113,5 +115,6 @@ fn host_info(host: NearbyHost) -> NearbyHostInfo {
         host_name: host.host_name,
         port: host.port,
         addresses: host.addresses.iter().map(ToString::to_string).collect(),
+        mac_addresses: host.mac_addresses,
     }
 }
