@@ -1,0 +1,12 @@
+[package]
+name = "uniffi-bindgen"
+description = "UniFFI binding generator at the UniFFI version of arc-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+uniffi = { workspace = true, features = ["cli", "cargo-metadata"] }

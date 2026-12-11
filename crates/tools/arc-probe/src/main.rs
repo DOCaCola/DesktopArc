@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Connects to a host through arc-client, signs in with a host account,
+//! streams one monitor for a while, and writes the received video to a file.
+//!
+//! The password comes from the `ARC_PASSWORD` environment variable, so it
+//! stays out of the command line and the shell history.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use arc_client::video::arc_client_set_video_sink;
+use arc_client::{
+    ClientConfig, ClientSession, CursorImage, CursorPlacement, SessionDelegate, SessionState, StreamedDisplayInfo,
+};
+use clap::Parser;
+use crossbeam_channel::{RecvTimeoutError, Sender};
+
+/// Time each step before streaming may take.
+const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Parser)]
+struct Args {
+    /// Host name or IP address.
+    host: String,
+    #[arg(long, default_value_t = arc_proto::DEFAULT_SIGNALING_PORT)]
+    port: u16,
+    /// Account on the host. The password comes from ARC_PASSWORD.
+    #[arg(long)]
+    user: String,
+    /// Index of the host monitor to stream.
+    #[arg(long, default_value_t = 0)]
+    monitor: u32,
+    /// Seconds to stream.
+    #[arg(long, default_value_t = 10)]
+    seconds: u64,
+    /// File for the received video in Annex B.
+    #[arg(long)]
+    output: Option<PathBuf>,
+    /// File with the probe's device key, created on first use.
+    #[arg(long, default_value = "arc-probe.key")]
+    key: PathBuf,
+    /// Hex fingerprint of the host key, which the probe prints on first use.
+    #[arg(long)]
+    pin: Option<String>,
+    /// Offer H.264 only.
+    #[arg(long)]
+    h264_only: bool,
+    /// Moves the host pointer across the middle of the display once video runs.
+    #[arg(long)]
+    move_pointer: bool,
+}
+
+/// Forwards states to the main thread and prints cursor updates.
+struct Printer {
+    states: Sender<SessionState>,
+}
+
+impl SessionDelegate for Printer {
+    fn on_state(&self, state: SessionState) {
+        let _ = self.states.send(state);
+    }
+
+    fn on_cursor_image(&self, image: CursorImage) {
+        println!(
+            "cursor shape {:016x}: {}x{}, hotspot {},{}, inverting {}",
+            image.hash,
+            image.width,
+            image.height,
+            image.hotspot_x,
+            image.hotspot_y,
+            !image.inversion_mask.is_empty()
+        );
+    }
+
+    fn on_cursor_cached(&self, hash: u64) {
+        println!("cursor shape {hash:016x} again");
+    }
+
+    fn on_cursor_position(&self, _position: CursorPlacement) {}
+
+    fn on_error(&self, message: String) {
+        println!("host error: {message}");
+    }
+}
+
+#[derive(Default)]
+struct VideoStats {
+    file: Option<File>,
+    frames: u64,
+    keyframes: u64,
+    bytes: u64,
+    codec: u32,
+    first_at: Option<Instant>,
+}
+
+static VIDEO: OnceLock<Mutex<VideoStats>> = OnceLock::new();
+
+unsafe extern "C" fn on_video(
+    _context: *mut c_void,
+    _display: u32,
+    codec: u32,
+    keyframe: bool,
+    _capture_us: u64,
+    data: *const u8,
+    len: usize,
+) {
+    // arc-client passes an access unit that stays valid for the call.
+    let data = unsafe { std::slice::from_raw_parts(data, len) };
+    let mut stats = VIDEO.get().expect("the sink is set after the stats").lock().unwrap();
+    stats.first_at.get_or_insert_with(Instant::now);
+    stats.frames += 1;
+    stats.keyframes += u64::from(keyframe);
+    stats.bytes += len as u64;
+    stats.codec = codec;
+    if let Some(file) = stats.file.as_mut() {
+        if let Err(error) = file.write_all(data) {
+            eprintln!("video file write failed: {error}");
+            stats.file = None;
+        }
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
+    let args = Args::parse();
+    let password = std::env::var("ARC_PASSWORD").context("set ARC_PASSWORD to the account's password")?;
+    let file = args.output.as_deref().map(File::create).transpose().context("the output file cannot be created")?;
+    let _ = VIDEO.set(Mutex::new(VideoStats { file, ..Default::default() }));
+
+    let (states_tx, states) = crossbeam_channel::unbounded();
+    let config = ClientConfig {
+        host: args.host.clone(),
+        port: args.port,
+        key_path: args.key.to_string_lossy().into_owned(),
+        device_name: "arc-probe".into(),
+        pinned_fingerprint: args.pin.clone(),
+        hevc: !args.h264_only,
+    };
+    let session = ClientSession::connect(config, Arc::new(Printer { states: states_tx }));
+    arc_client_set_video_sink(session.id(), Some(on_video), std::ptr::null_mut());
+
+    let mut stop_at: Option<Instant> = None;
+    let mut leaving = false;
+    let outcome = loop {
+        let wait = stop_at.map_or(STEP_TIMEOUT, |at| at.saturating_duration_since(Instant::now()));
+        let state = match states.recv_timeout(wait) {
+            Ok(state) => state,
+            Err(RecvTimeoutError::Timeout) if !leaving => {
+                leaving = true;
+                stop_at = Some(Instant::now() + Duration::from_secs(5));
+                session.disconnect();
+                continue;
+            }
+            Err(_) => break Err(anyhow::anyhow!("the session did not close")),
+        };
+        match state {
+            SessionState::Connecting => println!("connecting to {}:{}", args.host, args.port),
+            SessionState::AwaitingSignIn { host, options } => {
+                println!("host {} ({}), sign-in options {options:?}", host.name, host.short_id);
+                if host.first_use {
+                    println!("first use, fingerprint {}", host.fingerprint_display);
+                    println!("pin with --pin {}", host.fingerprint);
+                }
+                session.sign_in(args.user.clone(), password.clone(), false);
+            }
+            SessionState::SignInFailed { message, retry_after_seconds } => {
+                session.disconnect();
+                break Err(anyhow::anyhow!("sign-in failed: {message} (retry after {retry_after_seconds} s)"));
+            }
+            SessionState::SignedIn { account, role, monitors } => {
+                println!("signed in as {account} ({role:?})");
+                for monitor in &monitors {
+                    println!(
+                        "  monitor {}: {} {}x{} at {},{}{}",
+                        monitor.index,
+                        monitor.name,
+                        monitor.width,
+                        monitor.height,
+                        monitor.x,
+                        monitor.y,
+                        if monitor.primary { ", primary" } else { "" }
+                    );
+                }
+                session.request_host_display(args.monitor);
+            }
+            SessionState::Streaming { displays, notice } => {
+                for display in &displays {
+                    println!(
+                        "streaming display {}: {:?} {}x{} @ {} mHz from {}",
+                        display.display,
+                        display.codec,
+                        display.width,
+                        display.height,
+                        display.refresh_mhz,
+                        display.encoder
+                    );
+                }
+                if !notice.is_empty() {
+                    println!("notice: {notice}");
+                }
+                if stop_at.is_none() {
+                    stop_at = Some(Instant::now() + Duration::from_secs(args.seconds));
+                    if let (true, Some(display)) = (args.move_pointer, displays.first()) {
+                        move_pointer(&session, display);
+                    }
+                }
+            }
+            SessionState::Closed { reason } => {
+                println!("closed: {reason}");
+                break Ok(());
+            }
+        }
+    };
+
+    let stats = VIDEO.get().expect("set above").lock().unwrap();
+    let seconds = stats.first_at.map_or(0.0, |at| at.elapsed().as_secs_f64());
+    println!(
+        "video: {} frames, {} keyframes, {} bytes, codec {}, {:.1} frames/s, {:.0} kbit/s",
+        stats.frames,
+        stats.keyframes,
+        stats.bytes,
+        stats.codec,
+        stats.frames as f64 / seconds.max(0.001),
+        stats.bytes as f64 * 8.0 / 1000.0 / seconds.max(0.001)
+    );
+    if stats.frames == 0 {
+        bail!("no video arrived");
+    }
+    outcome
+}
+
+/// Moves the pointer from a quarter to three quarters of the width along the middle.
+fn move_pointer(session: &ClientSession, display: &StreamedDisplayInfo) {
+    for step in 0..=20u16 {
+        session.send_pointer(display.display, 16_384 + step * 1_638, 32_768);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}

@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// Video sink of the DesktopArc client core. The rest of the API comes from
+// the UniFFI bindings.
+
+#ifndef ARC_CLIENT_H
+#define ARC_CLIENT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Receives one access unit in Annex B on the session's thread.
+// codec is 1 for H.264 and 2 for HEVC. capture_us is the host's capture time
+// in microseconds. data is valid only during the call. Frames of a display
+// start with a keyframe, and after packet loss the next frame delivered is
+// a keyframe again.
+typedef void (*ArcVideoCallback)(void *context, uint32_t display, uint32_t codec, bool keyframe,
+                                 uint64_t capture_us, const uint8_t *data, size_t len);
+
+// Sets the video sink of the session with this ID (ClientSession.id()), or
+// removes it when callback is NULL. After the call returns, the previous sink
+// receives no more frames. The session removes its sink before it reports
+// the closed state. The callback must not call this function.
+void arc_client_set_video_sink(uint64_t session_id, ArcVideoCallback callback, void *context);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

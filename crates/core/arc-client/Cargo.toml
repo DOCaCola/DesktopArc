@@ -1,0 +1,30 @@
+[package]
+name = "arc-client"
+description = "DesktopArc client core for the native Mac and Windows clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# The Mac client links the static library into an XCFramework, and
+# uniffi-bindgen reads the interface from the library file.
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+arc-identity.workspace = true
+arc-proto.workspace = true
+arc-session.workspace = true
+arc-transport.workspace = true
+crossbeam-channel.workspace = true
+futures-util.workspace = true
+rustls.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+uniffi.workspace = true
+x509-cert.workspace = true
