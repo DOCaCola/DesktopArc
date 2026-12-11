@@ -7,6 +7,7 @@
 //! every platform. Windows hosts inject scan codes, so the host's keyboard
 //! layout decides the character.
 
+pub mod macos;
 pub mod usage;
 pub mod windows;
 
