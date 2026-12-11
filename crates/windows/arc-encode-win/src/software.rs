@@ -17,10 +17,11 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
-use crate::{EncodeError, EncodedFrame, EncoderSettings, VideoEncoder};
+use crate::{EncodeError, EncodedFrame, EncoderSettings, FrameKind, REFINEMENT_BITRATE_FACTOR, VideoEncoder};
 
 pub struct OpenH264Encoder {
     encoder: Encoder,
+    bitrate_kbps: u32,
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
     /// Encoded size. The staging texture has the captured size, and
@@ -65,6 +66,7 @@ impl OpenH264Encoder {
         let (width, height) = settings.coded_size();
         Ok(OpenH264Encoder {
             encoder,
+            bitrate_kbps: settings.bitrate_kbps,
             context: context.clone(),
             staging: staging.expect("CreateTexture2D succeeded without a texture"),
             width,
@@ -89,6 +91,17 @@ impl OpenH264Encoder {
         }
         Ok(())
     }
+
+    fn apply_bitrate(&mut self, kbps: u32) -> Result<(), EncodeError> {
+        let mut info = SBitrateInfo { iLayer: SPATIAL_LAYER_ALL, iBitrate: (kbps * 1000) as i32 };
+        let result = unsafe {
+            self.encoder.raw_api().set_option(ENCODER_OPTION_BITRATE, (&mut info as *mut SBitrateInfo).cast())
+        };
+        if result != 0 {
+            return Err(EncodeError::OpenH264(format!("bitrate change returned {result}")));
+        }
+        Ok(())
+    }
 }
 
 impl VideoEncoder for OpenH264Encoder {
@@ -108,19 +121,28 @@ impl VideoEncoder for OpenH264Encoder {
         &mut self,
         frame: &ID3D11Texture2D,
         capture_us: u64,
-        force_keyframe: bool,
+        kind: FrameKind,
     ) -> Result<Vec<EncodedFrame>, EncodeError> {
         let encode_start_us = arc_ipc_win::clock::now_micros();
         self.read_back(frame)?;
-        if force_keyframe {
-            self.encoder.force_intra_frame();
+        match kind {
+            FrameKind::Regular => {}
+            FrameKind::Keyframe => self.encoder.force_intra_frame(),
+            FrameKind::Refinement => self.apply_bitrate(self.bitrate_kbps * REFINEMENT_BITRATE_FACTOR)?,
         }
         let source = BgraSliceU8::new(&self.pixels, (self.width as usize, self.height as usize));
         let yuv = YUVBuffer::from_rgb_source(source);
-        let bitstream = self.encoder.encode(&yuv).map_err(openh264_error)?;
-        let keyframe = matches!(bitstream.frame_type(), FrameType::IDR | FrameType::I);
-        let skipped = matches!(bitstream.frame_type(), FrameType::Skip);
-        let data = bitstream.to_vec();
+        let encoded = self
+            .encoder
+            .encode(&yuv)
+            .map(|bitstream| (bitstream.frame_type(), bitstream.to_vec()))
+            .map_err(openh264_error);
+        if kind == FrameKind::Refinement {
+            self.apply_bitrate(self.bitrate_kbps)?;
+        }
+        let (frame_type, data) = encoded?;
+        let keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
+        let skipped = matches!(frame_type, FrameType::Skip);
         if skipped || data.is_empty() {
             return Ok(Vec::new());
         }
@@ -134,13 +156,8 @@ impl VideoEncoder for OpenH264Encoder {
     }
 
     fn set_bitrate(&mut self, kbps: u32) -> Result<(), EncodeError> {
-        let mut info = SBitrateInfo { iLayer: SPATIAL_LAYER_ALL, iBitrate: (kbps * 1000) as i32 };
-        let result = unsafe {
-            self.encoder.raw_api().set_option(ENCODER_OPTION_BITRATE, (&mut info as *mut SBitrateInfo).cast())
-        };
-        if result != 0 {
-            return Err(EncodeError::OpenH264(format!("bitrate change returned {result}")));
-        }
+        self.apply_bitrate(kbps)?;
+        self.bitrate_kbps = kbps;
         Ok(())
     }
 }

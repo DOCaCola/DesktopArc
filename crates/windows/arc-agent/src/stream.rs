@@ -6,6 +6,10 @@
 //! adapter that owns the output. The thread keeps the newest captured frame
 //! until the frame rate limit and the service's send budget let it through,
 //! so a paused or limited stream always encodes the latest picture.
+//!
+//! Once the screen stops changing, the thread encodes the last picture again
+//! as one refinement frame, so text turns sharp. A keyframe request while the
+//! screen stays unchanged encodes the last picture as a keyframe right away.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -15,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use arc_capture_dxgi::pointer::CursorImage;
 use arc_capture_dxgi::{CaptureError, Captured, Duplicator, PointerPosition, desktop};
-use arc_encode_win::{Candidate, EncodeError, EncoderSettings, VideoEncoder};
+use arc_encode_win::{Candidate, EncodeError, EncoderSettings, FrameKind, VideoEncoder};
 use arc_ipc_win::IpcError;
 use arc_ipc_win::ring::{FrameRecord, RecordKind};
 use arc_proto::v1::agent_event::Body as Event;
@@ -32,6 +36,8 @@ use crate::Shared;
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const CAPTURE_WAIT_MS: u32 = 100;
 const REOPEN_DELAY: Duration = Duration::from_secs(1);
+/// Time without a new frame before the refinement frame.
+const REFINEMENT_DELAY: Duration = Duration::from_millis(250);
 /// Cursor shapes the client keeps, design document 11.
 const CLIENT_SHAPE_CACHE: usize = 64;
 /// Encode times kept for the statistics.
@@ -113,6 +119,17 @@ struct Stream {
     encoder_name: String,
 }
 
+/// Frames of one capture session.
+#[derive(Default)]
+struct Frames {
+    /// The newest captured frame that the encoder has not seen, with its capture time.
+    pending: Option<(ID3D11Texture2D, u64)>,
+    /// The last encoded picture, which stays on screen until a new frame arrives.
+    shown: Option<ID3D11Texture2D>,
+    /// The shown picture went out as a refinement frame.
+    refined: bool,
+}
+
 impl Stream {
     fn run(mut self, commands: Receiver<StreamCommand>) {
         if let Err(error) = desktop::attach_to_input_desktop() {
@@ -169,15 +186,15 @@ impl Stream {
     ) -> bool {
         self.announce(encoder.as_ref());
         self.force_keyframe = true;
-        let mut pending: Option<(ID3D11Texture2D, u64)> = None;
+        let mut frames = Frames::default();
         loop {
             if !self.apply_commands(commands, encoder.as_mut()) {
                 return true;
             }
-            match duplicator.next_frame(self.wait_ms(pending.is_some())) {
+            match duplicator.next_frame(self.wait_ms(frames.pending.is_some())) {
                 Ok(Some(captured)) => {
                     if let Some(frame) = self.on_captured(captured, duplicator.size()) {
-                        pending = Some(frame);
+                        frames.pending = Some(frame);
                     }
                 }
                 Ok(None) => {}
@@ -187,9 +204,8 @@ impl Stream {
                     return false;
                 }
             }
-            if self.due(pending.is_some()) {
-                let (texture, capture_us) = pending.take().expect("a due frame is pending");
-                if let Err(error) = self.encode(encoder.as_mut(), &texture, capture_us) {
+            if let Some((texture, capture_us, kind)) = self.next_job(&mut frames) {
+                if let Err(error) = self.encode(encoder.as_mut(), &texture, capture_us, kind) {
                     tracing::warn!(%error, encoder = encoder.name(), "encoder failed, trying the next one");
                     let Some((next, index)) = self.open_encoder(&duplicator, candidates, *candidate_index + 1) else {
                         self.shared.events.error(ErrorCode::EncoderFailed, self.target.display, format!("{error}"));
@@ -247,14 +263,43 @@ impl Stream {
         (self.frame_rate_limit > 0).then(|| Duration::from_micros(1_000_000 / self.frame_rate_limit as u64))
     }
 
-    /// A pending frame goes to the encoder unless capture is paused or the
-    /// frame rate limit holds it back.
-    fn due(&self, has_pending: bool) -> bool {
-        let interval_passed = match (self.frame_interval(), self.last_encode) {
-            (Some(interval), Some(last)) => last.elapsed() >= interval,
-            _ => true,
-        };
-        has_pending && !self.paused && interval_passed
+    /// The frame the encoder takes next and how it codes it. Nothing goes to
+    /// the encoder while capture is paused. A pending frame waits for the
+    /// frame rate limit. Without one, a keyframe request or the refinement
+    /// encodes the shown picture again, stamped with the current time.
+    fn next_job(&mut self, frames: &mut Frames) -> Option<(ID3D11Texture2D, u64, FrameKind)> {
+        if self.paused {
+            return None;
+        }
+        if frames.pending.is_some() {
+            let interval_passed = match (self.frame_interval(), self.last_encode) {
+                (Some(interval), Some(last)) => last.elapsed() >= interval,
+                _ => true,
+            };
+            if !interval_passed {
+                return None;
+            }
+            let (texture, capture_us) = frames.pending.take().expect("a frame is pending");
+            frames.shown = Some(texture.clone());
+            frames.refined = false;
+            return Some((texture, capture_us, self.take_keyframe_request()));
+        }
+        let shown = frames.shown.clone()?;
+        let now_us = arc_ipc_win::clock::now_micros();
+        if self.force_keyframe {
+            frames.refined = false;
+            return Some((shown, now_us, self.take_keyframe_request()));
+        }
+        let quiet = self.last_encode.is_some_and(|last| last.elapsed() >= REFINEMENT_DELAY);
+        if quiet && !frames.refined {
+            frames.refined = true;
+            return Some((shown, now_us, FrameKind::Refinement));
+        }
+        None
+    }
+
+    fn take_keyframe_request(&mut self) -> FrameKind {
+        if std::mem::take(&mut self.force_keyframe) { FrameKind::Keyframe } else { FrameKind::Regular }
     }
 
     /// Waits for the next captured frame, or only until the frame rate limit
@@ -376,10 +421,10 @@ impl Stream {
         encoder: &mut dyn VideoEncoder,
         texture: &ID3D11Texture2D,
         capture_us: u64,
+        kind: FrameKind,
     ) -> Result<(), EncodeError> {
         self.last_encode = Some(Instant::now());
-        let force_keyframe = std::mem::take(&mut self.force_keyframe);
-        let frames = encoder.encode(texture, capture_us, force_keyframe)?;
+        let frames = encoder.encode(texture, capture_us, kind)?;
         for frame in frames {
             self.encode_us.push(frame.encode_end_us.saturating_sub(frame.encode_start_us));
             self.frames += 1;

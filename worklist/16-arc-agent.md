@@ -7,6 +7,7 @@ The session agent in the console session. Design references are [03](../design/0
 - [x] Startup with the pipe and ring names from the service, and a ready event with the monitor list
 - [x] Display topology for host displays and virtual displays only, and restore on request
 - [x] Capture and encode loop per streamed display with frame admission, the frame rate limit, keyframe requests, and bitrate changes
+- [x] One refinement frame 250 ms after the screen stops changing, and keyframes for requests on an unchanged screen
 - [x] Re-attachment to the input desktop on access loss
 - [x] Cursor shapes sent once by hash, positions with the last applied pointer sequence
 - [x] Input injection on the input desktop

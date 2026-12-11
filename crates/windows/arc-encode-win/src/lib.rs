@@ -60,6 +60,23 @@ impl EncoderSettings {
     }
 }
 
+/// How the encoder codes a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKind {
+    /// Rate control picks the quantizer.
+    Regular,
+    /// A keyframe, for a new stream or after loss.
+    Keyframe,
+    /// The unchanged screen again at [`REFINEMENT_BITRATE_FACTOR`] times the
+    /// bitrate, once the screen stopped changing, so text turns sharp, design document 04.
+    Refinement,
+}
+
+/// Bitrate of a refinement frame relative to the stream's bitrate. Hardware
+/// encoders in constant bitrate mode ignore a quantizer per frame, so a
+/// refinement raises the bitrate for one frame, and its size follows the link's speed.
+pub const REFINEMENT_BITRATE_FACTOR: u32 = 16;
+
 pub trait VideoEncoder {
     fn name(&self) -> &str;
 
@@ -74,7 +91,7 @@ pub trait VideoEncoder {
         &mut self,
         frame: &ID3D11Texture2D,
         capture_us: u64,
-        force_keyframe: bool,
+        kind: FrameKind,
     ) -> Result<Vec<EncodedFrame>, EncodeError>;
 
     fn set_bitrate(&mut self, kbps: u32) -> Result<(), EncodeError>;
