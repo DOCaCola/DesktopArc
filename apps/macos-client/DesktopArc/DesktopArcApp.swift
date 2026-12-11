@@ -66,6 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startLogging()
         AppSettings.registerDefaults()
         CrashReports.shared.start()
+        HostClipboard.removeCachedFiles()
         computers = ComputerStore()
         sync = ComputerSync(store: computers)
         windows = SessionWindows(computers: computers, nearby: nearby, fileTransfers: fileTransfers)

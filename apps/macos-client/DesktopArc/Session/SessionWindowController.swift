@@ -377,7 +377,16 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         transfers.session = session
         self.transfers = transfers
         // Clipboard changes before the sign-in wait in the core until it completes.
-        clipboard = ClipboardSharing(session: session, host: hostClipboard, settings: menuState.clipboard)
+        let clipboard = ClipboardSharing(
+            session: session,
+            host: hostClipboard,
+            settings: menuState.clipboard,
+            fileSettings: menuState.fileTransfer
+        )
+        clipboard.onMessage = { [weak self] message in
+            self?.showMessage(message)
+        }
+        self.clipboard = clipboard
         // The core sends the settings after sign-in and after every resume.
         applyVideoSettings()
         session.setAudioSettings(settings: menuState.sound.audioSettings)
@@ -1019,6 +1028,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menuState.fileTransfer = settings
         computer.fileTransfer = settings
         session?.setFileOptions(options: settings.options)
+        clipboard?.setFileSettings(settings)
         if menuState.isSaved {
             computers.update(computer.id) { $0.fileTransfer = settings }
         }
@@ -1045,28 +1055,39 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     /// Tells the user about the transfers of this session while its window
     /// is open. A transfer to the host brings up the transfers window, which
-    /// leaves the keyboard with the session.
+    /// leaves the keyboard with the session. Files on the clipboard travel
+    /// while someone pastes, so only their failures show.
     private func showFileTransfer(_ item: FileTransferItem, _ update: FileTransferUpdate) {
-        switch (update, item.isIncoming) {
-        case (.started, false):
+        switch (update, item.isIncoming, item.isClipboard) {
+        case (.failed(let message), true, true):
+            showMessage("The files from the host's clipboard did not arrive, because \(message).")
+        case (.failed(let message), false, true):
+            showMessage("The files the host pasted were not sent, because \(message).")
+        case (_, _, true):
+            break
+        case (.started, false, false):
             onShowFileTransfers?()
-        case (.started, true):
+        case (.started, true, false):
             showOverlay("Receiving \(item.title)", fontSize: 15)
-        case (.finished, true):
+        case (.finished, true, false):
             showOverlay("\(item.title) arrived in \(AppSettings.fileReceiveFolderURL.lastPathComponent)", fontSize: 15)
-        case (.finished, false):
+        case (.finished, false, false):
             showOverlay("Sent \(item.title)", fontSize: 15)
-        case (.failed(let message), true):
+        case (.failed(let message), true, false):
             showMessage("\(item.title) did not arrive, because \(message).")
-        case (.failed(let message), false):
+        case (.failed(let message), false, false):
             showMessage("\(item.title) was not sent, because \(message).")
-        case (.progress, _), (.cancelled, _):
+        case (.progress, _, false), (.cancelled, _, false):
             break
         }
     }
 
     fileprivate func placeHostClipboard(_ offer: HostOffer) {
         clipboard?.place(offer)
+    }
+
+    fileprivate func placeHostFiles(of offer: HostOffer, list: HostFileList) {
+        clipboard?.placeFiles(of: offer, list: list)
     }
 
     fileprivate func hostPastes(sequence: UInt64, mimes: [String]) {
@@ -1917,13 +1938,25 @@ private final class SessionEvents: SessionDelegate {
         hostClipboard.cancelled(sequence: sequence)
     }
 
+    func onClipboardFiles(sequence: UInt64, files: HostFileList) {
+        guard let offer = hostClipboard.receivedFiles(files, sequence: sequence) else { return }
+        deliver { $0.placeHostFiles(of: offer, list: files) }
+    }
+
+    func onHostFilesUnavailable(request: UInt64, message: String) {
+        hostClipboard.unavailable(request: request)
+        deliver { $0.showMessage("The files from the host's clipboard did not arrive, because \(message).") }
+    }
+
     func onClipboardRead(sequence: UInt64, mimes: [String]) {
         deliver { $0.hostPastes(sequence: sequence, mimes: mimes) }
     }
 
     /// Transfers reach the app's list also after the window closed, since
-    /// the end of the session ends them.
+    /// the end of the session ends them. Fetches of the host's clipboard
+    /// files learn of their transfer at once, since a paste may be waiting for it.
     func onFileTransfer(transfer: FileTransferId, update: FileTransferUpdate) {
+        hostClipboard.update(update, of: transfer)
         DispatchQueue.main.async { [transfers] in
             MainActor.assumeIsolated {
                 transfers.apply(update, to: transfer)

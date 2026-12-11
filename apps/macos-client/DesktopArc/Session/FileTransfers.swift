@@ -20,6 +20,8 @@ final class FileTransferItem: Identifiable {
     let totalBytes: UInt64
     /// Symbolic links inside the folders sent to the host, which stay behind.
     let skipped: [String]
+    /// The transfer brings files on the clipboard that an app on the other side pastes.
+    let isClipboard: Bool
     @ObservationIgnored let owner: SessionTransfers
     var bytes: UInt64 = 0
     var state = State.running
@@ -29,11 +31,19 @@ final class FileTransferItem: Identifiable {
     var bytesPerSecond: Double?
     @ObservationIgnored private var lastProgress: (date: Date, bytes: UInt64)?
 
-    init(transfer: FileTransferId, names: [String], totalBytes: UInt64, skipped: [String], owner: SessionTransfers) {
+    init(
+        transfer: FileTransferId,
+        names: [String],
+        totalBytes: UInt64,
+        skipped: [String],
+        isClipboard: Bool,
+        owner: SessionTransfers
+    ) {
         self.transfer = transfer
         self.names = names
         self.totalBytes = totalBytes
         self.skipped = skipped
+        self.isClipboard = isClipboard
         self.owner = owner
     }
 
@@ -76,8 +86,15 @@ final class FileTransferList {
     var hasEnded: Bool { items.contains { $0.state != .running } }
 
     fileprivate func apply(_ update: FileTransferUpdate, to transfer: FileTransferId, from owner: SessionTransfers) -> FileTransferItem? {
-        if case .started(let names, let totalBytes, let skipped) = update {
-            let item = FileTransferItem(transfer: transfer, names: names, totalBytes: totalBytes, skipped: skipped, owner: owner)
+        if case .started(let names, let totalBytes, let skipped, let request) = update {
+            let item = FileTransferItem(
+                transfer: transfer,
+                names: names,
+                totalBytes: totalBytes,
+                skipped: skipped,
+                isClipboard: request != nil,
+                owner: owner
+            )
             items.insert(item, at: 0)
             return item
         }
@@ -182,7 +199,7 @@ private struct FileTransferRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: item.isIncoming ? "arrow.down.circle" : "arrow.up.circle")
+            Image(systemName: icon)
                 .font(.title2)
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 3) {
@@ -210,7 +227,7 @@ private struct FileTransferRow: View {
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderless)
                     .help("Cancel the transfer")
-            case .finished where item.isIncoming:
+            case .finished where item.isIncoming && !item.isClipboard:
                 Button("Show in Finder", systemImage: "magnifyingglass.circle.fill") {
                     NSWorkspace.shared.activateFileViewerSelecting(item.receivedItems)
                 }
@@ -228,8 +245,21 @@ private struct FileTransferRow: View {
         if case .failed = item.state { true } else { false }
     }
 
+    private var icon: String {
+        switch (item.isClipboard, item.isIncoming) {
+        case (true, _): "doc.on.clipboard"
+        case (false, true): "arrow.down.circle"
+        case (false, false): "arrow.up.circle"
+        }
+    }
+
     private var detail: String {
-        let direction = item.isIncoming ? "From \(item.computerName)" : "To \(item.computerName)"
+        let direction = switch (item.isClipboard, item.isIncoming) {
+        case (true, true): "Pasted from \(item.computerName)"
+        case (true, false): "Pasted on \(item.computerName)"
+        case (false, true): "From \(item.computerName)"
+        case (false, false): "To \(item.computerName)"
+        }
         let total = Self.size(item.totalBytes)
         switch item.state {
         case .running:
