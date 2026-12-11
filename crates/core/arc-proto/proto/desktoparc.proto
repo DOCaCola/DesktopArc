@@ -1036,6 +1036,11 @@ message UserCommand {
     bool shutdown = 5;
     // Files the host user copied, to share with the client.
     ClipboardFiles share_files = 6;
+    // Shows an attended request to the person signed in at the console.
+    ApprovalPrompt ask_approval = 7;
+    // Closes the dialog of this request without an answer, as when the
+    // request timed out or the client left.
+    uint64 close_approval = 8;
   }
 }
 
@@ -1077,7 +1082,38 @@ message UserEvent {
     // them, because the agent runs as SYSTEM and does not see the formats
     // File Explorer puts there.
     ClipboardFiles copied_files = 5;
+    // The person at the console answered an attended request.
+    ApprovalReply approval_reply = 6;
   }
+}
+
+// An attended request, design document 06. The helper shows it in a dialog
+// on the signed-in user's desktop.
+message ApprovalPrompt {
+  // Numbers the requests, so a late reply to an older one is dropped.
+  uint64 request = 1;
+  string requester_name = 2;
+  // The client's device name from its hello.
+  string device_name = 3;
+  // The client's key fingerprint in the form for comparison by people.
+  string fingerprint = 4;
+  // The client asks to control the host, otherwise only to watch.
+  bool control = 5;
+  // Seconds until the host declines the unanswered request.
+  uint32 seconds = 6;
+}
+
+enum ApprovalChoice {
+  APPROVAL_CHOICE_UNSPECIFIED = 0;
+  APPROVAL_CHOICE_ALLOW = 1;
+  // Allows a request for control only to watch.
+  APPROVAL_CHOICE_ALLOW_VIEW_ONLY = 2;
+  APPROVAL_CHOICE_DECLINE = 3;
+}
+
+message ApprovalReply {
+  uint64 request = 1;
+  ApprovalChoice choice = 2;
 }
 
 // Files the host user copied, design document 16. The helper reads their

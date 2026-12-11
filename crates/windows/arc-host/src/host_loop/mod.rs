@@ -8,6 +8,7 @@
 //! runs at a time. A second client gets a busy answer, and a new connection
 //! from the client of the running session replaces that session.
 
+mod approval;
 mod control;
 mod display;
 mod files;
@@ -41,6 +42,7 @@ use crossbeam_channel::{Receiver, select};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 
+use self::approval::PendingApproval;
 use crate::agent::{AgentCommands, AgentNotice, MediaSink};
 use crate::audit::AuditLog;
 use crate::auth::WindowsAuthenticator;
@@ -139,6 +141,8 @@ struct Session {
     file_refusals: FileTransfers,
     /// Transfers the user helper runs, as (host sends, transfer number).
     running_transfers: Vec<(bool, u64)>,
+    /// The attended request the person at the console decides on.
+    approval: Option<PendingApproval>,
 }
 
 impl Session {
@@ -176,7 +180,10 @@ pub struct HostLoop {
     media: Arc<MediaSink>,
     /// Commands for the arc-user helper, and whether one runs.
     user: UserCommands,
-    user_ready: bool,
+    /// The console session of the running arc-user helper.
+    user_session: Option<u32>,
+    /// Numbers the attended requests.
+    approval_requests: u64,
     agent_ready: Option<AgentReady>,
     agent_started_before: bool,
     monitors: Vec<HostMonitor>,
@@ -222,7 +229,8 @@ impl HostLoop {
             agent,
             media,
             user,
-            user_ready: false,
+            user_session: None,
+            approval_requests: 0,
             agent_ready: None,
             agent_started_before: false,
             monitors: Vec::new(),
@@ -383,6 +391,7 @@ impl HostLoop {
                 message: "nobody is signed in on the host".into(),
             }),
             running_transfers: Vec::new(),
+            approval: None,
         })
     }
 
@@ -397,6 +406,9 @@ impl HostLoop {
         let now = Instant::now();
         let was_signed_in = session.signed_in();
         session.host.end();
+        if let Some(approval) = &session.approval {
+            self.user.send(UserCommand::CloseApproval(approval.request));
+        }
         if was_signed_in {
             self.agent.send(Command::StopStream(true));
             self.agent.send(Command::StopAudio(true));
@@ -440,6 +452,7 @@ impl HostLoop {
         }
         self.limiter.purge(now);
         self.resume.purge(now);
+        self.check_approval(now);
         self.check_session_limits(now);
     }
 

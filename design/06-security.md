@@ -50,8 +50,9 @@ A client without an account on the host can ask the person signed in there to al
 
 - The request names the asking person, as their client account names them, and asks either to control the host or only to watch it. The host shows a dialog on the console session's desktop with that name, the client's device name from its hello, the short form of the client's key fingerprint, and what the request asks for.
 - The person allows or declines. A request for control can also be allowed for watching only. The session gets the controller role or the viewer role, never the owner role, and the method never pairs the device.
-- The dialog closes after 60 seconds without an answer, which the client gets as a decline. The host shows one request at a time and declines others while one is open.
+- The dialog closes after 60 seconds without an answer, which the client gets as a decline. The host shows one request at a time and declines others while one is open. A Windows host serves one session at a time, so a second client gets the busy answer while a request is open.
 - No one signed in at the console, or a locked console, ends the request with its own failure, no one present, since there is no one to ask.
+- On a Windows host the arc-user helper shows the request as a task dialog on the signed-in user's desktop, on top of other windows, with Decline as the default button and the seconds left in its footer. Escape and the close button decline. The asking name and the device name come from the client, so the dialog shows each on one line with at most 64 characters. An allowed session signs in as the user of the console session, and the host reads the lock state and that user from the console session's information.
 - A decline counts toward the rate limit, so a client cannot keep bringing up the dialog. The audit log records each request with the asking name, the device, and the answer.
 - The method is a host setting, on by default, because the person at the host decides each request. A resumed session needs no new approval, since the resume token carries the role.
 

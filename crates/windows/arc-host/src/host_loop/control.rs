@@ -197,7 +197,13 @@ impl HostLoop {
             computer_in_use,
         };
         let actions = session.host.handle(message, &mut services, clock::now_micros());
-        let may_control = session.host.may_control();
+        self.session_actions(could_control, actions);
+    }
+
+    /// Carries out the session's actions, and lets the clipboard, file
+    /// transfer, and the microphone follow a change of input control.
+    pub(super) fn session_actions(&mut self, could_control: bool, actions: Vec<HostAction>) {
+        let may_control = self.session.as_ref().is_some_and(|session| session.host.may_control());
         for action in actions {
             self.host_action(action);
         }
@@ -258,13 +264,7 @@ impl HostLoop {
             HostAction::GamepadRemoved(index) => {
                 tracing::warn!(index, "controller removed on a host without virtual controllers")
             }
-            // The host does not list attended approval in its hello yet, so sessions refuse the method before asking.
-            HostAction::AskApproval(request) => {
-                tracing::warn!(
-                    requester = request.requester_name,
-                    "attended approval requested on a host without the dialog"
-                );
-            }
+            HostAction::AskApproval(request) => self.ask_approval(request),
             HostAction::End(report) => {
                 let message = report.message.clone();
                 let reason = ByeReason::for_report(&report);

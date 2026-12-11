@@ -17,6 +17,7 @@ The Windows helper that runs with the token of the user signed in at the console
 - [x] Clipboard watcher on a message-only window that reads `CF_HDROP` and reports each copy once with its clipboard sequence number
 - [x] Host copies of files listed for the agent's clipboard offer and served to the client's requests, and no longer served once the client may not receive files
 - [x] Host copies tested with arc-probe `--paste-files` and `Set-Clipboard -Path` with a 30 MiB file and a subfolder, all with matching hashes
+- [x] Dialog for attended requests, design document 06. A task dialog on its own thread, topmost, with Allow, Allow view only for requests for control, and Decline as the default, a countdown in the footer, and client text shown on one line with at most 64 characters. The host closes it without a reply. An embedded application manifest selects Common Controls 6 and per-monitor DPI awareness
 
 ## Later
 

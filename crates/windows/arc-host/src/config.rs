@@ -21,6 +21,9 @@ pub struct HostConfig {
     pub advertise: bool,
     pub sign_in_host_account: bool,
     pub sign_in_paired_device: bool,
+    /// Lets a client without an account ask the person signed in at the
+    /// console to allow its session, design document 06.
+    pub attended_approval: bool,
     pub clipboard_to_client: bool,
     pub clipboard_from_client: bool,
     pub clipboard_max_format_bytes: u64,
@@ -73,6 +76,7 @@ impl Default for HostConfig {
             advertise: true,
             sign_in_host_account: true,
             sign_in_paired_device: true,
+            attended_approval: true,
             clipboard_to_client: true,
             clipboard_from_client: true,
             clipboard_max_format_bytes: 32 * 1024 * 1024,
@@ -117,6 +121,9 @@ impl HostConfig {
         }
         if self.sign_in_paired_device {
             methods.push(SignInMethod::PairedDevice);
+        }
+        if self.attended_approval {
+            methods.push(SignInMethod::AttendedApproval);
         }
         methods
     }
