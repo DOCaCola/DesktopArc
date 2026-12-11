@@ -9,6 +9,7 @@
 //! carries a security descriptor that admits SYSTEM only.
 
 pub mod clock;
+pub mod console;
 pub mod pipe;
 pub mod ring;
 pub mod security;

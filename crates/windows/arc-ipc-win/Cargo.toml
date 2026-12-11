@@ -9,5 +9,6 @@ rust-version.workspace = true
 
 [dependencies]
 rand.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 windows.workspace = true

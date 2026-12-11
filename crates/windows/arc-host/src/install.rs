@@ -13,14 +13,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use arc_display_vdd::device::{self, VddDevice};
+use arc_ipc_win::console::PROVIDER_CLSID;
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST};
 use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RegCloseKey, RegDeleteKeyValueW,
+    RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
 };
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 use windows_service::service::{
     ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl, ServiceFailureActions,
     ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
@@ -40,6 +42,11 @@ const SERVICE_DISPLAY_NAME: &str = "DesktopArc Host";
 const SERVICE_DESCRIPTION: &str = "Accepts DesktopArc remote desktop connections to this computer.";
 const SERVICE_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Where Windows looks for credential providers.
+const CREDENTIAL_PROVIDERS_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers";
+/// The credential provider's DLL, next to arc-host.exe.
+const CREDENTIAL_PROVIDER_DLL: &str = "arc_credprov.dll";
+
 pub struct VddPackage {
     pub directory: PathBuf,
     /// Pinned SHA-256 of the package in hex, see [`package_hash`].
@@ -49,6 +56,9 @@ pub struct VddPackage {
 pub struct InstallOptions {
     pub vdd: Option<VddPackage>,
     pub advertise: bool,
+    /// Registers the credential provider that signs accounts in at the
+    /// sign-in and lock screens for sessions, design document 06.
+    pub console_sign_in: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -64,6 +74,7 @@ struct InstallState {
     vdd_published_inf: Option<String>,
     vdd_package_hash: Option<String>,
     service_installed: bool,
+    credential_provider_registered: bool,
 }
 
 impl InstallState {
@@ -114,6 +125,13 @@ fn install_steps(paths: &Paths, options: &InstallOptions, state: &mut InstallSta
         None => remove_vdd(state).context("VDD removal")?,
     }
 
+    tracing::info!("step: credential provider");
+    if options.console_sign_in {
+        register_credential_provider(state).context("credential provider")?;
+    } else {
+        unregister_credential_provider(state).context("credential provider removal")?;
+    }
+
     tracing::info!("step: service");
     install_service(state).context("service")?;
     tracing::info!("install finished");
@@ -126,6 +144,9 @@ fn roll_back(before: &InstallState, state: &mut InstallState) {
     tracing::info!("rolling back");
     if state.service_installed && !before.service_installed {
         report(remove_service(state), "service removal");
+    }
+    if state.credential_provider_registered && !before.credential_provider_registered {
+        report(unregister_credential_provider(state), "credential provider removal");
     }
     if state.vdd_installed_by_us && !before.vdd_installed_by_us {
         report(remove_vdd(state), "VDD removal");
@@ -157,6 +178,7 @@ pub fn uninstall(paths: &Paths) -> anyhow::Result<()> {
         }
     };
     run(remove_service(&mut state), "service removal");
+    run(unregister_credential_provider(&mut state), "credential provider removal");
     run(remove_vdd(&mut state), "VDD removal");
     run(restore_sas(&mut state), "SAS policy restore");
     run(firewall::remove_rules(&firewall::RULE_NAMES).map_err(Into::into), "firewall rule removal");
@@ -250,6 +272,68 @@ fn write_sas(value: u32) -> anyhow::Result<()> {
             REG_DWORD.0,
             Some((&value as *const u32).cast()),
             std::mem::size_of::<u32>() as u32,
+        )
+        .ok()?;
+    }
+    Ok(())
+}
+
+/// The registry keys of the provider's COM class and of its entry among the credential providers.
+fn credential_provider_keys() -> (String, String) {
+    let clsid = format!("{{{PROVIDER_CLSID:?}}}");
+    (format!(r"SOFTWARE\Classes\CLSID\{clsid}"), format!(r"{CREDENTIAL_PROVIDERS_KEY}\{clsid}"))
+}
+
+/// Whether the credential provider is registered, so the host offers sign-in at its sign-in screen.
+pub fn credential_provider_registered() -> bool {
+    let (_, provider_key) = credential_provider_keys();
+    let mut key = HKEY::default();
+    let result = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(provider_key), None, KEY_READ, &mut key) };
+    if result.is_err() {
+        return false;
+    }
+    let _ = unsafe { RegCloseKey(key) };
+    true
+}
+
+/// Registers the DLL next to arc-host.exe as an in-process COM class and as a credential provider.
+fn register_credential_provider(state: &mut InstallState) -> anyhow::Result<()> {
+    let dll = std::env::current_exe()?.with_file_name(CREDENTIAL_PROVIDER_DLL);
+    ensure!(dll.is_file(), "{} is missing", dll.display());
+    let (class_key, provider_key) = credential_provider_keys();
+    let server_key = format!(r"{class_key}\InprocServer32");
+    set_string(&class_key, None, "DesktopArc sign-in")?;
+    set_string(&server_key, None, &dll.to_string_lossy())?;
+    set_string(&server_key, Some("ThreadingModel"), "Apartment")?;
+    set_string(&provider_key, None, "DesktopArc")?;
+    state.credential_provider_registered = true;
+    Ok(())
+}
+
+fn unregister_credential_provider(state: &mut InstallState) -> anyhow::Result<()> {
+    let (class_key, provider_key) = credential_provider_keys();
+    for key in [provider_key, class_key] {
+        let result = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(key)) };
+        if result != ERROR_FILE_NOT_FOUND {
+            result.ok()?;
+        }
+    }
+    state.credential_provider_registered = false;
+    Ok(())
+}
+
+/// Writes a string value below HKEY_LOCAL_MACHINE, the key's default value when `name` is None.
+fn set_string(key: &str, name: Option<&str>, value: &str) -> anyhow::Result<()> {
+    let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    let name = name.map(HSTRING::from);
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            &HSTRING::from(key),
+            name.as_ref().map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr())),
+            REG_SZ.0,
+            Some(data.as_ptr().cast()),
+            (data.len() * 2) as u32,
         )
         .ok()?;
     }

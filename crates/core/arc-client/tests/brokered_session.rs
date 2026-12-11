@@ -159,6 +159,7 @@ impl TestHost {
             pen_input: false,
             gamepad_input: false,
             host_chooses_codec: false,
+            console_sign_in: false,
         };
         let host_fingerprint = Fingerprint::of(self.key.verifying_key());
         self.session = Some(HostSession::new(info, host_fingerprint, client_key, None));
@@ -291,6 +292,8 @@ impl SessionDelegate for States {
     fn on_host_files_unavailable(&self, _request: u64, _message: String) {}
     fn on_session_end_warning(&self, _reason: SessionEndWarningReason, _seconds_left: u32, _withdrawn: bool) {}
     fn on_gamepad_status(&self, _index: u32, _attached: bool, _emulated: GamepadKind, _message: String) {}
+
+    fn on_console_sign_in_result(&self, _signed_in: bool, _message: String) {}
     fn on_gamepad_feedback(&self, _feedback: GamepadFeedback) {}
     fn on_participants(&self, _participants: Vec<SessionParticipant>) {}
     fn on_participant_pointer(&self, _pointer: ParticipantPlacement) {}

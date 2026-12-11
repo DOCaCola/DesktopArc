@@ -16,6 +16,7 @@ mod broker;
 mod com;
 mod config;
 mod connection;
+mod console;
 mod discovery;
 mod displays;
 mod firewall;
@@ -53,7 +54,8 @@ enum Command {
     /// Runs the host in this console until Ctrl+C. Needs the SYSTEM account,
     /// because the agent starts in the console session.
     Console,
-    /// Installs the service, the firewall rules, the SAS policy, and optionally VDD.
+    /// Installs the service, the firewall rules, the SAS policy, and
+    /// optionally VDD and the credential provider.
     Install {
         /// Leaves VDD out and removes a VDD that DesktopArc installed before.
         #[arg(long)]
@@ -67,6 +69,10 @@ enum Command {
         /// Pinned SHA-256 of the VDD driver package in hex.
         #[arg(long, required_unless_present = "no_vdd")]
         vdd_sha256: Option<String>,
+        /// Registers the credential provider, so sessions can sign accounts
+        /// in at this computer's sign-in and lock screens.
+        #[arg(long)]
+        console_sign_in: bool,
     },
     /// Reverses every step of `install`.
     Uninstall,
@@ -122,13 +128,13 @@ fn main() -> anyhow::Result<()> {
             log_to_stderr();
             runtime::run(runtime::Stop::Console, crossbeam_channel::never())
         }
-        Command::Install { no_vdd, no_advertise, vdd_package, vdd_sha256 } => {
+        Command::Install { no_vdd, no_advertise, vdd_package, vdd_sha256, console_sign_in } => {
             log_to_stderr();
             let vdd = match (no_vdd, vdd_package, vdd_sha256) {
                 (false, Some(directory), Some(sha256)) => Some(VddPackage { directory, sha256 }),
                 _ => None,
             };
-            install::install(&paths, &InstallOptions { vdd, advertise: !no_advertise })
+            install::install(&paths, &InstallOptions { vdd, advertise: !no_advertise, console_sign_in })
         }
         Command::Uninstall => {
             log_to_stderr();

@@ -1,0 +1,17 @@
+[package]
+name = "arc-credprov"
+description = "DesktopArc credential provider that signs accounts in at the sign-in and lock screens for sessions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+arc-ipc-win.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+windows-core.workspace = true

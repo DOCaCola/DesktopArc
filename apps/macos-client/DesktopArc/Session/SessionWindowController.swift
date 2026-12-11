@@ -67,6 +67,8 @@ final class SessionMenuState {
     var hostTakesGameControllers = false
     /// The host picks the codec and ignores the codec setting, reported at sign-in.
     var hostChoosesCodec = false
+    /// The host signs in accounts at its sign-in and lock screens, reported at sign-in.
+    var hostSignsInAtConsole = false
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
@@ -551,7 +553,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             signInModel?.isAwaitingAnswer = true
         case .signedIn(
             _, _, let monitors, let macAddresses, let virtualDisplay, let virtualDisplayAbsence, let penInput,
-            let gamepadInput, let hostChoosesCodec
+            let gamepadInput, let hostChoosesCodec, let consoleSignIn
         ):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
             if let signInModel, menuState.isSaved, !signInModel.isAsking {
@@ -569,6 +571,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             updatePenInput()
             menuState.hostTakesGameControllers = gamepadInput
             menuState.hostChoosesCodec = hostChoosesCodec
+            menuState.hostSignsInAtConsole = consoleSignIn
             showMonitors(monitors)
             if menuState.display.mode == .virtualDisplay, let virtualDisplayAbsence {
                 showMessage(Self.explanation(of: virtualDisplayAbsence))
@@ -1845,6 +1848,45 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
+    /// Asks the host to sign in an account at its sign-in screen or to
+    /// unlock it at its lock screen, with the computer's user name and its
+    /// saved password filled in.
+    func signInOnHost() {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Sign In on \(computer.name)"
+        alert.informativeText = "Signs in the account at the remote computer's sign-in screen, or unlocks it at the lock screen, so you don't type the password into the session."
+        let userField = NSTextField(frame: NSRect(x: 0, y: 32, width: 320, height: 24))
+        userField.placeholderString = "User name"
+        userField.stringValue = computer.userName
+        let passwordField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        passwordField.placeholderString = "Password"
+        if !computer.userName.isEmpty {
+            do {
+                passwordField.stringValue = try PasswordStore.password(for: computer.id) ?? ""
+            } catch {
+                Self.logger.error("The saved password could not be read: \(error)")
+            }
+        }
+        let fields = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 56))
+        fields.addSubview(userField)
+        fields.addSubview(passwordField)
+        alert.accessoryView = fields
+        alert.addButton(withTitle: "Sign In")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = userField.stringValue.isEmpty ? userField : passwordField
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, !userField.stringValue.isEmpty else { return }
+            self?.session?.consoleSignIn(userName: userField.stringValue, password: passwordField.stringValue)
+        }
+    }
+
+    fileprivate func showConsoleSignInResult(signedIn: Bool, message: String) {
+        if !signedIn {
+            showMessage("The remote computer did not sign in the account. \(message)")
+        }
+    }
+
     private func fillSendKeysMenu() {
         sendKeysToolbarMenu.removeAllItems()
         for group in menuState.sendKeys {
@@ -2423,6 +2465,10 @@ private final class SessionEvents: SessionDelegate {
 
     func onGamepadStatus(index: UInt32, attached: Bool, emulated: GamepadKind, message: String) {
         deliver { $0.showGamepadStatus(index: index, attached: attached, emulated: emulated, message: message) }
+    }
+
+    func onConsoleSignInResult(signedIn: Bool, message: String) {
+        deliver { $0.showConsoleSignInResult(signedIn: signedIn, message: message) }
     }
 
     func onGamepadFeedback(feedback: GamepadFeedback) {

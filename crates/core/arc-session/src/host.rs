@@ -9,9 +9,9 @@ use arc_identity::{Fingerprint, VerifyingKey};
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
-    ClockReply, Codec, CodecCapability, ControlMessage, DisplayRequest, ErrorCode, ErrorReport, FocusLockKeys,
-    FrameTimes, GamepadArrived, GamepadKind, GamepadStatus, Hello, InputOwnership, Platform, Role, SignIn,
-    SignInChallenge, SignInFailure, SignInMethod, SignInResult, StreamSettings, VideoPause,
+    ClockReply, Codec, CodecCapability, ConsoleSignIn, ControlMessage, DisplayRequest, ErrorCode, ErrorReport,
+    FocusLockKeys, FrameTimes, GamepadArrived, GamepadKind, GamepadStatus, Hello, InputOwnership, Platform, Role,
+    SignIn, SignInChallenge, SignInFailure, SignInMethod, SignInResult, StreamSettings, VideoPause,
 };
 use rand::RngCore;
 
@@ -40,6 +40,8 @@ pub struct HostInfo {
     pub gamepad_input: bool,
     /// The host ignores the codec its clients prefer.
     pub host_chooses_codec: bool,
+    /// The host signs in accounts at its sign-in and lock screens, design document 06.
+    pub console_sign_in: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +142,9 @@ pub enum HostAction {
     GamepadArrived(GamepadArrived),
     /// The input owner's controller with this index disconnected.
     GamepadRemoved(u32),
+    /// The input owner asks to sign in an account at the host's sign-in or
+    /// lock screen. The host answers with `ConsoleSignInResult`.
+    ConsoleSignIn(ConsoleSignIn),
     /// End the session after sending this report.
     End(ErrorReport),
 }
@@ -303,6 +308,7 @@ impl HostSession {
             audio_channels: 0,
             preferred_codec: Codec::Unspecified as i32,
             host_chooses_codec: self.info.host_chooses_codec,
+            console_sign_in: self.info.console_sign_in,
         };
         vec![
             HostAction::Send(Body::Hello(host_hello)),
@@ -545,6 +551,19 @@ impl HostSession {
             Body::GamepadArrived(_) | Body::GamepadRemoved(_) => vec![HostAction::Send(Body::Error(ErrorReport {
                 code: ErrorCode::NotPermitted as i32,
                 message: "game controllers need a session that owns input".into(),
+                update_side: String::new(),
+            }))],
+            Body::ConsoleSignIn(_) if !self.info.console_sign_in => {
+                vec![HostAction::Send(Body::Error(ErrorReport {
+                    code: ErrorCode::NotPermitted as i32,
+                    message: "this host does not sign in accounts at its sign-in screen".into(),
+                    update_side: String::new(),
+                }))]
+            }
+            Body::ConsoleSignIn(request) if self.may_control() => vec![HostAction::ConsoleSignIn(request)],
+            Body::ConsoleSignIn(_) => vec![HostAction::Send(Body::Error(ErrorReport {
+                code: ErrorCode::NotPermitted as i32,
+                message: "signing in at the host's sign-in screen needs a session that owns input".into(),
                 update_side: String::new(),
             }))],
             Body::SecureAttention(_) | Body::FocusLockKeys(_) => vec![HostAction::Send(Body::Error(ErrorReport {

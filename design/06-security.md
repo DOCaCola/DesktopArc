@@ -58,6 +58,20 @@ A client without an account on the host can ask the person signed in there to al
 
 A failed sign-in tells the client why it failed, without revealing anything about the host's accounts. Wrong passwords, unknown user names, and locked, disabled, or restricted accounts all get the same answer, wrong credentials, because the operating system reports these account states whatever the password. An expired password or one that has to be changed first gets its own answer, because Windows reports it only after the password checked out. The other answers are an empty password, too many attempts with the time until the method unlocks, a disabled sign-in method, a device without a pairing or with a failed proof, an expired resume token, and an error on the host. The host log keeps the operating system's detail.
 
+### Signing in at the host's sign-in screen
+
+A session that reaches a Windows host at its sign-in screen or lock screen can sign an account in there without typing the password into the remote desktop. The client sends the account and its password, and a DesktopArc credential provider on the host submits them the way a person at the console would.
+
+- The credential provider is a user-mode COM DLL, `arc_credprov.dll`, that LogonUI loads at the sign-in and lock screens. `arc-host install --console-sign-in` registers it, and installing without the option removes the registration. The host's hello offers the feature only while the provider is registered.
+- The provider shows no tile of its own. It connects to the service over a pipe that admits SYSTEM only, the account of both LogonUI and the service, and names the Windows session of its LogonUI process.
+- The client that owns input sends `ConsoleSignIn` with a user name and a password, over the encrypted control channel like a host account sign-in. Viewers and clients without input get refused. The Mac client asks for both in a sheet and fills in the computer's user name and its password from the Keychain when one is saved.
+- The service passes the account to the provider of the console's Windows session. Without one, neither screen shows, and the client hears so. One request runs at a time.
+- The provider offers one credential that signs in on its own, packed for the Negotiate package as an interactive logon at the sign-in screen or as an unlock at the lock screen. LogonUI submits it and reports the result, which goes back to the client in `ConsoleSignInResult` with Windows' reason when it failed. A request without a result after 60 seconds fails.
+- Windows checks the password and applies its own account lockout policy, so the host's sign-in rate limit does not count these attempts. The session already signed in with one of the three methods, and only a client that owns input could type the password into the sign-in screen anyway.
+- The audit log records each request with the device and the account name, and each result.
+- The service and the provider keep the password only until LogonUI took it. Neither writes it anywhere.
+- A failure inside LogonUI could keep people from signing in at the console, so the provider avoids every operation that can panic, ends its pipe thread on every wait when LogonUI releases it, and does nothing while no request waits.
+
 ## Session limits
 
 Three host settings limit sessions, and all three start turned off.

@@ -215,6 +215,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-credprov"
+version = "0.1.0"
+dependencies = [
+ "arc-ipc-win",
+ "serde_json",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+]
+
+[[package]]
 name = "arc-discovery"
 version = "0.1.0"
 dependencies = [
@@ -330,6 +340,7 @@ name = "arc-ipc-win"
 version = "0.1.0"
 dependencies = [
  "rand 0.8.8",
+ "serde",
  "thiserror 2.0.21",
  "windows 0.61.3",
 ]
