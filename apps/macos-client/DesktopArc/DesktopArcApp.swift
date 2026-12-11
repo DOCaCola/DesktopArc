@@ -28,6 +28,9 @@ struct DesktopArcApp: App {
                     .keyboardShortcut("o")
             }
             SessionCommands(windows: appDelegate.windows)
+            CommandGroup(after: .help) {
+                Button("Save Diagnostic Log…") { Diagnostics.saveLog() }
+            }
         }
         Settings {
             SettingsView()
