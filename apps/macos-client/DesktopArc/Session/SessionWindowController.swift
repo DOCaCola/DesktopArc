@@ -171,6 +171,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private let decoders: DisplayDecoders
     /// Display numbers of the stream that runs.
     private var streamedDisplays: [UInt32] = []
+    /// The codec and color format of each streamed display, for the statistics overlay.
+    private var streamFormats: [UInt32: String] = [:]
     private let statusLabel = NSTextField(labelWithString: "")
     /// Offered when the host did not answer and reported adapter addresses before.
     private let wakeButton = NSButton(title: "Wake and Connect", target: nil, action: nil)
@@ -523,6 +525,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 )
             }
             streamedDisplays = displays.map(\.display)
+            streamFormats = Dictionary(uniqueKeysWithValues: displays.map { ($0.display, Self.formatTitle($0)) })
             placeDisplays(count: displays.count)
             updateSessionAudio()
             // Input reaches the host only while video runs.
@@ -1095,7 +1098,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         let isFixed = if case .fixed = menuState.stream.bandwidth { true } else { false }
         congestedSeconds = isFixed && statistics.estimateKbps < statistics.targetKbps ? congestedSeconds + 1 : 0
         var lines = [
-            statistics.encoder,
+            [statistics.encoder, streamFormats[statistics.display]].compactMap { $0 }.joined(separator: ", "),
             String(format: "%.1f fps received, %u encoded", statistics.receivedFps, statistics.encodedFrames),
             "Received \(Self.mbps(statistics.receivedKbps)), sent \(Self.mbps(statistics.sentKbps))",
             "Target \(Self.mbps(statistics.targetKbps)), estimate \(Self.mbps(statistics.estimateKbps))",
@@ -1121,6 +1124,22 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     private static func mbps(_ kbps: UInt32) -> String {
         String(format: "%.1f Mbps", Double(kbps) / 1000)
+    }
+
+    /// Such as "HEVC 4:2:0 10-bit HDR".
+    private static func formatTitle(_ display: StreamedDisplayInfo) -> String {
+        let codec = switch display.codec {
+        case .h264: "H.264"
+        case .hevc: "HEVC"
+        case .av1: "AV1"
+        }
+        let color = switch display.colorFormat {
+        case .yuv420Bit8: "4:2:0 8-bit"
+        case .yuv444Bit8: "4:4:4 8-bit"
+        case .yuv420Bit10: "4:2:0 10-bit"
+        case .yuv444Bit10: "4:4:4 10-bit"
+        }
+        return display.hdr ? "\(codec) \(color) HDR" : "\(codec) \(color)"
     }
 
     private static func milliseconds(_ duration: Duration) -> Double {

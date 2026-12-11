@@ -537,6 +537,10 @@ pub struct StreamedDisplayInfo {
     pub is_virtual: bool,
     /// Host encoder name for the statistics overlay.
     pub encoder: String,
+    /// Chroma subsampling and bit depth of the stream.
+    pub color_format: ColorFormat,
+    /// The stream carries HDR video with the PQ transfer function and BT.2020 primaries.
+    pub hdr: bool,
 }
 
 /// Why the host refused a sign-in, design document 06. Locked, disabled,

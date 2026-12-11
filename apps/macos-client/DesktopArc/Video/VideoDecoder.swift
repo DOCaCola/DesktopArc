@@ -179,6 +179,7 @@ final class VideoDecoder: Sendable {
                 VTDecompressionSessionInvalidate(session)
             }
             state.session = Self.makeSession(formatDescription: formatDescription)
+            Self.logFormat(formatDescription)
         }
         let dimensions = CMVideoFormatDescriptionGetDimensions(formatDescription)
         if previous.map(CMVideoFormatDescriptionGetDimensions).map({ $0.width != dimensions.width || $0.height != dimensions.height }) ?? true {
@@ -198,6 +199,29 @@ final class VideoDecoder: Sendable {
     private static func outputPixelFormat(for formatDescription: CMVideoFormatDescription) -> OSType {
         let bits = CMFormatDescriptionGetExtension(formatDescription, extensionKey: kCMFormatDescriptionExtension_BitsPerComponent) as? Int
         return (bits ?? 8) > 8 ? kCVPixelFormatType_ARGB2101010LEPacked : kCVPixelFormatType_32BGRA
+    }
+
+    /// Logs the stream's codec, size, bit depth, and color tags whenever a new decoder starts.
+    private static func logFormat(_ formatDescription: CMVideoFormatDescription) {
+        func fourCharacterCode(_ code: FourCharCode) -> String {
+            String(bytes: [24, 16, 8, 0].map { UInt8((code >> $0) & 0xff) }, encoding: .ascii) ?? String(code)
+        }
+        func tag(_ key: CFString) -> String {
+            CMFormatDescriptionGetExtension(formatDescription, extensionKey: key).map { "\($0)" } ?? "none"
+        }
+        let dimensions = CMVideoFormatDescriptionGetDimensions(formatDescription)
+        let codec = fourCharacterCode(CMFormatDescriptionGetMediaSubType(formatDescription))
+        let output = fourCharacterCode(outputPixelFormat(for: formatDescription))
+        logger.info(
+            """
+            Decoding \(codec, privacy: .public) \(dimensions.width)x\(dimensions.height), \
+            \(tag(kCMFormatDescriptionExtension_BitsPerComponent), privacy: .public) bits, \
+            transfer \(tag(kCMFormatDescriptionExtension_TransferFunction), privacy: .public), \
+            primaries \(tag(kCMFormatDescriptionExtension_ColorPrimaries), privacy: .public), \
+            matrix \(tag(kCMFormatDescriptionExtension_YCbCrMatrix), privacy: .public), \
+            full range \(tag(kCMFormatDescriptionExtension_FullRangeVideo), privacy: .public), into \(output, privacy: .public)
+            """
+        )
     }
 
     /// A hardware decoder that puts out frames the presenter can copy with Metal.
