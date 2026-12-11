@@ -11,6 +11,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] TLS WebSocket listener on TCP 40400 with the device key certificate
 - [x] Session orchestration from signaling to streaming, with sign-in before media tracks
 - [x] Windows sign-in with `LogonUser`, empty passwords refused
+- [x] An expired password or one that must be changed reported as its own sign-in failure, every other `LogonUser` rejection as wrong credentials. A wrong user name tested with arc-probe
 - [x] Agent supervision with `CreateProcessAsUser` in the console session, restarts, and session switches
 - [x] Frame ring reader that feeds the transport, with keyframe requests after drops
 - [x] VDD session lifecycle and restore at service start

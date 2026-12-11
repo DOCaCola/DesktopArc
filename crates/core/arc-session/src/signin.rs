@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use arc_identity::Fingerprint;
-use arc_proto::v1::Role;
+use arc_proto::v1::{Role, SignInFailure};
 
 /// An account the host's operating system verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,10 +20,23 @@ pub struct VerifiedAccount {
 pub enum AuthError {
     #[error("the user name or password is wrong")]
     Rejected,
+    #[error("the password has expired or has to be changed at the host first")]
+    PasswordChangeRequired,
     #[error("accounts without a password cannot sign in remotely")]
     EmptyPassword,
     #[error("sign-in failed: {0}")]
     System(String),
+}
+
+impl AuthError {
+    pub fn failure(&self) -> SignInFailure {
+        match self {
+            AuthError::Rejected => SignInFailure::WrongCredentials,
+            AuthError::PasswordChangeRequired => SignInFailure::PasswordChangeRequired,
+            AuthError::EmptyPassword => SignInFailure::EmptyPassword,
+            AuthError::System(_) => SignInFailure::HostError,
+        }
+    }
 }
 
 /// Checks host account credentials, with `LogonUser` on Windows hosts and

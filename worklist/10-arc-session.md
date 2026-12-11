@@ -14,6 +14,7 @@ Session state, signaling messages, capability negotiation, the sign-in protocol,
 - [x] Version check that ends a session on a major mismatch and names the side to update
 - [x] Codec choice per display from host encoders and client decoders
 - [x] Sign-in with host account credentials through an authenticator interface, paired-device challenges, and rate limiting per client key and source address with a cool-down
+- [x] A failure reason in every failed sign-in result, with one answer for every account state that the operating system reports whatever the password
 - [x] Paired device store
 - [x] Resume tokens valid for 60 seconds
 - [x] Virtual display mode catalog from the client's screens

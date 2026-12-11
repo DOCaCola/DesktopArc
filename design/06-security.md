@@ -44,6 +44,8 @@ Every session signs in on the host after the encrypted channel opens and before 
 
 Failed attempts are rate limited per client key and per source address, and repeated failures lock the method for a cool-down period.
 
+A failed sign-in tells the client why it failed, without revealing anything about the host's accounts. Wrong passwords, unknown user names, and locked, disabled, or restricted accounts all get the same answer, wrong credentials, because the operating system reports these account states whatever the password. An expired password or one that has to be changed first gets its own answer, because Windows reports it only after the password checked out. The other answers are an empty password, too many attempts with the time until the method unlocks, a disabled sign-in method, a device without a pairing or with a failed proof, an expired resume token, and an error on the host. The host log keeps the operating system's detail.
+
 ## Authorization
 
 Each session carries a role of owner, controller, or viewer. Share-link grants follow screen-relay's model with a scope of watch or control, a lifetime, and an optional single-connection limit, and revoking a grant ends its connections. ([screen-relay remote access](https://screen-relay.dev/docs/remote-access)) One client owns input at a time.
