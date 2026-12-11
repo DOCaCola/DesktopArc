@@ -89,6 +89,7 @@ Windows hosts read shapes from Desktop Duplication, which reports three shape ty
 - Each shape carries its hotspot and the scale it was drawn for. Windows renders cursors at the display's scale factor and at the size set in the accessibility settings, so large cursors arrive large.
 - The Windows client rebuilds inverting cursors exactly with `CreateIconIndirect` and a monochrome mask. `NSCursor` takes images only, so the Mac client draws inverting pixels black with a one-pixel white outline, which keeps the I-beam of Windows text fields readable on dark and light backgrounds.
 - Mac hosts read shapes from `NSCursor.currentSystemCursor` and send its highest-resolution image ([08](08-macos-host.md)).
+- The Mac client keeps one `NSCursor` per shape and gives it to AppKit as the cursor rectangle of the video, which it invalidates when the shape changes or the video moves. The client never sets the cursor itself. macOS puts its arrow back shortly after a cursor that an app set outside a cursor rectangle, and setting it again at every pointer motion makes the cursor flicker between the arrow and the host shape.
 
 ### Size
 
