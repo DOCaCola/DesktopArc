@@ -132,16 +132,18 @@ Clients and hosts reach the broker and TURN over TLS through an HTTP proxy when 
 | `tls` | Certificate and key files, or none behind a TLS front end |
 | `database` | Path of the SQLite file |
 | `registration` | `closed` or `open` |
+| `trusted_proxies` | Addresses of reverse proxies whose `X-Forwarded-For` names the client for sign-in rate limits |
 | `relays` | STUN and TURN addresses and the shared secret |
 
 Devices check the broker's certificate against the system's trusted roots. A self-hosted broker on a local network without a public certificate can use a self-signed one, and the broker address then carries the certificate's SHA-256 fingerprint, as in `https://broker.example.com/#sha256=…`, which the broker prints at start. The fingerprint pins the certificate in place of the system's roots.
 
-`arc-broker account add` creates an account, `arc-broker account list` lists accounts and their devices, and `arc-broker device remove` removes a device. A container image follows with the first release.
+`arc-broker account add` creates an account and asks for its password without showing it, `arc-broker account list` lists accounts and their devices, and `arc-broker device remove` removes a device. The command records the removal in the database, and a running broker applies it within 5 seconds like a removal on the web page. A container image follows with the first release.
 
 ## Security
 
 - The broker sees which devices belong to which account, when they are online, the names of the people in host sessions that share them, and the session descriptions with their candidates, which contain the devices' addresses. It never sees passwords for hosts, keys, or session content.
 - A compromised broker can refuse service and show false presence. It cannot sign in to a host, because the host still asks for its own sign-in ([06](06-security.md)), and it cannot read sessions, because the device keys sign the DTLS fingerprints.
 - Removing a device on the web page closes its broker connection and refuses its key from then on.
+- The broker refuses form posts whose `Origin` header names another site, which stops cross-site request forgery of every form, sign-in included. Its cookie is also `SameSite=Lax`.
 - The broker keeps no logs of signaling content. It logs connections, enrollments, and session starts and ends with device IDs for the account's activity log ([06](06-security.md)).
 

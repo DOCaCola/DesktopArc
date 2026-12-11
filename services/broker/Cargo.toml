@@ -20,6 +20,7 @@ futures-util.workspace = true
 hmac = "0.12"
 rand.workspace = true
 rcgen = { workspace = true, features = ["aws_lc_rs"] }
+rpassword = "7"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustls.workspace = true
 serde.workspace = true

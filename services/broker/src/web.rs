@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The account's web pages: sign-in, registration, device approval, the
-//! device list, and enrollment tokens.
+//! device list, and enrollment tokens. Form posts must come from the
+//! broker's own origin.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -10,14 +11,15 @@ use std::time::{Duration, Instant};
 
 use arc_broker_proto::DeviceRole;
 use axum::Router;
-use axum::extract::{ConnectInfo, Form, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{ConnectInfo, Form, Query, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use serde::Deserialize;
 
-use crate::config::Registration;
+use crate::config::{Config, Registration};
 use crate::enrollment::normalize_user_code;
 use crate::store::{AccountRecord, CodeState, DeviceRecord};
 use crate::{App, unix_now};
@@ -88,7 +90,7 @@ impl LoginLimiter {
     }
 }
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes(app: &Arc<App>) -> Router<Arc<App>> {
     Router::new()
         .route("/", get(account_page))
         .route("/login", get(login_page).post(login))
@@ -97,6 +99,40 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/device", get(device_page).post(decide))
         .route("/devices/remove", post(remove_device))
         .route("/tokens", post(create_token))
+        .route_layer(middleware::from_fn_with_state(app.clone(), same_origin))
+}
+
+/// Refuses form posts whose `Origin` is another site's, which covers
+/// cross-site request forgery of every form, sign-in included. Browsers send
+/// `Origin` with every post, and programs without it carry no cookies of a
+/// victim.
+async fn same_origin(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    let foreign = request.method() == Method::POST
+        && request
+            .headers()
+            .get(header::ORIGIN)
+            .is_some_and(|origin| origin.as_bytes() != app.config.origin().as_bytes());
+    if foreign {
+        let body = "<p>The form was sent from another site. Open this site's address directly and try again.</p>";
+        return (StatusCode::FORBIDDEN, page("Request refused", body)).into_response();
+    }
+    next.run(request).await
+}
+
+/// The address a request came from. For a trusted reverse proxy, that is
+/// the last address the proxy appended to `X-Forwarded-For`.
+fn client_address(config: &Config, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    if !config.trusted_proxies.contains(&peer) {
+        return peer;
+    }
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next())
+        .and_then(|address| address.trim().parse().ok())
+        .unwrap_or(peer)
 }
 
 fn escape(text: &str) -> String {
@@ -318,10 +354,11 @@ struct LoginForm {
 async fn login(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Result<Response, WebError> {
     let next = local_path(form.next.as_deref()).to_string();
-    let address = peer.ip();
+    let address = client_address(&app.config, peer.ip(), &headers);
     let locked = app.logins.lock().expect("the login limiter panicked").locked(address, &form.email, Instant::now());
     if locked {
         let message = "<p class=\"error\">Too many failed attempts. Try again in a few minutes.</p>";

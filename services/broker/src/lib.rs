@@ -52,8 +52,9 @@ impl App {
         Ok(Arc::new(App { config, hub, logins: Mutex::default() }))
     }
 
-    /// Ends abandoned sessions and forgets expired codes, tokens, web
-    /// sign-ins, and rate limits, until the runtime stops.
+    /// Ends abandoned sessions, applies device removals from the command
+    /// line, and forgets expired codes, tokens, web sign-ins, and rate
+    /// limits, until the runtime stops.
     pub fn spawn_sweeper(self: &Arc<App>) {
         let app = self.clone();
         tokio::spawn(async move {
@@ -61,6 +62,9 @@ impl App {
             loop {
                 interval.tick().await;
                 app.hub.sweep();
+                if let Err(error) = app.hub.apply_removals() {
+                    tracing::error!("applying device removals failed: {error}");
+                }
                 app.logins.lock().expect("the login limiter panicked").purge(Instant::now());
                 if let Err(error) = app.hub.store().purge(unix_now()) {
                     tracing::error!("purging expired records failed: {error}");
@@ -76,7 +80,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route(AUTHORIZE_PATH, post(enrollment::authorize))
         .route(TOKEN_PATH, post(enrollment::token))
         .route(ENROLL_PATH, post(enrollment::enroll))
-        .merge(web::routes())
+        .merge(web::routes(&app))
         .with_state(app)
 }
 

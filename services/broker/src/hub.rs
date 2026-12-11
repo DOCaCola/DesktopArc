@@ -239,6 +239,23 @@ impl Hub {
     /// Removes a device from its account and closes its connection.
     pub fn remove_device(&self, device_id: &str) -> rusqlite::Result<Option<DeviceRecord>> {
         let Some(record) = self.store.remove_device(device_id)? else { return Ok(None) };
+        self.forget(&record);
+        Ok(Some(record))
+    }
+
+    /// Applies the removals that other processes, such as
+    /// `arc-broker device remove`, recorded in the store.
+    pub fn apply_removals(&self) -> rusqlite::Result<()> {
+        for record in self.store.take_removals()? {
+            self.forget(&record);
+        }
+        Ok(())
+    }
+
+    /// Closes a removed device's connection, ends its sessions, and tells
+    /// the account's clients when it was a host.
+    fn forget(&self, record: &DeviceRecord) {
+        let device_id = record.device_id.as_str();
         let mut state = self.state();
         if let Some(connection) = state.connections.remove(device_id) {
             connection.outgoing.send(Outgoing::Close("the device was removed from its account")).ok();
@@ -258,7 +275,6 @@ impl Hub {
             state.send_to_clients(record.account_id, || FromBroker::HostRemoved { device_id: removed.clone() });
         }
         tracing::info!(device = device_id, "device removed");
-        Ok(Some(record))
     }
 
     /// Handles a message from an authenticated device. Messages that reach the
