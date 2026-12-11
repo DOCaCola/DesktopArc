@@ -130,11 +130,11 @@ pub fn startup() -> Result<(), EncodeError> {
     media_foundation::startup()
 }
 
-/// Lists the encoders on an adapter: hardware HEVC and H.264 encoders through
-/// Media Foundation, then OpenH264 when Cisco's binary is installed.
+/// Lists the encoders on an adapter: hardware AV1, HEVC, and H.264 encoders
+/// through Media Foundation, then OpenH264 when Cisco's binary is installed.
 pub fn probe(adapter: LUID, openh264: Option<&Path>) -> Vec<Candidate> {
     let mut candidates = Vec::new();
-    for codec in [Codec::Hevc, Codec::H264] {
+    for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
         match media_foundation::hardware_encoders(adapter, codec) {
             Ok(names) => candidates.extend(names.into_iter().map(|name| Candidate {
                 codec,

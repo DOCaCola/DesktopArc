@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Hardware H.264 and HEVC encoders through Media Foundation.
+//! Hardware H.264, HEVC, and AV1 encoders through Media Foundation.
 //!
 //! Hardware encoder MFTs are asynchronous. They ask for input and announce
 //! output through events. The encoder keeps one frame in flight with low
@@ -25,9 +25,10 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
-    MFTEnum2, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
-    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
+    MFTEnum2, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+    eAVEncAV1VProfile_Main_420_8, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main,
+    eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
@@ -48,6 +49,7 @@ pub fn startup() -> Result<(), EncodeError> {
 fn subtype(codec: Codec) -> GUID {
     match codec {
         Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::Av1 => MFVideoFormat_AV1,
         _ => MFVideoFormat_H264,
     }
 }
@@ -176,6 +178,7 @@ impl MediaFoundationEncoder {
             output_type.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate_kbps * 1000)?;
             let profile = match codec {
                 Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+                Codec::Av1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
                 _ => eAVEncH264VProfile_Main.0 as u32,
             };
             output_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;

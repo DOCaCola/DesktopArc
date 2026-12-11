@@ -11,6 +11,7 @@ Video encoders on Windows hosts. Design references are [02](../design/02-streami
 - [x] Encoder probe per adapter in the design's order of preference, and handover to the next encoder on failure
 - [x] Coded size rounded to even dimensions, with the color conversion and OpenH264 cropping odd-sized displays
 - [x] Refinement frames, encoded at 16 times the stream's bitrate for one frame
+- [x] AV1 through the Media Foundation hardware encoder, Main profile 4:2:0 8-bit, probed ahead of HEVC and H.264
 
 ## Notes from the first end-to-end run
 
@@ -19,6 +20,7 @@ Video encoders on Windows hosts. Design references are [02](../design/02-streami
 - Streams from the NVIDIA H.264 and HEVC encoders decode with ffmpeg and with VideoToolbox on a Mac. They use Main profile, no B-frames, BT.709 limited range, and start with an IDR frame.
 - Text looked soft on idle screens because the only frame of a quiet screen got the constant bitrate's budget. The NVIDIA encoders accept a quantizer per frame through `MFSampleExtension_VideoEncodeQP` and `CODECAPI_AVEncVideoEncodeQP`, and through a lower `CODECAPI_AVEncVideoMaxQP`, but ignore all three in constant bitrate mode. A raised bitrate for one frame works. At 2 Mbps on a 1512 × 944 desktop the refinement frame took about 55 KB with H.264 and 62 KB with HEVC, and the frames after it returned to their former size.
 - The NVIDIA encoders ignored the GOP length and sent an IDR frame every second, because they fix it when the media types are set. All codec settings now come before the media types, and a 15 second stream at 118 frames per second had one IDR frame after the first.
+- The NVIDIA AV1 Encoder MFT on an RTX 4090 puts a sequence header in front of every keyframe, as str0m needs. A 5 second stream to arc-probe with `--codec av1` arrived as 28 frames with 2 keyframes, and with the temporal delimiters put back it decoded completely with dav1d at 1512 × 944 in Main profile.
 
 ## Later
 

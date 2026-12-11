@@ -109,7 +109,11 @@ impl MediaSink {
                 let display = u32::from(record.display);
                 *self.video_bytes.lock().expect("byte counter lock").entry(display).or_default() +=
                     record.data.len() as u64;
-                let codec = if record.codec == Codec::Hevc as i32 as u8 { VideoCodec::Hevc } else { VideoCodec::H264 };
+                let codec = match Codec::try_from(i32::from(record.codec)) {
+                    Ok(Codec::Hevc) => VideoCodec::Hevc,
+                    Ok(Codec::Av1) => VideoCodec::Av1,
+                    _ => VideoCodec::H264,
+                };
                 sender.write_video(VideoFrame { display, codec, capture_us: record.capture_us, data: record.data })
             }
             RecordKind::Audio => sender.write_audio(AudioPacket { capture_us: record.capture_us, data: record.data }),
