@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -42,8 +42,9 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AccountCommand {
-    /// Creates an account. Reads the password from the first line of the
-    /// standard input.
+    /// Creates an account. Asks for the password without showing it, or
+    /// reads it from the first line of the standard input when that is no
+    /// terminal.
     Add {
         #[arg(long)]
         email: String,
@@ -58,7 +59,7 @@ enum AccountCommand {
 #[derive(Subcommand)]
 enum DeviceCommand {
     /// Removes a device from its account. A running broker closes the
-    /// device's connection when the device next connects or sends a message.
+    /// device's connection and updates the account's clients within seconds.
     Remove { device_id: String },
 }
 
@@ -77,15 +78,19 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve => arc_broker::serve(Config::load(&cli.config)?).await?,
         Command::Account(AccountCommand::Add { email, name }) => {
             let store = open_store(&cli.config)?;
-            eprint!("Password: ");
-            let mut password = String::new();
-            std::io::stdin().lock().read_line(&mut password)?;
-            let password = password.trim_end_matches(['\r', '\n']);
+            let password = if std::io::stdin().is_terminal() {
+                rpassword::prompt_password("Password: ")?
+            } else {
+                let mut line = String::new();
+                std::io::stdin().lock().read_line(&mut line)?;
+                line.trim_end_matches(['\r', '\n']).to_string()
+            };
             if password.chars().count() < 10 {
                 bail!("the password needs at least 10 characters");
             }
-            let account =
-                store.add_account(&email, &name, password, unix_now())?.context("an account has this email address")?;
+            let account = store
+                .add_account(&email, &name, &password, unix_now())?
+                .context("an account has this email address")?;
             println!("added account {} ({})", account.email, account.display_name);
         }
         Command::Account(AccountCommand::List) => {
@@ -99,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Device(DeviceCommand::Remove { device_id }) => {
             let store = open_store(&cli.config)?;
-            let device = store.remove_device(&device_id)?.context("no device has this ID")?;
+            let device = store.remove_device_announced(&device_id)?.context("no device has this ID")?;
             println!("removed {} ({})", device.device_id, device.name);
         }
         Command::Certificate { names, certificate, key } => {

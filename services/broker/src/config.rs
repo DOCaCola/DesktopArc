@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -18,6 +18,11 @@ pub struct Config {
     /// Certificate and key files. Without them the broker serves plain HTTP
     /// behind a TLS front end.
     pub tls: Option<TlsFiles>,
+    /// Addresses of reverse proxies in front of the broker. For requests
+    /// from them, the sign-in rate limit counts the address that the proxy
+    /// appended to `X-Forwarded-For`.
+    #[serde(default)]
+    pub trusted_proxies: Vec<IpAddr>,
     /// Path of the SQLite file.
     pub database: PathBuf,
     #[serde(default)]

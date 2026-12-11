@@ -5,6 +5,9 @@ public_url = "https://broker.example.com"
 database = "/var/lib/arc-broker/broker.sqlite"
 # "open" lets people create accounts on the sign-in page.
 registration = "closed"
+# Reverse proxies in front of the broker. Sign-in rate limits count the
+# address that such a proxy appends to X-Forwarded-For.
+# trusted_proxies = ["127.0.0.1", "::1"]
 
 # Leave out [tls] behind a TLS front end. "arc-broker certificate" writes a
 # self-signed pair and prints the fingerprint that devices pin as

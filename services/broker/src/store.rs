@@ -55,6 +55,17 @@ CREATE TABLE IF NOT EXISTS web_sessions (
     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     expires INTEGER NOT NULL
 );
+-- Devices that another process, such as `arc-broker device remove`,
+-- removed. The running broker takes them and closes their connections.
+CREATE TABLE IF NOT EXISTS device_removals (
+    device_id TEXT PRIMARY KEY,
+    account_id INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    role TEXT NOT NULL,
+    name TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    last_seen INTEGER
+);
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +170,14 @@ fn account_row(row: &Row) -> rusqlite::Result<AccountRecord> {
 
 fn device_by_key(connection: &Connection, key: &str) -> rusqlite::Result<Option<DeviceRecord>> {
     connection.query_row(&format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE key = ?1"), [key], device_row).optional()
+}
+
+fn remove_device(connection: &Connection, device_id: &str) -> rusqlite::Result<Option<DeviceRecord>> {
+    let record = connection
+        .query_row(&format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE device_id = ?1"), [device_id], device_row)
+        .optional()?;
+    connection.execute("DELETE FROM devices WHERE device_id = ?1", [device_id])?;
+    Ok(record)
 }
 
 /// Adds a device to an account. A key that the account already has keeps its
@@ -291,12 +310,36 @@ impl Store {
     }
 
     pub fn remove_device(&self, device_id: &str) -> rusqlite::Result<Option<DeviceRecord>> {
-        let connection = self.connection();
-        let record = connection
-            .query_row(&format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE device_id = ?1"), [device_id], device_row)
-            .optional()?;
-        connection.execute("DELETE FROM devices WHERE device_id = ?1", [device_id])?;
+        remove_device(&self.connection(), device_id)
+    }
+
+    /// Removes a device for a process other than the running broker and
+    /// records the removal for the broker's [`Store::take_removals`].
+    pub fn remove_device_announced(&self, device_id: &str) -> rusqlite::Result<Option<DeviceRecord>> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            &format!(
+                "INSERT OR REPLACE INTO device_removals ({DEVICE_COLUMNS}) SELECT {DEVICE_COLUMNS} FROM devices WHERE device_id = ?1"
+            ),
+            [device_id],
+        )?;
+        let record = remove_device(&transaction, device_id)?;
+        transaction.commit()?;
         Ok(record)
+    }
+
+    /// Takes the removals that other processes recorded.
+    pub fn take_removals(&self) -> rusqlite::Result<Vec<DeviceRecord>> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction()?;
+        let removals = transaction
+            .prepare(&format!("SELECT {DEVICE_COLUMNS} FROM device_removals"))?
+            .query_map([], device_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        transaction.execute("DELETE FROM device_removals", [])?;
+        transaction.commit()?;
+        Ok(removals)
     }
 
     pub fn add_device_code(
