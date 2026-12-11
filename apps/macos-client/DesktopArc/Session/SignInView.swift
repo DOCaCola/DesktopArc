@@ -8,17 +8,21 @@ final class SignInModel {
     var userName: String
     var password = ""
     var pairDevice = false
+    var savePassword: Bool
     var message: String?
     var isSigningIn = false
 
-    init(userName: String) {
+    init(userName: String, savePassword: Bool) {
         self.userName = userName
+        self.savePassword = savePassword
     }
 }
 
 struct SignInView: View {
     @Bindable var model: SignInModel
     let computerName: String
+    /// Computers from Quick Connect have no keychain item until the user saves them.
+    let canSavePassword: Bool
     let onSignIn: () -> Void
     let onCancel: () -> Void
 
@@ -32,6 +36,9 @@ struct SignInView: View {
             Form {
                 TextField("User name", text: $model.userName)
                 SecureField("Password", text: $model.password)
+                if canSavePassword {
+                    Toggle("Save password in the keychain", isOn: $model.savePassword)
+                }
                 Toggle("Remember this Mac", isOn: $model.pairDevice)
             }
             .disabled(model.isSigningIn)

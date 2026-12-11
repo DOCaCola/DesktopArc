@@ -16,6 +16,7 @@ struct DesktopArcApp: App {
                 Button("Play Stream Capture…") { windows.openStreamCapture() }
                     .keyboardShortcut("o")
             }
+            SessionCommands(windows: windows)
         }
     }
 }

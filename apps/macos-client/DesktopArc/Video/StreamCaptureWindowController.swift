@@ -5,14 +5,16 @@ import AppKit
 /// Plays a stream capture in a window, for testing decoding and presentation
 /// without a host.
 @MainActor
-final class StreamCaptureWindowController: NSWindowController, NSWindowDelegate {
+final class StreamCaptureWindowController: NSWindowController, NSWindowDelegate, VideoWindowController {
     var onClose: (() -> Void)?
+    let videoView: VideoView
 
     private let playback: Task<Void, Never>
 
     init(url: URL) throws {
         let capture = try StreamCapture(url: url)
         let videoView = VideoView()
+        self.videoView = videoView
         let decoder = VideoDecoder(
             renderer: videoView.displayLayer.sampleBufferRenderer,
             onVideoSize: { [weak videoView] size in videoView?.videoSize = size },
@@ -31,9 +33,10 @@ final class StreamCaptureWindowController: NSWindowController, NSWindowDelegate 
         )
         window.isReleasedWhenClosed = false
         window.title = url.lastPathComponent
-        window.contentView = videoView
+        window.collectionBehavior.insert(.fullScreenPrimary)
         window.center()
         super.init(window: window)
+        window.contentView = videoView
         window.delegate = self
     }
 

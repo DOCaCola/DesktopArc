@@ -4,6 +4,39 @@ import Foundation
 import Observation
 import os
 
+/// Keyboard settings the user chose for a computer, applied as its keyboard profile.
+struct KeyboardSettings: Codable, Hashable {
+    enum Layout: String, Codable {
+        case mac
+        case windows
+    }
+
+    var layout: Layout
+    /// Converts Mac shortcuts such as Command+C for Windows hosts. Applies with the Mac layout.
+    var convertsShortcuts: Bool
+
+    init(layout: Layout, convertsShortcuts: Bool) {
+        self.layout = layout
+        self.convertsShortcuts = convertsShortcuts
+    }
+
+    init(_ profile: KeyboardProfile) {
+        layout = switch profile.layout {
+        case .mac: .mac
+        case .windows: .windows
+        }
+        convertsShortcuts = profile.shortcutConversions
+    }
+
+    var profile: KeyboardProfile {
+        let keyLayout: KeyLayout = switch layout {
+        case .mac: .mac
+        case .windows: .windows
+        }
+        return KeyboardProfile(layout: keyLayout, shortcutConversions: convertsShortcuts, remaps: [])
+    }
+}
+
 /// A host the user saved, reached by IP address or host name.
 struct Computer: Identifiable, Codable, Hashable {
     var id = UUID()
@@ -16,6 +49,16 @@ struct Computer: Identifiable, Codable, Hashable {
     var pinnedFingerprint: String?
     /// The host remembers this Mac and lets it sign in without a password.
     var isPaired: Bool
+    /// Without settings, sessions use the default profile for the host's platform.
+    var keyboard: KeyboardSettings?
+
+    init(name: String, address: String, port: UInt16) {
+        self.name = name
+        self.address = address
+        self.port = port
+        userName = ""
+        isPaired = false
+    }
 }
 
 /// Saved computers, kept in the user defaults.
@@ -48,6 +91,11 @@ final class ComputerStore {
     func remove(_ computer: Computer) {
         computers.removeAll { $0.id == computer.id }
         persist()
+        do {
+            try PasswordStore.deletePassword(for: computer.id)
+        } catch {
+            Self.logger.error("Password of a removed computer could not be deleted: \(error)")
+        }
     }
 
     private func persist() {

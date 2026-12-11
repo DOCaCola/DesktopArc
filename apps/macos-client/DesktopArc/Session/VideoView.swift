@@ -10,6 +10,31 @@ private struct ModifierKey {
     let deviceMask: UInt
 }
 
+/// How the video fills the view.
+enum VideoScaling: Equatable {
+    /// The whole video fits the view, keeping its aspect ratio.
+    case fit
+    /// Host pixels per Mac screen pixel, so 1 shows the video at its actual size.
+    case zoom(CGFloat)
+}
+
+/// Hosts the display layer at the place of the video in a `VideoView`,
+/// which handles all mouse events itself.
+private final class VideoLayerView: NSView {
+    init(displayLayer: CALayer) {
+        super.init(frame: .zero)
+        layer = displayLayer
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// Shows a host display, draws the host's cursor, and sends keyboard, mouse,
 /// and trackpad input to the session.
 @MainActor
@@ -30,6 +55,8 @@ final class VideoView: NSView {
     private static let hiddenCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero)
     /// The host sends a shape's pixels once, so the view keeps the last 64 shapes.
     private static let cursorCacheSize = 64
+    /// Zoom levels that Zoom In and Zoom Out step through.
+    private static let zoomLevels: [CGFloat] = [0.25, 0.33, 0.5, 0.67, 0.75, 1, 1.25, 1.5, 2, 3, 4]
 
     let displayLayer = AVSampleBufferDisplayLayer()
 
@@ -44,9 +71,17 @@ final class VideoView: NSView {
     var display: UInt32 = 0
     /// Size of the video in host pixels.
     var videoSize = CGSize.zero {
-        didSet { updateHostCursor() }
+        didSet { layoutVideo() }
+    }
+    var scaling = VideoScaling.fit {
+        didSet { layoutVideo() }
     }
 
+    private let videoLayerView: VideoLayerView
+    /// Where the pointer is in the view, from 0 to 1 on each axis. A zoomed
+    /// video larger than the view shows the same fraction of itself there,
+    /// so moving the pointer pans across the whole video.
+    private var panAnchor = CGPoint(x: 0.5, y: 0.5)
     private var keyMonitor: Any?
     /// Key codes of the modifier keys the host holds down.
     private var hostModifierKeys: Set<UInt16> = []
@@ -61,11 +96,12 @@ final class VideoView: NSView {
     private var hostCursor = NSCursor.arrow
 
     override init(frame frameRect: NSRect) {
+        videoLayerView = VideoLayerView(displayLayer: displayLayer)
         super.init(frame: frameRect)
         displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = NSColor.black.cgColor
-        layer = displayLayer
         wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        addSubview(videoLayerView)
     }
 
     @available(*, unavailable)
@@ -78,14 +114,66 @@ final class VideoView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    /// Area of the view the video fills, letterboxed to its aspect ratio.
+    /// Area of the view the video fills. It can reach past the view's edges
+    /// while the video is zoomed.
     private var videoRect: CGRect {
-        videoSize == .zero ? bounds : AVMakeRect(aspectRatio: videoSize, insideRect: bounds)
+        guard videoSize != .zero else { return bounds }
+        switch scaling {
+        case .fit:
+            return backingAlignedRect(AVMakeRect(aspectRatio: videoSize, insideRect: bounds), options: .alignAllEdgesNearest)
+        case .zoom(let factor):
+            let pointsPerPixel = factor / (window?.backingScaleFactor ?? 1)
+            let size = CGSize(width: videoSize.width * pointsPerPixel, height: videoSize.height * pointsPerPixel)
+            let origin = CGPoint(
+                x: Self.videoOrigin(length: size.width, viewLength: bounds.width, anchor: panAnchor.x),
+                y: Self.videoOrigin(length: size.height, viewLength: bounds.height, anchor: panAnchor.y)
+            )
+            return backingAlignedRect(CGRect(origin: origin, size: size), options: .alignAllEdgesNearest)
+        }
+    }
+
+    /// A video shorter than the view stays centered. A longer one moves so
+    /// that the anchor's fraction of the view shows the same fraction of the video.
+    private static func videoOrigin(length: CGFloat, viewLength: CGFloat, anchor: CGFloat) -> CGFloat {
+        length <= viewLength ? (viewLength - length) / 2 : -anchor * (length - viewLength)
     }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        layoutVideo()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        layoutVideo()
+    }
+
+    private func layoutVideo() {
+        placeVideo()
         updateHostCursor()
+    }
+
+    /// Moves the video without animation, because it follows the pointer while panning.
+    private func placeVideo() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoLayerView.frame = videoRect
+        CATransaction.commit()
+    }
+
+    /// Host pixels per Mac screen pixel at the current size of the video.
+    private var zoomFactor: CGFloat {
+        videoRect.width / videoSize.width * (window?.backingScaleFactor ?? 1)
+    }
+
+    func zoomIn() {
+        let factor = zoomFactor
+        scaling = .zoom(Self.zoomLevels.first { $0 > factor + 0.01 } ?? Self.zoomLevels.last!)
+    }
+
+    func zoomOut() {
+        let factor = zoomFactor
+        scaling = .zoom(Self.zoomLevels.last { $0 < factor - 0.01 } ?? Self.zoomLevels.first!)
     }
 
     func requestKeyframe() {
@@ -139,7 +227,7 @@ final class VideoView: NSView {
     }
 
     override func resetCursorRects() {
-        addCursorRect(videoRect, cursor: hostCursor)
+        addCursorRect(videoRect.intersection(bounds), cursor: hostCursor)
     }
 
     // MARK: - Keyboard
@@ -236,7 +324,18 @@ final class VideoView: NSView {
         return (UInt16((x * 65535).rounded()), UInt16((y * 65535).rounded()))
     }
 
-    private func sendPointer(_ event: NSEvent) {
+    /// Pans a zoomed video to the pointer, then sends the pointer's position.
+    private func movePointer(_ event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        panAnchor = CGPoint(
+            x: min(max(point.x / bounds.width, 0), 1),
+            y: min(max(point.y / bounds.height, 0), 1)
+        )
+        if case .zoom = scaling {
+            // Panning moves the video only along the axes where it is larger
+            // than the view, so the cursor's size and area stay the same.
+            placeVideo()
+        }
         let position = hostPosition(of: event)
         session?.sendPointer(display: display, x: position.x, y: position.y)
     }
@@ -259,10 +358,10 @@ final class VideoView: NSView {
         }
     }
 
-    override func mouseMoved(with event: NSEvent) { sendPointer(event) }
-    override func mouseDragged(with event: NSEvent) { sendPointer(event) }
-    override func rightMouseDragged(with event: NSEvent) { sendPointer(event) }
-    override func otherMouseDragged(with event: NSEvent) { sendPointer(event) }
+    override func mouseMoved(with event: NSEvent) { movePointer(event) }
+    override func mouseDragged(with event: NSEvent) { movePointer(event) }
+    override func rightMouseDragged(with event: NSEvent) { movePointer(event) }
+    override func otherMouseDragged(with event: NSEvent) { movePointer(event) }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
