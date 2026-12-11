@@ -13,7 +13,7 @@ pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/desktoparc.v1.rs"));
 }
 
-pub use prost::Message;
+pub use prost::{DecodeError, Message};
 
 /// Protocol version. A different major version ends the session with a message
 /// that names the side to update.

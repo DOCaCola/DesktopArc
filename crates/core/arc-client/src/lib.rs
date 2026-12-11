@@ -15,6 +15,7 @@
 
 pub mod audio;
 mod clipboard;
+mod files;
 mod input;
 mod key;
 #[cfg(target_os = "macos")]
@@ -25,9 +26,10 @@ pub mod video;
 mod worker;
 
 pub use clipboard::{ClipboardData, ClipboardOptions};
+pub use files::{FileOptions, FileTransferId, FileTransferUpdate, TransferDirection};
 pub use nearby::{NearbyBrowser, NearbyDelegate, NearbyHostInfo};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -39,6 +41,7 @@ use arc_proto::v1::{DisplayMode, DisplayRequest, VirtualDisplaySizing, VirtualDi
 use crossbeam_channel::Sender;
 
 use crate::clipboard::ClipboardRequest;
+use crate::files::FilesRequest;
 use crate::input::InputEvent;
 use crate::worker::Request;
 
@@ -266,6 +269,8 @@ pub struct ClientConfig {
     pub codec: CodecPreference,
     /// Clipboard sharing from the start of the session. `ClientSession::set_clipboard_options` changes it.
     pub clipboard: ClipboardOptions,
+    /// File transfer from the start of the session. `ClientSession::set_file_options` changes it.
+    pub files: FileOptions,
     /// The session starts view-only. `ClientSession::set_observing` changes it.
     pub start_observing: bool,
     /// This device's screens, the first one being the screen the session
@@ -703,6 +708,10 @@ pub trait SessionDelegate: Send + Sync {
     /// The host has no cable to play the microphone into, so the session
     /// turned the microphone off. The message says so for the user.
     fn on_microphone_unavailable(&self, message: String);
+    /// A file transfer in either direction started, progressed, or ended,
+    /// design document 16. Every transfer ends with one of Finished,
+    /// Cancelled, or Failed, at the latest when the session closes.
+    fn on_file_transfer(&self, transfer: FileTransferId, update: FileTransferUpdate);
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -930,6 +939,27 @@ impl ClientSession {
     /// input, and `on_microphone_sending` tells the client when to record.
     pub fn set_microphone(&self, on: bool) {
         self.request(Request::Microphone(on));
+    }
+
+    /// Sends files and folders to the host, which puts them in its user's
+    /// Downloads folder. Transfers run one after the other while this
+    /// client owns input. Folders bring their contents, and symbolic links
+    /// stay behind. Each transfer reports through `on_file_transfer`, and
+    /// paths that cannot be sent through `on_error`.
+    pub fn send_files(&self, paths: Vec<String>) {
+        self.request(Request::Files(FilesRequest::Send(paths.into_iter().map(PathBuf::from).collect())));
+    }
+
+    /// Cancels a transfer in either direction. A transfer from the host
+    /// deletes the file that was still arriving, and finished files stay.
+    pub fn cancel_file_transfer(&self, transfer: FileTransferId) {
+        self.request(Request::Files(FilesRequest::Cancel(transfer)));
+    }
+
+    /// Changes the transfer directions and the receive folder for the
+    /// transfers that start from now on.
+    pub fn set_file_options(&self, options: FileOptions) {
+        self.request(Request::Files(FilesRequest::Options(options)));
     }
 
     /// Deletes this device's pairing on the host. The host ends the session

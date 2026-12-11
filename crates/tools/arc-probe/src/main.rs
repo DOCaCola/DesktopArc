@@ -3,7 +3,8 @@
 //! Connects to a host through arc-client, signs in with a host account or
 //! as a paired device, streams one monitor for a while, and writes the
 //! received video to a file. It prints the host's clipboard text and can
-//! put text on the host's clipboard.
+//! put text on the host's clipboard, and it sends files to the host and
+//! receives the host's files.
 //!
 //! The password comes from the `ARC_PASSWORD` environment variable, so it
 //! stays out of the command line and the shell history.
@@ -22,9 +23,9 @@ use arc_client::audio::{arc_client_read_audio, arc_client_write_microphone};
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
     AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientSession, ClipboardData, ClipboardOptions,
-    CodecPreference, CursorImage, CursorPlacement, HostAudioEndpoint, HostMicrophoneCable, LockKeyState,
-    QualityPreference, SessionDelegate, SessionState, StreamStatistics, StreamedDisplayInfo, VideoSettings,
-    VirtualDisplaySize, device_fingerprint,
+    CodecPreference, CursorImage, CursorPlacement, FileOptions, FileTransferId, FileTransferUpdate, HostAudioEndpoint,
+    HostMicrophoneCable, LockKeyState, QualityPreference, SessionDelegate, SessionState, StreamStatistics,
+    StreamedDisplayInfo, VideoSettings, VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_TEXT};
 use clap::Parser;
@@ -112,6 +113,12 @@ struct Args {
     /// owns input and a host with a microphone cable.
     #[arg(long, conflicts_with = "observe")]
     microphone: bool,
+    /// Sends this file or folder to the host once video runs. Repeats for several items in one transfer.
+    #[arg(long = "send", conflicts_with = "observe")]
+    send: Vec<PathBuf>,
+    /// Takes the files the host sends into this folder.
+    #[arg(long)]
+    receive_folder: Option<PathBuf>,
 }
 
 /// Forwards states to the main thread, prints cursor and clipboard updates,
@@ -234,6 +241,10 @@ impl SessionDelegate for Printer {
         println!("microphone unavailable: {message}");
     }
 
+    fn on_file_transfer(&self, transfer: FileTransferId, update: FileTransferUpdate) {
+        println!("file transfer {:?} {}: {update:?}", transfer.direction, transfer.number);
+    }
+
     fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>) {
         println!("host pastes {mimes:?} of offer {sequence}");
         let Some(session) = self.session.get().and_then(Weak::upgrade) else {
@@ -311,6 +322,15 @@ fn main() -> anyhow::Result<()> {
             receive_from_host: true,
             max_format_bytes: DEFAULT_MAX_FORMAT_BYTES,
             sync_sensitive: false,
+        },
+        files: FileOptions {
+            send_to_host: !args.send.is_empty(),
+            receive_from_host: args.receive_folder.is_some(),
+            receive_folder: args
+                .receive_folder
+                .as_ref()
+                .map(|folder| folder.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         },
         start_observing: args.observe,
         screens: Vec::new(),
@@ -462,6 +482,9 @@ fn main() -> anyhow::Result<()> {
                     }
                     if args.host_log {
                         session.request_host_log();
+                    }
+                    if !args.send.is_empty() {
+                        session.send_files(args.send.iter().map(|path| path.to_string_lossy().into_owned()).collect());
                     }
                 }
             }

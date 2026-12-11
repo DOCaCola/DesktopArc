@@ -15,6 +15,9 @@
 //!
 //! The microphone goes to the host while the user turned it on and the
 //! client owns input, design document 13. A 10 ms tick drains it while it runs.
+//!
+//! File transfers run on a thread of their own, design document 16, whose
+//! messages for the files channel this thread sends.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -43,6 +46,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, never, select, tick};
 
 use crate::audio::{MicrophoneSender, SoundReceiver};
 use crate::clipboard::{Clipboard, ClipboardOptions, ClipboardRequest};
+use crate::files::{Files, FilesRequest, OutgoingMessage};
 use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
@@ -122,6 +126,7 @@ pub(crate) enum Request {
     ClipboardOptions(ClipboardOptions),
     VideoPause { display: u32, paused: bool },
     Microphone(bool),
+    Files(FilesRequest),
     DropConnection,
     Disconnect,
 }
@@ -200,6 +205,9 @@ struct Worker {
     microphone: Option<MicrophoneSender>,
     /// Ticks every `MICROPHONE_PERIOD` while the session sends the microphone.
     microphone_ticks: Receiver<Instant>,
+    files: Files,
+    /// Counts the connections to the host, as the file transfer thread does.
+    connection: u64,
     /// The host's instance ID from its first hello, which changes when the host restarts.
     host_instance: Option<u64>,
     /// The addresses the media flows between, from the transport.
@@ -243,6 +251,7 @@ impl Worker {
             keymap::Platform::Mac => HostPlatform::Mac,
             keymap::Platform::Windows => HostPlatform::Windows,
         };
+        let files = Files::start(id, config.files.clone(), delegate.clone());
         Ok(Worker {
             id,
             delegate,
@@ -280,6 +289,8 @@ impl Worker {
             microphone_on: false,
             microphone: None,
             microphone_ticks: never(),
+            files,
+            connection: 0,
             host_instance: None,
             route: None,
         })
@@ -305,6 +316,7 @@ impl Worker {
         let requests = self.requests.clone();
         let signals = self.signaling.incoming.clone();
         let events = self.transport.events().clone();
+        let file_messages = self.files.outgoing.clone();
         loop {
             let microphone_ticks = self.microphone_ticks.clone();
             let step = select! {
@@ -321,6 +333,7 @@ impl Worker {
                     Err(_) => Err(ConnectionLost("the transport stopped".into()).into()),
                 },
                 recv(microphone_ticks) -> _ => self.send_microphone(),
+                recv(file_messages) -> message => self.send_file_message(message.expect("the file transfer thread runs while the session does")),
             };
             match step {
                 Ok(()) => {}
@@ -336,9 +349,11 @@ impl Worker {
         let reason = format!("{lost:#}");
         let ended = self.clipboard.connection_lost();
         self.clipboard_actions(ended)?;
-        // Input and the microphone wait for the resumed session's ownership answer.
+        // Input, the microphone, and file transfers wait for the resumed session's ownership answer.
         self.owns_input = false;
         self.update_microphone()?;
+        self.connection += 1;
+        self.files.connection_lost();
         let deadline = Instant::now() + RESUME_WINDOW;
         let mut delays = RECONNECT_DELAYS.iter().copied().chain(std::iter::repeat(RECONNECT_DELAYS[3]));
         for attempt in 1.. {
@@ -394,6 +409,7 @@ impl Worker {
                 Ok(Request::VideoPause { display, paused }) => mark_paused(&mut self.paused_displays, display, paused),
                 Ok(Request::Observe(observing)) => self.observing = observing,
                 Ok(Request::Microphone(on)) => self.microphone_on = on,
+                Ok(Request::Files(request)) => self.files.request(request),
                 Ok(Request::RemoveAccess) => {
                     self.delegate.on_error("the access can only be removed while the host is connected".into())
                 }
@@ -505,6 +521,7 @@ impl Worker {
                 self.microphone_on = on;
                 self.update_microphone()?;
             }
+            Request::Files(request) => self.files.request(request),
             Request::RemoveAccess => self.send_control(Body::RemoveAccess(RemoveAccess {}))?,
             Request::HostLog => self.send_control(Body::LogRequest(LogRequest {}))?,
             Request::Disconnect => return Err(disconnected("the client disconnected")),
@@ -561,6 +578,14 @@ impl Worker {
         let sender = self.transport.media_sender();
         for packet in microphone.drain()? {
             sender.write_audio(packet).map_err(|error| ConnectionLost(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Sends a message of the file transfer thread, unless it belongs to a lost connection.
+    fn send_file_message(&self, message: OutgoingMessage) -> anyhow::Result<()> {
+        if message.connection == self.connection {
+            self.transport.send(Channel::Files, message.data).map_err(|error| ConnectionLost(error.to_string()))?;
         }
         Ok(())
     }
@@ -713,6 +738,7 @@ impl Worker {
                 let actions = self.clipboard.host_message(data)?;
                 self.clipboard_actions(actions)?;
             }
+            Channel::Files => self.files.host_message(data),
             Channel::Input | Channel::Pointer => {
                 tracing::debug!(channel = channel.label(), "the host sent on a client channel")
             }
@@ -816,6 +842,7 @@ impl Worker {
                     self.keyboard.release_all();
                 }
                 self.update_microphone()?;
+                self.files.set_permitted(ownership.owns_input);
                 self.delegate.on_input_ownership(ownership.owns_input);
             }
             Body::Statistics(statistics) => self.statistics(statistics),
