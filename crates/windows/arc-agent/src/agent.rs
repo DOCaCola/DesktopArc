@@ -139,6 +139,7 @@ impl Agent {
             }
             Command::FocusLockKeys(keys) => self.send_input(InputCommand::CapsLock(keys.caps_lock)),
             Command::ReleaseAllInput(_) => self.send_input(InputCommand::ReleaseAll(None)),
+            Command::ResetInput(_) => self.send_input(InputCommand::Reset),
             Command::StartAudio(start) => self.start_audio(start),
             Command::StopAudio(_) => self.audio = None,
             Command::ClipboardSettings(settings) => self.window.send(WindowCommand::Settings(settings)),

@@ -25,6 +25,8 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] Round trip and loss in the host statistics, and the media route in the host log. Tested with arc-probe on this PC, 0.23 to 0.29 ms over IPv6
 - [x] The end of the newest host and agent log for owners, with an audit entry. Tested with arc-probe
 - [x] Wake-on-LAN addresses of the connected Ethernet and Wi-Fi adapters in the TXT record and the sign-in result, without virtual, VPN, and filter adapters. Tested with arc-probe
+- [x] Host displays mode with up to four monitors, each on its own track, and the codec chosen for the largest. Tested with arc-probe on a one-monitor host, including the errors for a missing monitor, a monitor named twice, and more than four
+- [x] Input state reset at every session end, so pointer sequence numbers and relative totals start over with the next session
 
 ## Decisions made while writing
 

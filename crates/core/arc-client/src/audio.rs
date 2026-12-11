@@ -9,6 +9,9 @@
 //! buffer reaches its delay, starting at 20 ms. Each underrun adds 10 ms up
 //! to 80 ms, and 30 seconds without one take 10 ms off again. Sound that
 //! piles up beyond the delay is skipped, so latency stays low after a burst.
+//! The low-latency mode works between 10 and 40 ms with a smaller margin,
+//! and the user's sync delay adds to the delay to hold sound back for a
+//! picture that trails it.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -20,15 +23,25 @@ use rtrb::{Consumer, Producer, RingBuffer};
 const CHANNELS: usize = 2;
 /// Interleaved samples in one millisecond.
 const SAMPLES_PER_MS: usize = SAMPLE_RATE as usize / 1000 * CHANNELS;
-/// Room in the ring buffer, enough for any delay and a burst on top.
-const RING_MS: usize = 500;
-const MIN_DELAY_MS: usize = 20;
-const MAX_DELAY_MS: usize = 80;
+/// Room in the ring buffer, enough for the longest delay and a burst on top.
+const RING_MS: usize = 1000;
 const DELAY_STEP_MS: usize = 10;
-/// Sound beyond the delay plus this margin is skipped.
-const SKIP_MARGIN_MS: usize = 40;
 /// Time without an underrun after which the delay shrinks by one step.
 const RELAX_AFTER: Duration = Duration::from_secs(30);
+/// The longest sync delay a user can set.
+const MAX_SYNC_DELAY_MS: u32 = 500;
+
+/// Bounds of the jitter delay, and the margin beyond which sound is skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Buffering {
+    min_delay_ms: usize,
+    max_delay_ms: usize,
+    skip_margin_ms: usize,
+}
+
+const NORMAL: Buffering = Buffering { min_delay_ms: 20, max_delay_ms: 80, skip_margin_ms: 40 };
+/// For networks with little jitter, where sound trails the host as little as possible.
+const LOW_LATENCY: Buffering = Buffering { min_delay_ms: 10, max_delay_ms: 40, skip_margin_ms: 20 };
 
 /// The playout side of every session, read by the clients' audio threads.
 /// The session thread only touches the map when a session starts or ends.
@@ -66,9 +79,16 @@ impl SoundReceiver {
     pub(crate) fn new(session_id: u64) -> anyhow::Result<SoundReceiver> {
         let decoder = OpusDecoder::new(CHANNELS as u16)?;
         let (producer, consumer) = RingBuffer::new(RING_MS * SAMPLES_PER_MS);
-        let playout = Playout { consumer, delay_ms: MIN_DELAY_MS, playing: false, steady_since: Instant::now() };
-        PLAYOUTS.lock().unwrap_or_else(PoisonError::into_inner).insert(session_id, playout);
+        PLAYOUTS.lock().unwrap_or_else(PoisonError::into_inner).insert(session_id, Playout::new(consumer));
         Ok(SoundReceiver { session_id, decoder, producer })
+    }
+
+    /// Sets the user's sync delay, up to `MAX_SYNC_DELAY_MS`, and the low-latency mode.
+    pub(crate) fn set_playout(&self, sync_delay_ms: u32, low_latency: bool) {
+        let buffering = if low_latency { LOW_LATENCY } else { NORMAL };
+        let mut playouts = PLAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let playout = playouts.get_mut(&self.session_id).expect("the playout lives as long as its receiver");
+        playout.configure(sync_delay_ms.min(MAX_SYNC_DELAY_MS) as usize, buffering);
     }
 
     /// Decodes one packet. After a loss, Opus conceals one frame first.
@@ -105,7 +125,11 @@ impl Drop for SoundReceiver {
 
 struct Playout {
     consumer: Consumer<f32>,
+    buffering: Buffering,
+    /// The jitter delay, which follows underruns.
     delay_ms: usize,
+    /// The user's delay on top of the jitter delay.
+    sync_delay_ms: usize,
     /// False while the buffer fills up to the delay.
     playing: bool,
     /// Time of the last underrun or delay change.
@@ -113,16 +137,38 @@ struct Playout {
 }
 
 impl Playout {
+    fn new(consumer: Consumer<f32>) -> Playout {
+        Playout {
+            consumer,
+            buffering: NORMAL,
+            delay_ms: NORMAL.min_delay_ms,
+            sync_delay_ms: 0,
+            playing: false,
+            steady_since: Instant::now(),
+        }
+    }
+
+    /// A longer sync delay pauses playout until the buffer holds it. A
+    /// shorter one skips the sound in between.
+    fn configure(&mut self, sync_delay_ms: usize, buffering: Buffering) {
+        if sync_delay_ms > self.sync_delay_ms {
+            self.playing = false;
+        }
+        self.sync_delay_ms = sync_delay_ms;
+        self.buffering = buffering;
+        self.delay_ms = self.delay_ms.clamp(buffering.min_delay_ms, buffering.max_delay_ms);
+    }
+
     /// Returns the number of samples that carry sound.
     fn read(&mut self, out: &mut [f32]) -> usize {
-        let delay = self.delay_ms * SAMPLES_PER_MS;
+        let delay = (self.delay_ms + self.sync_delay_ms) * SAMPLES_PER_MS;
         if !self.playing && self.consumer.slots() < delay {
             out.fill(0.0);
             return 0;
         }
         self.playing = true;
 
-        let excess = self.consumer.slots().saturating_sub(delay + SKIP_MARGIN_MS * SAMPLES_PER_MS);
+        let excess = self.consumer.slots().saturating_sub(delay + self.buffering.skip_margin_ms * SAMPLES_PER_MS);
         if excess > 0 {
             self.consumer.read_chunk(excess).expect("the excess is available").commit_all();
         }
@@ -137,9 +183,9 @@ impl Playout {
 
         if count < out.len() {
             self.playing = false;
-            self.delay_ms = (self.delay_ms + DELAY_STEP_MS).min(MAX_DELAY_MS);
+            self.delay_ms = (self.delay_ms + DELAY_STEP_MS).min(self.buffering.max_delay_ms);
             self.steady_since = Instant::now();
-        } else if self.delay_ms > MIN_DELAY_MS && self.steady_since.elapsed() >= RELAX_AFTER {
+        } else if self.delay_ms > self.buffering.min_delay_ms && self.steady_since.elapsed() >= RELAX_AFTER {
             self.delay_ms -= DELAY_STEP_MS;
             self.steady_since = Instant::now();
         }
@@ -153,7 +199,7 @@ mod tests {
 
     fn playout() -> (Producer<f32>, Playout) {
         let (producer, consumer) = RingBuffer::new(RING_MS * SAMPLES_PER_MS);
-        (producer, Playout { consumer, delay_ms: MIN_DELAY_MS, playing: false, steady_since: Instant::now() })
+        (producer, Playout::new(consumer))
     }
 
     fn push_ms(producer: &mut Producer<f32>, ms: usize) {
@@ -191,6 +237,18 @@ mod tests {
         push_ms(&mut producer, 200);
         playout.read(&mut out);
         let left_ms = playout.consumer.slots() / SAMPLES_PER_MS;
-        assert_eq!(left_ms, MIN_DELAY_MS + SKIP_MARGIN_MS - 10);
+        assert_eq!(left_ms, NORMAL.min_delay_ms + NORMAL.skip_margin_ms - 10);
+    }
+
+    #[test]
+    fn a_longer_sync_delay_waits_for_the_buffer_to_hold_it() {
+        let (mut producer, mut playout) = playout();
+        let mut out = vec![0.0; 10 * SAMPLES_PER_MS];
+        push_ms(&mut producer, 40);
+        assert_eq!(playout.read(&mut out), out.len());
+        playout.configure(100, LOW_LATENCY);
+        assert_eq!(playout.read(&mut out), 0);
+        push_ms(&mut producer, 90);
+        assert_eq!(playout.read(&mut out), out.len());
     }
 }

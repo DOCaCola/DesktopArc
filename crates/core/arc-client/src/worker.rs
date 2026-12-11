@@ -43,9 +43,9 @@ use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
-    AccessRole, AudioSettings, Bandwidth, ClientConfig, CursorImage, CursorPlacement, HostIdentity, HostMonitorInfo,
-    HostPlatform, LockKeyState, MediaRoute, QualityPreference, SessionDelegate, SessionEnd, SessionState, SignInOption,
-    StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings,
+    AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, CodecPreference, CursorImage, CursorPlacement,
+    HostIdentity, HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute, QualityPreference, SessionDelegate,
+    SessionEnd, SessionState, SignInOption, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -98,7 +98,7 @@ enum Ending {
 pub(crate) enum Request {
     SignInHostAccount { user_name: String, password: String, pair_device: bool },
     SignInPairedDevice,
-    HostDisplay(u32),
+    HostDisplays(Vec<u32>),
     Input(InputEvent),
     KeyboardProfile(keymap::KeyboardProfile),
     KeyCombination(Vec<u16>),
@@ -162,7 +162,7 @@ struct Worker {
     /// A reconnected session signs in with the resume token and requests its display again.
     resuming: bool,
     /// The host monitor the client asked for, which a resumed session requests again.
-    requested_display: Option<u32>,
+    requested_displays: Option<Vec<u32>>,
     /// Video track mid of each streamed display.
     display_mids: HashMap<u32, String>,
     /// Displays whose frames wait for a keyframe after loss or a new track.
@@ -248,7 +248,7 @@ impl Worker {
             role: AccessRole::Viewer,
             resume_token: None,
             resuming: false,
-            requested_display: None,
+            requested_displays: None,
             display_mids: HashMap::new(),
             awaiting_keyframe: HashSet::new(),
             keyframe_requested_at: HashMap::new(),
@@ -354,13 +354,16 @@ impl Worker {
         loop {
             match self.requests.recv_deadline(until) {
                 Ok(Request::Disconnect) => return Err(disconnected("the client disconnected")),
-                Ok(Request::HostDisplay(monitor_index)) => self.requested_display = Some(monitor_index),
+                Ok(Request::HostDisplays(monitor_indexes)) => self.requested_displays = Some(monitor_indexes),
                 Ok(Request::KeyboardProfile(profile)) => {
                     self.keyboard.set_profile(profile.clone());
                     self.chosen_profile = Some(profile);
                 }
                 Ok(Request::VideoSettings(settings)) => apply_video_settings(&mut self.stream_settings, settings),
-                Ok(Request::AudioSettings(settings)) => apply_audio_settings(&mut self.stream_settings, settings),
+                Ok(Request::AudioSettings(settings)) => {
+                    apply_audio_settings(&mut self.stream_settings, settings);
+                    self.sound.set_playout(settings.sync_delay_ms, settings.low_latency);
+                }
                 Ok(Request::Clipboard(request)) => {
                     let actions = self.clipboard.request(request);
                     self.clipboard_actions(actions)?;
@@ -405,13 +408,13 @@ impl Worker {
                 let proof = PairedDeviceProof { signature };
                 self.send_control(Body::SignIn(SignIn { method: Some(Method::PairedDevice(proof)) }))?;
             }
-            Request::HostDisplay(monitor_index) => {
-                self.requested_display = Some(monitor_index);
+            Request::HostDisplays(monitor_indexes) => {
                 self.send_control(Body::DisplayRequest(DisplayRequest {
                     mode: DisplayMode::HostDisplays as i32,
-                    host_monitor_indexes: vec![monitor_index],
+                    host_monitor_indexes: monitor_indexes.clone(),
                     ..Default::default()
                 }))?;
+                self.requested_displays = Some(monitor_indexes);
             }
             // Keys and clicks of a client that does not own input stay on the client.
             Request::Input(_) | Request::KeyCombination(_) | Request::SecureAttention | Request::FocusCapsLock(_)
@@ -453,6 +456,7 @@ impl Worker {
             }
             Request::AudioSettings(settings) => {
                 apply_audio_settings(&mut self.stream_settings, settings);
+                self.sound.set_playout(settings.sync_delay_ms, settings.low_latency);
                 if self.resume_token.is_some() {
                     self.send_control(Body::StreamSettings(self.stream_settings.clone()))?;
                 }
@@ -567,10 +571,10 @@ impl Worker {
             bit_depth: 8,
             ..Default::default()
         };
-        let mut codecs = vec![decoder(Codec::H264)];
-        if self.config.hevc {
-            codecs.push(decoder(Codec::Hevc));
-        }
+        let codecs = match self.config.codec {
+            CodecPreference::Automatic => vec![decoder(Codec::H264), decoder(Codec::Hevc)],
+            CodecPreference::H264 => vec![decoder(Codec::H264)],
+        };
         let platform = if cfg!(target_os = "macos") { Platform::Macos } else { Platform::Windows };
         self.send_control(Body::Hello(arc_proto::v1::Hello {
             protocol_major: arc_proto::PROTOCOL_MAJOR,
@@ -718,8 +722,8 @@ impl Worker {
                 message: result.message,
                 retry_after_seconds: result.retry_after_seconds,
             }),
-            Body::DisplayOffer(offer) => match self.requested_display.filter(|_| self.resuming) {
-                Some(monitor_index) => self.request(Request::HostDisplay(monitor_index))?,
+            Body::DisplayOffer(offer) => match self.requested_displays.clone().filter(|_| self.resuming) {
+                Some(monitor_indexes) => self.request(Request::HostDisplays(monitor_indexes))?,
                 None => {
                     self.resuming = false;
                     self.delegate.on_state(SessionState::SignedIn {
@@ -748,6 +752,12 @@ impl Worker {
                 self.delegate.on_input_ownership(ownership.owns_input);
             }
             Body::Statistics(statistics) => self.statistics(statistics),
+            Body::CaptureHint(hint) => self.delegate.on_capture_hint(CaptureHint {
+                capture: hint.capture,
+                cursor_confined: hint.cursor_confined,
+                cursor_hidden: hint.cursor_hidden,
+                fullscreen_window: hint.fullscreen_window,
+            }),
             Body::HostLog(tail) => {
                 self.delegate.on_host_log(tail.name, tail.size, String::from_utf8_lossy(&tail.text).into_owned())
             }

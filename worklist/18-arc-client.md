@@ -30,7 +30,7 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [ ] Test the Command shortcut conversion, cursor shapes under the real pointer, and display switching with the macOS client
 - [ ] Leave virtual machine bridge interfaces out of ICE gathering
 - [ ] Clipboard sharing
-- [x] Host sound through `set_audio_settings` and `arc_client_read_audio`, decoded with Opus into a 500 ms ring buffer per session. The playout delay starts at 20 ms, grows by 10 ms per underrun up to 80 ms and shrinks again after 30 s without one. Tested with arc-probe against the Windows host
+- [x] Host sound through `set_audio_settings` and `arc_client_read_audio`, decoded with Opus into a ring buffer per session. The playout delay starts at 20 ms, grows by 10 ms per underrun up to 80 ms and shrinks again after 30 s without one. Tested with arc-probe against the Windows host
 - [ ] Choice of the host sound endpoint, which needs a protocol message that lists the endpoints
 - [ ] Microphone track, Phase 2
 - [ ] Virtual display requests and display changes during a session
@@ -44,4 +44,9 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] Round trip, loss, and the media route in `StreamStatistics`. The round trip is in microseconds, so LAN values below 1 ms show
 - [x] `request_host_log` with `on_host_log`, one call per host log file. Tested with arc-probe
 - [x] The host's Wake-on-LAN addresses in `SessionState::SignedIn` and `NearbyHostInfo`
+- [x] `send_text` with one text record per Unicode scalar, and `send_relative_motion` with running totals and a new capture epoch after each absolute move
+- [x] `on_capture_hint` with the host's capture hints. Tested with arc-probe
+- [x] Sync delay from 0 to 500 ms and a low-latency mode with a 10 to 40 ms jitter buffer in `AudioSettings`, and a 1 s ring buffer
+- [x] `CodecPreference` in `ClientConfig` in place of the HEVC flag
+- [x] `request_host_displays` for up to four host monitors, each on its own track, requested again after a reconnect
 - [ ] ICE restart when the network changes during a session, so a reconnect is needed only when the host is unreachable

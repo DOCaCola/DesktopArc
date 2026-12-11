@@ -37,7 +37,8 @@ The setting Play sound on offers This computer, the remote computer, or both, pe
 
 - The client plays host sound on System default, which follows the operating system's default output, or on one chosen device. The Mac client selects it on its output audio unit with `kAudioOutputUnitProperty_CurrentDevice`, and the Windows client opens the chosen WASAPI endpoint.
 - The session menu has volume and mute, and the client remembers both per computer.
-- A jitter buffer starts at 20 ms and grows with measured jitter up to 80 ms. Sound plays as soon as it arrives and never waits for video.
+- A jitter buffer starts at 20 ms and grows with measured jitter up to 80 ms. A low-latency setting for networks with little jitter keeps it between 10 and 40 ms. Sound plays as soon as it arrives and never waits for video frames.
+- A sync delay from 0 to 500 ms, set per computer, holds sound back when the picture reaches the screen later than the sound.
 
 ## Microphone
 

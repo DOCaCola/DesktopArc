@@ -259,8 +259,8 @@ pub struct ClientConfig {
     /// Hex fingerprint of the host key from an earlier session. A host with
     /// another key fails the TLS handshake.
     pub pinned_fingerprint: Option<String>,
-    /// The client decodes HEVC as well as H.264.
-    pub hevc: bool,
+    /// The video codecs the session offers the host.
+    pub codec: CodecPreference,
     /// Clipboard sharing from the start of the session. `ClientSession::set_clipboard_options` changes it.
     pub clipboard: ClipboardOptions,
     /// The session starts view-only. `ClientSession::set_observing` changes it.
@@ -447,6 +447,29 @@ pub struct LockKeyState {
     pub scroll_lock: bool,
 }
 
+/// The video codecs a session offers the host, design document 05.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum CodecPreference {
+    /// HEVC where the host can encode it, else H.264.
+    Automatic,
+    /// H.264 only.
+    H264,
+}
+
+/// What the host sees of the app in front, for automatic mouse capture in
+/// game mode, design document 11.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct CaptureHint {
+    /// The host recommends capturing the mouse.
+    pub capture: bool,
+    /// The app confines the cursor to a rectangle.
+    pub cursor_confined: bool,
+    /// The app hides the cursor.
+    pub cursor_hidden: bool,
+    /// The app's window covers a whole display.
+    pub fullscreen_window: bool,
+}
+
 /// How the host sets the video bitrate, design document 13.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Bandwidth {
@@ -485,6 +508,11 @@ pub struct AudioSettings {
     pub enabled: bool,
     /// 256 kbps in place of 128 kbps.
     pub high_quality: bool,
+    /// Holds host sound back by 0 to 500 ms, for a picture that trails the sound.
+    pub sync_delay_ms: u32,
+    /// Keeps the client's sound buffer between 10 and 40 ms in place of 20
+    /// to 80 ms, for networks with little jitter.
+    pub low_latency: bool,
 }
 
 /// One display's stream over the last second, for the statistics overlay.
@@ -557,6 +585,9 @@ pub trait SessionDelegate: Send + Sync {
     /// sent after sign-in and after every change. Input from a client that
     /// observes stays on the client.
     fn on_input_ownership(&self, owns_input: bool);
+    /// The host's signs that the app in front wants relative mouse input,
+    /// sent when they change. Game mode captures the mouse while `capture` is set.
+    fn on_capture_hint(&self, hint: CaptureHint);
     /// The end of one host log file, after `ClientSession::request_host_log`.
     /// `size` is the whole file's size in bytes, `text` at most its last 64 KiB.
     fn on_host_log(&self, name: String, size: u64, text: String);
@@ -598,9 +629,12 @@ impl ClientSession {
         self.request(Request::SignInPairedDevice);
     }
 
-    /// Streams one of the host's monitors, by its index in the signed-in state.
-    pub fn request_host_display(&self, monitor_index: u32) {
-        self.request(Request::HostDisplay(monitor_index));
+    /// Streams host monitors by their indexes in the signed-in state, each
+    /// on its own track, up to four. The position in the list becomes the
+    /// display number in `StreamedDisplayInfo`, input, and cursor updates.
+    /// An empty list streams the host's primary monitor.
+    pub fn request_host_displays(&self, monitor_indexes: Vec<u32>) {
+        self.request(Request::HostDisplays(monitor_indexes));
     }
 
     /// A key of the HID keyboard page (0x07) went down or up. The session's
@@ -625,6 +659,24 @@ impl ClientSession {
     /// Moves the host pointer to a position from 0 to 65535 across and down the display.
     pub fn send_pointer(&self, display: u32, x: u16, y: u16) {
         self.request(Request::Input(InputEvent::Pointer { display, x, y }));
+    }
+
+    /// Moves the host pointer by unaccelerated mouse counts while the client
+    /// captures the mouse in game mode, design document 11. The host applies
+    /// its own pointer speed. The first call after `send_pointer` starts a
+    /// new capture, and buttons leave the host cursor in place until the
+    /// next `send_pointer`.
+    pub fn send_relative_motion(&self, display: u32, dx: i32, dy: i32) {
+        self.request(Request::Input(InputEvent::RelativeMove { display, dx, dy }));
+    }
+
+    /// Types text on the host as Unicode characters, past the keyboard
+    /// profile and the host's keyboard layout. Many games ignore this kind
+    /// of input, design document 11.
+    pub fn send_text(&self, text: String) {
+        for character in text.chars() {
+            self.request(Request::Input(InputEvent::Text { scalar: character.into() }));
+        }
     }
 
     /// Presses or releases a mouse button at a position on the display.
