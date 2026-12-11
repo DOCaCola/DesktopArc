@@ -14,12 +14,19 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] `arc-probe`, a command-line client that signs in, saves video samples, and checks cursor shapes
 - [x] `uniffi-bindgen` for the Swift and Kotlin bindings
 - [x] Build with Rust 1.100.1 for Windows and Apple targets, clippy and rustfmt clean
+- [x] Test with the macOS client against a Windows host: paired sign-in, the display list, HEVC video through VideoToolbox, clicks, typing, wheel scrolling, and disconnect
+
+## Notes from the first test with the macOS client
+
+- The first connect after a fresh app build took 8 and 30 seconds to the first frame, later connects 1 to 2.3 seconds. A keyframe request on an idle desktop used to wait for the next screen change, and the agent now answers it from the last picture. One slow connect also showed a 4 second gap between the TCP connect and the DTLS key generation, which is not explained yet.
+- The client gathers ICE candidates on every local interface, including global IPv6 and virtual machine bridges.
 
 ## Later
 
+- [ ] Test the Command shortcut conversion, cursor shapes under the real pointer, and display switching with the macOS client
+- [ ] Leave virtual machine bridge interfaces out of ICE gathering
 - [ ] Clipboard sharing
 - [ ] Sound and microphone tracks
 - [ ] Virtual display requests and display changes during a session
 - [ ] Statistics overlay data
 - [ ] Session resume after a network change
-- [ ] Test with the macOS client against a Windows host
