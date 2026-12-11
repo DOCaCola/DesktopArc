@@ -472,7 +472,7 @@ impl Engine {
                 self.budget.set_rate(kbps, Instant::now());
                 self.emit(TransportEvent::BitrateEstimate { kbps });
             }
-            Event::PeerStats(stats) => self.emit(TransportEvent::Path(path_statistics(stats))),
+            Event::PeerStats(stats) => self.emit(TransportEvent::Path(path_statistics(stats, &self.relays))),
             _ => {}
         }
     }
@@ -493,7 +493,7 @@ fn write_channel(rtc: &mut Rtc, id: ChannelId, data: &[u8]) -> Result<bool, Tran
     open.write(true, data).map_err(rtc_error)
 }
 
-fn path_statistics(stats: PeerStats) -> PathStatistics {
+fn path_statistics(stats: PeerStats, relays: &Relays) -> PathStatistics {
     let pair = stats.selected_candidate_pair;
     PathStatistics {
         round_trip: pair.as_ref().and_then(|pair| pair.current_round_trip_time).or(stats.rtt),
@@ -503,6 +503,7 @@ fn path_statistics(stats: PeerStats) -> PathStatistics {
             local: pair.local.addr,
             remote: pair.remote.addr,
             protocol: pair.protocol.to_string(),
+            relay: relays.leg(pair.local.addr),
         }),
     }
 }

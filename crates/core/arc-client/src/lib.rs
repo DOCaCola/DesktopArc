@@ -882,6 +882,17 @@ pub struct MediaRoute {
     pub remote_address: String,
     /// "udp", "tcp", "ssltcp", or "tls".
     pub protocol: String,
+    /// The TURN server that relays this client's media, when it does.
+    pub relay: Option<MediaRelay>,
+}
+
+/// The TURN server leg of a relayed connection.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MediaRelay {
+    /// The server's URL as configured.
+    pub server: String,
+    /// "udp", "tcp", or "tls" between this client and the server.
+    pub protocol: String,
 }
 
 /// Receives the session's progress on the session's thread.

@@ -242,6 +242,18 @@ pub struct Route {
     pub remote: SocketAddr,
     /// "udp", "tcp", "ssltcp", or "tls".
     pub protocol: String,
+    /// The TURN server that relays this side's media, when the local
+    /// candidate is a relayed address.
+    pub relay: Option<RelayLeg>,
+}
+
+/// How this side reaches the TURN server that relays its media.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayLeg {
+    /// The server's URL as configured, such as "turn:turn.example.com:3478".
+    pub server: String,
+    /// "udp", "tcp", or "tls".
+    pub protocol: &'static str,
 }
 
 /// Handle to the transport thread of one session.

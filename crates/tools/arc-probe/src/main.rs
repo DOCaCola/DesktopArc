@@ -218,7 +218,9 @@ impl SessionDelegate for Printer {
 
     fn on_statistics(&self, statistics: StreamStatistics) {
         let route = statistics.route.map_or("not chosen yet".to_string(), |route| {
-            format!("{} {} to {}", route.protocol, route.local_address, route.remote_address)
+            let relay =
+                route.relay.map_or(String::new(), |relay| format!(" through {} over {}", relay.server, relay.protocol));
+            format!("{} {} to {}{relay}", route.protocol, route.local_address, route.remote_address)
         });
         println!(
             "statistics display {}: target {} kbit/s, estimate {}, sent {}, received {} at {:.1} frames/s, encoded {} frames, encode p50 {} us, keyframe requests {}, round trip {:.2} ms, loss {:.1} %, route {}",

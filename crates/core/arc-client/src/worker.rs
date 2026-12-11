@@ -67,9 +67,9 @@ use crate::video::{self, Frame};
 use crate::{
     AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientScreenInfo, CodecPreference, ColorFormat,
     CursorImage, CursorPlacement, DecoderFormat, GamepadFeedback, GamepadInfo, GamepadInput, HostAudioEndpoint,
-    HostIdentity, HostMicrophoneCable, HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute, ParticipantPlacement,
-    QualityPreference, SessionDelegate, SessionEnd, SessionEndWarningReason, SessionParticipant, SessionState,
-    SignInFailure, SignInOption, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings,
+    HostIdentity, HostMicrophoneCable, HostMonitorInfo, HostPlatform, LockKeyState, MediaRelay, MediaRoute,
+    ParticipantPlacement, QualityPreference, SessionDelegate, SessionEnd, SessionEndWarningReason, SessionParticipant,
+    SessionState, SignInFailure, SignInOption, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings,
     VirtualDisplayOffer,
 };
 
@@ -1252,6 +1252,10 @@ impl Worker {
                 local_address: route.local.to_string(),
                 remote_address: route.remote.to_string(),
                 protocol: route.protocol.clone(),
+                relay: route
+                    .relay
+                    .as_ref()
+                    .map(|relay| MediaRelay { server: relay.server.clone(), protocol: relay.protocol.to_string() }),
             }),
         });
     }

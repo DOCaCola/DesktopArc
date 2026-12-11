@@ -75,11 +75,12 @@ fn main() {
                         if let Some(route) = path.route {
                             if routes[side].is_none() {
                                 println!(
-                                    "{:>6} ms side {side} route {} -> {} over {}",
+                                    "{:>6} ms side {side} route {} -> {} over {}, relay {:?}",
                                     started.elapsed().as_millis(),
                                     route.local,
                                     route.remote,
-                                    route.protocol
+                                    route.protocol,
+                                    route.relay
                                 );
                             }
                             routes[side] = Some(route);
