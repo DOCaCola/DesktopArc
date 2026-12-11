@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_identity::DeviceKey;
+use arc_keymap::names;
 use arc_keymap::profile as keymap;
 use arc_keymap::send_keys;
 use crossbeam_channel::Sender;
@@ -183,6 +184,20 @@ pub fn send_keys_menu(host: HostPlatform) -> Vec<SendKeysGroup> {
                 .collect(),
         })
         .collect()
+}
+
+/// Name of the key with this HID usage on the keyboards of a platform, for
+/// example "Left Option" on a Mac and "Left Alt" on Windows. None for keys
+/// that DesktopArc does not offer, design document 11.
+#[uniffi::export]
+pub fn key_name(usage: u16, platform: HostPlatform) -> Option<String> {
+    names::key_name(usage, platform.into()).map(String::from)
+}
+
+/// HID usages the key remapping editor offers as targets, in usage order.
+#[uniffi::export]
+pub fn remap_target_keys() -> Vec<u16> {
+    names::remap_target_keys()
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
