@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
+use rand::Rng;
 
 use crate::TransportError;
 
@@ -85,7 +86,16 @@ impl Drop for HostSockets {
 /// Binds a socket in the ICE port range on every local IPv4 address and
 /// every global IPv6 address, design document 05. Interfaces of virtual
 /// machines on this computer stay out.
+///
+/// The search for a free port starts at a random port of the range, so a
+/// transport rarely takes the port of the one before it. TURN over UDP
+/// allocates from these sockets, and a TURN server keeps the allocation of
+/// a transport that ended without deleting it, for example in a process
+/// that was stopped. It answers a new allocation from the same address and
+/// port with 437 Allocation Mismatch until that allocation expires.
 pub(crate) fn bind_host_sockets(ports: &RangeInclusive<u16>) -> Result<HostSockets, TransportError> {
+    let start = rand::thread_rng().gen_range(ports.clone());
+    let search: Vec<u16> = (start..=*ports.end()).chain(*ports.start()..start).collect();
     let mut sockets = Vec::new();
     for interface in if_addrs::get_if_addrs()? {
         let ip = interface.ip();
@@ -96,7 +106,7 @@ pub(crate) fn bind_host_sockets(ports: &RangeInclusive<u16>) -> Result<HostSocke
             tracing::debug!(interface = %interface.name, "virtual machine interface left out of ICE gathering");
             continue;
         }
-        match ports.clone().find_map(|port| UdpSocket::bind(SocketAddr::new(ip, port)).ok()) {
+        match search.iter().find_map(|&port| UdpSocket::bind(SocketAddr::new(ip, port)).ok()) {
             Some(socket) => sockets.push(socket),
             None => tracing::warn!(%ip, "no free port in the ICE range"),
         }
