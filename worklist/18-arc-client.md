@@ -13,7 +13,8 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] Keyboard profile per session, with the default for the host's platform until the client sets one
 - [x] Send keys menu and `send_key_combination`
 - [x] Host lock key states through the delegate, and the client's Caps Lock when the session window gains focus
-- [x] `arc-probe`, a command-line client that signs in, saves video samples, and checks cursor shapes
+- [x] Automatic reconnect after a lost connection, signing in again with the resume token for up to 60 seconds and requesting the same display, with `Reconnecting` session states and `drop_connection` for tests
+- [x] `arc-probe`, a command-line client that signs in, saves video samples, checks cursor shapes, and tests reconnecting with `--drop-after`
 - [x] `uniffi-bindgen` for the Swift and Kotlin bindings
 - [x] Build with Rust 1.100.1 for Windows and Apple targets, clippy and rustfmt clean
 - [x] Test with the macOS client against a Windows host: paired sign-in, the display list, HEVC video through VideoToolbox, clicks, typing, wheel scrolling, and disconnect
@@ -31,4 +32,4 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [ ] Sound and microphone tracks
 - [ ] Virtual display requests and display changes during a session
 - [ ] Statistics overlay data
-- [ ] Session resume after a network change
+- [ ] ICE restart when the network changes during a session, so a reconnect is needed only when the host is unreachable

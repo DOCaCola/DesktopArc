@@ -10,7 +10,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
+
+use crate::worker::ConnectionLost;
 use arc_identity::{Fingerprint, VerifyingKey};
 use arc_session::signaling::Signal;
 use futures_util::{SinkExt, StreamExt};
@@ -43,7 +45,7 @@ pub(crate) struct Signaling {
 
 impl Signaling {
     pub fn send(&self, signal: Signal) -> anyhow::Result<()> {
-        self.outgoing.send(signal).map_err(|_| anyhow!("the signaling connection closed"))
+        self.outgoing.send(signal).map_err(|_| ConnectionLost("the signaling connection closed".into()).into())
     }
 }
 
