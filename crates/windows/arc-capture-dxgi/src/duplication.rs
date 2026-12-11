@@ -7,10 +7,13 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput5,
+    DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput5, IDXGIOutput6,
     IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::core::Interface;
@@ -49,17 +52,24 @@ pub struct Duplicator {
     height: u32,
     desktop_rect: RECT,
     adapter_luid: LUID,
+    /// The frames are FP16 scRGB from an output in HDR mode.
+    hdr: bool,
     shape_buffer: Vec<u8>,
     holding_frame: bool,
 }
 
 impl Duplicator {
     /// Opens the output with this GDI device name, such as `\\.\DISPLAY1`, on
-    /// a D3D11 device of the adapter that owns it.
-    pub fn open(device_name: &str) -> Result<Duplicator, CaptureError> {
+    /// a D3D11 device of the adapter that owns it. With `hdr_frames` set, an
+    /// output in HDR mode delivers FP16 scRGB frames. Otherwise Windows maps
+    /// HDR content to SDR and every output delivers BGRA frames.
+    pub fn open(device_name: &str, hdr_frames: bool) -> Result<Duplicator, CaptureError> {
         let (adapter, output) = find_output(device_name)?;
         let adapter_luid = unsafe { adapter.GetDesc1()?.AdapterLuid };
         let desktop_rect = unsafe { output.GetDesc()?.DesktopCoordinates };
+        let hdr_mode = unsafe { output.cast::<IDXGIOutput6>()?.GetDesc1()?.ColorSpace }
+            == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let format = if hdr_frames && hdr_mode { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM };
         let mut device = None;
         let mut context = None;
         unsafe {
@@ -77,10 +87,11 @@ impl Duplicator {
         }
         let device = device.expect("D3D11CreateDevice succeeded without a device");
         let context = context.expect("D3D11CreateDevice succeeded without a context");
-        let duplication = unsafe { output.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])? };
+        let duplication = unsafe { output.DuplicateOutput1(&device, 0, &[format])? };
         let mode = unsafe { duplication.GetDesc().ModeDesc };
         let (width, height) = (mode.Width, mode.Height);
-        let pool = (0..POOL_SIZE).map(|_| create_texture(&device, width, height)).collect::<Result<Vec<_>, _>>()?;
+        let pool =
+            (0..POOL_SIZE).map(|_| create_texture(&device, width, height, format)).collect::<Result<Vec<_>, _>>()?;
         Ok(Duplicator {
             device,
             context,
@@ -91,6 +102,7 @@ impl Duplicator {
             height,
             desktop_rect,
             adapter_luid,
+            hdr: format == DXGI_FORMAT_R16G16B16A16_FLOAT,
             shape_buffer: Vec::new(),
             holding_frame: false,
         })
@@ -115,6 +127,11 @@ impl Duplicator {
 
     pub fn adapter_luid(&self) -> LUID {
         self.adapter_luid
+    }
+
+    /// The frames are FP16 scRGB, linear light with BT.709 primaries, from an output in HDR mode.
+    pub fn hdr(&self) -> bool {
+        self.hdr
     }
 
     /// Waits up to `timeout_ms` for a new frame or pointer update. Returns
@@ -215,13 +232,18 @@ impl Duplicator {
     }
 }
 
-fn create_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D11Texture2D, CaptureError> {
+fn create_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11Texture2D, CaptureError> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,

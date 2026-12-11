@@ -18,7 +18,7 @@ use arc_proto::v1::{Codec, CodecCapability};
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 
-pub use convert::Nv12Converter;
+pub use convert::YuvConverter;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncodeError {
@@ -50,6 +50,12 @@ pub struct EncoderSettings {
     pub height: u32,
     pub frame_rate: u32,
     pub bitrate_kbps: u32,
+    /// 8 codes NV12 and 10 codes P010, with Main 10 profiles.
+    pub bit_depth: u32,
+    /// The frames are FP16 scRGB from a display in HDR mode, which the
+    /// encoder codes with PQ and BT.2020. Otherwise the frames are BGRA and
+    /// the encoder codes BT.709.
+    pub hdr: bool,
 }
 
 impl EncoderSettings {
@@ -107,6 +113,8 @@ enum Backend {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub codec: Codec,
+    /// 8 or 10, always with 4:2:0 chroma.
+    pub bit_depth: u32,
     pub name: String,
     backend: Backend,
 }
@@ -116,7 +124,7 @@ impl Candidate {
         CodecCapability {
             codec: self.codec as i32,
             chroma: arc_proto::v1::ChromaFormat::ChromaFormat420 as i32,
-            bit_depth: 8,
+            bit_depth: self.bit_depth,
             max_width: 0,
             max_height: 0,
             max_frame_rate: 0,
@@ -132,21 +140,25 @@ pub fn startup() -> Result<(), EncodeError> {
 
 /// Lists the encoders on an adapter: hardware AV1, HEVC, and H.264 encoders
 /// through Media Foundation, then OpenH264 when Cisco's binary is installed.
+/// AV1 and HEVC encoders that take P010 input also count as 10-bit encoders.
 pub fn probe(adapter: LUID, openh264: Option<&Path>) -> Vec<Candidate> {
     let mut candidates = Vec::new();
-    for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
-        match media_foundation::hardware_encoders(adapter, codec) {
+    for (codec, bit_depth) in [(Codec::Av1, 8), (Codec::Av1, 10), (Codec::Hevc, 8), (Codec::Hevc, 10), (Codec::H264, 8)]
+    {
+        match media_foundation::hardware_encoders(adapter, codec, bit_depth) {
             Ok(names) => candidates.extend(names.into_iter().map(|name| Candidate {
                 codec,
+                bit_depth,
                 name,
                 backend: Backend::MediaFoundation,
             })),
-            Err(error) => tracing::warn!(?codec, %error, "Media Foundation encoder probe failed"),
+            Err(error) => tracing::warn!(?codec, bit_depth, %error, "Media Foundation encoder probe failed"),
         }
     }
     if let Some(path) = openh264.filter(|path| path.exists()) {
         candidates.push(Candidate {
             codec: Codec::H264,
+            bit_depth: 8,
             name: "OpenH264".into(),
             backend: Backend::OpenH264(path.to_path_buf()),
         });

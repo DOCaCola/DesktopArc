@@ -26,8 +26,8 @@ use arc_ipc_win::ring::{FrameRecord, RecordKind};
 use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::cursor_message::Body as CursorBody;
 use arc_proto::v1::{
-    Codec, CursorMessage, CursorPosition, CursorShape, EncoderStatistics, ErrorCode, QualityPreference, StreamStarted,
-    StreamTarget,
+    ChromaFormat, Codec, CursorMessage, CursorPosition, CursorShape, EncoderStatistics, ErrorCode, QualityPreference,
+    StreamStarted, StreamTarget,
 };
 use arc_stats::RollingWindow;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -71,6 +71,8 @@ impl StreamHandle {
         let stream = Stream {
             shared,
             codec: Codec::try_from(encoder.codec).unwrap_or(Codec::H264),
+            bit_depth: encoder.bit_depth,
+            hdr: false,
             bitrate_kbps: encoder.bitrate_kbps,
             frame_rate_limit: encoder.frame_rate_limit,
             quality: QualityPreference::try_from(encoder.quality).unwrap_or(QualityPreference::Balanced),
@@ -109,6 +111,10 @@ struct Stream {
     shared: Arc<Shared>,
     target: StreamTarget,
     codec: Codec,
+    /// 8 or 10, with 4:2:0 chroma.
+    bit_depth: u32,
+    /// The open capture delivers HDR frames, which a 10-bit stream asks for.
+    hdr: bool,
     bitrate_kbps: u32,
     /// 0 follows the display's refresh rate.
     frame_rate_limit: u32,
@@ -155,7 +161,7 @@ impl Stream {
         let display_id = self.target.display;
         let mut candidate_index = 0;
         loop {
-            let duplicator = match Duplicator::open(&self.target.device_name) {
+            let duplicator = match Duplicator::open(&self.target.device_name, self.bit_depth > 8) {
                 Ok(duplicator) => duplicator,
                 Err(error) => {
                     tracing::warn!(%error, display = display_id, "desktop duplication did not open");
@@ -169,13 +175,13 @@ impl Stream {
             let candidates: Vec<Candidate> =
                 arc_encode_win::probe(duplicator.adapter_luid(), self.shared.openh264.as_deref())
                     .into_iter()
-                    .filter(|candidate| candidate.codec == self.codec)
+                    .filter(|candidate| candidate.codec == self.codec && candidate.bit_depth == self.bit_depth)
                     .collect();
             let Some((encoder, index)) = self.open_encoder(&duplicator, &candidates, candidate_index) else {
                 self.shared.events.error(
                     ErrorCode::EncoderFailed,
                     display_id,
-                    format!("no {:?} encoder opened", self.codec),
+                    format!("no {:?} encoder with {} bits opened", self.codec, self.bit_depth),
                 );
                 return;
             };
@@ -247,8 +253,15 @@ impl Stream {
         let (width, height) = duplicator.size();
         self.pixels = width as u64 * height as u64;
         self.opened_frame_rate = self.encoder_frame_rate();
-        let settings =
-            EncoderSettings { width, height, frame_rate: self.opened_frame_rate, bitrate_kbps: self.encoder_bitrate() };
+        self.hdr = duplicator.hdr();
+        let settings = EncoderSettings {
+            width,
+            height,
+            frame_rate: self.opened_frame_rate,
+            bitrate_kbps: self.encoder_bitrate(),
+            bit_depth: self.bit_depth,
+            hdr: self.hdr,
+        };
         for (index, candidate) in candidates.iter().enumerate().skip(start) {
             match arc_encode_win::open(
                 candidate,
@@ -406,7 +419,15 @@ impl Stream {
     fn announce(&mut self, encoder: &dyn VideoEncoder) {
         let (width, height) = encoder.size();
         self.encoder_name = encoder.name().to_string();
-        tracing::info!(display = self.target.display, width, height, encoder = %self.encoder_name, "stream started");
+        tracing::info!(
+            display = self.target.display,
+            width,
+            height,
+            bit_depth = self.bit_depth,
+            hdr = self.hdr,
+            encoder = %self.encoder_name,
+            "stream started"
+        );
         self.shared.events.send(Event::StreamStarted(StreamStarted {
             display: self.target.display,
             codec: encoder.codec() as i32,
@@ -414,6 +435,9 @@ impl Stream {
             height_px: height,
             refresh_mhz: self.refresh_mhz,
             encoder_name: self.encoder_name.clone(),
+            chroma: ChromaFormat::ChromaFormat420 as i32,
+            bit_depth: self.bit_depth,
+            hdr: self.hdr,
         }));
     }
 
