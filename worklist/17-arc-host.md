@@ -36,10 +36,12 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] The client's file list from the agent passed to the helper for pasting while a user is signed in, the clipboard direction from the client is on, and files may pass to the host
 - [x] Surround sound, design document 13. `StartAudio` carries the client's `audio_channels` and the high quality setting, the media sink sends the agent's layout records as AudioFormat through the transport's media queue and keeps the last one for media that starts later, and the video's share of the session rate leaves room for the sound rate of the client's channels
 - [x] Attended approval, design document 06, with the host setting `attended_approval`, on by default. The request goes to the arc-user helper's dialog when a user is signed in at the console and it is unlocked, and otherwise ends as no one present. The host declines after 60 seconds, closes the dialog when the client leaves, answers no one present when the helper stops, and records the request and the answer in the audit log. Tested with arc-probe `--ask`, where allowing control gave the controller role and allowing a request to watch gave the viewer role. Declining, the timeout, and the locked console are untested
+- [x] Shared sessions, design document 18, with the host setting `session_joining`, on by default. Up to four clients share one session and a fifth gets `busy`. Every client gets the same encoded stream over its own peer connection with its own tracks and mids, at the bitrate of the slowest client. The lead client, the one with the earliest first sign-in, decides the displays and the encoder settings. Later clients start without input, `InputOwnership` moves input and the clipboard, files, and microphone with it, `Participants` goes to every client on each sign-in, leave, and input change, and `PresencePointer` of clients without input goes to the others as `ParticipantPointer`. A second attended request while one is open is declined. Tested with arc-probe and the macOS client in both orders, including input moving from the probe to the Mac and the probe pointer drawn on the Mac. The pointer relay from the Mac, clients with different bandwidth, a joiner without the streamed codec, and the idle timeout of one client in a shared session are untested
 
 ## Decisions made while writing
 
-- One session runs at a time. A second client gets a bye with the reason `busy`, and a new connection from the client of the running session replaces that session.
+- One session runs at a time, and up to four clients share it, design document 18. A new connection from the device of a connected client replaces that client. With joining off, a second client gets a bye with the reason `busy`.
+- Clients of a shared session get one shared encoded stream, with the bitrate of the slowest client. The earlier plan of an encoder per client would cost an encoder session per client and per display.
 - A session ends when its signaling WebSocket closes, when ICE reports the path lost, or when the transport closes. The client reconnects with its resume token.
 - Virtual displays go back to the saved topology 60 seconds after a session ends, the length of the resume window, unless the client asked to keep them. Service stop restores right away.
 - The service streams one display in Phase 1 and offers a sound track in the first renegotiation, so turning sound on later needs no new offer.
@@ -51,7 +53,6 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 
 ## Later
 
-- [ ] Shared sessions, design document 18. Up to four clients in one session with `busy` beyond that and a setting that turns joining off, input ownership moving with `InputOwnership` requests, `Participants` to every client on each change, and `PresencePointer` relayed to the other clients as `ParticipantPointer`. The `presence` channel is accepted and logged until then
 - [ ] Broker connection, Phase 2
 - [ ] Tray app with the session indicator and host settings
 - [ ] Transport in a restricted process, Phase 5

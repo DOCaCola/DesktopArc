@@ -46,7 +46,7 @@ Either side ends a session with a bye on the signaling connection. The bye carri
 | Reason | Sent when |
 | --- | --- |
 | `ended` | The user or the app on the sending side ended the session |
-| `busy` | The host serves another device |
+| `busy` | The host serves another device and joining is off, or its shared session has four clients ([18](18-shared-sessions.md)) |
 | `replaced` | A new connection from the same device took the session over |
 | `shutdown` | The host is shutting down |
 | `connection_lost` | The transport or the signaling connection to the peer broke |

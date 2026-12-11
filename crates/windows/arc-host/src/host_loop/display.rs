@@ -5,8 +5,13 @@
 //! Host displays mode streams one physical monitor. Virtual displays only
 //! mode saves the topology, writes VDD's mode catalog, turns VDD on, and has
 //! the agent make the virtual monitor the only active one. Both end with the
-//! agent streaming its targets and a renegotiation that adds a video track
-//! for each display that has none yet.
+//! agent streaming its targets. Every client that asked for the displays
+//! then gets a renegotiation that adds a video track for each display that
+//! has none yet on its connection. The lead client decides the displays,
+//! and the other clients of a shared session get the displays that run,
+//! design document 18.
+
+use std::collections::HashMap;
 
 use arc_display_vdd::device::VddDevice;
 use arc_identity::PeerRole;
@@ -14,17 +19,16 @@ use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::{
     ApplyTopology, ClientScreen, CodecCapability, DisplayMode, DisplayRequest, DisplayStatus, EncoderSettings,
-    ErrorCode, HostMonitor, StartStream, StreamStarted, StreamTarget, StreamedDisplay, TopologyApplied,
-    VirtualDisplaySizing, VirtualDisplaySpec,
+    ErrorCode, HostMonitor, RequestKeyframe, StartStream, StreamStarted, StreamTarget, StreamedDisplay,
+    TopologyApplied, VirtualDisplaySizing, VirtualDisplaySpec,
 };
-use arc_session::bandwidth::{per_display_kbps, session_target_kbps};
 use arc_session::catalog;
 use arc_session::codec;
 use arc_session::signaling::{ByeReason, Signal, sign_description, verify_description};
 use serde_json::json;
 
-use super::control::{MAX_VIRTUAL_HEIGHT, MAX_VIRTUAL_WIDTH, audio_kbps};
-use super::{AfterRestore, Flow, HostLoop, MAX_DISPLAYS, Session};
+use super::control::{MAX_VIRTUAL_HEIGHT, MAX_VIRTUAL_WIDTH, shared_display_kbps};
+use super::{AfterRestore, Client, ClientId, Flow, HostLoop, MAX_DISPLAYS, Session, error_body};
 use crate::displays;
 
 /// Refresh rate for a virtual display when the client reports none.
@@ -45,28 +49,59 @@ impl HostLoop {
         })
     }
 
-    pub(super) fn display_request(&mut self, request: DisplayRequest) {
+    /// Display changes belong to the lead client, so their errors go to it.
+    pub(super) fn send_lead_error(&self, code: ErrorCode, message: impl Into<String>) {
+        if let Some(lead) = self.session.as_ref().and_then(Session::lead) {
+            lead.send(error_body(code, message));
+        }
+    }
+
+    pub(super) fn display_request(&mut self, id: ClientId, request: DisplayRequest) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        if session.lead().is_none_or(|lead| lead.id != id) {
+            self.join_displays(id);
+            return;
+        }
         if self.agent_ready.is_none() {
-            self.send_error(ErrorCode::AgentUnavailable, "the host agent is not running");
+            self.send_error(id, ErrorCode::AgentUnavailable, "the host agent is not running");
             return;
         }
         let mode = DisplayMode::try_from(request.mode).unwrap_or(DisplayMode::Unspecified);
         let restoring_blocks = self.restoring.is_some() && mode != DisplayMode::HostDisplays;
         if session.flow.busy() || restoring_blocks {
-            self.send_error(ErrorCode::InvalidMessage, "a display change is in progress");
+            self.send_error(id, ErrorCode::InvalidMessage, "a display change is in progress");
             return;
         }
         session.request = Some(request.clone());
+        if let Some(client) = session.client_mut(id) {
+            client.wants_video = true;
+        }
         self.restore_at = None;
         match mode {
             DisplayMode::HostDisplays => self.begin_host_displays(request),
             DisplayMode::VirtualDisplaysOnly => self.begin_virtual(&request),
             DisplayMode::HostAndVirtualDisplays | DisplayMode::Unspecified => {
-                self.send_error(ErrorCode::DisplayUnavailable, "this display mode is not available on this host");
+                self.send_error(id, ErrorCode::DisplayUnavailable, "this display mode is not available on this host");
             }
+        }
+    }
+
+    /// A client other than the lead asked for the displays. It gets the
+    /// displays that run, now or once the lead client's display change
+    /// finished.
+    fn join_displays(&mut self, id: ClientId) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(client) = session.client_mut(id) else {
+            return;
+        };
+        client.wants_video = true;
+        tracing::info!(client = id, "a client joins the running displays");
+        if matches!(session.flow, Flow::Streaming) {
+            self.negotiate(id);
         }
     }
 
@@ -84,7 +119,7 @@ impl HostLoop {
     /// display index in input records and cursor updates.
     fn start_host_displays(&mut self, request: &DisplayRequest) {
         if request.host_monitor_indexes.len() > MAX_DISPLAYS as usize {
-            self.send_error(
+            self.send_lead_error(
                 ErrorCode::DisplayUnavailable,
                 format!("this host streams at most {MAX_DISPLAYS} displays"),
             );
@@ -95,7 +130,7 @@ impl HostLoop {
         distinct.sort_unstable();
         distinct.dedup();
         if distinct.len() < request.host_monitor_indexes.len() {
-            self.send_error(ErrorCode::InvalidMessage, "the request names a monitor more than once");
+            self.send_lead_error(ErrorCode::InvalidMessage, "the request names a monitor more than once");
             return;
         }
         let monitors: Option<Vec<&HostMonitor>> = if request.host_monitor_indexes.is_empty() {
@@ -109,7 +144,7 @@ impl HostLoop {
                 .collect()
         };
         let Some(monitors) = monitors else {
-            self.send_error(ErrorCode::DisplayUnavailable, "the requested monitor is not connected");
+            self.send_lead_error(ErrorCode::DisplayUnavailable, "the requested monitor is not connected");
             return;
         };
         let targets = monitors
@@ -129,23 +164,32 @@ impl HostLoop {
         self.start_streams(targets);
     }
 
+    /// The lead client's screens, which matched virtual displays follow.
+    fn lead_screens(&self) -> Vec<ClientScreen> {
+        self.session
+            .as_ref()
+            .and_then(Session::lead)
+            .and_then(|lead| lead.host.client_hello())
+            .map(|hello| hello.screens.clone())
+            .unwrap_or_default()
+    }
+
     fn begin_virtual(&mut self, request: &DisplayRequest) {
         let Some(device) = self.vdd_device() else {
-            self.send_error(
+            self.send_lead_error(
                 ErrorCode::DisplayUnavailable,
                 "virtual displays are not installed or turned off on this host",
             );
             return;
         };
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        let screens = session.host.client_hello().map(|hello| hello.screens.clone()).unwrap_or_default();
-        let Some(spec) = virtual_spec(request, &screens) else {
-            self.send_error(
+        let Some(spec) = virtual_spec(request, &self.lead_screens()) else {
+            self.send_lead_error(
                 ErrorCode::InvalidMessage,
                 "the request names no display size and the client reported no screen",
             );
+            return;
+        };
+        let Some(session) = self.session.as_mut() else {
             return;
         };
         session.mode = DisplayMode::VirtualDisplaysOnly;
@@ -162,18 +206,14 @@ impl HostLoop {
 
     /// Writes the mode catalog, turns VDD on, and has the agent apply the topology.
     fn apply_virtual(&mut self, spec: VirtualDisplaySpec, device: VddDevice) {
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        let screens = session.host.client_hello().map(|hello| hello.screens.clone()).unwrap_or_default();
-        let modes = catalog::build(&screens, std::slice::from_ref(&spec), &[]);
+        let modes = catalog::build(&self.lead_screens(), std::slice::from_ref(&spec), &[]);
         if let Err(error) = displays::turn_on(&device, 1, &modes) {
             tracing::error!(%error, "VDD did not turn on");
-            self.send_error(ErrorCode::DisplayUnavailable, format!("virtual displays failed to start: {error}"));
+            self.send_lead_error(ErrorCode::DisplayUnavailable, format!("virtual displays failed to start: {error}"));
             self.begin_restore(AfterRestore::Nothing);
             return;
         }
-        session.flow = Flow::ApplyingTopology;
+        self.set_flow(Flow::ApplyingTopology);
         self.agent.send(Command::ApplyTopology(ApplyTopology {
             mode: DisplayMode::VirtualDisplaysOnly as i32,
             virtual_displays: vec![spec],
@@ -263,7 +303,7 @@ impl HostLoop {
         tracing::info!("local restore shortcut pressed");
         self.audit.record("local_restore", json!({}));
         self.restore_at = None;
-        let after = match self.session.as_mut().filter(|session| session.signed_in()) {
+        let after = match self.session.as_mut().filter(|session| session.lead().is_some()) {
             Some(session) => {
                 session.notice = LOCAL_RESTORE_NOTICE.into();
                 session.flow = Flow::Idle;
@@ -282,7 +322,7 @@ impl HostLoop {
     }
 
     /// Starts capture and encoding of the targets with the best codec that
-    /// both sides support.
+    /// both the host and the lead client support.
     fn start_streams(&mut self, targets: Vec<StreamTarget>) {
         let Some(session) = self.session.as_mut() else {
             return;
@@ -294,7 +334,9 @@ impl HostLoop {
                 session.flow = Flow::StartingStreams(Vec::new());
                 self.agent.send(Command::StartStream(command));
             }
-            None => self.send_error(ErrorCode::EncoderFailed, "the host has no encoder for a codec the client decodes"),
+            None => {
+                self.send_lead_error(ErrorCode::EncoderFailed, "the host has no encoder for a codec the client decodes")
+            }
         }
     }
 
@@ -319,10 +361,6 @@ impl HostLoop {
                 replace_started(list, started);
                 list.len() >= session.targets.len()
             }
-            Flow::Negotiating { started: list, .. } => {
-                replace_started(list, started);
-                false
-            }
             // The agent opened the display again, for example after the
             // input desktop changed, possibly with another encoder.
             Flow::Streaming => {
@@ -334,18 +372,17 @@ impl HostLoop {
                     streamed.refresh_mhz = started.refresh_mhz;
                     streamed.encoder_name = started.encoder_name;
                 }
-                session.send(Body::DisplayStatus(DisplayStatus {
-                    mode: session.mode as i32,
-                    displays: session.streamed.clone(),
-                    notice: String::new(),
-                }));
+                for client in session.clients.iter().filter(|client| client.receiving) {
+                    let status = display_status(session.mode, &session.streamed, &client.mids, String::new());
+                    client.send(Body::DisplayStatus(status));
+                }
                 self.apply_pauses();
                 false
             }
             _ => false,
         };
         if all_started {
-            self.negotiate();
+            self.streams_ready();
         }
     }
 
@@ -361,87 +398,24 @@ impl HostLoop {
         let all_started = started.len() >= session.targets.len();
         session.flow = Flow::StartingStreams(started);
         if all_started {
-            self.negotiate();
+            self.streams_ready();
         }
     }
 
-    /// Adds video tracks for displays without one, and the sound track on
-    /// the first negotiation, then sends the signed offer to the client.
-    fn negotiate(&mut self) {
+    /// Every target streams. Each client that asked for the displays gets
+    /// them, with the notice of the display change.
+    fn streams_ready(&mut self) {
         let Some(Flow::StartingStreams(started)) = self.take_flow() else {
             return;
         };
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        let new_displays: Vec<u32> = session
-            .targets
-            .iter()
-            .map(|target| target.display)
-            .filter(|display| !session.mids.contains_key(display))
-            .collect();
-        if new_displays.is_empty() && session.audio_negotiated {
-            self.finish_streaming(started);
-            return;
-        }
-        let offer = match session.transport.add_media(new_displays, !session.audio_negotiated) {
-            Ok(offer) => offer,
-            Err(error) => {
-                self.send_error(ErrorCode::EncoderFailed, format!("media tracks could not be added: {error}"));
-                return;
-            }
-        };
-        let signature = match sign_description(&*self.key, PeerRole::Host, &offer.sdp) {
-            Ok(signature) => signature,
-            Err(error) => {
-                self.send_error(ErrorCode::EncoderFailed, format!("the offer could not be signed: {error}"));
-                return;
-            }
-        };
-        let _ = session.signals_out.send(Signal::Offer { sdp: offer.sdp.clone(), signature });
-        session.flow = Flow::Negotiating { offer, started };
-    }
-
-    /// The client's answer to a renegotiation offer. A signature that does
-    /// not match the client's key ends the session.
-    pub(super) fn answer(&mut self, sdp: String, signature: String) {
-        let (offer, started) = match self.take_flow() {
-            Some(Flow::Negotiating { offer, started }) => (offer, started),
-            Some(flow) => {
-                self.set_flow(flow);
-                tracing::warn!("an answer arrived without an offer");
-                return;
-            }
-            None => return,
-        };
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        if verify_description(&session.client_key, PeerRole::Client, &sdp, &signature).is_err() {
-            self.end_session(ByeReason::Error, "the answer's signature does not match the client's device key");
-            return;
-        }
-        if let Err(error) = session.transport.accept_answer(sdp) {
-            self.send_error(ErrorCode::InvalidMessage, format!("the answer was not accepted: {error}"));
-            return;
-        }
-        session.mids.extend(offer.video_mids);
-        session.audio_negotiated = true;
-        self.finish_streaming(started);
-    }
-
-    /// Connects the frame ring to the transport, asks for keyframes, and
-    /// tells the client which display travels on which track.
-    fn finish_streaming(&mut self, started: Vec<StreamStarted>) {
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        self.media.attach(session.transport.media_sender());
         session.streamed = started
             .into_iter()
             .map(|started| StreamedDisplay {
                 display: started.display,
-                mid: session.mids.get(&started.display).cloned().unwrap_or_default(),
+                mid: String::new(),
                 codec: started.codec,
                 width_px: started.width_px,
                 height_px: started.height_px,
@@ -451,17 +425,109 @@ impl HostLoop {
             })
             .collect();
         session.flow = Flow::Streaming;
-        for streamed in &session.streamed {
-            self.agent.send(Command::RequestKeyframe(arc_proto::v1::RequestKeyframe { display: streamed.display }));
+        let notice = std::mem::take(&mut session.notice);
+        let mut watchers = Vec::new();
+        for client in session.clients.iter_mut().filter(|client| client.wants_video) {
+            client.notice = notice.clone();
+            watchers.push(client.id);
         }
-        let status = DisplayStatus {
-            mode: session.mode as i32,
-            displays: session.streamed.clone(),
-            notice: std::mem::take(&mut session.notice),
-        };
-        session.send(Body::DisplayStatus(status));
+        for id in watchers {
+            self.negotiate(id);
+        }
         self.apply_pauses();
         self.apply_bitrates();
+    }
+
+    /// Adds video tracks for the displays without one on the client's
+    /// connection, and the sound track on its first negotiation, then sends
+    /// the signed offer. A client with every track gets the displays at
+    /// once. The client's answer brings it back here, and an offer waits
+    /// while the agent starts other displays.
+    fn negotiate(&mut self, id: ClientId) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(client) = session.clients.iter_mut().find(|client| client.id == id) else {
+            return;
+        };
+        if client.offer.is_some() || !matches!(session.flow, Flow::Streaming) {
+            return;
+        }
+        if !decodes_stream(client, &session.streamed) {
+            client.wants_video = false;
+            client
+                .send(error_body(ErrorCode::EncoderFailed, "the session streams a codec this client does not decode"));
+            return;
+        }
+        let new_displays: Vec<u32> = session
+            .streamed
+            .iter()
+            .map(|streamed| streamed.display)
+            .filter(|display| !client.mids.contains_key(display))
+            .collect();
+        if new_displays.is_empty() && client.audio_negotiated {
+            self.client_streaming(id);
+            return;
+        }
+        let offer = match client.transport.add_media(new_displays, !client.audio_negotiated) {
+            Ok(offer) => offer,
+            Err(error) => {
+                client.send(error_body(ErrorCode::EncoderFailed, format!("media tracks could not be added: {error}")));
+                return;
+            }
+        };
+        let signature = match sign_description(&*self.key, PeerRole::Host, &offer.sdp) {
+            Ok(signature) => signature,
+            Err(error) => {
+                client.send(error_body(ErrorCode::EncoderFailed, format!("the offer could not be signed: {error}")));
+                return;
+            }
+        };
+        let _ = client.signals_out.send(Signal::Offer { sdp: offer.sdp.clone(), signature });
+        client.offer = Some(offer);
+    }
+
+    /// The client's answer to a renegotiation offer. A signature that does
+    /// not match the client's key ends the client's connection.
+    pub(super) fn answer(&mut self, id: ClientId, sdp: String, signature: String) {
+        let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) else {
+            return;
+        };
+        let Some(offer) = client.offer.take() else {
+            tracing::warn!(client = id, "an answer arrived without an offer");
+            return;
+        };
+        if verify_description(&client.client_key, PeerRole::Client, &sdp, &signature).is_err() {
+            self.end_client(id, ByeReason::Error, "the answer's signature does not match the client's device key");
+            return;
+        }
+        if let Err(error) = client.transport.accept_answer(sdp) {
+            client.send(error_body(ErrorCode::InvalidMessage, format!("the answer was not accepted: {error}")));
+            return;
+        }
+        client.mids.extend(offer.video_mids);
+        client.audio_negotiated = true;
+        self.negotiate(id);
+    }
+
+    /// Connects the client's transport to the stream, asks for keyframes,
+    /// and tells the client which display travels on which of its tracks.
+    fn client_streaming(&mut self, id: ClientId) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(client) = session.clients.iter_mut().find(|client| client.id == id) else {
+            return;
+        };
+        self.media.attach(id, client.transport.media_sender(), client.settings.audio_enabled);
+        client.receiving = true;
+        for streamed in &session.streamed {
+            self.agent.send(Command::RequestKeyframe(RequestKeyframe { display: streamed.display }));
+        }
+        let notice = std::mem::take(&mut client.notice);
+        client.send(Body::DisplayStatus(display_status(session.mode, &session.streamed, &client.mids, notice)));
+        tracing::info!(client = id, displays = session.streamed.len(), "the client gets the stream");
+        self.apply_pauses();
     }
 
     fn restore_file(&self) -> String {
@@ -474,23 +540,46 @@ fn replace_started(list: &mut Vec<StreamStarted>, started: StreamStarted) {
     list.push(started);
 }
 
+/// The client decodes the codec of every streamed display.
+fn decodes_stream(client: &Client, streamed: &[StreamedDisplay]) -> bool {
+    let decoders = client.host.client_hello().map(|hello| hello.codecs.as_slice()).unwrap_or_default();
+    streamed.iter().all(|display| decoders.iter().any(|decoder| decoder.codec == display.codec))
+}
+
+/// The streamed displays with the client's own track mids.
+fn display_status(
+    mode: DisplayMode,
+    streamed: &[StreamedDisplay],
+    mids: &HashMap<u32, String>,
+    notice: String,
+) -> DisplayStatus {
+    let displays = streamed
+        .iter()
+        .map(|display| StreamedDisplay {
+            mid: mids.get(&display.display).cloned().unwrap_or_default(),
+            ..display.clone()
+        })
+        .collect();
+    DisplayStatus { mode: mode as i32, displays, notice }
+}
+
 /// The agent's start command for the session's targets. The codec suits
-/// the widest and the tallest target, and the bitrate is each display's
-/// share of the session. `None` when host and client share no codec.
+/// the lead client and the widest and the tallest target, and the bitrate
+/// is each display's share of the session. `None` when host and lead client
+/// share no codec.
 fn start_command(encoders: &[CodecCapability], session: &mut Session, openh264_path: &str) -> Option<StartStream> {
-    let decoders = session.host.client_hello().map(|hello| hello.codecs.as_slice()).unwrap_or_default();
+    let decoders = session.lead()?.host.client_hello().map(|hello| hello.codecs.as_slice()).unwrap_or_default();
     let width = session.targets.iter().map(|target| target.width_px).max()?;
     let height = session.targets.iter().map(|target| target.height_px).max()?;
     let codec = codec::choose(encoders, decoders, width, height)?;
-    let session_kbps = session_target_kbps(&session.settings, session.estimate_kbps);
-    session.display_kbps = per_display_kbps(session_kbps, audio_kbps(session), session.targets.len() as u32);
+    session.display_kbps = shared_display_kbps(session)?;
     Some(StartStream {
         targets: session.targets.clone(),
         encoder: Some(EncoderSettings {
             codec: codec.codec,
             bitrate_kbps: session.display_kbps,
-            frame_rate_limit: session.settings.frame_rate_limit,
-            quality: session.settings.quality,
+            frame_rate_limit: session.frame_rate_limit,
+            quality: session.quality,
             openh264_path: openh264_path.to_string(),
         }),
     })

@@ -78,32 +78,48 @@ impl AgentCommands {
     }
 }
 
-/// Hands encoded media from the frame ring to the session's transport. The
-/// sound layout goes to the client as an AudioFormat control message in the
-/// transport's queue ahead of the packets in that layout.
+/// Hands encoded media from the frame ring to the transport of every client
+/// of the session, so the clients of a shared session get the same stream,
+/// design document 18. The sound layout goes to each client as an
+/// AudioFormat control message in the transport's queue ahead of the
+/// packets in that layout.
 #[derive(Default)]
 pub struct MediaSink {
-    sender: Mutex<Option<MediaSender>>,
+    /// The media sender of each client with video, and whether it gets sound.
+    senders: Mutex<HashMap<u32, (MediaSender, bool)>>,
     video_bytes: Mutex<HashMap<u32, u64>>,
     /// The encoded control message of the running capture's layout. The
-    /// capture can start before the session's media, which then gets it
-    /// when it attaches.
+    /// capture can start before a client's media, which then gets it when
+    /// it attaches.
     audio_format: Mutex<Option<Vec<u8>>>,
 }
 
 impl MediaSink {
-    pub fn attach(&self, sender: MediaSender) {
-        let mut attached = self.sender.lock().expect("media sender lock");
+    pub fn attach(&self, client: u32, sender: MediaSender, audio: bool) {
+        let mut senders = self.senders.lock().expect("media sender lock");
         if let Some(format) = self.audio_format.lock().expect("audio format lock").as_ref()
             && let Err(error) = sender.send(Channel::Control, format.clone())
         {
             tracing::debug!(%error, "sound layout not sent");
         }
-        *attached = Some(sender);
+        senders.insert(client, (sender, audio));
     }
 
-    pub fn detach(&self) {
-        *self.sender.lock().expect("media sender lock") = None;
+    /// Turns sound on or off for a client whose media is attached.
+    pub fn set_audio(&self, client: u32, audio: bool) {
+        if let Some((_, sound)) = self.senders.lock().expect("media sender lock").get_mut(&client) {
+            *sound = audio;
+        }
+    }
+
+    /// A client left the session.
+    pub fn detach(&self, client: u32) {
+        self.senders.lock().expect("media sender lock").remove(&client);
+    }
+
+    /// The session ended, so its counters and the sound layout go too.
+    pub fn clear(&self) {
+        self.senders.lock().expect("media sender lock").clear();
         self.video_bytes.lock().expect("byte counter lock").clear();
         *self.audio_format.lock().expect("audio format lock") = None;
     }
@@ -113,18 +129,14 @@ impl MediaSink {
         self.video_bytes.lock().expect("byte counter lock").remove(&display).unwrap_or(0)
     }
 
-    /// Without an attached session media is dropped, and the host requests a
-    /// keyframe when it attaches a session. A sound layout stays for the next
-    /// session.
+    /// Without an attached client media is dropped, and the host requests a
+    /// keyframe when it attaches a client. A sound layout stays for clients
+    /// that attach later.
     fn deliver(&self, record: FrameRecord) {
-        let sender = self.sender.lock().expect("media sender lock");
-        let sent = match (record.kind, sender.as_ref()) {
-            (RecordKind::AudioFormat, sender) => {
-                self.audio_format_changed(&record.data, sender);
-                return;
-            }
-            (_, None) => return,
-            (RecordKind::Video, Some(sender)) => {
+        let senders = self.senders.lock().expect("media sender lock");
+        match record.kind {
+            RecordKind::AudioFormat => self.audio_format_changed(&record.data, &senders),
+            RecordKind::Video if !senders.is_empty() => {
                 let display = u32::from(record.display);
                 *self.video_bytes.lock().expect("byte counter lock").entry(display).or_default() +=
                     record.data.len() as u64;
@@ -133,20 +145,28 @@ impl MediaSink {
                     Ok(Codec::Av1) => VideoCodec::Av1,
                     _ => VideoCodec::H264,
                 };
-                sender.write_video(VideoFrame { display, codec, capture_us: record.capture_us, data: record.data })
+                for (sender, _) in senders.values() {
+                    let frame = VideoFrame { display, codec, capture_us: record.capture_us, data: record.data.clone() };
+                    if let Err(error) = sender.write_video(frame) {
+                        tracing::debug!(%error, "video dropped");
+                    }
+                }
             }
-            (RecordKind::Audio, Some(sender)) => {
-                sender.write_audio(AudioPacket { capture_us: record.capture_us, data: record.data })
+            RecordKind::Video => {}
+            RecordKind::Audio => {
+                for (sender, _) in senders.values().filter(|(_, audio)| *audio) {
+                    let packet = AudioPacket { capture_us: record.capture_us, data: record.data.clone() };
+                    if let Err(error) = sender.write_audio(packet) {
+                        tracing::debug!(%error, "sound dropped");
+                    }
+                }
             }
-        };
-        if let Err(error) = sent {
-            tracing::debug!(%error, "media dropped");
         }
     }
 
-    /// Keeps the capture's new layout for a session that attaches later and
-    /// sends it to the attached one.
-    fn audio_format_changed(&self, data: &[u8], sender: Option<&MediaSender>) {
+    /// Keeps the capture's new layout for clients that attach later and
+    /// sends it to the attached ones.
+    fn audio_format_changed(&self, data: &[u8], senders: &HashMap<u32, (MediaSender, bool)>) {
         let format = match AudioFormat::decode(data) {
             Ok(format) => format,
             Err(error) => {
@@ -155,10 +175,10 @@ impl MediaSink {
             }
         };
         let message = ControlMessage { body: Some(Body::AudioFormat(format)) }.encode_to_vec();
-        if let Some(sender) = sender
-            && let Err(error) = sender.send(Channel::Control, message.clone())
-        {
-            tracing::debug!(%error, "sound layout not sent");
+        for (sender, _) in senders.values() {
+            if let Err(error) = sender.send(Channel::Control, message.clone()) {
+                tracing::debug!(%error, "sound layout not sent");
+            }
         }
         *self.audio_format.lock().expect("audio format lock") = Some(message);
     }

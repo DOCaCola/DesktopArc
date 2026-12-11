@@ -3,10 +3,12 @@
 //! The host loop, one thread that owns the session and the display state.
 //!
 //! It waits on new signaling connections, the agent supervisor, the
-//! session's transport, the session's signaling connection, and a one-second
+//! transport and the signaling connection of every client, and a one-second
 //! ticker, so every change to the state happens on this thread. One session
-//! runs at a time. A second client gets a busy answer, and a new connection
-//! from the client of the running session replaces that session.
+//! runs at a time, and up to four clients share it, design document 18. The
+//! first client that signed in decides the displays, every client gets the
+//! same encoded stream, and one client owns input at a time. A new
+//! connection from the device of a connected client replaces that client.
 
 mod approval;
 mod control;
@@ -29,16 +31,16 @@ use arc_proto::v1::control_message::Body;
 use arc_proto::v1::user_command::Body as UserCommand;
 use arc_proto::v1::{
     AgentReady, AudioEndpoints, CaptureHint, ControlMessage, DisplayMode, DisplayRequest, ErrorCode, ErrorReport,
-    FileRefusal, HostMonitor, LockKeys, SessionEndReason, SessionEndWarning, StreamSettings, StreamStarted,
-    StreamTarget, StreamedDisplay, VirtualDisplaySpec,
+    FileRefusal, HostMonitor, LockKeys, Participant, Participants, SessionEndReason, SessionEndWarning, StartAudio,
+    StreamSettings, StreamStarted, StreamTarget, StreamedDisplay, VirtualDisplaySpec,
 };
 use arc_session::paired::PairedDeviceStore;
 use arc_session::resume::{RESUME_WINDOW, ResumeTokens};
 use arc_session::signaling::{ByeReason, Signal, decode_device_key, sign_description, verify_description};
 use arc_session::signin::RateLimiter;
 use arc_session::{HostInfo, HostSession, SessionState};
-use arc_transport::{MediaOffer, PathStatistics, Transport, TransportConfig};
-use crossbeam_channel::{Receiver, select};
+use arc_transport::{MediaOffer, PathStatistics, Transport, TransportConfig, TransportEvent};
+use crossbeam_channel::{Receiver, Select};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -58,6 +60,9 @@ const INITIAL_BITRATE_KBPS: u32 = 5_000;
 /// Displays one session streams at most, design document 01.
 const MAX_DISPLAYS: u32 = 4;
 
+/// Clients that share one session at most, design document 18.
+const MAX_CLIENTS: usize = 4;
+
 /// Virtual displays outlive a dropped connection by the resume window, so a
 /// client that reconnects finds its displays as it left them.
 const RESTORE_DELAY: Duration = RESUME_WINDOW;
@@ -68,6 +73,12 @@ const SHUTDOWN_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The idle timeout and the time limit warn the client this long ahead.
 const END_WARNING: Duration = Duration::from_secs(60);
 
+/// The receivers the run loop waits on before those of the clients.
+const HOST_SOURCES: usize = 5;
+
+/// Numbers the clients of the host, and the participants of design document 18.
+type ClientId = u32;
+
 /// What happens after the agent restored the saved topology.
 enum AfterRestore {
     Nothing,
@@ -75,7 +86,7 @@ enum AfterRestore {
     HostDisplays(DisplayRequest),
 }
 
-/// Where a session's display request stands.
+/// Where the session's display request stands.
 enum Flow {
     Idle,
     /// The agent saves the topology before VDD turns on.
@@ -86,11 +97,8 @@ enum Flow {
     ListingMonitors(DisplayRequest),
     /// The agent opens capture and encoders for every target.
     StartingStreams(Vec<StreamStarted>),
-    /// The client answers the offer that adds the video tracks.
-    Negotiating {
-        offer: MediaOffer,
-        started: Vec<StreamStarted>,
-    },
+    /// The agent streams, and each client that asked for the displays
+    /// negotiates its tracks.
     Streaming,
 }
 
@@ -101,34 +109,37 @@ impl Flow {
     }
 }
 
-struct Session {
+/// One client's connection to the session.
+struct Client {
+    id: ClientId,
     host: HostSession,
     transport: Transport,
     signals_in: Receiver<Signal>,
     signals_out: UnboundedSender<Signal>,
     client_key: VerifyingKey,
     client_name: String,
+    /// The person's name in the participant list, the account that signed
+    /// in or the requester of an attended request.
+    participant_name: String,
     peer: SocketAddr,
     started: Instant,
     settings: StreamSettings,
     estimate_kbps: u32,
-    /// Encoder target of each display.
-    display_kbps: u32,
-    request: Option<DisplayRequest>,
-    mode: DisplayMode,
-    flow: Flow,
-    targets: Vec<StreamTarget>,
+    /// The client asked for the displays.
+    wants_video: bool,
     /// Video track mid of every display that has a track.
     mids: HashMap<u32, String>,
     audio_negotiated: bool,
-    streamed: Vec<StreamedDisplay>,
+    /// The offer that adds tracks, until the client answers it.
+    offer: Option<MediaOffer>,
+    /// The client's transport gets the stream.
+    receiving: bool,
+    /// Notice for the client's next display status.
+    notice: String,
     /// Displays the client paused, for example while their window is hidden.
     client_paused: HashSet<u32>,
-    /// The network queue stands, so capture of every display waits.
+    /// The client's network queue stands.
     admission_paused: bool,
-    /// Notice for the next display status.
-    notice: String,
-    statistics_at: HashMap<u32, Instant>,
     /// The connection's latest round trip, loss, and route.
     path: PathStatistics,
     /// The agent plays the client's microphone into the cable.
@@ -137,25 +148,23 @@ struct Session {
     last_input: Instant,
     /// The end the client was last warned about.
     end_warning: Option<SessionEndReason>,
-    /// Answers file offers while no user helper runs.
+    /// Answers file offers the user helper does not get.
     file_refusals: FileTransfers,
-    /// Transfers the user helper runs, as (host sends, transfer number).
-    running_transfers: Vec<(bool, u64)>,
     /// The attended request the person at the console decides on.
     approval: Option<PendingApproval>,
 }
 
-impl Session {
+impl Client {
     fn send(&self, body: Body) {
         let message = ControlMessage { body: Some(body) };
         if let Err(error) = self.transport.send(Channel::Control, message.encode_to_vec()) {
-            tracing::debug!(%error, "control message not sent");
+            tracing::debug!(%error, client = self.id, "control message not sent");
         }
     }
 
     fn send_files(&self, data: Vec<u8>) {
         if let Err(error) = self.transport.send(Channel::Files, data) {
-            tracing::debug!(%error, "files channel message not sent");
+            tracing::debug!(%error, client = self.id, "files channel message not sent");
         }
     }
 
@@ -166,6 +175,109 @@ impl Session {
     fn fingerprint_hex(&self) -> String {
         self.host.client_fingerprint().to_hex()
     }
+}
+
+/// What the clients of the session share.
+struct Session {
+    /// In the order they connected.
+    clients: Vec<Client>,
+    /// Encoder target of each display.
+    display_kbps: u32,
+    request: Option<DisplayRequest>,
+    mode: DisplayMode,
+    flow: Flow,
+    targets: Vec<StreamTarget>,
+    /// The displays the agent streams. Each client has its own track mids,
+    /// so the mids here stay empty.
+    streamed: Vec<StreamedDisplay>,
+    /// Notice for the next display status.
+    notice: String,
+    statistics_at: HashMap<u32, Instant>,
+    /// Transfers the user helper runs, as (host sends, transfer number).
+    running_transfers: Vec<(bool, u64)>,
+    /// The client the user helper's transfers belong to, the last one that owned input.
+    files_client: Option<ClientId>,
+    /// The sound capture the agent runs, `None` while sound is off.
+    audio: Option<StartAudio>,
+    /// The frame rate limit and the quality the agent encodes with.
+    frame_rate_limit: u32,
+    quality: i32,
+}
+
+impl Session {
+    fn new() -> Session {
+        Session {
+            clients: Vec::new(),
+            display_kbps: 0,
+            request: None,
+            mode: DisplayMode::Unspecified,
+            flow: Flow::Idle,
+            targets: Vec::new(),
+            streamed: Vec::new(),
+            notice: String::new(),
+            statistics_at: HashMap::new(),
+            running_transfers: Vec::new(),
+            files_client: None,
+            audio: None,
+            frame_rate_limit: 0,
+            quality: 0,
+        }
+    }
+
+    fn client(&self, id: ClientId) -> Option<&Client> {
+        self.clients.iter().find(|client| client.id == id)
+    }
+
+    fn client_mut(&mut self, id: ClientId) -> Option<&mut Client> {
+        self.clients.iter_mut().find(|client| client.id == id)
+    }
+
+    /// The client for a control message or an approval answer, which may
+    /// sign it in. It takes input at sign-in only while no other client is
+    /// signed in, so every later client of a shared session starts without
+    /// input, design document 18.
+    fn client_for_sign_in(&mut self, id: ClientId) -> Option<&mut Client> {
+        let others_signed_in = self.clients.iter().any(|client| client.id != id && client.signed_in());
+        let client = self.client_mut(id)?;
+        client.host.set_input_on_sign_in(!others_signed_in);
+        Some(client)
+    }
+
+    fn signed_in_clients(&self) -> impl Iterator<Item = &Client> {
+        self.clients.iter().filter(|client| client.signed_in())
+    }
+
+    /// The first client that signed in decides the displays and the
+    /// encoder settings, design document 18. A resumed connection keeps
+    /// the time of its first sign-in, so a lead whose network dropped
+    /// decides again after it resumed.
+    fn lead(&self) -> Option<&Client> {
+        self.signed_in_clients().min_by_key(|client| client.host.signed_in_at())
+    }
+
+    /// The client that owns input.
+    fn controller(&self) -> Option<&Client> {
+        self.clients.iter().find(|client| client.host.may_control())
+    }
+
+    /// Sends a control message to every signed-in client.
+    fn broadcast(&self, body: Body) {
+        for client in self.signed_in_clients() {
+            client.send(body.clone());
+        }
+    }
+}
+
+/// An error report for a client.
+fn error_body(code: ErrorCode, message: impl Into<String>) -> Body {
+    Body::Error(ErrorReport { code: code as i32, message: message.into(), update_side: String::new() })
+}
+
+/// Which client owned input and whether a client was signed in, before its
+/// session handled a message or an approval answer.
+struct Standing {
+    controller: Option<ClientId>,
+    signed_in: bool,
 }
 
 pub struct HostLoop {
@@ -201,6 +313,8 @@ pub struct HostLoop {
     resume: ResumeTokens,
     audit: AuditLog,
     session: Option<Session>,
+    /// The ID of the next client that connects.
+    next_client: ClientId,
     /// Set while the agent restores the saved topology.
     restoring: Option<AfterRestore>,
     /// Time of the restore after a session with virtual displays ended.
@@ -242,6 +356,7 @@ impl HostLoop {
             limiter: RateLimiter::default(),
             resume: ResumeTokens::default(),
             session: None,
+            next_client: 1,
             restoring: None,
             restore_at: None,
         })
@@ -256,47 +371,85 @@ impl HostLoop {
     ) {
         let ticker = crossbeam_channel::tick(Duration::from_secs(1));
         loop {
-            let transport_events = self
+            // The handlers change the clients, so the loop waits on copies of their receivers.
+            let clients: Vec<(ClientId, Receiver<TransportEvent>, Receiver<Signal>)> = self
                 .session
-                .as_ref()
-                .map_or_else(crossbeam_channel::never, |session| session.transport.events().clone());
-            let signals =
-                self.session.as_ref().map_or_else(crossbeam_channel::never, |session| session.signals_in.clone());
-            select! {
-                recv(stop) -> _ => break,
-                recv(connections) -> connection => match connection {
+                .iter()
+                .flat_map(|session| &session.clients)
+                .map(|client| (client.id, client.transport.events().clone(), client.signals_in.clone()))
+                .collect();
+            let mut select = Select::new();
+            select.recv(stop);
+            select.recv(connections);
+            select.recv(notices);
+            select.recv(user_notices);
+            select.recv(&ticker);
+            for (_, events, signals) in &clients {
+                select.recv(events);
+                select.recv(signals);
+            }
+            let operation = select.select();
+            match operation.index() {
+                0 => {
+                    let _ = operation.recv(stop);
+                    break;
+                }
+                1 => match operation.recv(connections) {
                     Ok(connection) => self.connection(connection),
                     Err(_) => break,
                 },
-                recv(notices) -> notice => match notice {
+                2 => match operation.recv(notices) {
                     Ok(notice) => self.agent_notice(notice),
                     Err(_) => break,
                 },
-                recv(user_notices) -> notice => match notice {
+                3 => match operation.recv(user_notices) {
                     Ok(notice) => self.user_notice(notice),
                     Err(_) => break,
                 },
-                recv(transport_events) -> event => match event {
-                    Ok(event) => self.transport_event(event),
-                    Err(_) => self.end_session(ByeReason::ConnectionLost, "the transport stopped"),
-                },
-                recv(signals) -> signal => match signal {
-                    Ok(signal) => self.signal(signal),
-                    Err(_) => self.end_session(ByeReason::ConnectionLost, "the client closed the signaling connection"),
-                },
-                recv(ticker) -> _ => self.tick(),
+                4 => {
+                    let _ = operation.recv(&ticker);
+                    self.tick();
+                }
+                index => {
+                    let (id, events, signals) = &clients[(index - HOST_SOURCES) / 2];
+                    if (index - HOST_SOURCES) % 2 == 0 {
+                        match operation.recv(events) {
+                            Ok(event) => self.transport_event(*id, event),
+                            Err(_) => self.end_client(*id, ByeReason::ConnectionLost, "the transport stopped"),
+                        }
+                    } else {
+                        match operation.recv(signals) {
+                            Ok(signal) => self.signal(*id, signal),
+                            Err(_) => self.end_client(
+                                *id,
+                                ByeReason::ConnectionLost,
+                                "the client closed the signaling connection",
+                            ),
+                        }
+                    }
+                }
             }
         }
         self.shutdown(notices);
     }
 
+    /// A new connection replaces the connected client of the same device,
+    /// joins the running session, or starts one.
     fn connection(&mut self, connection: IncomingConnection) {
         let fingerprint = decode_device_key(&connection.device_key).ok().map(|key| Fingerprint::of(&key));
         if let Some(session) = &self.session {
-            if Some(session.host.client_fingerprint()) == fingerprint {
-                self.end_session(ByeReason::Replaced, "replaced by a new connection from the same device");
-            } else {
+            let same_device = session
+                .clients
+                .iter()
+                .find(|client| Some(client.host.client_fingerprint()) == fingerprint)
+                .map(|client| client.id);
+            if let Some(id) = same_device {
+                self.end_client(id, ByeReason::Replaced, "replaced by a new connection from the same device");
+            } else if !self.config.session_joining {
                 self.refuse(&connection, ByeReason::Busy, "the host serves another device");
+                return;
+            } else if session.clients.len() >= MAX_CLIENTS {
+                self.refuse(&connection, ByeReason::Busy, "the session has as many clients as the host allows");
                 return;
             }
         }
@@ -305,18 +458,24 @@ impl HostLoop {
             self.refuse(&connection, ByeReason::for_report(&report), &message);
             return;
         }
-        match self.start_session(&connection) {
-            Ok(session) => {
-                tracing::info!(peer = %connection.peer, device = %connection.device_name, "session started");
+        match self.start_client(&connection) {
+            Ok(client) => {
+                tracing::info!(
+                    peer = %connection.peer,
+                    device = %connection.device_name,
+                    client = client.id,
+                    joined = self.session.is_some(),
+                    "client connected"
+                );
                 self.audit.record(
                     "connection",
                     json!({
                         "peer": connection.peer.to_string(),
                         "device_name": connection.device_name,
-                        "device": session.fingerprint_hex(),
+                        "device": client.fingerprint_hex(),
                     }),
                 );
-                self.session = Some(session);
+                self.session.get_or_insert_with(Session::new).clients.push(client);
             }
             Err(error) => self.refuse(&connection, ByeReason::Error, &format!("{error:#}")),
         }
@@ -334,7 +493,7 @@ impl HostLoop {
 
     /// Checks the client's signature over its offer, answers it, and starts
     /// the transport. Sign-in follows on the control channel.
-    fn start_session(&mut self, connection: &IncomingConnection) -> anyhow::Result<Session> {
+    fn start_client(&mut self, connection: &IncomingConnection) -> anyhow::Result<Client> {
         let client_key = decode_device_key(&connection.device_key)?;
         verify_description(&client_key, PeerRole::Client, &connection.offer_sdp, &connection.offer_signature)?;
         let transport = Transport::start(TransportConfig {
@@ -359,29 +518,29 @@ impl HostLoop {
             gamepad_input: false,
         };
         let host = HostSession::new(info, self.host_fingerprint, client_key, connection.peer.ip());
-        Ok(Session {
+        let id = self.next_client;
+        self.next_client += 1;
+        Ok(Client {
+            id,
             host,
             transport,
             signals_in: connection.signals_in.clone(),
             signals_out: connection.signals_out.clone(),
             client_key,
             client_name: connection.device_name.clone(),
+            participant_name: String::new(),
             peer: connection.peer,
             started: Instant::now(),
             settings: StreamSettings::default(),
             estimate_kbps: INITIAL_BITRATE_KBPS,
-            display_kbps: 0,
-            request: None,
-            mode: DisplayMode::Unspecified,
-            flow: Flow::Idle,
-            targets: Vec::new(),
+            wants_video: false,
             mids: HashMap::new(),
             audio_negotiated: false,
-            streamed: Vec::new(),
+            offer: None,
+            receiving: false,
+            notice: String::new(),
             client_paused: HashSet::new(),
             admission_paused: false,
-            notice: String::new(),
-            statistics_at: HashMap::new(),
             path: PathStatistics::default(),
             microphone: false,
             last_input: Instant::now(),
@@ -390,54 +549,95 @@ impl HostLoop {
                 reason: FileRefusal::NoDestination,
                 message: "nobody is signed in on the host".into(),
             }),
-            running_transfers: Vec::new(),
             approval: None,
         })
     }
 
-    /// Ends the running session. The agent stops streaming and sound,
-    /// releases held input, and stops sharing the clipboard. Virtual
-    /// displays go back to the saved topology after the resume window,
-    /// unless the client asked to keep them.
-    fn end_session(&mut self, reason: ByeReason, message: &str) {
-        let Some(mut session) = self.session.take() else {
+    /// A client leaves the session, and the others continue. Input it owned
+    /// goes up, and the clipboard and file transfer stop until another
+    /// client takes input. The last client's leaving ends the session.
+    fn end_client(&mut self, id: ClientId, reason: ByeReason, message: &str) {
+        let Some(session) = self.session.as_ref() else {
             return;
         };
-        let now = Instant::now();
-        let was_signed_in = session.signed_in();
-        session.host.end();
-        if let Some(approval) = &session.approval {
-            self.user.send(UserCommand::CloseApproval(approval.request));
+        if session.clients.len() == 1 && session.clients[0].id == id {
+            self.end_session(reason, message);
+            return;
+        }
+        let was_controlling = session.controller().is_some_and(|controller| controller.id == id);
+        self.microphone(id, false);
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(index) = session.clients.iter().position(|client| client.id == id) else {
+            return;
+        };
+        let client = session.clients.remove(index);
+        let was_signed_in = client.signed_in();
+        self.client_gone(client, reason, message);
+        if was_controlling {
+            self.agent.send(Command::ResetInput(true));
+            self.control_changed(Some(id), None);
         }
         if was_signed_in {
+            self.apply_encoder_settings();
+            self.apply_audio();
+            self.apply_bitrates();
+            self.apply_pauses();
+            self.send_participants();
+        }
+    }
+
+    /// Closes a client's connection and records its end.
+    fn client_gone(&mut self, mut client: Client, reason: ByeReason, message: &str) {
+        client.host.end();
+        if let Some(approval) = &client.approval {
+            self.user.send(UserCommand::CloseApproval(approval.request));
+        }
+        self.media.detach(client.id);
+        if let Some(token) = client.host.resume_token() {
+            self.resume.session_ended(token, Instant::now());
+        }
+        tracing::info!(peer = %client.peer, client = client.id, ?reason, details = message, "client left");
+        self.audit.record(
+            "session_end",
+            json!({
+                "device": client.fingerprint_hex(),
+                "device_name": client.client_name,
+                "peer": client.peer.to_string(),
+                "reason": message,
+                "seconds": client.started.elapsed().as_secs(),
+            }),
+        );
+        let _ = client.signals_out.send(Signal::Bye { reason, message: message.to_string() });
+    }
+
+    /// Ends the running session and every client's connection. The agent
+    /// stops streaming and sound, releases held input, and stops sharing
+    /// the clipboard. Virtual displays go back to the saved topology after
+    /// the resume window, unless the lead client asked to keep them.
+    fn end_session(&mut self, reason: ByeReason, message: &str) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        if session.lead().is_some() {
             self.agent.send(Command::StopStream(true));
             self.agent.send(Command::StopAudio(true));
-            if session.microphone {
+            if session.clients.iter().any(|client| client.microphone) {
                 self.agent.send(Command::StopMicrophone(true));
             }
             self.agent.send(Command::ResetInput(true));
             self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(false)));
             self.user.send(UserCommand::SessionEnded(true));
         }
-        self.media.detach();
-        if let Some(token) = session.host.resume_token() {
-            self.resume.session_ended(token, now);
-        }
-        tracing::info!(peer = %session.peer, ?reason, details = message, "session ended");
-        self.audit.record(
-            "session_end",
-            json!({
-                "device": session.fingerprint_hex(),
-                "device_name": session.client_name,
-                "peer": session.peer.to_string(),
-                "reason": message,
-                "seconds": session.started.elapsed().as_secs(),
-            }),
-        );
-        let _ = session.signals_out.send(Signal::Bye { reason, message: message.to_string() });
         let keep = session.request.as_ref().is_some_and(|request| request.keep_after_disconnect);
+        for client in session.clients {
+            self.client_gone(client, reason, message);
+        }
+        self.media.clear();
+        tracing::info!(?reason, details = message, "session ended");
         if self.paths.display_restore.exists() && !keep {
-            self.restore_at = Some(now + RESTORE_DELAY);
+            self.restore_at = Some(Instant::now() + RESTORE_DELAY);
         }
         if let Some(after) = &mut self.restoring {
             *after = AfterRestore::Nothing;
@@ -452,45 +652,51 @@ impl HostLoop {
         }
         self.limiter.purge(now);
         self.resume.purge(now);
-        self.check_approval(now);
+        self.check_approvals(now);
         self.check_session_limits(now);
     }
 
-    /// Ends a session that reached the idle timeout or the time limit, and
-    /// warns the client a minute before, design document 06.
+    /// Ends the connection of a client that reached the idle timeout or the
+    /// time limit, and warns the client a minute before, design document 06.
     fn check_session_limits(&mut self, now: Instant) {
-        let Some(session) = self.session.as_mut().filter(|session| session.signed_in()) else {
+        let Some(session) = self.session.as_mut() else {
             return;
         };
-        if !session.host.may_control() {
-            session.last_input = now;
+        let mut reached = Vec::new();
+        for client in session.clients.iter_mut().filter(|client| client.signed_in()) {
+            if !client.host.may_control() {
+                client.last_input = now;
+            }
+            let idle =
+                self.config.idle_timeout().map(|timeout| (client.last_input + timeout, SessionEndReason::IdleTimeout));
+            let time_limit = self
+                .config
+                .session_time_limit()
+                .zip(client.host.signed_in_at())
+                .map(|(limit, signed_in_at)| (signed_in_at + limit, SessionEndReason::TimeLimit));
+            let Some((end_at, reason)) = idle.into_iter().chain(time_limit).min_by_key(|(end_at, _)| *end_at) else {
+                continue;
+            };
+            if now >= end_at {
+                reached.push((client.id, reason));
+            } else if end_at - now <= END_WARNING && client.end_warning != Some(reason) {
+                client.end_warning = Some(reason);
+                let seconds_left = (end_at - now).as_millis().div_ceil(1000) as u32;
+                tracing::info!(client = client.id, ?reason, seconds_left, "the session ends soon");
+                client.send(Body::SessionEndWarning(SessionEndWarning {
+                    reason: reason as i32,
+                    seconds_left,
+                    withdrawn: false,
+                }));
+            }
         }
-        let idle =
-            self.config.idle_timeout().map(|timeout| (session.last_input + timeout, SessionEndReason::IdleTimeout));
-        let time_limit = self
-            .config
-            .session_time_limit()
-            .zip(session.host.signed_in_at())
-            .map(|(limit, signed_in_at)| (signed_in_at + limit, SessionEndReason::TimeLimit));
-        let Some((end_at, reason)) = idle.into_iter().chain(time_limit).min_by_key(|(end_at, _)| *end_at) else {
-            return;
-        };
-        if now >= end_at {
+        for (id, reason) in reached {
             match reason {
                 SessionEndReason::IdleTimeout => {
-                    self.end_session(ByeReason::IdleTimeout, "the session sent no input for the host's idle timeout")
+                    self.end_client(id, ByeReason::IdleTimeout, "the session sent no input for the host's idle timeout")
                 }
-                _ => self.end_session(ByeReason::TimeLimit, "the session reached the host's time limit"),
+                _ => self.end_client(id, ByeReason::TimeLimit, "the session reached the host's time limit"),
             }
-        } else if end_at - now <= END_WARNING && session.end_warning != Some(reason) {
-            session.end_warning = Some(reason);
-            let seconds_left = (end_at - now).as_millis().div_ceil(1000) as u32;
-            tracing::info!(?reason, seconds_left, "the session ends soon");
-            session.send(Body::SessionEndWarning(SessionEndWarning {
-                reason: reason as i32,
-                seconds_left,
-                withdrawn: false,
-            }));
         }
     }
 
@@ -522,18 +728,35 @@ impl HostLoop {
         }
     }
 
-    fn send_control(&self, body: Body) {
-        if let Some(session) = &self.session {
-            session.send(body);
+    fn send_to(&self, id: ClientId, body: Body) {
+        if let Some(client) = self.session.as_ref().and_then(|session| session.client(id)) {
+            client.send(body);
         }
     }
 
-    fn send_error(&self, code: ErrorCode, message: impl Into<String>) {
-        self.send_control(Body::Error(ErrorReport {
-            code: code as i32,
-            message: message.into(),
-            update_side: String::new(),
-        }));
+    fn send_error(&self, id: ClientId, code: ErrorCode, message: impl Into<String>) {
+        self.send_to(id, error_body(code, message));
+    }
+
+    /// Tells every signed-in client who shares the session and who owns
+    /// input, design document 18.
+    fn send_participants(&self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let participants: Vec<Participant> = session
+            .signed_in_clients()
+            .map(|client| Participant {
+                id: client.id,
+                name: client.participant_name.clone(),
+                device_name: client.client_name.clone(),
+                role: client.host.role() as i32,
+                owns_input: client.host.may_control(),
+            })
+            .collect();
+        for client in session.signed_in_clients() {
+            client.send(Body::Participants(Participants { participants: participants.clone(), your_id: client.id }));
+        }
     }
 
     /// Takes the session's flow and leaves it idle. `None` without a session.

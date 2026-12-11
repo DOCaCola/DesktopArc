@@ -40,6 +40,19 @@ Pointer positions travel on the unreliable, unordered `presence` data channel ([
 
 A client without control keeps the Mac's or the PC's own pointer and draws the host cursor's shape at the host's cursor position over the video ([11](11-keyboard-cursor-and-game-mode.md)), labelled with the name of the participant who has control. The host cursor has no label while the person at the host or nobody has control.
 
+## Windows host
+
+The Windows host encodes each display once and sends the same encoded stream to every client. Each client has its own peer connection, its own video tracks from its own renegotiation, and its own `DisplayStatus` with the mids of those tracks.
+
+- The lead client is the signed-in client with the earliest first sign-in. A resumed connection keeps the time of its first sign-in, so a lead whose network dropped is the lead again after it resumes. The lead decides the display mode, the virtual display size, the codec, the frame rate limit, and the quality.
+- A later client's display request marks it as wanting video. While the displays run it gets an offer at once, and while the lead's display change runs it gets the offer when the streams start. A client whose hello lacks the streamed codec gets `encoder_failed`.
+- The encoder bitrate of each display is the smallest share any signed-in client takes of its own rate ([13](13-audio-and-stream-settings.md)), so the slowest connection sets the quality for everyone. Capture of every display waits while the network queue of any client stands, and a display waits while every client that gets video has hidden it. A client that gets the stream asks for keyframes, which every client receives.
+- Sound capture runs while any signed-in client has sound on. The first of those clients picks the endpoint and the quality, and the capture has no more channels than the client with the fewest speakers. Only clients with sound on get sound packets.
+- A client takes input at sign-in only while no other client is signed in. Taking control moves input and releases the keys and buttons the previous client held. Clipboard sharing restarts on every move, so the host drops what the previous client offered. That client's microphone stops and its file transfers are cancelled.
+- The clipboard and the files channel work only for the client that owns input, and the host refuses file offers of other clients with `not_permitted`.
+- Session limits ([06](06-security.md)) apply to each client on its own, and reaching one ends that client's connection. The host ends the session when the last client leaves.
+- The host setting `session_joining`, on by default, turns joining off.
+
 ## Status
 
-The protocol, the client core, and the macOS client are done. The Windows host needs to serve several clients from one session, with an encoder per client or a shared stream, which the host design decides.
+The protocol, the client core, the macOS client, and the Windows host are done. Tested with arc-probe and the macOS client in both orders: joining, the participant list on sign-in, leave, and input change, the joiner's own tracks and video, the pointer relay from arc-probe to the Mac, taking control from a session where nobody had control, and moving control from a client that holds it. The pointer relay from the Mac, two clients with different bandwidth, and a joiner without the streamed codec are untested.

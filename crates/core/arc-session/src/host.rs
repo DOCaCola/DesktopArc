@@ -159,6 +159,9 @@ pub struct HostSession {
     signed_in_at: Option<Instant>,
     /// The client of an attended request asked for control.
     approval_control: bool,
+    /// A sign-in takes input for an owner or controller. A shared session
+    /// turns this off while another client owns input, design document 18.
+    input_on_sign_in: bool,
 }
 
 impl HostSession {
@@ -185,6 +188,7 @@ impl HostSession {
             resume_token: None,
             signed_in_at: None,
             approval_control: false,
+            input_on_sign_in: true,
         }
     }
 
@@ -226,6 +230,17 @@ impl HostSession {
 
     pub fn end(&mut self) {
         self.state = SessionState::Ended;
+    }
+
+    /// Whether the next sign-in takes input. A client that joins a shared
+    /// session while another client owns input starts without it.
+    pub fn set_input_on_sign_in(&mut self, take_input: bool) {
+        self.input_on_sign_in = take_input;
+    }
+
+    /// Takes input away because another client of a shared session took it.
+    pub fn release_input(&mut self) -> Vec<HostAction> {
+        self.input_ownership(false)
     }
 
     pub fn handle(
@@ -433,7 +448,7 @@ impl HostSession {
         self.state = SessionState::SignedIn;
         self.role = account.role;
         self.account = account.name.clone();
-        self.owns_input = matches!(account.role, Role::Owner | Role::Controller);
+        self.owns_input = self.input_on_sign_in && matches!(account.role, Role::Owner | Role::Controller);
         self.resume_token = Some(token.clone());
         self.signed_in_at = Some(signed_in_at);
         let result = SignInResult {
