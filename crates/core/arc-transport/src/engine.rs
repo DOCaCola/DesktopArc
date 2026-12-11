@@ -59,6 +59,7 @@ impl Engine {
             .clear_codecs()
             .enable_h264(true)
             .enable_h265(true)
+            .enable_av1(true)
             .enable_opus(true, false)
             .enable_bwe(Some(Bitrate::kbps(config.initial_bitrate_kbps as u64)))
             .set_stats_interval(Some(STATISTICS_INTERVAL))
@@ -279,6 +280,7 @@ impl Engine {
         let codec = match frame.codec {
             VideoCodec::H264 => Codec::H264,
             VideoCodec::Hevc => Codec::H265,
+            VideoCodec::Av1 => Codec::Av1,
         };
         let Some(writer) = self.rtc.writer(mid) else {
             return Ok(());
@@ -328,6 +330,7 @@ impl Engine {
         let codec = match data.params.spec().codec {
             Codec::H264 => VideoCodec::H264,
             Codec::H265 => VideoCodec::Hevc,
+            Codec::Av1 => VideoCodec::Av1,
             Codec::Opus => {
                 self.emit(TransportEvent::Audio(ReceivedAudio { contiguous: data.contiguous, data: data.data }));
                 return;

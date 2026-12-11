@@ -7,8 +7,9 @@ import Synchronization
 import VideoToolbox
 
 /// Turns access units in Annex B format into sample buffers in AVCC format,
-/// decodes them with VideoToolbox, and hands each frame to the presenter
-/// as soon as it is decoded. It measures how long each frame takes.
+/// and AV1 temporal units into samples of their OBUs, decodes them with
+/// VideoToolbox, and hands each frame to the presenter as soon as it is
+/// decoded. It measures how long each frame takes.
 ///
 /// The core calls `decode` on its own thread, so the decoder keeps its state
 /// behind a lock and reports to the main actor. VideoToolbox returns frames
@@ -67,9 +68,9 @@ final class VideoDecoder: Sendable {
         }
     }
 
-    /// Decodes one complete access unit. The buffer only needs to stay valid
-    /// for the duration of the call, because the NAL units are copied once
-    /// into the sample buffer.
+    /// Decodes one complete access unit in Annex B. The buffer only needs to
+    /// stay valid for the duration of the call, because the NAL units are
+    /// copied once into the sample buffer.
     func decode(_ accessUnit: UnsafeRawBufferPointer, codec: VideoCodecID, keyframe: Bool, captureMicroseconds: UInt64) {
         state.withLock { state in
             if decodingFailed.exchange(false, ordering: .relaxed) {
@@ -80,37 +81,74 @@ final class VideoDecoder: Sendable {
             let types = units.map { codec.nalUnitType(accessUnit[$0.lowerBound]) }
             if keyframe {
                 let parameterSets = zip(units, types).filter { codec.isParameterSet($0.1) }.map(\.0)
-                updateFormat(&state, codec: codec, parameterSets: parameterSets.map { UnsafeRawBufferPointer(rebasing: accessUnit[$0]) })
+                let formatDescription = Self.makeFormatDescription(
+                    codec: codec,
+                    parameterSets: parameterSets.map { UnsafeRawBufferPointer(rebasing: accessUnit[$0]) }
+                )
+                updateFormat(&state, formatDescription: formatDescription)
             }
-            guard !state.waitingForKeyframe, let formatDescription = state.formatDescription,
-                  let session = state.session
-            else {
-                return
-            }
-
             let sampleUnits = zip(units, types)
                 .filter { !codec.isParameterSet($0.1) && !codec.isAccessUnitDelimiter($0.1) }
                 .map { UnsafeRawBufferPointer(rebasing: accessUnit[$0.0]) }
-            guard let sampleBuffer = Self.makeSampleBuffer(
-                units: sampleUnits,
-                formatDescription: formatDescription,
-                keyframe: keyframe,
-                captureMicroseconds: captureMicroseconds
-            ) else { return }
-            let started = ContinuousClock.now
-            let status = VTDecompressionSessionDecodeFrame(
-                session,
-                sampleBuffer: sampleBuffer,
-                flags: ._EnableAsynchronousDecompression,
-                infoFlagsOut: nil
-            ) { [self] status, _, imageBuffer, _, _ in
-                frameDecoded(status: status, imageBuffer: imageBuffer, started: started)
+            submit(&state, parts: sampleUnits, lengthPrefixed: true, keyframe: keyframe, captureMicroseconds: captureMicroseconds)
+        }
+    }
+
+    /// Decodes one AV1 temporal unit of OBUs with their sizes. Keyframes
+    /// carry the sequence header, which describes the stream.
+    func decodeAV1(_ temporalUnit: UnsafeRawBufferPointer, keyframe: Bool, captureMicroseconds: UInt64) {
+        state.withLock { state in
+            if decodingFailed.exchange(false, ordering: .relaxed) {
+                state.waitingForKeyframe = true
             }
-            if status != noErr {
-                Self.logger.error("A frame was not decoded: \(status)")
+            guard let obus = AV1.obus(in: temporalUnit) else {
+                Self.logger.error("A temporal unit has a broken OBU")
                 state.waitingForKeyframe = true
                 notifyMain { $0.onKeyframeNeeded() }
+                return
             }
+            if keyframe, let sequenceHeader = obus.first(where: \.isSequenceHeader) {
+                let header = UnsafeRawBufferPointer(rebasing: temporalUnit[sequenceHeader.range])
+                updateFormat(&state, formatDescription: AV1.formatDescription(sequenceHeader: header))
+            }
+            let sampleOBUs = obus.filter(\.belongsInSample).map { UnsafeRawBufferPointer(rebasing: temporalUnit[$0.range]) }
+            submit(&state, parts: sampleOBUs, lengthPrefixed: false, keyframe: keyframe, captureMicroseconds: captureMicroseconds)
+        }
+    }
+
+    /// Decodes a sample made of these parts once a keyframe described the stream.
+    private func submit(
+        _ state: inout State,
+        parts: [UnsafeRawBufferPointer],
+        lengthPrefixed: Bool,
+        keyframe: Bool,
+        captureMicroseconds: UInt64
+    ) {
+        guard !state.waitingForKeyframe, let formatDescription = state.formatDescription,
+              let session = state.session,
+              let sampleBuffer = Self.makeSampleBuffer(
+                  parts: parts,
+                  lengthPrefixed: lengthPrefixed,
+                  formatDescription: formatDescription,
+                  keyframe: keyframe,
+                  captureMicroseconds: captureMicroseconds
+              )
+        else {
+            return
+        }
+        let started = ContinuousClock.now
+        let status = VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sampleBuffer,
+            flags: ._EnableAsynchronousDecompression,
+            infoFlagsOut: nil
+        ) { [self] status, _, imageBuffer, _, _ in
+            frameDecoded(status: status, imageBuffer: imageBuffer, started: started)
+        }
+        if status != noErr {
+            Self.logger.error("A frame was not decoded: \(status)")
+            state.waitingForKeyframe = true
+            notifyMain { $0.onKeyframeNeeded() }
         }
     }
 
@@ -127,8 +165,8 @@ final class VideoDecoder: Sendable {
         presenter.present(imageBuffer)
     }
 
-    private func updateFormat(_ state: inout State, codec: VideoCodecID, parameterSets: [UnsafeRawBufferPointer]) {
-        guard let formatDescription = Self.makeFormatDescription(codec: codec, parameterSets: parameterSets) else {
+    private func updateFormat(_ state: inout State, formatDescription: CMVideoFormatDescription?) {
+        guard let formatDescription else {
             return
         }
         let previous = state.formatDescription
@@ -212,15 +250,18 @@ final class VideoDecoder: Sendable {
         return formatDescription
     }
 
-    /// Copies the NAL units into one block buffer, each behind a four-byte
-    /// big-endian length instead of its start code.
+    /// Copies the parts into one block buffer. NAL units go behind a
+    /// four-byte big-endian length instead of their start code, and AV1
+    /// OBUs carry their sizes already.
     private static func makeSampleBuffer(
-        units: [UnsafeRawBufferPointer],
+        parts: [UnsafeRawBufferPointer],
+        lengthPrefixed: Bool,
         formatDescription: CMVideoFormatDescription,
         keyframe: Bool,
         captureMicroseconds: UInt64
     ) -> CMSampleBuffer? {
-        let length = units.reduce(0) { $0 + 4 + $1.count }
+        let prefixLength = lengthPrefixed ? 4 : 0
+        let length = parts.reduce(0) { $0 + prefixLength + $1.count }
         guard length > 0 else { return nil }
 
         var blockBuffer: CMBlockBuffer?
@@ -245,10 +286,12 @@ final class VideoDecoder: Sendable {
         )
         let destination = UnsafeMutableRawPointer(dataPointer!)
         var offset = 0
-        for unit in units {
-            destination.storeBytes(of: UInt32(unit.count).bigEndian, toByteOffset: offset, as: UInt32.self)
-            (destination + offset + 4).copyMemory(from: unit.baseAddress!, byteCount: unit.count)
-            offset += 4 + unit.count
+        for part in parts {
+            if lengthPrefixed {
+                destination.storeBytes(of: UInt32(part.count).bigEndian, toByteOffset: offset, as: UInt32.self)
+            }
+            (destination + offset + prefixLength).copyMemory(from: part.baseAddress!, byteCount: part.count)
+            offset += prefixLength + part.count
         }
 
         var timing = CMSampleTimingInfo(

@@ -102,6 +102,8 @@ libwebrtc takes over if spike S3 shows str0m's bandwidth estimator reacting too 
 
 Phase 1 sends H.264 and HEVC 4:2:0 to the macOS client, and HEVC 4:4:4, 10-bit, and AV1 follow in Phase 4 ([07 Roadmap and spikes](07-roadmap-and-spikes.md)). On Windows clients, Media Foundation decodes HEVC only with Microsoft's HEVC Video Extensions installed, and spike S6 decides how the client handles that ([04](04-architecture.md)).
 
+AV1 travels as temporal units of OBUs that carry their sizes, the low overhead bitstream format. str0m packetizes them in the Alliance for Open Media's RTP payload format, drops temporal delimiters, and marks a new coded video sequence when a temporal unit starts with a sequence header, so host keyframes carry one. The macOS client offers AV1 when VideoToolbox decodes it in hardware, builds the `av1C` record of the format description from the sequence header, and leaves temporal delimiters, tile lists, and padding out of its samples. Hosts prefer AV1, then HEVC, then H.264, and the codec menu offers Automatic, H.264, HEVC, and AV1 for each computer.
+
 Cisco distributes OpenH264 binaries and covers the H.264 patent royalties for binaries downloaded from Cisco, which makes OpenH264 the software fallback on Windows hosts. ([OpenH264](https://www.openh264.org/)) Patent licensing for HEVC and AV1 through GPU vendor encoders needs a separate legal review.
 
 Every codec gets the refinement frame described above, a frame that encodes the unchanged screen again at a much higher bitrate once the screen stops changing.

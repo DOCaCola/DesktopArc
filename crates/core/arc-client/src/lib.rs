@@ -268,6 +268,8 @@ pub struct ClientConfig {
     pub pinned_fingerprint: Option<String>,
     /// The video codecs the session offers the host.
     pub codec: CodecPreference,
+    /// The client decodes AV1 in hardware, so Automatic offers it.
+    pub decodes_av1: bool,
     /// Clipboard sharing from the start of the session. `ClientSession::set_clipboard_options` changes it.
     pub clipboard: ClipboardOptions,
     /// File transfer from the start of the session. `ClientSession::set_file_options` changes it.
@@ -480,6 +482,7 @@ pub struct VirtualDisplaySize {
 pub enum VideoCodecKind {
     H264,
     Hevc,
+    Av1,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -670,10 +673,15 @@ pub struct LockKeyState {
 /// The video codecs a session offers the host, design document 05.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum CodecPreference {
-    /// HEVC where the host can encode it, else H.264.
+    /// AV1 where the client decodes it in hardware and the host encodes it,
+    /// else HEVC where the host encodes it, else H.264.
     Automatic,
     /// H.264 only.
     H264,
+    /// HEVC only.
+    Hevc,
+    /// AV1 only.
+    Av1,
 }
 
 /// What the host sees of the app in front, for automatic mouse capture in

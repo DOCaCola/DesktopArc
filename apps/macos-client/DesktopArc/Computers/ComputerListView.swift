@@ -622,9 +622,10 @@ private struct ComputerEditor: View {
                     Picker("Codec", selection: codec) {
                         ForEach(CodecSetting.allCases, id: \.self) { codec in
                             Text(codec.title).tag(codec)
+                                .disabled(!codec.isAvailable)
                         }
                     }
-                    .help("Applies when a session connects")
+                    .help("Applies when a session connects. AV1 needs a Mac that decodes it in hardware, from the M3 on.")
                 }
                 Section("Display") {
                     DisplaySettingsPickers(settings: $display)

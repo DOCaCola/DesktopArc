@@ -12,6 +12,8 @@ The WebRTC peer connection on str0m, with UDP sockets in the host's ICE port ran
 - [x] Interfaces of local virtual machines stay out of ICE gathering, on Windows also host-only adapters found by their adapter description. Tested on this PC, whose VirtualBox host-only adapter is named Ethernet 2
 - [x] Data channels by label, with their delivery settings from the protocol
 - [x] Video writes with H.264 and HEVC payload types and 90 kHz media time, and Opus writes
+- [x] AV1 payload type, with temporal units of OBUs that carry their sizes in both directions. str0m drops temporal delimiters and marks keyframes that start with a sequence header
+- [x] The `gamepad` data channel, unordered without retransmissions
 - [x] Keyframe requests from PLI and FIR as events
 - [x] Bandwidth estimate events from transport-wide congestion control, and the bitrate split per display
 - [x] Frame admission from a send budget fed at the estimated rate
