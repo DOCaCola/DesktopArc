@@ -128,6 +128,7 @@ struct ComputerListView: View {
             let hosts = nearbyHosts(in: items)
             if !items.isEmpty {
                 Button("Connect") { connect(items) }
+                Button("Connect in New Tab") { connect(items, asTabs: true) }
             }
             if !hosts.isEmpty {
                 Button("Add to Computers") { hosts.forEach(add) }
@@ -250,15 +251,18 @@ struct ComputerListView: View {
         Computer(name: "", address: "", port: HostAddress.defaultPort)
     }
 
-    private func connect(_ items: Set<ListItem>) {
-        savedComputers(in: items).forEach(connect)
-        for host in nearbyHosts(in: items) {
-            windows.connect(to: host.computer(saving: false), isSaved: false)
+    /// Opens a session for each item, in its own window or as tabs of the
+    /// session window that was key last.
+    private func connect(_ items: Set<ListItem>, asTabs: Bool = false) {
+        let sessions = savedComputers(in: items).map { ($0, true) }
+            + nearbyHosts(in: items).map { ($0.computer(saving: false), false) }
+        for (computer, isSaved) in sessions {
+            if asTabs {
+                windows.connectInNewTab(to: computer, isSaved: isSaved)
+            } else {
+                windows.connect(to: computer, isSaved: isSaved)
+            }
         }
-    }
-
-    private func connect(to computer: Computer) {
-        windows.connect(to: computer, isSaved: true)
     }
 
     private func add(_ host: NearbyHostInfo) {
