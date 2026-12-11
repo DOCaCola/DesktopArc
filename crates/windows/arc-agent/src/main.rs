@@ -98,7 +98,9 @@ fn main() -> anyhow::Result<()> {
     let appender = tracing_appender::rolling::daily(&args.log_dir, "arc-agent.log");
     let (writer, _log_guard) = tracing_appender::non_blocking(appender);
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("DESKTOPARC_LOG").unwrap_or_else(|_| "info".into()),
+        )
         .with_writer(writer)
         .with_ansi(false)
         .init();
