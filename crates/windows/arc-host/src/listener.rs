@@ -27,23 +27,10 @@ use tokio_rustls::server::TlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::connection::{IceSettings, IncomingConnection, Origin};
+
 /// Time for the TLS handshake, the WebSocket upgrade, and each of the first two messages.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A client that sent its hello and its first offer.
-pub struct IncomingConnection {
-    pub peer: SocketAddr,
-    /// Public device key as base64 SEC1, unverified.
-    pub device_key: String,
-    pub device_name: String,
-    pub protocol_major: u32,
-    pub offer_sdp: String,
-    pub offer_signature: String,
-    /// Later signals from the client, such as answers to renegotiation offers.
-    pub signals_in: crossbeam_channel::Receiver<Signal>,
-    /// Signals to the client. A bye closes the WebSocket after it is sent.
-    pub signals_out: mpsc::UnboundedSender<Signal>,
-}
 
 /// Hands every TLS handshake the certificate of the device key.
 struct DeviceCertificate(Arc<CertifiedKey>);
@@ -130,7 +117,7 @@ async fn serve(
     let (in_tx, in_rx) = crossbeam_channel::unbounded();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let connection = IncomingConnection {
-        peer,
+        origin: Origin::Direct(peer),
         device_key,
         device_name,
         protocol_major,
@@ -138,6 +125,7 @@ async fn serve(
         offer_signature: signature,
         signals_in: in_rx,
         signals_out: out_tx,
+        ice: IceSettings::default(),
     };
     connections.send(connection).map_err(|_| anyhow!("the host is shutting down"))?;
 

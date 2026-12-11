@@ -14,7 +14,7 @@
 
 mod admission;
 mod engine;
-mod proxy;
+pub mod proxy;
 mod relay;
 mod sockets;
 

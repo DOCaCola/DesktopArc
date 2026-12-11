@@ -20,7 +20,7 @@ const MAX_RESPONSE_HEAD: usize = 8 * 1024;
 
 /// An HTTP proxy from a URL such as `http://user:password@proxy.example.com:8080`.
 #[derive(Clone, Debug)]
-pub(crate) struct HttpProxy {
+pub struct HttpProxy {
     host: String,
     port: u16,
     /// The value of the Proxy-Authorization header for a URL with credentials.
@@ -46,7 +46,7 @@ impl HttpProxy {
 }
 
 /// Opens a TCP connection to the host, through the proxy when one is set.
-pub(crate) fn connect(host: &str, port: u16, proxy: Option<&HttpProxy>) -> std::io::Result<TcpStream> {
+pub fn connect(host: &str, port: u16, proxy: Option<&HttpProxy>) -> std::io::Result<TcpStream> {
     let Some(proxy) = proxy else {
         return connect_direct(host, port);
     };

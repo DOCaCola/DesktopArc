@@ -12,13 +12,15 @@ use crossbeam_channel::Receiver;
 use windows::Win32::System::SystemInformation::{ComputerNameDnsHostname, GetComputerNameExW};
 use windows::core::PWSTR;
 
+use crate::admin::AdminContext;
 use crate::agent::{AgentSettings, Supervisor};
+use crate::broker::BrokerHost;
 use crate::config::HostConfig;
 use crate::discovery::Discovery;
-use crate::host_loop::HostLoop;
+use crate::host_loop::{Channels, HostLoop};
 use crate::paths::Paths;
 use crate::user_helper::UserSupervisor;
-use crate::{keystore, listener};
+use crate::{admin, broker, keystore, listener};
 
 /// Where the stop request comes from.
 pub enum Stop {
@@ -51,7 +53,22 @@ pub fn run(stop: Stop, session_changes: Receiver<()>) -> anyhow::Result<()> {
 
     let (connection_tx, connection_rx) = crossbeam_channel::unbounded();
     let certificate = arc_identity::tls::certified_key(key.clone(), &computer_name)?;
-    runtime.block_on(listener::start(config.signaling_port, certificate, connection_tx))?;
+    runtime.block_on(listener::start(config.signaling_port, certificate, connection_tx.clone()))?;
+    let broker = broker::start(
+        runtime.handle(),
+        BrokerHost {
+            paths: paths.clone(),
+            key: key.clone(),
+            device_name: device_name.clone(),
+            connections: connection_tx,
+        },
+    );
+    runtime.spawn(admin::serve(Arc::new(AdminContext {
+        paths: paths.clone(),
+        key: key.clone(),
+        device_name: device_name.clone(),
+        broker: broker.clone(),
+    })));
 
     let discovery = if config.advertise {
         let record = ServiceRecord {
@@ -82,9 +99,7 @@ pub fn run(stop: Stop, session_changes: Receiver<()>) -> anyhow::Result<()> {
         config,
         key,
         device_name,
-        supervisor.commands(),
-        supervisor.media(),
-        user_supervisor.commands(),
+        Channels { agent: supervisor.commands(), media: supervisor.media(), user: user_supervisor.commands(), broker },
     )?;
     host.run(&stop, &connection_rx, &notice_rx, &user_notice_rx);
 
