@@ -6,39 +6,73 @@
 //! token, so files from the client land with that user's permissions and
 //! the service never opens user files itself. It runs the session's file
 //! transfers and talks to the service over two pipes, as the agent does.
+//!
+//! While the client may receive files, the helper puts an entry for it in
+//! File Explorer's Send to menu. The entry starts `arc-user send` with the
+//! chosen files, which hands them to the running helper on its send pipe.
+
+#![windows_subsystem = "windows"]
+
+mod send_to;
 
 use std::fs::File;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use arc_files::{Direction as TransferDirection, FileTransfers, ReceivePolicy, TransferEvent, TransferId};
-use arc_ipc_win::pipe::{self, Direction};
+use arc_ipc_win::pipe::{self, Direction, RequestPipe};
+use arc_ipc_win::security::{SecurityDescriptor, token_user_sid};
 use arc_proto::Message;
 use arc_proto::framing::{read_message, write_message};
 use arc_proto::v1::user_command::Body as Command;
 use arc_proto::v1::user_event::Body as Event;
 use arc_proto::v1::{
-    FileRefusal, FileTransferReport, FileTransferStage, UserCommand, UserEvent, UserFilePolicy, UserReady,
+    FileRefusal, FileTransferReport, FileTransferStage, SendFilesReply, SendFilesRequest, UserCommand, UserEvent,
+    UserFilePolicy, UserReady,
 };
-use clap::Parser;
-use windows::Win32::System::Com::CoTaskMemFree;
+use clap::{Parser, Subcommand};
+use crossbeam_channel::{Receiver, Sender, select};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Security::TOKEN_QUERY;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-use windows::core::GUID;
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
+use windows::core::{GUID, HSTRING};
+
+use crate::send_to::SendTo;
 
 #[derive(Parser, Debug)]
-#[command(name = "arc-user", about = "DesktopArc user helper, started by the arc-host service")]
+#[command(name = "arc-user", about = "DesktopArc user helper")]
 struct Args {
-    /// Pipe on which the service sends commands.
-    #[arg(long)]
-    command_pipe: String,
-    /// Pipe on which the helper sends events.
-    #[arg(long)]
-    event_pipe: String,
-    /// Process ID of the service, checked on both pipes.
-    #[arg(long)]
-    service_pid: u32,
+    #[command(subcommand)]
+    mode: Mode,
+}
+
+#[derive(Subcommand, Debug)]
+enum Mode {
+    /// Runs the helper, as the arc-host service does.
+    Serve {
+        /// Pipe on which the service sends commands.
+        #[arg(long)]
+        command_pipe: String,
+        /// Pipe on which the helper sends events.
+        #[arg(long)]
+        event_pipe: String,
+        /// Process ID of the service, checked on both pipes.
+        #[arg(long)]
+        service_pid: u32,
+    },
+    /// Sends files to the connected client, from the Send to menu.
+    Send {
+        /// Process ID of the running helper.
+        #[arg(long)]
+        helper_pid: u32,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -53,28 +87,159 @@ fn main() -> anyhow::Result<()> {
         .with_writer(writer)
         .with_ansi(false)
         .init();
+    match args.mode {
+        Mode::Serve { command_pipe, event_pipe, service_pid } => serve(&command_pipe, &event_pipe, service_pid),
+        Mode::Send { helper_pid, paths } => {
+            if let Err(error) = request_send(helper_pid, &paths) {
+                tracing::warn!("sending files failed: {error:#}");
+                let text = HSTRING::from(format!("The files were not sent.\n\n{error:#}"));
+                unsafe { MessageBoxW(None, &text, &HSTRING::from("DesktopArc"), MB_OK | MB_ICONWARNING) };
+            }
+            Ok(())
+        }
+    }
+}
 
-    let mut commands = pipe::connect(&args.command_pipe, Direction::ToAgent, args.service_pid)?;
-    let events = pipe::connect(&args.event_pipe, Direction::ToService, args.service_pid)?;
+fn serve(command_pipe: &str, event_pipe: &str, service_pid: u32) -> anyhow::Result<()> {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let commands = pipe::connect(command_pipe, Direction::ToAgent, service_pid)?;
+    let events = pipe::connect(event_pipe, Direction::ToService, service_pid)?;
     let folder = known_folder(&FOLDERID_Downloads).context("the Downloads folder")?.join("DesktopArc");
     let mut session_id = 0u32;
     unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id)? };
     tracing::info!(pid = std::process::id(), session_id, "user helper connected to the service");
 
-    let mut helper = Helper { folder, transfers: FileTransfers::new(not_allowed_yet()), events };
+    let send_pipe =
+        RequestPipe::create(&send_pipe_name(std::process::id()), &own_account_only()?).context("the send pipe")?;
+    let commands = read_commands(commands);
+    let requests = serve_send_requests(send_pipe);
+    let mut helper =
+        Helper { folder, transfers: FileTransfers::new(not_allowed_yet()), events, send_to: SendTo::new()? };
     helper.send(Event::Ready(UserReady { session_id, process_id: std::process::id() }))?;
-    while let Some(command) = read_message::<_, UserCommand>(&mut commands)? {
-        let Some(command) = command.body else {
-            continue;
-        };
-        if !helper.handle(command)? {
-            break;
+    loop {
+        select! {
+            recv(commands) -> command => match command {
+                Ok(command) => {
+                    if !helper.handle(command)? {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            },
+            recv(requests) -> request => {
+                if let Ok(request) = request {
+                    let error = helper.send_files(&request.paths)?;
+                    let _ = request.reply.send(error);
+                }
+            }
         }
     }
     // Deletes the file that was still arriving.
     helper.transfers.connection_lost();
+    helper.send_to.show(None);
     tracing::info!("user helper stops");
     Ok(())
+}
+
+/// Reads the service's commands on their own thread. The channel closes
+/// when the service closes the pipe.
+fn read_commands(mut pipe: File) -> Receiver<Command> {
+    let (sender, receiver) = crossbeam_channel::unbounded();
+    std::thread::spawn(move || {
+        loop {
+            match read_message::<_, UserCommand>(&mut pipe) {
+                Ok(Some(command)) => {
+                    if let Some(body) = command.body
+                        && sender.send(body).is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "command pipe failed");
+                    return;
+                }
+            }
+        }
+    });
+    receiver
+}
+
+/// Files from the Send to menu, with the channel for the answer.
+struct SendRequest {
+    paths: Vec<PathBuf>,
+    /// Why the transfer did not start, empty when it started.
+    reply: Sender<String>,
+}
+
+/// Takes one request after another from `arc-user send` processes and
+/// waits for the helper's answer to each.
+fn serve_send_requests(pipe: RequestPipe) -> Receiver<SendRequest> {
+    let (sender, receiver) = crossbeam_channel::unbounded();
+    std::thread::spawn(move || {
+        loop {
+            let mut connection = match pipe.accept() {
+                Ok(connection) => connection,
+                Err(error) => {
+                    tracing::warn!(%error, "the send pipe failed");
+                    return;
+                }
+            };
+            let request = match read_message::<_, SendFilesRequest>(&mut connection) {
+                Ok(Some(request)) => request,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, "a send request does not decode");
+                    continue;
+                }
+            };
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            let paths = request.paths.into_iter().map(PathBuf::from).collect();
+            if sender.send(SendRequest { paths, reply }).is_err() {
+                return;
+            }
+            let error = answer.recv().unwrap_or_else(|_| "the DesktopArc helper stopped".into());
+            if let Err(error) = write_message(&mut connection, &SendFilesReply { error }) {
+                tracing::warn!(%error, "the answer to a send request was not delivered");
+            }
+        }
+    });
+    receiver
+}
+
+/// Hands the files to the running helper, and fails with its answer when
+/// the transfer did not start.
+fn request_send(helper_pid: u32, paths: &[PathBuf]) -> anyhow::Result<()> {
+    let paths = paths
+        .iter()
+        .map(|path| {
+            path.to_str()
+                .map(str::to_string)
+                .with_context(|| format!("{} has a name that is not valid Unicode", path.display()))
+        })
+        .collect::<anyhow::Result<Vec<String>>>()?;
+    let mut pipe = pipe::connect_request(&send_pipe_name(helper_pid), helper_pid)
+        .context("DesktopArc's helper does not run, so no client may receive files")?;
+    write_message(&mut pipe, &SendFilesRequest { paths })?;
+    let reply = read_message::<_, SendFilesReply>(&mut pipe)?.context("the DesktopArc helper did not answer")?;
+    if !reply.error.is_empty() {
+        anyhow::bail!(reply.error);
+    }
+    Ok(())
+}
+
+fn send_pipe_name(helper_pid: u32) -> String {
+    pipe::pipe_name(&helper_pid.to_string(), "user-send")
+}
+
+/// Access for SYSTEM and the account this process runs as.
+fn own_account_only() -> anyhow::Result<SecurityDescriptor> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)? };
+    let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    let sid = token_user_sid(HANDLE(token.as_raw_handle()))?;
+    Ok(SecurityDescriptor::system_and_account(&sid)?)
 }
 
 struct Helper {
@@ -82,13 +247,17 @@ struct Helper {
     folder: PathBuf,
     transfers: FileTransfers,
     events: File,
+    send_to: SendTo,
 }
 
 impl Helper {
     /// Returns false when the helper shuts down.
     fn handle(&mut self, command: Command) -> anyhow::Result<bool> {
         match command {
-            Command::FilePolicy(policy) => self.transfers.set_policy(receive_policy(policy, &self.folder)),
+            Command::FilePolicy(policy) => {
+                self.send_to.show(policy.may_send.then_some(policy.client_name.as_str()));
+                self.transfers.set_policy(receive_policy(policy, &self.folder));
+            }
             Command::Files(data) => match self.transfers.peer_message(&data) {
                 Ok(events) => self.forward(events)?,
                 Err(error) => tracing::warn!(%error, "a files channel message does not decode"),
@@ -101,10 +270,26 @@ impl Helper {
                 let events = self.transfers.connection_lost();
                 self.forward(events)?;
                 self.transfers = FileTransfers::new(not_allowed_yet());
+                self.send_to.show(None);
             }
             Command::Shutdown(_) => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Starts sending files from the Send to menu. Returns why the transfer
+    /// did not start, or an empty text when it started.
+    fn send_files(&mut self, paths: &[PathBuf]) -> anyhow::Result<String> {
+        if self.send_to.client().is_none() {
+            return Ok("No connected client may receive files from this computer.".into());
+        }
+        match self.transfers.send(paths) {
+            Ok(events) => {
+                self.forward(events)?;
+                Ok(String::new())
+            }
+            Err(error) => Ok(error.to_string()),
+        }
     }
 
     /// Sends files channel messages to the service and reports how
@@ -188,7 +373,7 @@ fn not_allowed_yet() -> ReceivePolicy {
     }
 }
 
-fn known_folder(id: &GUID) -> anyhow::Result<PathBuf> {
+pub(crate) fn known_folder(id: &GUID) -> anyhow::Result<PathBuf> {
     let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)? };
     let text = unsafe { path.to_string() };
     unsafe { CoTaskMemFree(Some(path.0.cast_const().cast())) };

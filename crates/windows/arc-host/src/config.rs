@@ -150,6 +150,10 @@ impl HostConfig {
     pub fn receives_files(&self) -> bool {
         matches!(self.file_transfer, FileTransferDirections::ClientToHost | FileTransferDirections::Both)
     }
+
+    pub fn sends_files(&self) -> bool {
+        matches!(self.file_transfer, FileTransferDirections::HostToClient | FileTransferDirections::Both)
+    }
 }
 
 fn minutes(value: u32) -> Option<Duration> {

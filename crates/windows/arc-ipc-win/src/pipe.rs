@@ -3,8 +3,14 @@
 //! One-way named pipes. The service creates both pipes before it starts the
 //! agent, and the agent connects as the client. Each side checks the process
 //! ID on the other end, so a process that squats a pipe name gets nowhere.
+//!
+//! A request pipe serves short requests from processes the server does not
+//! know in advance, one client after another. Its security descriptor
+//! decides who may connect, and clients check the server's process ID.
 
 use std::fs::File;
+use std::io::{Read, Write};
+use std::mem::ManuallyDrop;
 use std::os::windows::io::FromRawHandle;
 use std::time::{Duration, Instant};
 
@@ -12,11 +18,12 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
-    PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -56,21 +63,7 @@ impl PipeServer {
             Direction::ToAgent => PIPE_ACCESS_OUTBOUND,
             Direction::ToService => PIPE_ACCESS_INBOUND,
         };
-        let handle = unsafe {
-            CreateNamedPipeW(
-                &HSTRING::from(name),
-                access | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                BUFFER_SIZE,
-                BUFFER_SIZE,
-                0,
-                Some(security.attributes()),
-            )
-        };
-        if handle.is_invalid() {
-            return Err(windows::core::Error::from_win32().into());
-        }
+        let handle = create_pipe(name, access, security)?;
         Ok(PipeServer { name: name.to_string(), handle, direction })
     }
 
@@ -160,10 +153,43 @@ pub fn connect(name: &str, direction: Direction, service_pid: u32) -> Result<Fil
         Direction::ToAgent => GENERIC_READ,
         Direction::ToService => GENERIC_WRITE,
     };
+    open_pipe(name, access.0, service_pid)
+}
+
+/// Connects to a request pipe and checks that the server is this process.
+pub fn connect_request(name: &str, server_pid: u32) -> Result<File, IpcError> {
+    open_pipe(name, (GENERIC_READ | GENERIC_WRITE).0, server_pid)
+}
+
+/// The only instance of a pipe, created before any other process can take the name.
+fn create_pipe(
+    name: &str,
+    access: FILE_FLAGS_AND_ATTRIBUTES,
+    security: &SecurityDescriptor,
+) -> Result<HANDLE, IpcError> {
+    let handle = unsafe {
+        CreateNamedPipeW(
+            &HSTRING::from(name),
+            access | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            BUFFER_SIZE,
+            BUFFER_SIZE,
+            0,
+            Some(security.attributes()),
+        )
+    };
+    if handle.is_invalid() {
+        return Err(windows::core::Error::from_win32().into());
+    }
+    Ok(handle)
+}
+
+fn open_pipe(name: &str, access: u32, server_pid: u32) -> Result<File, IpcError> {
     let handle = unsafe {
         CreateFileW(
             &HSTRING::from(name),
-            access.0,
+            access,
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
@@ -172,10 +198,76 @@ pub fn connect(name: &str, direction: Direction, service_pid: u32) -> Result<Fil
         )?
     };
     let file = unsafe { File::from_raw_handle(handle.0) };
-    let mut server_pid = 0u32;
-    unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid)? };
-    if server_pid != service_pid {
-        return Err(IpcError::WrongPeer { expected: service_pid, found: server_pid });
+    let mut found = 0u32;
+    unsafe { GetNamedPipeServerProcessId(handle, &mut found)? };
+    if found != server_pid {
+        return Err(IpcError::WrongPeer { expected: server_pid, found });
     }
     Ok(file)
+}
+
+/// The server's end of a request pipe.
+pub struct RequestPipe {
+    handle: HANDLE,
+}
+
+// The handle is owned by this value and only used by one thread at a time.
+unsafe impl Send for RequestPipe {}
+
+impl RequestPipe {
+    pub fn create(name: &str, security: &SecurityDescriptor) -> Result<RequestPipe, IpcError> {
+        Ok(RequestPipe { handle: create_pipe(name, PIPE_ACCESS_DUPLEX, security)? })
+    }
+
+    /// Waits for the next client.
+    pub fn accept(&self) -> Result<RequestConnection<'_>, IpcError> {
+        match unsafe { ConnectNamedPipe(self.handle, None) } {
+            Ok(()) => {}
+            Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(RequestConnection { pipe: self, file: ManuallyDrop::new(unsafe { File::from_raw_handle(self.handle.0) }) })
+    }
+}
+
+impl Drop for RequestPipe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// One client of a request pipe. Dropping it delivers what was written and
+/// disconnects the client, so the pipe can accept the next one under the
+/// same name.
+pub struct RequestConnection<'a> {
+    pipe: &'a RequestPipe,
+    /// The pipe's handle for reading and writing, which `RequestPipe` closes.
+    file: ManuallyDrop<File>,
+}
+
+impl Read for RequestConnection<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buffer)
+    }
+}
+
+impl Write for RequestConnection<'_> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.file.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Drop for RequestConnection<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FlushFileBuffers(self.pipe.handle);
+            let _ = DisconnectNamedPipe(self.pipe.handle);
+        }
+    }
 }

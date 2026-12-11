@@ -15,17 +15,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use arc_ipc_win::pipe::{Direction, PipeServer, pipe_name};
-use arc_ipc_win::security::SecurityDescriptor;
+use arc_ipc_win::security::{SecurityDescriptor, token_user_sid};
 use arc_proto::framing::{read_message, write_message};
 use arc_proto::v1::user_command::Body as Command;
 use arc_proto::v1::user_event::Body as Event;
 use arc_proto::v1::{UserCommand, UserEvent, UserReady};
 use crossbeam_channel::{Receiver, Sender, select};
-use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_USER, TokenUser};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
-use windows::core::PWSTR;
 
 use crate::agent::NO_CONSOLE_SESSION;
 use crate::process::{self, Environment};
@@ -149,29 +146,14 @@ fn user_token(session: u32) -> windows::core::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
 }
 
-/// The SID of the token's user as a string such as `S-1-5-21-…`.
-fn token_user_sid(token: &OwnedHandle) -> anyhow::Result<String> {
-    let handle = HANDLE(token.as_raw_handle());
-    let mut size = 0u32;
-    let _ = unsafe { GetTokenInformation(handle, TokenUser, None, 0, &mut size) };
-    // u64 elements keep the buffer aligned for TOKEN_USER.
-    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
-    unsafe { GetTokenInformation(handle, TokenUser, Some(buffer.as_mut_ptr().cast()), size, &mut size)? };
-    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-    let mut text = PWSTR::null();
-    unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text)? };
-    let sid = unsafe { text.to_string() };
-    unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
-    Ok(sid?)
-}
-
 /// Runs one helper until it ends, the console session changes, or the service stops.
 fn run_helper(channels: &Channels, session: u32, token: &OwnedHandle) -> anyhow::Result<Exit> {
-    let security = SecurityDescriptor::system_and_account(&token_user_sid(token)?)?;
+    let security = SecurityDescriptor::system_and_account(&token_user_sid(HANDLE(token.as_raw_handle()))?)?;
     let suffix = arc_ipc_win::unique_suffix();
     let command_pipe = PipeServer::create(&pipe_name(&suffix, "user-commands"), Direction::ToAgent, &security)?;
     let event_pipe = PipeServer::create(&pipe_name(&suffix, "user-events"), Direction::ToService, &security)?;
     let arguments = vec![
+        "serve".into(),
         "--command-pipe".into(),
         command_pipe.name().into(),
         "--event-pipe".into(),

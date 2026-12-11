@@ -326,6 +326,7 @@ dependencies = [
  "arc-ipc-win",
  "arc-proto",
  "clap",
+ "crossbeam-channel",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",

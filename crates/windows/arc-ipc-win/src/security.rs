@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
-use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows::core::HSTRING;
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_USER, TokenUser};
+use windows::core::{HSTRING, PWSTR};
 
 /// Full access for SYSTEM and nobody else, protected from inherited entries.
 pub const SYSTEM_ONLY: &str = "D:P(A;;GA;;;SY)";
@@ -58,4 +60,19 @@ impl Drop for SecurityDescriptor {
             LocalFree(Some(HLOCAL(self.descriptor.0)));
         }
     }
+}
+
+/// The SID of a token's user as a string such as `S-1-5-21-…`.
+pub fn token_user_sid(token: HANDLE) -> windows::core::Result<String> {
+    let mut size = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut size) };
+    // u64 elements keep the buffer aligned for TOKEN_USER.
+    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+    unsafe { GetTokenInformation(token, TokenUser, Some(buffer.as_mut_ptr().cast()), size, &mut size)? };
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let mut text = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text)? };
+    let sid = unsafe { text.to_string() };
+    unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+    Ok(sid?)
 }

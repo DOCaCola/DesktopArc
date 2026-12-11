@@ -866,6 +866,21 @@ message UserFilePolicy {
   // Why offers are refused, when not allowed.
   FileRefusal refusal = 3;
   string message = 4;
+  // The user may send files to the client from File Explorer's Send to menu.
+  bool may_send = 5;
+  // The client's device name, which names the Send to entry.
+  string client_name = 6;
+}
+
+// Files the user chose in File Explorer's Send to menu, which `arc-user send`
+// passes to the running helper on its send pipe.
+message SendFilesRequest {
+  repeated string paths = 1;
+}
+
+message SendFilesReply {
+  // Why the transfer did not start, empty when it started.
+  string error = 1;
 }
 
 message UserCommand {
