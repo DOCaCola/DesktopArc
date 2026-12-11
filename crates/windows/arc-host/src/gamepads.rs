@@ -74,6 +74,11 @@ impl Gamepads {
         let mut target = Xbox360Wired::new(self.client.clone(), TargetId::XBOX360_WIRED);
         target.plugin()?;
         target.wait_ready()?;
+        // Until its first update the virtual pad reports its sticks off
+        // center, so it starts from the neutral report that `apply` compares
+        // new states against.
+        let report = XGamepad::default();
+        target.update(&report)?;
         self.attachments += 1;
         let attachment = self.attachments;
         let motors = self.motors.clone();
@@ -86,8 +91,7 @@ impl Gamepads {
                 small: notification.small_motor,
             });
         });
-        self.pads[index as usize] =
-            Some(Pad { target, attachment, sequence: None, report: XGamepad::default(), motors: (0, 0) });
+        self.pads[index as usize] = Some(Pad { target, attachment, sequence: None, report, motors: (0, 0) });
         Ok(())
     }
 
