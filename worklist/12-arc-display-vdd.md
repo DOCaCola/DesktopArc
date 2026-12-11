@@ -11,7 +11,7 @@ VDD control and the display topology. Design reference is [03 Virtual display dr
 - [x] Named pipe client for `PING` and `RELOAD_DRIVER`
 - [x] Monitor enumeration with size, refresh rate, position, primary flag, and scale
 - [x] Topology save to `display-restore.json` and restore, with the database configuration after a reboot
-- [x] Virtual displays only topology, modes, positions, and primary display. The paths go to `SetDisplayConfig` in the virtual mode aware layout with `SDC_USE_SUPPLIED_DISPLAY_CONFIG` and `SDC_ALLOW_CHANGES`, because `SDC_TOPOLOGY_SUPPLIED` fails with `ERROR_GEN_FAILURE` for a topology the display database never saw. A topology that another program sets back before the call returns ends in `TopologyReverted`
+- [x] Virtual displays only topology, modes, positions, and primary display. The paths go to `SetDisplayConfig` in the virtual mode aware layout with `SDC_USE_SUPPLIED_DISPLAY_CONFIG` and `SDC_ALLOW_CHANGES`, because `SDC_TOPOLOGY_SUPPLIED` fails with `ERROR_GEN_FAILURE` for a topology the display database never saw. A second `SetDisplayConfig` call sets each source's size and position and the target refresh rate, and saves the result to the display database. The GDI mode calls (`ChangeDisplaySettingsEx` with `CDS_UPDATEREGISTRY`) reapplied the GDI registry settings, which still listed the physical monitors as attached, and turned them back on next to the virtual display. Tested with one display at 1920x1080@60 and with 1920x1080 plus 2560x1440. A topology that another program sets back before the call returns ends in `TopologyReverted`
 - [x] Scale factor per display through the display configuration calls
 - [x] Identification of VDD outputs by their adapter
 

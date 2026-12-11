@@ -37,8 +37,6 @@ pub enum DisplayError {
     MonitorsMissing(usize),
     #[error("{0} virtual monitors left the display topology right after it changed, as another program set it back")]
     TopologyReverted(usize),
-    #[error("ChangeDisplaySettingsEx failed with {0}")]
-    ModeChange(i32),
 }
 
 /// A monitor in the active display topology.
