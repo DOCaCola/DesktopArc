@@ -52,12 +52,19 @@ private struct SessionMenu: View {
     private var isStreaming: Bool { state?.isStreaming == true }
 
     var body: some View {
-        Picker("Display", selection: monitorIndex) {
+        Picker("Display", selection: shownMonitors) {
             ForEach(state?.monitors ?? [], id: \.index) { monitor in
-                Text(monitor.title).tag(monitor.index)
+                Text(monitor.title).tag([monitor.index])
+            }
+            if let state, state.monitors.count > 1 {
+                Divider()
+                Text("All Displays").tag(state.allMonitorIndexes)
             }
         }
         .disabled(!isStreaming || (state?.monitors.count ?? 0) < 2)
+        Button("Next Display") { session?.showNextDisplay() }
+            .keyboardShortcut("]", modifiers: appShortcutModifiers)
+            .disabled(!isStreaming || (state?.monitors.count ?? 0) < 2)
         Menu("Send Keys") {
             ForEach(Array((state?.sendKeys ?? []).enumerated()), id: \.offset) { _, group in
                 Section(group.title) {
@@ -83,6 +90,12 @@ private struct SessionMenu: View {
         Divider()
         StreamSettingsPickers(settings: stream, screenRate: state?.screenRate ?? 60)
             .disabled(session == nil)
+        Picker("Codec for Next Connection", selection: codec) {
+            ForEach(CodecSetting.allCases, id: \.self) { codec in
+                Text(codec.title).tag(codec)
+            }
+        }
+        .disabled(session == nil)
         Divider()
         Menu("Clipboard") {
             ClipboardSettingsPickers(settings: clipboard)
@@ -98,7 +111,7 @@ private struct SessionMenu: View {
         .disabled(session == nil)
         Divider()
         Menu("Sound") {
-            SoundSettingsPickers(settings: sound)
+            SoundSettingsPickers(settings: sound, hostOutputs: state?.hostAudioEndpoints)
         }
         .disabled(session == nil)
         Toggle("Mute", isOn: muted)
@@ -147,10 +160,10 @@ private struct SessionMenu: View {
             .disabled(session == nil)
     }
 
-    private var monitorIndex: Binding<UInt32> {
+    private var shownMonitors: Binding<[UInt32]> {
         Binding(
-            get: { state?.monitorIndex ?? 0 },
-            set: { session?.selectDisplay($0) }
+            get: { state?.shownMonitors ?? [] },
+            set: { session?.selectDisplays($0) }
         )
     }
 
@@ -198,6 +211,18 @@ private struct SessionMenu: View {
         Binding(
             get: { state?.stream ?? StreamSettings() },
             set: { session?.setStream($0) }
+        )
+    }
+
+    private var codec: Binding<CodecSetting> {
+        Binding(
+            get: { state?.stream.codec ?? .automatic },
+            set: { codec in
+                guard let session else { return }
+                var stream = session.menuState.stream
+                stream.codec = codec
+                session.setStream(stream)
+            }
         )
     }
 

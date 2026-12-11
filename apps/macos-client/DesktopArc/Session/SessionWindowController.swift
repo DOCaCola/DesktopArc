@@ -10,7 +10,8 @@ import SwiftUI
 @Observable
 final class SessionMenuState {
     var monitors: [HostMonitorInfo] = []
-    var monitorIndex: UInt32?
+    /// The host monitors the session asked for, in the order of display numbers.
+    var shownMonitors: [UInt32] = []
     var isStreaming = false
     /// Known once the host answered.
     var hostPlatform: HostPlatform?
@@ -40,6 +41,8 @@ final class SessionMenuState {
     var captureHint: CaptureHint?
     /// The video view sends relative mouse motion.
     var capturesMouse = false
+    /// The host's sound outputs, reported after sign-in and on every change.
+    var hostAudioEndpoints: [HostAudioEndpoint]?
     /// The host knows this Mac as a paired device, so it can remove that access.
     var isPaired = false
     /// The computer is in the computer list, so sessions save changes to it.
@@ -56,6 +59,11 @@ final class SessionMenuState {
     var keyLayout: Platform? {
         guard let hostPlatform, let keyboard else { return nil }
         return keyboard.layout(host: hostPlatform)
+    }
+
+    /// The monitors that All Displays streams, as many as a session can show.
+    var allMonitorIndexes: [UInt32] {
+        monitors.prefix(SessionWindowController.maxDisplays).map(\.index)
     }
 }
 
@@ -92,10 +100,14 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Records when each step of a connection happens, so slow steps show
     /// up in the unified log with their timestamps.
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "session")
+    /// The host streams up to four displays to a session.
+    static let maxDisplays = 4
 
     var onClose: (() -> Void)?
     let menuState: SessionMenuState
+    /// Shows the first streamed display and takes the keyboard.
     let videoView: VideoView
+    private let arrangementView: DisplayArrangementView
 
     /// The session's copy of the computer. A saved computer takes what the
     /// session learns at sign-in and the keyboard settings the session changes.
@@ -105,7 +117,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private let nearby: NearbyComputers
     /// The address of the current connection attempt.
     private var address = ""
-    private let decoder: VideoDecoder
+    private let decoders: DisplayDecoders
+    /// Display numbers of the stream that runs.
+    private var streamedDisplays: [UInt32] = []
     private let statusLabel = NSTextField(labelWithString: "")
     /// Offered when the host did not answer and reported adapter addresses before.
     private let wakeButton = NSButton(title: "Wake and Connect", target: nil, action: nil)
@@ -152,13 +166,19 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             clipboard: computer.clipboard ?? ClipboardSettings(),
             sound: computer.sound ?? SoundSettings()
         )
-        let videoView = VideoView()
-        self.videoView = videoView
-        decoder = VideoDecoder(
-            presenter: videoView.presenter,
-            onVideoSize: { [weak videoView] size in videoView?.videoSize = size },
-            onKeyframeNeeded: { [weak videoView] in videoView?.requestKeyframe() }
-        )
+        let videoViews = (0..<Self.maxDisplays).map { _ in VideoView() }
+        for view in videoViews.dropFirst() {
+            view.handlesKeyboard = false
+        }
+        videoView = videoViews[0]
+        arrangementView = DisplayArrangementView(videoViews: videoViews)
+        decoders = DisplayDecoders(decoders: videoViews.map { view in
+            VideoDecoder(
+                presenter: view.presenter,
+                onVideoSize: { [weak view] size in view?.videoSize = size },
+                onKeyframeNeeded: { [weak view] in view?.requestKeyframe() }
+            )
+        })
         let window = SessionWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -193,9 +213,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     private func configureContent(of window: NSWindow) {
         let content = NSView()
-        videoView.frame = content.bounds
-        videoView.autoresizingMask = [.width, .height]
-        content.addSubview(videoView)
+        arrangementView.frame = content.bounds
+        arrangementView.autoresizingMask = [.width, .height]
+        content.addSubview(arrangementView)
 
         statusLabel.font = .systemFont(ofSize: 17)
         statusLabel.textColor = .white
@@ -283,9 +303,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             delegate: SessionEvents(controller: self, hostClipboard: hostClipboard)
         )
         Self.logger.notice("Session \(session.id()) connecting")
-        // The decoder lives as long as this controller, which removes the
+        // The decoders live as long as this controller, which removes the
         // sink before it lets go of the session.
-        arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoder).toOpaque())
+        arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoders).toOpaque())
         self.session = session
         // Clipboard changes before the sign-in wait in the core until it completes.
         clipboard = ClipboardSharing(session: session, host: hostClipboard, settings: menuState.clipboard)
@@ -378,8 +398,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showMonitors(monitors)
         case .streaming(let displays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
-            // Phase 1 streams one host display at a time.
-            guard let display = displays.first else { return }
+            guard !displays.isEmpty else { return }
             hideStatus()
             menuState.isStreaming = true
             updateStatisticsOverlay()
@@ -389,11 +408,23 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                     reason: "Showing a remote session"
                 )
             }
-            videoView.display = display.display
-            videoView.videoSize = CGSize(width: Int(display.width), height: Int(display.height))
+            streamedDisplays = displays.map(\.display)
+            arrangementView.arrangement = menuState.shownMonitors.compactMap { index in
+                menuState.monitors.first { $0.index == index }.map {
+                    CGRect(x: Int($0.x), y: Int($0.y), width: Int($0.width), height: Int($0.height))
+                }
+            }
             updateSoundOutput()
             // Input reaches the host only while video runs.
-            videoView.session = session
+            for (position, view) in arrangementView.videoViews.enumerated() {
+                if position < displays.count {
+                    view.display = displays[position].display
+                    view.videoSize = CGSize(width: Int(displays[position].width), height: Int(displays[position].height))
+                    view.session = session
+                } else {
+                    view.session = nil
+                }
+            }
             window?.makeFirstResponder(videoView)
             if window?.isKeyWindow == true {
                 sendFocusCapsLock()
@@ -408,7 +439,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             // resets the host's input when it reconnects.
             menuState.isStreaming = false
             updateStatisticsOverlay()
-            videoView.session = nil
+            for view in arrangementView.videoViews {
+                view.session = nil
+            }
             showStatus("Reconnecting to \(computer.name)…")
         case .closed(let end, let reason):
             Self.logger.notice("Closed: \(reason, privacy: .public)")
@@ -432,7 +465,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             endDisplaySleepActivity()
             stopClipboard()
             stopSoundOutput()
-            videoView.session = nil
+            for view in arrangementView.videoViews {
+                view.session = nil
+            }
             session = nil
             menuState.ownsInput = false
             window?.subtitle = ""
@@ -505,6 +540,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             return
         }
         videoView.setCapturesMouse(true)
+    }
+
+    fileprivate func showHostAudioEndpoints(_ endpoints: [HostAudioEndpoint]) {
+        // The IDs match the host's logs.
+        let names = endpoints.map { "\($0.name) \($0.id)\($0.isDefault ? " default" : "")" }.joined(separator: ", ")
+        Self.logger.notice("Host sound outputs: \(names, privacy: .public)")
+        menuState.hostAudioEndpoints = endpoints
     }
 
     private func mouseCaptureChanged(_ captures: Bool) {
@@ -614,7 +656,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         guard let session, paused != isVideoPaused else { return }
         isVideoPaused = paused
         Self.logger.notice("Video \(paused ? "paused" : "resumed", privacy: .public)")
-        session.setVideoPaused(display: videoView.display, paused: paused)
+        for display in streamedDisplays {
+            session.setVideoPaused(display: display, paused: paused)
+        }
     }
 
     private func stopClipboard() {
@@ -665,15 +709,21 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     fileprivate func addCursorShape(_ shape: CursorShape) {
-        videoView.addCursorShape(shape)
+        for view in arrangementView.videoViews {
+            view.addCursorShape(shape)
+        }
     }
 
     fileprivate func showCachedCursorShape(hash: UInt64) {
-        videoView.showCachedCursorShape(hash: hash)
+        for view in arrangementView.videoViews {
+            view.showCachedCursorShape(hash: hash)
+        }
     }
 
     fileprivate func setCursorVisible(_ visible: Bool) {
-        videoView.setCursorVisible(visible)
+        for view in arrangementView.videoViews {
+            view.setCursorVisible(visible)
+        }
     }
 
     fileprivate func showLockKeys(_ state: LockKeyState) {
@@ -696,7 +746,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             "Target \(Self.mbps(statistics.targetKbps)), estimate \(Self.mbps(statistics.estimateKbps))",
             String(format: "Encode %.1f ms median, %.1f ms at 95%%", Double(statistics.encodeP50Us) / 1000, Double(statistics.encodeP95Us) / 1000),
         ]
-        if let decode = decoder.decodeTimes() {
+        if let decode = decoders.decoders[0].decodeTimes() {
             lines.append(String(format: "Decode %.1f ms median, %.1f ms at 95%%", Self.milliseconds(decode.median), Self.milliseconds(decode.p95)))
         }
         if statistics.roundTripUs > 0 {
@@ -793,7 +843,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menuState.keyboard = keyboard
         // The profile depends on the host's platform, and keys reach the host only once video runs.
         session?.setKeyboardProfile(profile: keyboard.profile(host: host.platform))
-        videoView.clickMappings = keyboard.clickMappings ?? []
+        setClickMappings(keyboard.clickMappings ?? [])
         menuState.sendKeys = sendKeysMenu(host: host.platform)
         fillSendKeysMenu()
         if computer.isPaired, options.contains(.pairedDevice) {
@@ -912,23 +962,40 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             displayPopUp.addItem(withTitle: monitor.title)
             displayPopUp.lastItem?.tag = Int(monitor.index)
         }
+        if monitors.count > 1 {
+            displayPopUp.menu?.addItem(.separator())
+            displayPopUp.addItem(withTitle: "All Displays")
+            displayPopUp.lastItem?.tag = Self.allDisplaysTag
+        }
         displayPopUp.isEnabled = monitors.count > 1
         guard let monitor = monitors.first(where: \.primary) ?? monitors.first else {
             showStatus("\(computer.name) has no active display.")
             return
         }
         showStatus("Starting the stream…")
-        selectDisplay(monitor.index)
+        selectDisplays([monitor.index])
     }
 
-    func selectDisplay(_ monitorIndex: UInt32) {
-        menuState.monitorIndex = monitorIndex
-        displayPopUp.selectItem(withTag: Int(monitorIndex))
-        session?.requestHostDisplays(monitorIndexes: [monitorIndex])
+    /// The tag of All Displays in the toolbar's display menu.
+    private static let allDisplaysTag = -1
+
+    /// Streams these host monitors, each in its own part of the window.
+    func selectDisplays(_ monitorIndexes: [UInt32]) {
+        menuState.shownMonitors = monitorIndexes
+        displayPopUp.selectItem(withTag: monitorIndexes.count > 1 ? Self.allDisplaysTag : Int(monitorIndexes[0]))
+        session?.requestHostDisplays(monitorIndexes: monitorIndexes)
+    }
+
+    /// Streams the host monitor after the shown one, or the first after the last.
+    func showNextDisplay() {
+        let monitors = menuState.monitors
+        let position = monitors.firstIndex { $0.index == menuState.shownMonitors.first } ?? -1
+        selectDisplays([monitors[(position + 1) % monitors.count].index])
     }
 
     @objc private func displayPopUpChanged(_ sender: NSPopUpButton) {
-        selectDisplay(UInt32(sender.selectedTag()))
+        let tag = sender.selectedTag()
+        selectDisplays(tag == Self.allDisplaysTag ? menuState.allMonitorIndexes : [UInt32(tag)])
     }
 
     /// Sends a Send keys entry, which bypasses the keyboard profile.
@@ -995,11 +1062,17 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         guard let hostPlatform = menuState.hostPlatform else { return }
         menuState.keyboard = settings
         session?.setKeyboardProfile(profile: settings.profile(host: hostPlatform))
-        videoView.clickMappings = settings.clickMappings ?? []
+        setClickMappings(settings.clickMappings ?? [])
         if menuState.isSaved {
             computers.storeKeyboardSettings(settings, of: computer.id)
         } else {
             computer.keyboard = settings
+        }
+    }
+
+    private func setClickMappings(_ mappings: [ClickMapping]) {
+        for view in arrangementView.videoViews {
+            view.clickMappings = mappings
         }
     }
 
@@ -1275,6 +1348,15 @@ private extension NSToolbarItem.Identifier {
 /// Video sink of the core's media ABI, called on the session's thread with
 /// one access unit in Annex B format. A top-level function, because a closure
 /// written inside the controller would inherit its main actor isolation.
+/// The decoders of a session window, one per display number of the stream.
+private final class DisplayDecoders: Sendable {
+    let decoders: [VideoDecoder]
+
+    init(decoders: [VideoDecoder]) {
+        self.decoders = decoders
+    }
+}
+
 private func receiveAccessUnit(
     context: UnsafeMutableRawPointer?,
     display: UInt32,
@@ -1284,8 +1366,9 @@ private func receiveAccessUnit(
     data: UnsafePointer<UInt8>?,
     length: Int
 ) {
-    let decoder = Unmanaged<VideoDecoder>.fromOpaque(context!).takeUnretainedValue()
-    decoder.decode(
+    let decoders = Unmanaged<DisplayDecoders>.fromOpaque(context!).takeUnretainedValue()
+    // The host numbers at most four displays, by their place in the request.
+    decoders.decoders[Int(display)].decode(
         UnsafeRawBufferPointer(start: data, count: length),
         codec: VideoCodecID(rawValue: codec)!,
         keyframe: keyframe,
@@ -1341,6 +1424,10 @@ private final class SessionEvents: SessionDelegate {
 
     func onCaptureHint(hint: CaptureHint) {
         deliver { $0.applyCaptureHint(hint) }
+    }
+
+    func onHostAudioEndpoints(endpoints: [HostAudioEndpoint]) {
+        deliver { $0.showHostAudioEndpoints(endpoints) }
     }
 
     func onHostLog(name: String, size: UInt64, text: String) {

@@ -87,6 +87,9 @@ final class VideoView: NSView {
     }
     /// Clicks with one of these modifiers held reach the host as another button.
     var clickMappings: [ClickMapping] = []
+    /// The window's first video view sends the keyboard. Views of further
+    /// host displays send only the mouse.
+    var handlesKeyboard = true
     /// The pointer stays in place and hidden on the Mac, and its motion
     /// reaches the host as relative counts, for games that turn the view
     /// with the mouse.
@@ -309,7 +312,7 @@ final class VideoView: NSView {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
-        guard session != nil else { return }
+        guard session != nil, handlesKeyboard else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
             let handled = MainActor.assumeIsolated {
                 guard let self, event.window === self.window else { return false }
@@ -323,7 +326,7 @@ final class VideoView: NSView {
     /// the key window, and removes it otherwise. The window's controller
     /// calls this when the window becomes or stops being key.
     func updateSystemShortcutTap() {
-        let capturesNow = capturesSystemShortcuts && session != nil && window?.isKeyWindow == true
+        let capturesNow = capturesSystemShortcuts && handlesKeyboard && session != nil && window?.isKeyWindow == true
         if capturesNow, systemShortcutTap == nil {
             // Without the Accessibility permission there is no tap, and the
             // local monitor still sends all other keys.
@@ -686,7 +689,9 @@ final class VideoView: NSView {
     override func otherMouseDragged(with event: NSEvent) { movePointer(event) }
 
     override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
+        if handlesKeyboard {
+            window?.makeFirstResponder(self)
+        }
         let modifiers = event.modifierFlags.intersection([.control, .option, .command, .shift])
         let mapping = clickMappings.first { Self.flag(of: $0.modifier) == modifiers }
         leftPress = mapping.map { ($0.button, Self.flag(of: $0.modifier)) } ?? (1, [])
