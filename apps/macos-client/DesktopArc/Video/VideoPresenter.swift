@@ -48,7 +48,9 @@ final class VideoPresenter: Sendable {
         set { layer.colorspace = newValue ? CGColorSpace(name: CGColorSpace.itur_709) : nil }
     }
 
-    /// Shows a BGRA frame that the decoder made Metal compatible.
+    /// Shows a frame that the decoder made Metal compatible, in BGRA or in
+    /// 10 bits per component. The layer takes the frame's pixel format, so
+    /// the blit copies 10-bit frames without losing their extra steps.
     func present(_ pixelBuffer: CVPixelBuffer) {
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
@@ -56,9 +58,15 @@ final class VideoPresenter: Sendable {
         if layer.drawableSize != size {
             layer.drawableSize = size
         }
+        let pixelFormat: MTLPixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_ARGB2101010LEPacked
+            ? .bgr10a2Unorm
+            : .bgra8Unorm
+        if layer.pixelFormat != pixelFormat {
+            layer.pixelFormat = pixelFormat
+        }
         var cvTexture: CVMetalTexture?
         CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, textureCache, pixelBuffer, nil, .bgra8Unorm, width, height, 0, &cvTexture
+            kCFAllocatorDefault, textureCache, pixelBuffer, nil, pixelFormat, width, height, 0, &cvTexture
         )
         guard let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture),
               let drawable = layer.nextDrawable(),

@@ -172,7 +172,9 @@ final class VideoDecoder: Sendable {
         let previous = state.formatDescription
         state.formatDescription = formatDescription
         state.waitingForKeyframe = false
-        if state.session.map({ !VTDecompressionSessionCanAcceptFormatDescription($0, formatDescription: formatDescription) }) ?? true {
+        let acceptsFormat = state.session.map { VTDecompressionSessionCanAcceptFormatDescription($0, formatDescription: formatDescription) } ?? false
+        // A session puts out the pixel format it was created with, so a change of bit depth needs a new one.
+        if !acceptsFormat || previous.map(Self.outputPixelFormat) != Self.outputPixelFormat(for: formatDescription) {
             if let session = state.session {
                 VTDecompressionSessionInvalidate(session)
             }
@@ -191,10 +193,17 @@ final class VideoDecoder: Sendable {
         }
     }
 
-    /// A hardware decoder that puts out BGRA frames the presenter can copy with Metal.
+    /// BGRA for 8-bit streams, and 10 bits per component for 10-bit streams,
+    /// whose gradients would show bands in 8 bits.
+    private static func outputPixelFormat(for formatDescription: CMVideoFormatDescription) -> OSType {
+        let bits = CMFormatDescriptionGetExtension(formatDescription, extensionKey: kCMFormatDescriptionExtension_BitsPerComponent) as? Int
+        return (bits ?? 8) > 8 ? kCVPixelFormatType_ARGB2101010LEPacked : kCVPixelFormatType_32BGRA
+    }
+
+    /// A hardware decoder that puts out frames the presenter can copy with Metal.
     private static func makeSession(formatDescription: CMVideoFormatDescription) -> VTDecompressionSession? {
         let imageAttributes: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey: outputPixelFormat(for: formatDescription),
             kCVPixelBufferMetalCompatibilityKey: true,
         ]
         let specification: [CFString: Any] = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true]
