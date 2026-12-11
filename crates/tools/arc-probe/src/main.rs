@@ -24,10 +24,10 @@ use arc_client::audio::{arc_client_read_audio, arc_client_write_microphone};
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
     AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientSession, ClipboardData, ClipboardOptions,
-    CodecPreference, CursorImage, CursorPlacement, FileOptions, FileTransferId, FileTransferUpdate, GamepadFeedback,
-    GamepadInfo, GamepadInput, GamepadKind, HostAudioEndpoint, HostFileList, HostMicrophoneCable, LockKeyState,
-    QualityPreference, SessionDelegate, SessionEndWarningReason, SessionState, StreamStatistics, StreamedDisplayInfo,
-    VideoSettings, VirtualDisplaySize, device_fingerprint,
+    CodecPreference, ColorFormat, CursorImage, CursorPlacement, DecoderFormat, FileOptions, FileTransferId,
+    FileTransferUpdate, GamepadFeedback, GamepadInfo, GamepadInput, GamepadKind, HostAudioEndpoint, HostFileList,
+    HostMicrophoneCable, LockKeyState, QualityPreference, SessionDelegate, SessionEndWarningReason, SessionState,
+    StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_FILE_LIST, MIME_TEXT};
 use clap::Parser;
@@ -72,6 +72,10 @@ struct Args {
     /// AV1, HEVC, and H.264.
     #[arg(long, value_parser = parse_codec, default_value = "automatic")]
     codec: CodecPreference,
+    /// The color format to ask for first, 420-8, 444-8, 420-10, or 444-10.
+    /// The probe also offers 4:2:0 8-bit.
+    #[arg(long, value_parser = parse_color_format, default_value = "420-8")]
+    color_format: ColorFormat,
     /// Moves the host pointer across the middle of the display once video runs.
     #[arg(long)]
     move_pointer: bool,
@@ -380,7 +384,8 @@ fn main() -> anyhow::Result<()> {
         device_name: "arc-probe".into(),
         pinned_fingerprint: args.pin.clone(),
         codec: args.codec,
-        decodes_av1: true,
+        color_format: args.color_format,
+        decoders: probe_decoders(),
         clipboard: ClipboardOptions {
             send_to_host: args.clipboard.is_some() || !args.copy.is_empty(),
             receive_from_host: true,
@@ -735,4 +740,22 @@ fn parse_codec(text: &str) -> Result<CodecPreference, String> {
         "av1" => Ok(CodecPreference::Av1),
         other => Err(format!("{other}: use automatic, h264, hevc or av1")),
     }
+}
+
+fn parse_color_format(text: &str) -> Result<ColorFormat, String> {
+    match text {
+        "420-8" => Ok(ColorFormat::Yuv420Bit8),
+        "444-8" => Ok(ColorFormat::Yuv444Bit8),
+        "420-10" => Ok(ColorFormat::Yuv420Bit10),
+        "444-10" => Ok(ColorFormat::Yuv444Bit10),
+        other => Err(format!("{other}: use 420-8, 444-8, 420-10 or 444-10")),
+    }
+}
+
+/// The probe records video without decoding it, so it takes every codec in every format.
+fn probe_decoders() -> Vec<DecoderFormat> {
+    let codecs = [VideoCodecKind::Av1, VideoCodecKind::Hevc, VideoCodecKind::H264];
+    let formats =
+        [ColorFormat::Yuv420Bit8, ColorFormat::Yuv444Bit8, ColorFormat::Yuv420Bit10, ColorFormat::Yuv444Bit10];
+    formats.into_iter().flat_map(|format| codecs.map(|codec| DecoderFormat { codec, format })).collect()
 }

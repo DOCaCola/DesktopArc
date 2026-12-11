@@ -77,6 +77,38 @@ enum CodecSetting: String, Codable, CaseIterable {
     }
 }
 
+/// The chroma subsampling and bit depth a session asks the host for. Hosts
+/// that cannot encode the format stream 4:2:0 8-bit.
+enum ColorFormatSetting: String, Codable, CaseIterable {
+    case yuv420
+    case yuv444
+    case yuv420TenBit
+    case yuv444TenBit
+
+    var title: String {
+        switch self {
+        case .yuv420: "4:2:0 8-bit"
+        case .yuv444: "4:4:4 8-bit (Sharp Text)"
+        case .yuv420TenBit: "4:2:0 10-bit"
+        case .yuv444TenBit: "4:4:4 10-bit"
+        }
+    }
+
+    var format: ColorFormat {
+        switch self {
+        case .yuv420: .yuv420Bit8
+        case .yuv444: .yuv444Bit8
+        case .yuv420TenBit: .yuv420Bit10
+        case .yuv444TenBit: .yuv444Bit10
+        }
+    }
+
+    /// This Mac decodes the format in hardware with at least one codec.
+    var isAvailable: Bool {
+        DecoderFormats.supported.contains { $0.format == format }
+    }
+}
+
 /// The video settings of a computer, design document 13.
 struct StreamSettings: Codable, Hashable {
     var bandwidth = BandwidthSetting.automatic
@@ -85,6 +117,8 @@ struct StreamSettings: Codable, Hashable {
     var frameRateLimit: Int?
     /// Nil means automatic. A change applies at the next connection.
     var codec: CodecSetting?
+    /// Nil means 4:2:0 8-bit. A change applies at the next connection.
+    var colorFormat: ColorFormatSetting?
 
     /// The settings for a session on a screen with this refresh rate.
     func videoSettings(screenRate: Int) -> VideoSettings {

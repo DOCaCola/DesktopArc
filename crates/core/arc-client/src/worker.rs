@@ -58,11 +58,11 @@ use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
 use crate::{
-    AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientScreenInfo, CodecPreference, CursorImage,
-    CursorPlacement, GamepadFeedback, GamepadInfo, GamepadInput, HostAudioEndpoint, HostIdentity, HostMicrophoneCable,
-    HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute, QualityPreference, SessionDelegate, SessionEnd,
-    SessionEndWarningReason, SessionState, SignInFailure, SignInOption, StreamStatistics, StreamedDisplayInfo,
-    VideoCodecKind, VideoSettings, VirtualDisplayOffer,
+    AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientScreenInfo, CodecPreference, ColorFormat,
+    CursorImage, CursorPlacement, DecoderFormat, GamepadFeedback, GamepadInfo, GamepadInput, HostAudioEndpoint,
+    HostIdentity, HostMicrophoneCable, HostMonitorInfo, HostPlatform, LockKeyState, MediaRoute, QualityPreference,
+    SessionDelegate, SessionEnd, SessionEndWarningReason, SessionState, SignInFailure, SignInOption, StreamStatistics,
+    StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplayOffer,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -773,21 +773,7 @@ impl Worker {
     }
 
     fn send_hello(&self) -> anyhow::Result<()> {
-        let decoder = |codec: Codec| CodecCapability {
-            codec: codec as i32,
-            chroma: ChromaFormat::ChromaFormat420 as i32,
-            bit_depth: 8,
-            ..Default::default()
-        };
-        let codecs = match self.config.codec {
-            CodecPreference::Automatic if self.config.decodes_av1 => {
-                vec![decoder(Codec::Av1), decoder(Codec::Hevc), decoder(Codec::H264)]
-            }
-            CodecPreference::Automatic => vec![decoder(Codec::Hevc), decoder(Codec::H264)],
-            CodecPreference::H264 => vec![decoder(Codec::H264)],
-            CodecPreference::Hevc => vec![decoder(Codec::Hevc)],
-            CodecPreference::Av1 => vec![decoder(Codec::Av1)],
-        };
+        let codecs = offered_decoders(&self.config).into_iter().map(codec_capability).collect();
         let platform = if cfg!(target_os = "macos") { Platform::Macos } else { Platform::Windows };
         self.send_control(Body::Hello(arc_proto::v1::Hello {
             protocol_major: arc_proto::PROTOCOL_MAJOR,
@@ -1263,6 +1249,43 @@ fn virtual_display_offer(offer: &DisplayOffer) -> Option<VirtualDisplayOffer> {
         max_height: offer.max_virtual_height,
         default_scale_percent: offer.default_scale_percent,
     })
+}
+
+/// The decoders the hello offers, in the client's order of preference. The
+/// chosen color format comes first and 4:2:0 8-bit follows it, and within
+/// each format the codecs follow the codec preference. Only formats the
+/// client decodes are offered.
+fn offered_decoders(config: &ClientConfig) -> Vec<DecoderFormat> {
+    let codecs: &[VideoCodecKind] = match config.codec {
+        CodecPreference::Automatic => &[VideoCodecKind::Av1, VideoCodecKind::Hevc, VideoCodecKind::H264],
+        CodecPreference::H264 => &[VideoCodecKind::H264],
+        CodecPreference::Hevc => &[VideoCodecKind::Hevc],
+        CodecPreference::Av1 => &[VideoCodecKind::Av1],
+    };
+    let mut formats = vec![config.color_format];
+    if config.color_format != ColorFormat::Yuv420Bit8 {
+        formats.push(ColorFormat::Yuv420Bit8);
+    }
+    formats
+        .into_iter()
+        .flat_map(|format| codecs.iter().map(move |&codec| DecoderFormat { codec, format }))
+        .filter(|decoder| config.decoders.contains(decoder))
+        .collect()
+}
+
+fn codec_capability(decoder: DecoderFormat) -> CodecCapability {
+    let codec = match decoder.codec {
+        VideoCodecKind::H264 => Codec::H264,
+        VideoCodecKind::Hevc => Codec::Hevc,
+        VideoCodecKind::Av1 => Codec::Av1,
+    };
+    let (chroma, bit_depth) = match decoder.format {
+        ColorFormat::Yuv420Bit8 => (ChromaFormat::ChromaFormat420, 8),
+        ColorFormat::Yuv444Bit8 => (ChromaFormat::ChromaFormat444, 8),
+        ColorFormat::Yuv420Bit10 => (ChromaFormat::ChromaFormat420, 10),
+        ColorFormat::Yuv444Bit10 => (ChromaFormat::ChromaFormat444, 10),
+    };
+    CodecCapability { codec: codec as i32, chroma: chroma as i32, bit_depth, ..Default::default() }
 }
 
 fn streamed_info(streamed: StreamedDisplay) -> StreamedDisplayInfo {
