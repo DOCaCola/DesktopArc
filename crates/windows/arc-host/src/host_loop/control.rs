@@ -95,6 +95,8 @@ impl HostLoop {
 
     pub(super) fn transport_event(&mut self, id: ClientId, event: TransportEvent) {
         match event {
+            // Direct-mode sessions have no STUN or TURN servers, so only the end of gathering arrives.
+            TransportEvent::LocalCandidate(_) => {}
             TransportEvent::Connected => tracing::info!(client = id, "peer connection established"),
             TransportEvent::Disconnected => {
                 self.end_client(id, ByeReason::ConnectionLost, "the connection to the client was lost")
