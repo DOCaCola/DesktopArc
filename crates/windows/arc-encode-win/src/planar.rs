@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! RGB to 10-bit 4:4:4 YUV with a compute shader, for NVENC and Intel VPL, design document 04.
+//! RGB to 4:4:4 YUV with a compute shader, for NVENC and Intel VPL, design document 04.
 //!
-//! The video processor has no 10-bit 4:4:4 output. NVENC takes 10-bit 4:4:4
-//! only as planes, which the shader writes one below the other into an R16
-//! texture three times the frame's height, with each 10-bit studio range
-//! value in the upper 10 bits. Intel VPL takes Y410, one 32-bit pixel with
-//! 10 bits each of U, Y, and V, which the shader writes through a
-//! R10G10B10A2 view. BGRA frames convert in BT.709. FP16 scRGB frames from a
-//! display in HDR mode, linear light with BT.709 primaries and 1.0 at 80
-//! nits, convert to PQ with BT.2020 primaries, as the video processor
-//! converts them for P010.
+//! The video processor has no 10-bit 4:4:4 output, and on NVIDIA GPUs no
+//! 8-bit 4:4:4 output either. NVENC takes 4:4:4 from Direct3D 11 as planes,
+//! which the shader writes one below the other into a texture three times
+//! the frame's height: an R8 texture with 8-bit studio range values, or an
+//! R16 texture with each 10-bit studio range value in the upper 10 bits.
+//! Intel VPL takes 10-bit 4:4:4 as Y410, one 32-bit pixel with 10 bits each
+//! of U, Y, and V, which the shader writes through a R10G10B10A2 view. BGRA
+//! frames convert in BT.709. FP16 scRGB frames from a display in HDR mode,
+//! linear light with BT.709 primaries and 1.0 at 80 nits, convert to PQ with
+//! BT.2020 primaries, as the video processor converts them for P010.
 
 use std::collections::HashMap;
 
@@ -23,7 +24,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_Y410, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_Y410,
+    DXGI_SAMPLE_DESC,
 };
 use windows::core::{Interface, PCSTR, s};
 
@@ -38,9 +40,9 @@ const GROUP_SIZE: u32 = 8;
 /// How the converter lays out the picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
-    /// Y, U, and V planes in one R16 texture, for NVENC.
+    /// Y, U, and V planes in one R8 or R16 texture, for NVENC.
     Planes,
-    /// Packed Y410 pixels, for Intel VPL.
+    /// Packed Y410 pixels, for Intel VPL in 10-bit.
     Y410,
 }
 
@@ -53,10 +55,17 @@ RWTexture2D<unorm float4> picture : register(u0);
 RWTexture2D<unorm float> picture : register(u0);
 #endif
 
+#if BITS == 8
+// The 8-bit code of a 10-bit studio range value.
+float code(float value) {
+    return round(clamp(value / 4.0, 0.0, 255.0)) / 255.0;
+}
+#else
 // A 10-bit code in the upper 10 bits of a 16-bit value.
 float code(float value) {
     return round(clamp(value, 0.0, 1023.0)) * 64.0 / 65535.0;
 }
+#endif
 
 // A 10-bit code in a 10-bit channel.
 float packed(float value) {
@@ -126,13 +135,9 @@ pub struct PlanarConverter {
 }
 
 impl PlanarConverter {
-    /// Whether a compute shader on the device writes the layout's texture.
-    pub fn supports(device: &ID3D11Device, layout: Layout) -> windows::core::Result<bool> {
-        let format = match layout {
-            Layout::Planes => DXGI_FORMAT_R16_UNORM,
-            Layout::Y410 => DXGI_FORMAT_Y410,
-        };
-        let support = unsafe { device.CheckFormatSupport(format)? };
+    /// Whether a compute shader on the device writes the layout's texture in the bit depth.
+    pub fn supports(device: &ID3D11Device, layout: Layout, bit_depth: u32) -> windows::core::Result<bool> {
+        let support = unsafe { device.CheckFormatSupport(texture_format(layout, bit_depth))? };
         Ok(support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW.0 as u32 != 0)
     }
 
@@ -142,15 +147,16 @@ impl PlanarConverter {
         settings: &EncoderSettings,
         layout: Layout,
     ) -> windows::core::Result<PlanarConverter> {
-        let bytecode = compile(settings.hdr, layout)?;
+        let bytecode = compile(settings, layout)?;
         let bytecode =
             unsafe { std::slice::from_raw_parts(bytecode.GetBufferPointer().cast::<u8>(), bytecode.GetBufferSize()) };
         let mut shader = None;
         unsafe { device.CreateComputeShader(bytecode, None, Some(&mut shader))? };
         let (width, height) = settings.coded_size();
-        let (format, rows, view_format) = match layout {
-            Layout::Planes => (DXGI_FORMAT_R16_UNORM, height * 3, None),
-            Layout::Y410 => (DXGI_FORMAT_Y410, height, Some(DXGI_FORMAT_R10G10B10A2_UNORM)),
+        let format = texture_format(layout, settings.bit_depth);
+        let (rows, view_format) = match layout {
+            Layout::Planes => (height * 3, None),
+            Layout::Y410 => (height, Some(DXGI_FORMAT_R10G10B10A2_UNORM)),
         };
         let view_desc = view_format.map(|format| D3D11_UNORDERED_ACCESS_VIEW_DESC {
             Format: format,
@@ -220,12 +226,21 @@ impl PlanarConverter {
     }
 }
 
+fn texture_format(layout: Layout, bit_depth: u32) -> DXGI_FORMAT {
+    match (layout, bit_depth) {
+        (Layout::Planes, 8) => DXGI_FORMAT_R8_UNORM,
+        (Layout::Planes, _) => DXGI_FORMAT_R16_UNORM,
+        (Layout::Y410, _) => DXGI_FORMAT_Y410,
+    }
+}
+
 /// Compiles the shader with the system's d3dcompiler_47.dll for frames in
-/// HDR mode or BGRA, and for the layout.
-fn compile(hdr: bool, layout: Layout) -> windows::core::Result<ID3DBlob> {
+/// HDR mode or BGRA, for the layout, and for the bit depth.
+fn compile(settings: &EncoderSettings, layout: Layout) -> windows::core::Result<ID3DBlob> {
     let defines = [
-        D3D_SHADER_MACRO { Name: s!("HDR"), Definition: if hdr { s!("1") } else { s!("0") } },
+        D3D_SHADER_MACRO { Name: s!("HDR"), Definition: if settings.hdr { s!("1") } else { s!("0") } },
         D3D_SHADER_MACRO { Name: s!("PACKED"), Definition: if layout == Layout::Y410 { s!("1") } else { s!("0") } },
+        D3D_SHADER_MACRO { Name: s!("BITS"), Definition: if settings.bit_depth > 8 { s!("10") } else { s!("8") } },
         D3D_SHADER_MACRO { Name: PCSTR::null(), Definition: PCSTR::null() },
     ];
     let mut code = None;

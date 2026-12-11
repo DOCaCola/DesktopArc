@@ -71,8 +71,8 @@ pub struct EncoderSettings {
     pub bitrate_kbps: u32,
     /// 8 codes NV12 and 10 codes P010, with Main 10 profiles.
     pub bit_depth: u32,
-    /// 4:4:4 codes with the HEVC Range Extensions profile, from AYUV in
-    /// 8-bit and from planes in 10-bit.
+    /// 4:4:4 codes with the HEVC Range Extensions profile, from planes for
+    /// NVENC and from AYUV in 8-bit and Y410 in 10-bit for Intel VPL.
     pub chroma: ChromaFormat,
     /// The frames are FP16 scRGB from a display in HDR mode, which the
     /// encoder codes with PQ and BT.2020. Otherwise the frames are BGRA and

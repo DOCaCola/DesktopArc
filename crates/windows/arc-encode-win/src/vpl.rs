@@ -408,7 +408,7 @@ pub fn hevc_444_encoders(luid: LUID) -> Result<Vec<(u32, String)>, EncodeError> 
         }
         let converts = match bit_depth {
             8 => YuvConverter::supports(&device, &settings)?,
-            _ => PlanarConverter::supports(&device, Layout::Y410)?,
+            _ => PlanarConverter::supports(&device, Layout::Y410, 10)?,
         };
         if converts {
             encoders.push((bit_depth, name.clone()));
