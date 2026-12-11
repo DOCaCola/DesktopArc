@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! BGRA to NV12 on the GPU with the D3D11 video processor.
+//! RGB to YUV 4:2:0 on the GPU with the D3D11 video processor.
+//!
+//! 8-bit streams convert BGRA to NV12 and 10-bit streams to P010, both in
+//! BT.709. Frames from a display in HDR mode arrive as FP16 scRGB, linear
+//! light with BT.709 primaries, and convert to P010 with the PQ transfer
+//! function and BT.2020 primaries.
 //!
 //! The output can be smaller than the input by the odd last row or column
-//! that NV12 cannot hold. The source rectangle crops it, so pixels map one to
-//! one without scaling.
+//! that 4:2:0 cannot hold. The source rectangle crops it, so pixels map one
+//! to one without scaling.
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
@@ -17,18 +22,52 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
     ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    ID3D11VideoProcessorEnumerator1, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12,
-    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020, DXGI_FORMAT,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL,
+    DXGI_SAMPLE_DESC,
 };
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
 use windows::core::Interface;
 
-/// NV12 textures in flight. The encoder may still read one while the next frame converts.
+use crate::EncoderSettings;
+
+/// Output textures in flight. The encoder may still read one while the next frame converts.
 const OUTPUT_POOL: usize = 2;
 
-pub struct Nv12Converter {
+/// Formats and color spaces of one conversion.
+struct Conversion {
+    input_format: DXGI_FORMAT,
+    input_space: DXGI_COLOR_SPACE_TYPE,
+    output_format: DXGI_FORMAT,
+    output_space: DXGI_COLOR_SPACE_TYPE,
+}
+
+impl Conversion {
+    fn for_settings(settings: &EncoderSettings) -> Conversion {
+        let output_format = if settings.bit_depth > 8 { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
+        if settings.hdr {
+            Conversion {
+                input_format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                input_space: DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                output_format,
+                output_space: DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+            }
+        } else {
+            Conversion {
+                input_format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                input_space: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                output_format,
+                output_space: DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            }
+        }
+    }
+}
+
+pub struct YuvConverter {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext1,
     enumerator: ID3D11VideoProcessorEnumerator,
@@ -38,17 +77,18 @@ pub struct Nv12Converter {
     input_views: HashMap<usize, ID3D11VideoProcessorInputView>,
 }
 
-impl Nv12Converter {
+impl YuvConverter {
     pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        (input_width, input_height): (u32, u32),
-        (width, height): (u32, u32),
-        frame_rate: u32,
-    ) -> windows::core::Result<Nv12Converter> {
+        settings: &EncoderSettings,
+    ) -> windows::core::Result<YuvConverter> {
+        let (input_width, input_height) = (settings.width, settings.height);
+        let (width, height) = settings.coded_size();
+        let conversion = Conversion::for_settings(settings);
         let video_device: ID3D11VideoDevice = device.cast()?;
         let video_context: ID3D11VideoContext1 = context.cast()?;
-        let rate = DXGI_RATIONAL { Numerator: frame_rate.max(1), Denominator: 1 };
+        let rate = DXGI_RATIONAL { Numerator: settings.frame_rate.max(1), Denominator: 1 };
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
@@ -60,10 +100,27 @@ impl Nv12Converter {
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         };
         let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content)? };
+        let supported = unsafe {
+            enumerator.cast::<ID3D11VideoProcessorEnumerator1>()?.CheckVideoProcessorFormatConversion(
+                conversion.input_format,
+                conversion.input_space,
+                conversion.output_format,
+                conversion.output_space,
+            )?
+        };
+        if !supported.as_bool() {
+            return Err(windows::core::Error::new(
+                DXGI_ERROR_UNSUPPORTED,
+                format!(
+                    "the video processor does not convert {:?} in {:?} to {:?} in {:?}",
+                    conversion.input_format, conversion.input_space, conversion.output_format, conversion.output_space
+                ),
+            ));
+        }
         let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0)? };
         unsafe {
-            video_context.VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            video_context.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            video_context.VideoProcessorSetStreamColorSpace1(&processor, 0, conversion.input_space);
+            video_context.VideoProcessorSetOutputColorSpace1(&processor, conversion.output_space);
             let source = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
             video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&source));
         }
@@ -74,7 +131,7 @@ impl Nv12Converter {
                 Height: height,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: conversion.output_format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
@@ -93,7 +150,7 @@ impl Nv12Converter {
             outputs.push((texture, view.expect("CreateVideoProcessorOutputView succeeded without a view")));
         }
         let video_context_base = video_context.clone();
-        Ok(Nv12Converter {
+        Ok(YuvConverter {
             video_device,
             video_context: video_context_base,
             enumerator,
@@ -104,7 +161,7 @@ impl Nv12Converter {
         })
     }
 
-    /// Converts a BGRA texture and returns the NV12 texture that holds the result.
+    /// Converts a captured texture and returns the NV12 or P010 texture that holds the result.
     pub fn convert(&mut self, input: &ID3D11Texture2D) -> windows::core::Result<ID3D11Texture2D> {
         let key = input.as_raw() as usize;
         if !self.input_views.contains_key(&key) {

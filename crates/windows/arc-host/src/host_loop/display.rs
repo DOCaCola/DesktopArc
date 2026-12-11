@@ -371,6 +371,9 @@ impl HostLoop {
                     streamed.height_px = started.height_px;
                     streamed.refresh_mhz = started.refresh_mhz;
                     streamed.encoder_name = started.encoder_name;
+                    streamed.chroma = started.chroma;
+                    streamed.bit_depth = started.bit_depth;
+                    streamed.hdr = started.hdr;
                 }
                 for client in session.clients.iter().filter(|client| client.receiving) {
                     let status = display_status(session.mode, &session.streamed, &client.mids, String::new());
@@ -422,6 +425,9 @@ impl HostLoop {
                 refresh_mhz: started.refresh_mhz,
                 is_virtual: session.targets.iter().any(|target| target.display == started.display && target.is_virtual),
                 encoder_name: started.encoder_name,
+                chroma: started.chroma,
+                bit_depth: started.bit_depth,
+                hdr: started.hdr,
             })
             .collect();
         session.flow = Flow::Streaming;
@@ -540,10 +546,14 @@ fn replace_started(list: &mut Vec<StreamStarted>, started: StreamStarted) {
     list.push(started);
 }
 
-/// The client decodes the codec of every streamed display.
+/// The client decodes the codec and color format of every streamed display.
 fn decodes_stream(client: &Client, streamed: &[StreamedDisplay]) -> bool {
     let decoders = client.host.client_hello().map(|hello| hello.codecs.as_slice()).unwrap_or_default();
-    streamed.iter().all(|display| decoders.iter().any(|decoder| decoder.codec == display.codec))
+    streamed.iter().all(|display| {
+        decoders.iter().any(|decoder| {
+            decoder.codec == display.codec && decoder.chroma == display.chroma && decoder.bit_depth == display.bit_depth
+        })
+    })
 }
 
 /// The streamed displays with the client's own track mids.
@@ -581,6 +591,8 @@ fn start_command(encoders: &[CodecCapability], session: &mut Session, openh264_p
             frame_rate_limit: session.frame_rate_limit,
             quality: session.quality,
             openh264_path: openh264_path.to_string(),
+            chroma: codec.chroma,
+            bit_depth: codec.bit_depth,
         }),
     })
 }
