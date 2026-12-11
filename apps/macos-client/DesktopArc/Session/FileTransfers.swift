@@ -18,6 +18,8 @@ final class FileTransferItem: Identifiable {
     let transfer: FileTransferId
     let names: [String]
     let totalBytes: UInt64
+    /// Symbolic links inside the folders sent to the host, which stay behind.
+    let skipped: [String]
     @ObservationIgnored let owner: SessionTransfers
     var bytes: UInt64 = 0
     var state = State.running
@@ -27,10 +29,11 @@ final class FileTransferItem: Identifiable {
     var bytesPerSecond: Double?
     @ObservationIgnored private var lastProgress: (date: Date, bytes: UInt64)?
 
-    init(transfer: FileTransferId, names: [String], totalBytes: UInt64, owner: SessionTransfers) {
+    init(transfer: FileTransferId, names: [String], totalBytes: UInt64, skipped: [String], owner: SessionTransfers) {
         self.transfer = transfer
         self.names = names
         self.totalBytes = totalBytes
+        self.skipped = skipped
         self.owner = owner
     }
 
@@ -73,8 +76,8 @@ final class FileTransferList {
     var hasEnded: Bool { items.contains { $0.state != .running } }
 
     fileprivate func apply(_ update: FileTransferUpdate, to transfer: FileTransferId, from owner: SessionTransfers) -> FileTransferItem? {
-        if case .started(let names, let totalBytes) = update {
-            let item = FileTransferItem(transfer: transfer, names: names, totalBytes: totalBytes, owner: owner)
+        if case .started(let names, let totalBytes, let skipped) = update {
+            let item = FileTransferItem(transfer: transfer, names: names, totalBytes: totalBytes, skipped: skipped, owner: owner)
             items.insert(item, at: 0)
             return item
         }
@@ -193,6 +196,12 @@ private struct FileTransferRow: View {
                     .font(.callout)
                     .foregroundStyle(isFailed ? .red : .secondary)
                     .lineLimit(2)
+                if !item.skipped.isEmpty {
+                    Text(item.skipped.count == 1 ? "1 symbolic link stayed behind" : "\(item.skipped.count) symbolic links stayed behind")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .help(item.skipped.joined(separator: "\n"))
+                }
             }
             Spacer()
             switch item.state {

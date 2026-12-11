@@ -69,6 +69,25 @@ pub fn numbered_name(name: &str, number: u32) -> String {
     }
 }
 
+/// A name that Windows takes, for a sender whose own file system allows
+/// more. Forbidden characters such as the colon of Mac names become
+/// underscores, trailing dots and spaces go, and a reserved name such as
+/// CON gets an underscore. Names above 255 characters stay too long.
+pub fn portable_name(name: &str) -> String {
+    let replaced: String = name
+        .chars()
+        .map(|character| if character < ' ' || "\\/:*?\"<>|".contains(character) { '_' } else { character })
+        .collect();
+    let trimmed = replaced.trim_end_matches(['.', ' ']);
+    let mut portable = if trimmed.is_empty() { "_".to_string() } else { trimmed.to_string() };
+    let stem = portable.split('.').next().expect("split yields one part at least").trim_end();
+    if RESERVED.iter().any(|reserved| stem.eq_ignore_ascii_case(reserved)) {
+        let stem_length = stem.len();
+        portable.insert(stem_length, '_');
+    }
+    portable
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +116,18 @@ mod tests {
         assert_eq!(check_name("a\u{7}b"), Err(PathError::ForbiddenCharacter("a\u{7}b".into())));
         assert!(check_name(&"x".repeat(256)).is_err());
         assert_eq!(check_name("CONSOLE.log"), Ok("CONSOLE.log"));
+    }
+
+    #[test]
+    fn portable_names_pass_the_check() {
+        assert_eq!(portable_name("Notes: 12/11?"), "Notes_ 12_11_");
+        assert_eq!(portable_name("draft. "), "draft");
+        assert_eq!(portable_name("..."), "_");
+        assert_eq!(portable_name("con.txt"), "con_.txt");
+        assert_eq!(portable_name("Aux"), "Aux_");
+        assert_eq!(portable_name("Report.pdf"), "Report.pdf");
+        for name in ["Notes: 12/11?", "draft. ", "...", "con.txt", "a\u{7}b", "LPT1 .txt"] {
+            assert!(check_name(&portable_name(name)).is_ok(), "{name}");
+        }
     }
 }

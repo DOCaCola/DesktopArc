@@ -2,6 +2,12 @@
 
 //! The sending side of a transfer. It lists the files and folders as
 //! entries and reads the files in order while the receiver keeps up.
+//!
+//! Names become portable names, which Windows takes, and names that then
+//! repeat in a folder, ignoring case as Windows does, get numbers.
+//! Symbolic links inside folders stay behind, so a link loop cannot make a
+//! transfer endless and no file outside the chosen folders travels. Links
+//! that the user chose themselves bring what they point to.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -13,7 +19,7 @@ use arc_proto::v1::file_message::Body;
 use arc_proto::v1::{FileChunk, FileEntry, FileEntryDone, FileOffer};
 use sha2::{Digest, Sha256};
 
-use crate::path::{PathError, check_name, numbered_name};
+use crate::path::{PathError, check_name, numbered_name, portable_name};
 use crate::{CHUNK_SIZE, SEND_WINDOW};
 
 /// Why files cannot be sent.
@@ -47,6 +53,8 @@ struct Reading {
 pub(crate) struct Outgoing {
     pub(crate) number: u64,
     sources: Vec<Source>,
+    /// The symbolic links inside folders that stay behind, as paths of the transfer.
+    pub(crate) skipped: Vec<String>,
     total: u64,
     accepted: bool,
     /// The entry whose data goes out next.
@@ -57,25 +65,29 @@ pub(crate) struct Outgoing {
 }
 
 impl Outgoing {
-    /// Lists the files and folders at these paths. Folders bring their
-    /// contents along, and symbolic links stay behind. Two items with the
-    /// same name get numbered names, as the receiver would give them.
+    /// Lists the files and folders at these paths, with the contents of the folders.
     pub(crate) fn new(number: u64, paths: &[PathBuf]) -> Result<Outgoing, SendError> {
-        let mut sources = Vec::new();
+        let mut listing = Listing { sources: Vec::new(), skipped: Vec::new() };
         let mut top_names = HashSet::new();
         for path in paths {
-            let name = file_name(path)?;
-            check_name(&name).map_err(|source| SendError::Name { path: path.clone(), source })?;
-            let unique = (1..).map(|number| numbered_name(&name, number)).find(|name| !top_names.contains(name));
-            let unique = unique.expect("some number is free");
-            top_names.insert(unique.clone());
-            add(&mut sources, path, unique)?;
+            let name = unique_name(path, &mut top_names)?;
+            listing.add(path, name, true)?;
         }
-        if sources.is_empty() {
+        if listing.sources.is_empty() {
             return Err(SendError::Nothing);
         }
-        let total = sources.iter().map(|source| source.entry.size).sum();
-        Ok(Outgoing { number, sources, total, accepted: false, next_entry: 0, reading: None, sent: 0, acknowledged: 0 })
+        let total = listing.sources.iter().map(|source| source.entry.size).sum();
+        Ok(Outgoing {
+            number,
+            sources: listing.sources,
+            skipped: listing.skipped,
+            total,
+            accepted: false,
+            next_entry: 0,
+            reading: None,
+            sent: 0,
+            acknowledged: 0,
+        })
     }
 
     pub(crate) fn offer(&self) -> FileOffer {
@@ -150,33 +162,52 @@ impl Outgoing {
     }
 }
 
-/// Adds an entry for the path, and for a folder its contents in name order.
-fn add(sources: &mut Vec<Source>, path: &Path, relative: String) -> Result<(), SendError> {
-    let read_error = |error| SendError::Read { path: path.to_path_buf(), source: error };
-    let metadata = fs::symlink_metadata(path).map_err(read_error)?;
-    if metadata.is_symlink() {
-        tracing::debug!(path = %path.display(), "symbolic link left out of the transfer");
-        return Ok(());
-    }
-    let entry = FileEntry {
-        path: relative.clone(),
-        size: if metadata.is_dir() { 0 } else { metadata.len() },
-        modified_ms: metadata.modified().map_or(0, milliseconds),
-        directory: metadata.is_dir(),
-    };
-    sources.push(Source { entry, path: path.to_path_buf() });
-    if metadata.is_dir() {
-        let mut children =
-            fs::read_dir(path).map_err(read_error)?.collect::<io::Result<Vec<_>>>().map_err(read_error)?;
-        children.sort_by_key(|child| child.file_name());
-        for child in children {
-            let child_path = child.path();
-            let name = file_name(&child_path)?;
-            check_name(&name).map_err(|source| SendError::Name { path: child_path.clone(), source })?;
-            add(sources, &child_path, format!("{relative}/{name}"))?;
+/// The entries of a transfer while the sender lists them.
+struct Listing {
+    sources: Vec<Source>,
+    skipped: Vec<String>,
+}
+
+impl Listing {
+    /// Adds an entry for the path, and for a folder its contents in name order.
+    fn add(&mut self, path: &Path, relative: String, chosen: bool) -> Result<(), SendError> {
+        let read_error = |error| SendError::Read { path: path.to_path_buf(), source: error };
+        let metadata = if chosen { fs::metadata(path) } else { fs::symlink_metadata(path) }.map_err(read_error)?;
+        if metadata.is_symlink() {
+            self.skipped.push(relative);
+            return Ok(());
         }
+        let entry = FileEntry {
+            path: relative.clone(),
+            size: if metadata.is_dir() { 0 } else { metadata.len() },
+            modified_ms: metadata.modified().map_or(0, milliseconds),
+            directory: metadata.is_dir(),
+        };
+        self.sources.push(Source { entry, path: path.to_path_buf() });
+        if metadata.is_dir() {
+            let children =
+                fs::read_dir(path).map_err(read_error)?.collect::<io::Result<Vec<_>>>().map_err(read_error)?;
+            let mut children: Vec<PathBuf> = children.into_iter().map(|child| child.path()).collect();
+            children.sort();
+            let mut names = HashSet::new();
+            for child in children {
+                let name = unique_name(&child, &mut names)?;
+                self.add(&child, format!("{relative}/{name}"), false)?;
+            }
+        }
+        Ok(())
     }
-    Ok(())
+}
+
+/// The portable form of the path's name, numbered when a name in `taken`
+/// matches it apart from case, and adds it to `taken`.
+fn unique_name(path: &Path, taken: &mut HashSet<String>) -> Result<String, SendError> {
+    let name = portable_name(&file_name(path)?);
+    check_name(&name).map_err(|source| SendError::Name { path: path.to_path_buf(), source })?;
+    let unique = (1..).map(|number| numbered_name(&name, number)).find(|name| !taken.contains(&name.to_lowercase()));
+    let unique = unique.expect("some number is free");
+    taken.insert(unique.to_lowercase());
+    Ok(unique)
 }
 
 fn file_name(path: &Path) -> Result<String, SendError> {

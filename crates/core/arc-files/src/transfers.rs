@@ -47,10 +47,12 @@ pub enum TransferEvent {
     /// A message for the peer on the files channel.
     Send(FileMessage),
     /// A transfer started, with the names of the items the sender chose.
+    /// A sending side lists the symbolic links inside folders that stay behind.
     Started {
         id: TransferId,
         names: Vec<String>,
         total_bytes: u64,
+        skipped: Vec<String>,
     },
     /// The receiver wrote this many bytes so far.
     Progress {
@@ -98,8 +100,12 @@ impl FileTransfers {
         let outgoing = Outgoing::new(self.next_number, paths)?;
         self.next_number += 1;
         let id = sending(outgoing.number);
-        let mut events =
-            vec![TransferEvent::Started { id, names: outgoing.top_names(), total_bytes: outgoing.total() }];
+        let mut events = vec![TransferEvent::Started {
+            id,
+            names: outgoing.top_names(),
+            total_bytes: outgoing.total(),
+            skipped: outgoing.skipped.clone(),
+        }];
         self.outgoing.push_back(outgoing);
         if self.outgoing.len() == 1 {
             events.extend(self.offer_next());
@@ -253,7 +259,12 @@ impl FileTransfers {
         match Incoming::accept(&offer, &folder) {
             Ok(incoming) => {
                 let id = receiving(offer.transfer);
-                let started = TransferEvent::Started { id, names: incoming.top_names(), total_bytes: incoming.total() };
+                let started = TransferEvent::Started {
+                    id,
+                    names: incoming.top_names(),
+                    total_bytes: incoming.total(),
+                    skipped: Vec::new(),
+                };
                 let mut events = vec![started, send(Body::Accept(FileAccept { transfer: offer.transfer }))];
                 // A transfer of empty folders is complete at once.
                 if incoming.is_complete() {

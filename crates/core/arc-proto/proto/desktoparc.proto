@@ -573,6 +573,8 @@ enum FileRefusal {
   FILE_REFUSAL_BAD_PATH = 4;
   // The receiving side has no folder to write to, for example no user is signed in on the host.
   FILE_REFUSAL_NO_DESTINATION = 5;
+  // The receiving side's disk has less free space than the transfer needs.
+  FILE_REFUSAL_NO_SPACE = 6;
 }
 
 message FileRefuse {

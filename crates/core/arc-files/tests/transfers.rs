@@ -158,6 +158,34 @@ fn transfers_wait_in_line() {
 }
 
 #[test]
+fn names_windows_forbids_arrive_portable_and_links_stay_behind() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let folder = source.path().join("Notes: December");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a:b.txt"), "colon").unwrap();
+    fs::write(folder.join("a_b.txt"), "underscore").unwrap();
+    fs::write(folder.join("con.txt"), "device").unwrap();
+    std::os::unix::fs::symlink(&folder, folder.join("loop")).unwrap();
+    std::os::unix::fs::symlink(folder.join("a_b.txt"), source.path().join("chosen link")).unwrap();
+
+    let mut pair = Pair::new(destination.path());
+    let events = pair.sender.send(&[folder.clone(), source.path().join("chosen link")]).unwrap();
+    let Some(TransferEvent::Started { names, skipped, .. }) = events.first() else { panic!("started, {events:?}") };
+    assert_eq!(names, &vec!["Notes_ December".to_string(), "chosen link".to_string()]);
+    assert_eq!(skipped, &vec!["Notes_ December/loop".to_string()]);
+    pair.run(events);
+
+    finished_paths(&pair.receiver_events, receiving(1));
+    let arrived = destination.path().join("Notes_ December");
+    assert_eq!(fs::read_to_string(arrived.join("a_b.txt")).unwrap(), "colon");
+    assert_eq!(fs::read_to_string(arrived.join("a_b (2).txt")).unwrap(), "underscore");
+    assert_eq!(fs::read_to_string(arrived.join("con_.txt")).unwrap(), "device");
+    assert!(!arrived.join("loop").exists());
+    assert_eq!(fs::read_to_string(destination.path().join("chosen link")).unwrap(), "underscore");
+}
+
+#[test]
 fn an_offer_with_a_path_outside_the_folder_is_refused() {
     let destination = tempfile::tempdir().unwrap();
     let mut receiver =
