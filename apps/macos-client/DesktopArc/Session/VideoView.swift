@@ -133,7 +133,6 @@ final class VideoView: NSView {
     private var cursorShape: CursorShape?
     private var cursorVisible = true
     private var hostCursor = NSCursor.arrow
-    private let rawMouseMotion = RawMouseMotion()
     /// When a mouse last reported raw counts.
     private var lastRawMotion: ContinuousClock.Instant?
     /// Relative motion below one count, kept for the next motion.
@@ -168,11 +167,6 @@ final class VideoView: NSView {
             name: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
             object: nil
         )
-        rawMouseMotion.onMotion = { [weak self] dx, dy in
-            guard let self, capturesMouse else { return }
-            lastRawMotion = .now
-            sendRelativeMotion(dx: dx, dy: dy)
-        }
     }
 
     @available(*, unavailable)
@@ -436,7 +430,7 @@ final class VideoView: NSView {
     /// view with an input context counts as a text field for macOS, which
     /// then shows its Caps Lock indicator over the video.
     override var inputContext: NSTextInputContext? {
-        usesInputMethod ? textInputContext : nil
+        usesInputMethod && handlesKeyboard ? textInputContext : nil
     }
 
     private static var inputSourceIsInputMethod: Bool {
@@ -634,7 +628,13 @@ final class VideoView: NSView {
             CGWarpMouseCursorPosition(CGPoint(x: center.x, y: screenHeight - center.y))
             CGAssociateMouseAndMouseCursorPosition(0)
             NSCursor.hide()
+            RawMouseMotion.shared.onMotion = { [weak self] dx, dy in
+                guard let self else { return }
+                lastRawMotion = .now
+                sendRelativeMotion(dx: dx, dy: dy)
+            }
         } else {
+            RawMouseMotion.shared.onMotion = nil
             CGAssociateMouseAndMouseCursorPosition(1)
             NSCursor.unhide()
             motionRemainder = .zero
