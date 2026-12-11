@@ -19,6 +19,7 @@ The WebRTC peer connection on str0m, with UDP sockets in the host's ICE port ran
 
 - str0m 0.26 configures bandwidth estimation with a minimum and a desired rate. The minimum is a padding floor, so the transport passes zero and only tells str0m the desired rate. Idle screens therefore send no padding.
 - Opus is negotiated without RED, the redundant audio payload that str0m 0.26 can add.
+- str0m packetizes one queued frame per timeout and refuses writes once 512 frames wait. The engine used to wait at least 1 ms for a due timeout, which lasts a whole 15.6 ms timer tick on Windows, so at 60 to 120 frames per second the queue filled up, latency grew by seconds, and frames were dropped. A due timeout now runs at once. A view-only session over the LAN address went from 34.6 to 86.8 frames per second with no dropped writes, and the host used about 6 % of one core at 118 frames per second.
 
 ## Later
 

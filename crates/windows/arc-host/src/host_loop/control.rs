@@ -63,8 +63,9 @@ impl HostLoop {
             TransportEvent::ChannelOpen(channel) => tracing::debug!(channel = channel.label(), "data channel open"),
             TransportEvent::ChannelClosed(channel) => tracing::debug!(channel = channel.label(), "data channel closed"),
             TransportEvent::ChannelData(channel, data) => self.channel_data(channel, data),
-            TransportEvent::KeyframeRequest { display } => {
-                self.agent.send(Command::RequestKeyframe(arc_proto::v1::RequestKeyframe { display }));
+            TransportEvent::KeyframeRequest { display: display_id } => {
+                tracing::debug!(display = display_id, "the client asked for a keyframe");
+                self.agent.send(Command::RequestKeyframe(arc_proto::v1::RequestKeyframe { display: display_id }));
             }
             TransportEvent::BitrateEstimate { kbps } => {
                 if let Some(session) = self.session.as_mut() {

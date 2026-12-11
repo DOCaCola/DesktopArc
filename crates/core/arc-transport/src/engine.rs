@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use arc_proto::channel::{Channel, Delivery};
 use crossbeam_channel::{Receiver, Sender, select};
@@ -87,7 +87,11 @@ impl Engine {
                 break;
             }
             let deadline = self.budget.resume_at().map_or(deadline, |resume| resume.min(deadline));
-            let wait = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            // A deadline that already passed means str0m has work due, such as
+            // frames waiting for packetization, one per timeout. Waiting even
+            // 1 ms would last a whole timer tick, 15.6 ms by default on Windows,
+            // and frames would pile up in str0m's queue faster than it drains.
+            let wait = deadline.saturating_duration_since(Instant::now());
             let result = select! {
                 recv(commands) -> command => match command {
                     Ok(Command::Close) | Err(_) => break,

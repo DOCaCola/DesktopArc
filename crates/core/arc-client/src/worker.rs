@@ -571,6 +571,9 @@ impl Worker {
         if video.keyframe {
             self.awaiting_keyframe.remove(&display);
         } else if !video.contiguous || self.awaiting_keyframe.contains(&display) {
+            if !video.contiguous {
+                tracing::debug!(mid = %video.mid, "frames lost, asking for a keyframe");
+            }
             self.awaiting_keyframe.insert(display);
             self.ask_for_keyframe(display);
             return;

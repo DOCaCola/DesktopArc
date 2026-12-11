@@ -18,6 +18,7 @@ Video encoders on Windows hosts. Design references are [02](../design/02-streami
 - Errors while opening a Media Foundation encoder name the step that failed.
 - Streams from the NVIDIA H.264 and HEVC encoders decode with ffmpeg and with VideoToolbox on a Mac. They use Main profile, no B-frames, BT.709 limited range, and start with an IDR frame.
 - Text looked soft on idle screens because the only frame of a quiet screen got the constant bitrate's budget. The NVIDIA encoders accept a quantizer per frame through `MFSampleExtension_VideoEncodeQP` and `CODECAPI_AVEncVideoEncodeQP`, and through a lower `CODECAPI_AVEncVideoMaxQP`, but ignore all three in constant bitrate mode. A raised bitrate for one frame works. At 2 Mbps on a 1512 × 944 desktop the refinement frame took about 55 KB with H.264 and 62 KB with HEVC, and the frames after it returned to their former size.
+- The NVIDIA encoders ignored the GOP length and sent an IDR frame every second, because they fix it when the media types are set. All codec settings now come before the media types, and a 15 second stream at 118 frames per second had one IDR frame after the first.
 
 ## Later
 

@@ -149,18 +149,8 @@ impl MediaFoundationEncoder {
                 .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
                 .map_err(step("handing the device manager to the encoder"))?;
 
-            let output_type = media_type(subtype(codec), settings)?;
-            output_type.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate_kbps * 1000)?;
-            let profile = match codec {
-                Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
-                _ => eAVEncH264VProfile_Main.0 as u32,
-            };
-            output_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
-            transform.SetOutputType(0, &output_type, 0).map_err(step("setting the output type"))?;
-            transform
-                .SetInputType(0, &media_type(MFVideoFormat_NV12, settings)?, 0)
-                .map_err(step("setting the NV12 input type"))?;
-
+            // Encoders such as NVIDIA's fix the GOP length once the media types
+            // are set and ignore later changes, so every setting comes first.
             let codec_api: ICodecAPI = transform.cast()?;
             codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true)).map_err(step("low latency mode"))?;
             codec_api
@@ -181,6 +171,18 @@ impl MediaFoundationEncoder {
                 &VARIANT::from(settings.frame_rate.max(1) * GOP_SECONDS),
                 "GOP size",
             );
+
+            let output_type = media_type(subtype(codec), settings)?;
+            output_type.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate_kbps * 1000)?;
+            let profile = match codec {
+                Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+                _ => eAVEncH264VProfile_Main.0 as u32,
+            };
+            output_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+            transform.SetOutputType(0, &output_type, 0).map_err(step("setting the output type"))?;
+            transform
+                .SetInputType(0, &media_type(MFVideoFormat_NV12, settings)?, 0)
+                .map_err(step("setting the NV12 input type"))?;
 
             let stream_info = transform.GetOutputStreamInfo(0)?;
             let provides_samples = stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
