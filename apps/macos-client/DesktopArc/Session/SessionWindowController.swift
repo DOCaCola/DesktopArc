@@ -2,12 +2,17 @@
 
 import AppKit
 import arc_clientFFI
+import os
 import SwiftUI
 
 /// One window per connection: it connects, verifies the host on first use,
 /// signs in, and shows one host display at a time.
 @MainActor
 final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+    /// Records when each step of a connection happens, so slow steps show
+    /// up in the unified log with their timestamps.
+    private static let logger = Logger(subsystem: "org.desktoparc.client", category: "session")
+
     var onClose: (() -> Void)?
 
     /// The computer as it will be saved after a successful sign-in.
@@ -97,6 +102,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             hevc: true
         )
         let session = ClientSession.connect(config: config, delegate: SessionEvents(controller: self))
+        Self.logger.notice("Session \(session.id()) connecting")
         // The decoder lives as long as this controller, which removes the
         // sink before it lets go of the session.
         arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoder).toOpaque())
@@ -109,10 +115,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     fileprivate func apply(_ state: SessionState) {
         switch state {
         case .connecting:
+            Self.logger.notice("Connecting")
             showStatus("Connecting to \(computer.name)…")
         case .awaitingSignIn(let host, let options):
+            Self.logger.notice("Host answered, awaiting sign-in")
             awaitSignIn(host: host, options: options)
         case .signInFailed(let message, let retryAfterSeconds):
+            Self.logger.notice("Sign-in failed: \(message, privacy: .public)")
             let text = retryAfterSeconds > 0 ? "\(message) Try again in \(retryAfterSeconds) seconds." : message
             if let signInModel {
                 signInModel.message = text
@@ -123,10 +132,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 presentSignIn(message: text)
             }
         case .signedIn(_, _, let monitors):
+            Self.logger.notice("Signed in, \(monitors.count) monitors")
             dismissSignIn()
             onSignedIn(computer)
             showMonitors(monitors)
         case .streaming(let displays, let notice):
+            Self.logger.notice("Streaming \(displays.count) displays")
             // Phase 1 streams one host display at a time.
             guard let display = displays.first else { return }
             hideStatus()
@@ -137,6 +148,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 showMessage(notice)
             }
         case .closed(let reason):
+            Self.logger.notice("Closed: \(reason, privacy: .public)")
             dismissSignIn()
             showStatus(reason)
             displayPopUp.isEnabled = false
