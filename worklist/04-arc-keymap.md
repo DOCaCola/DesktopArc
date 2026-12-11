@@ -11,7 +11,7 @@ HID usage tables and the host-side translation to Windows scan codes. Design ref
 ## Later
 
 - [ ] Keyboard profiles, key remapping, layout switch, shortcut conversions, and Send keys entries, which run on the clients
-- [ ] macOS virtual key code table for the Mac client and Mac host
+- [x] macOS virtual key code table for the Mac client and Mac host
 - [x] Tests that every usage in the table round-trips
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
 - [ ] Test
