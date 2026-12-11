@@ -26,6 +26,8 @@ final class VideoView: NSView {
         0x3E: 0x0000_2000, // Right Control
     ]
     private static let hiddenCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero)
+    /// The host sends a shape's pixels once, so the view keeps the last 64 shapes.
+    private static let cursorCacheSize = 64
 
     let displayLayer = AVSampleBufferDisplayLayer()
 
@@ -34,7 +36,7 @@ final class VideoView: NSView {
         didSet { updateKeyMonitor() }
     }
     /// Display index of the shown host display in input records.
-    var display: UInt8 = 0
+    var display: UInt32 = 0
     /// Size of the video in host pixels.
     var videoSize = CGSize.zero {
         didSet { updateHostCursor() }
@@ -44,6 +46,9 @@ final class VideoView: NSView {
     private var trackingArea: NSTrackingArea?
     /// Wheel motion below one unit, kept for the next scroll event.
     private var wheelRemainder = CGVector.zero
+    private var cursorShapes: [UInt64: CursorShape] = [:]
+    /// Hashes of the cached shapes, oldest first.
+    private var cursorHashes: [UInt64] = []
     private var cursorShape: CursorShape?
     private var cursorVisible = true
     private var hostCursor = NSCursor.arrow
@@ -82,8 +87,19 @@ final class VideoView: NSView {
 
     // MARK: - Cursor
 
-    func setCursorShape(_ shape: CursorShape) {
+    func addCursorShape(_ shape: CursorShape) {
+        if cursorShapes.updateValue(shape, forKey: shape.hash) == nil {
+            cursorHashes.append(shape.hash)
+        }
+        if cursorHashes.count > Self.cursorCacheSize {
+            cursorShapes[cursorHashes.removeFirst()] = nil
+        }
         cursorShape = shape
+        updateHostCursor()
+    }
+
+    func showCachedCursorShape(hash: UInt64) {
+        cursorShape = cursorShapes[hash]
         updateHostCursor()
     }
 
@@ -188,12 +204,12 @@ final class VideoView: NSView {
     }
 
     /// Buttons as numbered in button records: 1 left, 2 right, 3 middle, 4 back, 5 forward.
-    private func sendButton(_ button: UInt8, down: Bool, _ event: NSEvent) {
+    private func sendButton(_ button: UInt16, down: Bool, _ event: NSEvent) {
         let position = hostPosition(of: event)
         session?.sendButton(display: display, button: button, down: down, x: position.x, y: position.y)
     }
 
-    private static func recordButton(forOtherMouseButton buttonNumber: Int) -> UInt8? {
+    private static func recordButton(forOtherMouseButton buttonNumber: Int) -> UInt16? {
         switch buttonNumber {
         case 2: 3
         case 3: 4
@@ -242,12 +258,11 @@ final class VideoView: NSView {
         let horizontal = wheelRemainder.dx.rounded(.towardZero)
         wheelRemainder.dy -= vertical
         wheelRemainder.dx -= horizontal
-        let position = hostPosition(of: event)
         if vertical != 0 {
-            session.sendWheel(display: display, axis: 0, delta: Int32(vertical), x: position.x, y: position.y)
+            session.sendWheel(display: display, axis: 0, delta: Int32(vertical))
         }
         if horizontal != 0 {
-            session.sendWheel(display: display, axis: 1, delta: Int32(horizontal), x: position.x, y: position.y)
+            session.sendWheel(display: display, axis: 1, delta: Int32(horizontal))
         }
     }
 }

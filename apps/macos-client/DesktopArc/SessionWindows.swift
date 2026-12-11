@@ -7,8 +7,8 @@ import AppKit
 final class SessionWindows {
     private var controllers: [NSWindowController] = []
 
-    func connect(to computer: Computer, onSignIn: @escaping (String) -> Void) {
-        let controller = SessionWindowController(computer: computer, onSignIn: onSignIn)
+    func connect(to computer: Computer, onSignedIn: @escaping (Computer) -> Void) {
+        let controller = SessionWindowController(computer: computer, onSignedIn: onSignedIn)
         controller.onClose = { [weak self, weak controller] in
             self?.controllers.removeAll { $0 === controller }
         }

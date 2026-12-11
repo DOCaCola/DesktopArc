@@ -30,7 +30,9 @@ else
     profile_dir=debug
 fi
 
-static_libraries=""
+# The static library of each architecture, collected as positional parameters
+# so paths with spaces stay intact.
+set --
 for arch in ${ARCHS:-arm64 x86_64}; do
     case "$arch" in
         arm64) target=aarch64-apple-darwin ;;
@@ -39,25 +41,24 @@ for arch in ${ARCHS:-arm64 x86_64}; do
     esac
     cargo build --manifest-path "$repo_dir/Cargo.toml" -p arc-client --lib \
         --profile "$cargo_profile" --target "$target"
-    static_libraries="$static_libraries $repo_dir/target/$target/$profile_dir/libarc_client.a"
+    set -- "$@" "$repo_dir/target/$target/$profile_dir/libarc_client.a"
     bindings_library="$repo_dir/target/$target/$profile_dir/libarc_client.dylib"
 done
 
 rm -rf "$core_dir"
 mkdir -p "$headers_dir" "$bindings_dir"
 
-# shellcheck disable=SC2086 # one argument per library
-lipo -create $static_libraries -output "$core_dir/libarc_client.a"
+lipo -create "$@" -output "$core_dir/libarc_client.a"
 
-cargo run --manifest-path "$repo_dir/Cargo.toml" -p arc-client --bin uniffi-bindgen -- \
+cargo run --manifest-path "$repo_dir/Cargo.toml" -p uniffi-bindgen -- \
     generate --library "$bindings_library" --language swift --out-dir "$bindings_dir"
 
 cp "$bindings_dir/arc_clientFFI.h" "$headers_dir/"
-cp "$repo_dir/crates/core/arc-client/include/arc_client_media.h" "$headers_dir/"
+cp "$repo_dir/crates/core/arc-client/include/arc_client.h" "$headers_dir/"
 cat > "$headers_dir/module.modulemap" <<'MODULEMAP'
 module arc_clientFFI {
     header "arc_clientFFI.h"
-    header "arc_client_media.h"
+    header "arc_client.h"
     export *
 }
 MODULEMAP

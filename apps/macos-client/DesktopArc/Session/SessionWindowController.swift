@@ -10,8 +10,9 @@ import SwiftUI
 final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
     var onClose: (() -> Void)?
 
-    private let computer: Computer
-    private let onSignIn: (String) -> Void
+    /// The computer as it will be saved after a successful sign-in.
+    private var computer: Computer
+    private let onSignedIn: (Computer) -> Void
     private let videoView: VideoView
     private let decoder: VideoDecoder
     private let statusLabel = NSTextField(labelWithString: "")
@@ -20,9 +21,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var signInSheet: NSWindow?
     private var signInModel: SignInModel?
 
-    init(computer: Computer, onSignIn: @escaping (String) -> Void) {
+    init(computer: Computer, onSignedIn: @escaping (Computer) -> Void) {
         self.computer = computer
-        self.onSignIn = onSignIn
+        self.onSignedIn = onSignedIn
         let videoView = VideoView()
         self.videoView = videoView
         decoder = VideoDecoder(
@@ -75,27 +76,32 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         let directory = try FileManager.default
             .url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appending(path: "DesktopArc", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appending(path: "client-device-key").path(percentEncoded: false)
     }
 
     private func connect() {
         showStatus("Connecting to \(computer.name)…")
+        let keyPath: String
         do {
-            let session = try ClientSession.connect(
-                host: computer.address,
-                port: computer.port,
-                keyPath: try Self.deviceKeyPath(),
-                delegate: SessionEvents(controller: self)
-            )
-            // The decoder lives as long as this controller, and the core stops
-            // calling the sink when the session disconnects.
-            arc_client_set_video_sink(session.videoSinkId(), receiveAccessUnit, Unmanaged.passUnretained(decoder).toOpaque())
-            self.session = session
-            videoView.session = session
+            keyPath = try Self.deviceKeyPath()
         } catch {
             showStatus(error.localizedDescription)
+            return
         }
+        let config = ClientConfig(
+            host: computer.address,
+            port: computer.port,
+            keyPath: keyPath,
+            deviceName: Host.current().localizedName ?? "Mac",
+            pinnedFingerprint: computer.pinnedFingerprint,
+            hevc: true
+        )
+        let session = ClientSession.connect(config: config, delegate: SessionEvents(controller: self))
+        // The decoder lives as long as this controller, which removes the
+        // sink before it lets go of the session.
+        arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoder).toOpaque())
+        self.session = session
+        videoView.session = session
     }
 
     // MARK: - Session events
@@ -104,19 +110,32 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         switch state {
         case .connecting:
             showStatus("Connecting to \(computer.name)…")
-        case .certificateFirstUse(let fingerprint):
-            confirmCertificate(fingerprint)
-        case .signingIn:
-            showStatus("Signing in…")
-            presentSignIn()
-        case .signedIn(let monitors):
+        case .awaitingSignIn(let host, let options):
+            awaitSignIn(host: host, options: options)
+        case .signInFailed(let message, let retryAfterSeconds):
+            let text = retryAfterSeconds > 0 ? "\(message) Try again in \(retryAfterSeconds) seconds." : message
+            if let signInModel {
+                signInModel.message = text
+                signInModel.isSigningIn = false
+            } else {
+                // The host no longer knows this Mac as a paired device.
+                computer.isPaired = false
+                presentSignIn(message: text)
+            }
+        case .signedIn(_, _, let monitors):
             dismissSignIn()
+            onSignedIn(computer)
             showMonitors(monitors)
-        case .streaming(let display, _, let width, let height):
+        case .streaming(let displays, let notice):
+            // Phase 1 streams one host display at a time.
+            guard let display = displays.first else { return }
             hideStatus()
-            videoView.display = UInt8(display)
-            videoView.videoSize = CGSize(width: Int(width), height: Int(height))
+            videoView.display = display.display
+            videoView.videoSize = CGSize(width: Int(display.width), height: Int(display.height))
             window?.makeFirstResponder(videoView)
+            if !notice.isEmpty {
+                showMessage(notice)
+            }
         case .closed(let reason):
             dismissSignIn()
             showStatus(reason)
@@ -126,12 +145,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
-    fileprivate func showError(_ message: String) {
-        if let signInModel {
-            signInModel.message = message
-            signInModel.isSigningIn = false
-            return
-        }
+    fileprivate func showMessage(_ message: String) {
         guard let window else { return }
         let alert = NSAlert()
         alert.messageText = computer.name
@@ -139,37 +153,58 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         alert.beginSheetModal(for: window)
     }
 
-    fileprivate func setCursorShape(_ shape: CursorShape) {
-        videoView.setCursorShape(shape)
+    fileprivate func addCursorShape(_ shape: CursorShape) {
+        videoView.addCursorShape(shape)
+    }
+
+    fileprivate func showCachedCursorShape(hash: UInt64) {
+        videoView.showCachedCursorShape(hash: hash)
     }
 
     fileprivate func setCursorVisible(_ visible: Bool) {
         videoView.setCursorVisible(visible)
     }
 
-    private func confirmCertificate(_ fingerprint: String) {
+    /// Paired Macs sign in without a password. Otherwise the user compares
+    /// the fingerprint of a new host before entering a password, because
+    /// signing in accepts the host and pins its key.
+    private func awaitSignIn(host: HostIdentity, options: [SignInOption]) {
+        computer.pinnedFingerprint = host.fingerprint
+        if computer.isPaired, options.contains(.pairedDevice) {
+            showStatus("Signing in…")
+            session?.signInPairedDevice()
+        } else if host.firstUse {
+            confirmHost(host)
+        } else {
+            presentSignIn(message: nil)
+        }
+    }
+
+    private func confirmHost(_ host: HostIdentity) {
         guard let window else { return }
         let alert = NSAlert()
-        alert.messageText = "Verify \(computer.name)"
+        alert.messageText = "Verify \(host.name)"
         alert.informativeText = """
-            DesktopArc has not connected to this computer before. Continue only if this is the fingerprint of its host key:
+            This is the first connection to this computer. Continue only if this fingerprint matches the one the host shows:
 
-            \(fingerprint)
+            \(host.fingerprintDisplay)
             """
-        alert.addButton(withTitle: "Trust and Continue")
+        alert.addButton(withTitle: "Continue")
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window) { [weak self] response in
             if response == .alertFirstButtonReturn {
-                self?.session?.acceptCertificate(fingerprint: fingerprint)
+                self?.presentSignIn(message: nil)
             } else {
                 self?.close()
             }
         }
     }
 
-    private func presentSignIn() {
+    private func presentSignIn(message: String?) {
         guard signInSheet == nil, let window else { return }
+        showStatus("Signing in…")
         let model = SignInModel(userName: computer.userName)
+        model.message = message
         let view = SignInView(
             model: model,
             computerName: computer.name,
@@ -186,8 +221,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         guard let signInModel, let session else { return }
         signInModel.isSigningIn = true
         signInModel.message = nil
-        onSignIn(signInModel.userName)
-        session.signIn(user: signInModel.userName, password: signInModel.password)
+        computer.userName = signInModel.userName
+        computer.isPaired = signInModel.pairDevice
+        session.signIn(userName: signInModel.userName, password: signInModel.password, pairDevice: signInModel.pairDevice)
     }
 
     private func dismissSignIn() {
@@ -199,10 +235,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     /// Lists the host's monitors and streams the primary one.
-    private func showMonitors(_ monitors: [HostMonitor]) {
+    private func showMonitors(_ monitors: [HostMonitorInfo]) {
         displayPopUp.removeAllItems()
         for monitor in monitors {
-            displayPopUp.addItem(withTitle: "\(monitor.name) (\(monitor.width) × \(monitor.height))")
+            let name = monitor.name.isEmpty ? "Display \(monitor.index + 1)" : monitor.name
+            displayPopUp.addItem(withTitle: "\(name) (\(monitor.width) × \(monitor.height))")
             displayPopUp.lastItem?.tag = Int(monitor.index)
         }
         displayPopUp.isEnabled = monitors.count > 1
@@ -212,11 +249,15 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         displayPopUp.selectItem(withTag: Int(monitor.index))
         showStatus("Starting the stream…")
-        session?.requestHostDisplay(index: monitor.index)
+        session?.requestHostDisplay(monitorIndex: monitor.index)
     }
 
     @objc private func selectDisplay(_ sender: NSPopUpButton) {
-        session?.requestHostDisplay(index: UInt32(sender.selectedTag()))
+        session?.requestHostDisplay(monitorIndex: UInt32(sender.selectedTag()))
+    }
+
+    @objc private func sendSecureAttention(_ sender: Any?) {
+        session?.secureAttention()
     }
 
     private func showStatus(_ text: String) {
@@ -237,7 +278,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func windowWillClose(_ notification: Notification) {
-        session?.disconnect()
+        if let session {
+            // No frame reaches the decoder once this returns.
+            arc_client_set_video_sink(session.id(), nil, nil)
+            session.disconnect()
+        }
         onClose?()
     }
 
@@ -255,7 +300,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, .display, .disconnect]
+        [.flexibleSpace, .display, .secureAttention, .disconnect]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -272,6 +317,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .display:
             item.label = "Display"
             item.view = displayPopUp
+        case .secureAttention:
+            item.label = "Ctrl+Alt+Del"
+            item.toolTip = "Send Ctrl+Alt+Del"
+            item.image = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: "Send Ctrl+Alt+Del")
+            item.target = self
+            item.action = #selector(sendSecureAttention)
         case .disconnect:
             item.label = "Disconnect"
             item.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: "Disconnect")
@@ -286,10 +337,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
 private extension NSToolbarItem.Identifier {
     static let display = NSToolbarItem.Identifier("display")
+    static let secureAttention = NSToolbarItem.Identifier("secureAttention")
     static let disconnect = NSToolbarItem.Identifier("disconnect")
 }
 
-/// Video sink of the core's media ABI, called on the core's media thread with
+/// Video sink of the core's media ABI, called on the session's thread with
 /// one access unit in Annex B format. A top-level function, because a closure
 /// written inside the controller would inherit its main actor isolation.
 private func receiveAccessUnit(
@@ -310,7 +362,7 @@ private func receiveAccessUnit(
     )
 }
 
-/// Receives session callbacks on the core's threads and moves them to the
+/// Receives session callbacks on the session's thread and moves them to the
 /// main thread in order. It holds the window controller weakly, because the
 /// session it belongs to holds it strongly.
 private final class SessionEvents: SessionDelegate {
@@ -324,23 +376,29 @@ private final class SessionEvents: SessionDelegate {
         deliver { $0.apply(state) }
     }
 
-    func onCursorShape(hash: UInt64, width: UInt32, height: UInt32, hotspotX: Int32, hotspotY: Int32, argb: Data, inversionMask: Data) {
+    func onCursorImage(image: CursorImage) {
         let shape = CursorShape(
-            width: Int(width),
-            height: Int(height),
-            hotspot: CGPoint(x: Int(hotspotX), y: Int(hotspotY)),
-            argb: Array(argb),
-            inversionMask: Array(inversionMask)
+            hash: image.hash,
+            width: Int(image.width),
+            height: Int(image.height),
+            hotspot: CGPoint(x: Int(image.hotspotX), y: Int(image.hotspotY)),
+            argb: Array(image.argb),
+            inversionMask: Array(image.inversionMask)
         )
-        deliver { $0.setCursorShape(shape) }
+        deliver { $0.addCursorShape(shape) }
     }
 
-    func onCursorPosition(display: UInt32, x: UInt16, y: UInt16, visible: Bool) {
+    func onCursorCached(hash: UInt64) {
+        deliver { $0.showCachedCursorShape(hash: hash) }
+    }
+
+    func onCursorPosition(position: CursorPlacement) {
+        let visible = position.visible
         deliver { $0.setCursorVisible(visible) }
     }
 
     func onError(message: String) {
-        deliver { $0.showError(message) }
+        deliver { $0.showMessage(message) }
     }
 
     private func deliver(_ action: @escaping @MainActor (SessionWindowController) -> Void) {
