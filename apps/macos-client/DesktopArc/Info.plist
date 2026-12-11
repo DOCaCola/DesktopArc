@@ -41,5 +41,21 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>DesktopArc connects to computers and finds DesktopArc hosts on your local network.</string>
+	<key>OSLogPreferences</key>
+	<dict>
+		<key>org.desktoparc.client</key>
+		<dict>
+			<key>core</key>
+			<dict>
+				<key>Level</key>
+				<dict>
+					<key>Enable</key>
+					<string>Info</string>
+					<key>Persist</key>
+					<string>Info</string>
+				</dict>
+			</dict>
+		</dict>
+	</dict>
 </dict>
 </plist>

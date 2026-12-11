@@ -77,6 +77,27 @@ private struct SessionMenu: View {
         StreamSettingsPickers(settings: stream, screenRate: state?.screenRate ?? 60)
             .disabled(session == nil)
         Divider()
+        Menu("Clipboard") {
+            ClipboardSettingsPickers(settings: clipboard)
+            Divider()
+            Button("Send Clipboard to Remote Computer") { session?.sendClipboard() }
+                .disabled(!isStreaming)
+            Button("Get Clipboard from Remote Computer") { session?.getClipboard() }
+                .disabled(!isStreaming)
+            if PasteboardAccess.current == .denied {
+                Text("Paste from Other Apps is off for DesktopArc, so the Mac's clipboard stays on the Mac")
+            }
+        }
+        .disabled(session == nil)
+        Divider()
+        Menu("Sound") {
+            SoundSettingsPickers(settings: sound)
+        }
+        .disabled(session == nil)
+        Toggle("Mute", isOn: muted)
+            .keyboardShortcut("m", modifiers: appShortcutModifiers)
+            .disabled(session == nil || state?.sound.playsOnMac != true)
+        Divider()
         Picker("Key Layout", selection: keyLayout) {
             Text("Mac (Control, Option, Command)").tag(Platform.mac)
             Text("Windows (Ctrl, Win, Alt)").tag(Platform.windows)
@@ -135,6 +156,32 @@ private struct SessionMenu: View {
         Binding(
             get: { state?.stream ?? StreamSettings() },
             set: { session?.setStream($0) }
+        )
+    }
+
+    private var clipboard: Binding<ClipboardSettings> {
+        Binding(
+            get: { state?.clipboard ?? ClipboardSettings() },
+            set: { session?.setClipboard($0) }
+        )
+    }
+
+    private var sound: Binding<SoundSettings> {
+        Binding(
+            get: { state?.sound ?? SoundSettings() },
+            set: { session?.setSound($0) }
+        )
+    }
+
+    private var muted: Binding<Bool> {
+        Binding(
+            get: { state?.sound.isMuted ?? false },
+            set: { muted in
+                guard let session else { return }
+                var sound = session.menuState.sound
+                sound.isMuted = muted
+                session.setSound(sound)
+            }
         )
     }
 }

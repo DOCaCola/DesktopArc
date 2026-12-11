@@ -36,6 +36,10 @@ enum AppSettings {
     static let pinchSensitivity = "pinchSensitivity"
     /// New sessions show the statistics overlay, as the user left it last.
     static let showsStatistics = "showsStatistics"
+    /// Items that arrived from another device through Universal Clipboard go to remote computers too.
+    static let sharesUniversalClipboard = "sharesUniversalClipboard"
+    /// UID of the output device for host sound, empty for the system's default output.
+    static let soundOutputDevice = "soundOutputDevice"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -44,6 +48,8 @@ enum AppSettings {
             panning: PanningMode.continuous.rawValue,
             showsNearbyComputers: true,
             pinchSensitivity: 1.0,
+            sharesUniversalClipboard: false,
+            soundOutputDevice: "",
         ])
     }
 }
@@ -60,6 +66,9 @@ struct SettingsView: View {
             Tab("Zoom and Panning", systemImage: "plus.magnifyingglass") {
                 ZoomSettings()
             }
+            Tab("Sound", systemImage: "speaker.wave.2") {
+                SoundDeviceSettings()
+            }
         }
         .formStyle(.grouped)
         .frame(width: 500)
@@ -68,10 +77,40 @@ struct SettingsView: View {
 
 private struct GeneralSettings: View {
     @AppStorage(AppSettings.showsNearbyComputers) private var showsNearbyComputers = true
+    @AppStorage(AppSettings.sharesUniversalClipboard) private var sharesUniversalClipboard = false
 
     var body: some View {
         Form {
             Toggle("Show computers on the local network", isOn: $showsNearbyComputers)
+            Section("Clipboard") {
+                Toggle("Share items from other devices that arrive through Universal Clipboard", isOn: $sharesUniversalClipboard)
+                LabeledContent("Paste from Other Apps", value: pasteAccessTitle)
+                Text(pasteAccessExplanation)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Button("Open Privacy & Security…") {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension")!)
+                }
+            }
+        }
+    }
+
+    private var pasteAccessTitle: String {
+        switch PasteboardAccess.current {
+        case .allowed: "Allowed"
+        case .onPaste: "Ask"
+        case .denied: "Denied"
+        }
+    }
+
+    private var pasteAccessExplanation: String {
+        switch PasteboardAccess.current {
+        case .allowed:
+            "Copies on the Mac reach remote computers right away."
+        case .onPaste:
+            "DesktopArc reads a copy from the Mac only when you paste it on the remote computer, and macOS may ask for permission then."
+        case .denied:
+            "Copies on the Mac stay on the Mac. Copies on remote computers still reach the Mac."
         }
     }
 }
@@ -125,5 +164,28 @@ private struct ZoomSettings: View {
                 }
             }
         }
+    }
+}
+
+private struct SoundDeviceSettings: View {
+    @AppStorage(AppSettings.soundOutputDevice) private var deviceUID = ""
+    @State private var devices = OutputDevice.all()
+
+    var body: some View {
+        Form {
+            Picker("Play sound from remote computers on", selection: $deviceUID) {
+                Text("System Default").tag("")
+                ForEach(devices, id: \.uid) { device in
+                    Text(device.name).tag(device.uid)
+                }
+                if !deviceUID.isEmpty, !devices.contains(where: { $0.uid == deviceUID }) {
+                    Text("Chosen device, not connected").tag(deviceUID)
+                }
+            }
+            Text("Applies to new sessions. While the chosen device is not connected, sound plays on the system default.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .onAppear { devices = OutputDevice.all() }
     }
 }

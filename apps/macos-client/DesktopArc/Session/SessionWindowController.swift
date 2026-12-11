@@ -23,6 +23,8 @@ final class SessionMenuState {
     /// System shortcuts such as Command-Tab go to the host.
     var capturesSystemShortcuts = UserDefaults.standard.bool(forKey: AppSettings.systemShortcutsInSessions)
     var stream: StreamSettings
+    var clipboard: ClipboardSettings
+    var sound: SoundSettings
     /// Refresh rate of the screen the window is on, for Match Display.
     var screenRate = 60
     /// The statistics overlay shows over the video.
@@ -30,9 +32,11 @@ final class SessionMenuState {
     /// The computer is in the computer list, so sessions save changes to it.
     var isSaved: Bool
 
-    init(isSaved: Bool, stream: StreamSettings) {
+    init(isSaved: Bool, stream: StreamSettings, clipboard: ClipboardSettings, sound: SoundSettings) {
         self.isSaved = isSaved
         self.stream = stream
+        self.clipboard = clipboard
+        self.sound = sound
     }
 
     /// The key layout the session applies, known once the host answered.
@@ -87,8 +91,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private let nearby: NearbyComputers
     /// The address of the current connection attempt.
     private var address = ""
-    /// The host answered on the current connection, so it was reachable.
-    private var hostAnswered = false
     private let decoder: VideoDecoder
     private let statusLabel = NSTextField(labelWithString: "")
     private let statisticsLabel = NSTextField(labelWithString: "")
@@ -98,17 +100,27 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private let displayPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let sendKeysToolbarMenu = NSMenu(title: "Send Keys")
     private var session: ClientSession?
+    private var clipboard: ClipboardSharing?
+    /// Plays the host's sound while video runs.
+    private var soundOutput: SoundOutput?
     private var signInSheet: NSWindow?
     private var signInModel: SignInModel?
     private var automaticSignIn: AutomaticSignIn?
     /// Keeps the Mac's display awake while video runs.
     private var displaySleepActivity: NSObjectProtocol?
+    /// The host stopped the video because the window is minimized or covered.
+    private var isVideoPaused = false
 
     init(computer: Computer, isSaved: Bool, computers: ComputerStore, nearby: NearbyComputers) {
         self.computer = computer
         self.computers = computers
         self.nearby = nearby
-        menuState = SessionMenuState(isSaved: isSaved, stream: computer.stream ?? StreamSettings())
+        menuState = SessionMenuState(
+            isSaved: isSaved,
+            stream: computer.stream ?? StreamSettings(),
+            clipboard: computer.clipboard ?? ClipboardSettings(),
+            sound: computer.sound ?? SoundSettings()
+        )
         let videoView = VideoView()
         self.videoView = videoView
         decoder = VideoDecoder(
@@ -200,7 +212,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func connect(to address: String) {
         showStatus("Connecting to \(computer.name)…")
         self.address = address
-        hostAnswered = false
+        stopClipboard()
         let keyPath: String
         do {
             keyPath = try Self.deviceKeyPath()
@@ -214,23 +226,31 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             keyPath: keyPath,
             deviceName: Host.current().localizedName ?? "Mac",
             pinnedFingerprint: computer.pinnedFingerprint,
-            hevc: true
+            hevc: true,
+            clipboard: menuState.clipboard.options
         )
-        let session = ClientSession.connect(config: config, delegate: SessionEvents(controller: self))
+        let hostClipboard = HostClipboard()
+        let session = ClientSession.connect(
+            config: config,
+            delegate: SessionEvents(controller: self, hostClipboard: hostClipboard)
+        )
         Self.logger.notice("Session \(session.id()) connecting")
         // The decoder lives as long as this controller, which removes the
         // sink before it lets go of the session.
         arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoder).toOpaque())
         self.session = session
+        // Clipboard changes before the sign-in wait in the core until it completes.
+        clipboard = ClipboardSharing(session: session, host: hostClipboard, settings: menuState.clipboard)
         // The core sends the settings after sign-in and after every resume.
         applyVideoSettings()
+        session.setAudioSettings(settings: menuState.sound.audioSettings)
     }
 
     /// A saved computer that also advertises on the local network keeps its
-    /// own address, and a connection there that never reached the host
+    /// own address, and a connection there that did not reach the host
     /// tries the advertised address once. Returns whether it started that connection.
     private func connectToAdvertisedAddress() -> Bool {
-        guard let session, !hostAnswered, menuState.isSaved,
+        guard let session, menuState.isSaved,
               let advertised = nearby.host(matching: computer)?.connectAddress, advertised != address
         else {
             return false
@@ -251,7 +271,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showStatus("Connecting to \(computer.name)…")
         case .awaitingSignIn(let host, let options):
             Self.logger.notice("Host answered, awaiting sign-in")
-            hostAnswered = true
             awaitSignIn(host: host, options: options)
         case .signInFailed(let message, let retryAfterSeconds):
             Self.logger.notice("Sign-in failed: \(message, privacy: .public)")
@@ -291,6 +310,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             }
             videoView.display = display.display
             videoView.videoSize = CGSize(width: Int(display.width), height: Int(display.height))
+            updateSoundOutput()
             // Input reaches the host only while video runs.
             videoView.session = session
             window?.makeFirstResponder(videoView)
@@ -300,6 +320,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             if !notice.isEmpty {
                 showMessage(notice)
             }
+            updateVideoPause()
         case .reconnecting(let attempt, let reason):
             Self.logger.notice("Reconnecting, attempt \(attempt): \(reason, privacy: .public)")
             // The last frame stays visible under the message. The core
@@ -307,19 +328,116 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             menuState.isStreaming = false
             videoView.session = nil
             showStatus("Reconnecting to \(computer.name)…")
-        case .closed(let reason):
+        case .closed(let end, let reason):
             Self.logger.notice("Closed: \(reason, privacy: .public)")
-            if connectToAdvertisedAddress() {
+            if end == .hostUnreachable, connectToAdvertisedAddress() {
                 return
             }
             dismissSignIn()
-            showStatus(reason)
+            showStatus(message(for: end, reason: reason))
             displayPopUp.isEnabled = false
             menuState.isStreaming = false
             menuState.monitors = []
+            isVideoPaused = false
             endDisplaySleepActivity()
+            stopClipboard()
+            stopSoundOutput()
             videoView.session = nil
             session = nil
+            if case .hostKeyChanged(_, _, let presented, let presentedDisplay) = end {
+                confirmChangedKey(presented: presented, presentedDisplay: presentedDisplay)
+            }
+        }
+    }
+
+    /// What the window says after the session ended.
+    private func message(for end: SessionEnd, reason: String) -> String {
+        let name = computer.name
+        return switch end {
+        case .disconnected: "Disconnected from \(name)."
+        case .endedByHost: "\(name) ended the session."
+        case .hostBusy: "\(name) is in a session with another device."
+        case .replaced: "This Mac connected to \(name) again, and the new connection took over the session."
+        case .hostShutdown: "\(name) shut down."
+        case .hostUnreachable: "\(name) did not answer at \(address), port \(computer.port). Check that it is on and that DesktopArc runs there."
+        case .hostKeyChanged: "\(name) presented a different identity."
+        case .connectionLost: "The connection to \(name) was lost."
+        case .clientOutdated: "\(name) needs a newer version of DesktopArc on this Mac."
+        case .hostOutdated: "\(name) runs an older version of DesktopArc. Update it there."
+        case .failed: reason
+        }
+    }
+
+    /// The host's key differs from the pinned one. The user compares the new
+    /// fingerprint with the one the host shows and may trust it, which pins
+    /// the new key and connects again.
+    private func confirmChangedKey(presented: String, presentedDisplay: String) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "The identity of \(computer.name) changed"
+        alert.informativeText = """
+            The computer presented a key that differs from the one this Mac trusted before. \
+            This happens after DesktopArc was reinstalled there, and also when another computer pretends to be it. \
+            Trust the new key only if this fingerprint matches the one the host shows:
+
+            \(presentedDisplay)
+            """
+        alert.addButton(withTitle: "Trust New Key")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            computer.pinnedFingerprint = presented
+            if menuState.isSaved {
+                computers.update(computer.id) { $0.pinnedFingerprint = presented }
+            }
+            connect(to: address)
+        }
+    }
+
+    /// Pauses the video while the window is minimized or covered, so the host
+    /// stops capturing and encoding it. The host sends a keyframe on resume.
+    private func updateVideoPause() {
+        guard let session, let window, menuState.isStreaming else { return }
+        let paused = !window.occlusionState.contains(.visible)
+        guard paused != isVideoPaused else { return }
+        isVideoPaused = paused
+        Self.logger.notice("Video \(paused ? "paused" : "resumed", privacy: .public)")
+        session.setVideoPaused(display: videoView.display, paused: paused)
+    }
+
+    private func stopClipboard() {
+        clipboard?.stop()
+        clipboard = nil
+    }
+
+    /// Plays sound while the session streams and the settings ask for it.
+    private func updateSoundOutput() {
+        guard let session, menuState.isStreaming, menuState.sound.playsOnMac else {
+            stopSoundOutput()
+            return
+        }
+        let output = soundOutput ?? SoundOutput(
+            sessionID: session.id(),
+            deviceUID: UserDefaults.standard.string(forKey: AppSettings.soundOutputDevice)!
+        )
+        output.setVolume(menuState.sound.volume, muted: menuState.sound.isMuted)
+        soundOutput = output
+    }
+
+    private func stopSoundOutput() {
+        soundOutput?.stop()
+        soundOutput = nil
+    }
+
+    /// Applies the settings to the session and keeps them for the computer.
+    func setSound(_ settings: SoundSettings) {
+        menuState.sound = settings
+        computer.sound = settings
+        session?.setAudioSettings(settings: settings.audioSettings)
+        updateSoundOutput()
+        if menuState.isSaved {
+            computers.update(computer.id) { $0.sound = settings }
         }
     }
 
@@ -403,6 +521,32 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func applyVideoSettings() {
         menuState.screenRate = (window?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 60
         session?.setVideoSettings(settings: menuState.stream.videoSettings(screenRate: menuState.screenRate))
+    }
+
+    /// Applies the settings to the session and keeps them for the computer.
+    func setClipboard(_ settings: ClipboardSettings) {
+        menuState.clipboard = settings
+        computer.clipboard = settings
+        clipboard?.setSettings(settings)
+        if menuState.isSaved {
+            computers.update(computer.id) { $0.clipboard = settings }
+        }
+    }
+
+    func sendClipboard() {
+        clipboard?.sendToHost()
+    }
+
+    func getClipboard() {
+        clipboard?.getFromHost()
+    }
+
+    fileprivate func placeHostClipboard(_ offer: HostOffer) {
+        clipboard?.place(offer)
+    }
+
+    fileprivate func hostPastes(sequence: UInt64, mimes: [String]) {
+        clipboard?.hostPastes(sequence: sequence, mimes: mimes)
     }
 
     /// The host sets its Caps Lock to the Mac's, which may have changed while another window had focus.
@@ -670,6 +814,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         applyVideoSettings()
     }
 
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        updateVideoPause()
+    }
+
     /// Shows the computer's name for a moment at the top of the screen, so
     /// the user sees which computer fills it.
     private func showNameOverlay() {
@@ -709,6 +857,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         // The session's last state change finds no session to retry.
         session = nil
+        stopClipboard()
+        stopSoundOutput()
         endDisplaySleepActivity()
         onClose?()
     }
@@ -825,12 +975,15 @@ private func receiveAccessUnit(
 
 /// Receives session callbacks on the session's thread and moves them to the
 /// main thread in order. It holds the window controller weakly, because the
-/// session it belongs to holds it strongly.
+/// session it belongs to holds it strongly. Clipboard data stays on the
+/// session's thread, because a paste waits for it on the main thread.
 private final class SessionEvents: SessionDelegate {
     private weak let controller: SessionWindowController?
+    private let hostClipboard: HostClipboard
 
-    init(controller: SessionWindowController) {
+    init(controller: SessionWindowController, hostClipboard: HostClipboard) {
         self.controller = controller
+        self.hostClipboard = hostClipboard
     }
 
     func onState(state: SessionState) {
@@ -868,6 +1021,23 @@ private final class SessionEvents: SessionDelegate {
 
     func onStatistics(statistics: StreamStatistics) {
         deliver { $0.showStatistics(statistics) }
+    }
+
+    func onClipboardOffer(sequence: UInt64, mimes: [String], sensitive: Bool) {
+        let offer = hostClipboard.offer(sequence: sequence, mimes: mimes, isSensitive: sensitive)
+        deliver { $0.placeHostClipboard(offer) }
+    }
+
+    func onClipboardData(sequence: UInt64, mime: String, data: Data) {
+        hostClipboard.received(data, mime: mime, sequence: sequence)
+    }
+
+    func onClipboardCancelled(sequence: UInt64) {
+        hostClipboard.cancelled(sequence: sequence)
+    }
+
+    func onClipboardRead(sequence: UInt64, mimes: [String]) {
+        deliver { $0.hostPastes(sequence: sequence, mimes: mimes) }
     }
 
     private func deliver(_ action: @escaping @MainActor (SessionWindowController) -> Void) {
