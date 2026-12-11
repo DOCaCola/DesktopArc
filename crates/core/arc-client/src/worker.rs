@@ -36,8 +36,8 @@ use arc_proto::v1::{
     BandwidthMode, ChromaFormat, ClientScreen, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition,
     DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, ErrorCode, FocusLockKeys, HostAccountCredentials,
     HostMonitor, HostStatistics, InputOwnership, LogRequest, MicrophoneState, PairedDeviceProof, Platform,
-    RemoveAccess, Role, SecureAttention, SignIn, SignInFailure as ProtoSignInFailure, SignInMethod, StreamSettings,
-    StreamedDisplay, VideoPause, cursor_message,
+    RemoveAccess, Role, SecureAttention, SessionEndReason, SignIn, SignInFailure as ProtoSignInFailure, SignInMethod,
+    StreamSettings, StreamedDisplay, VideoPause, cursor_message,
 };
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
@@ -53,8 +53,8 @@ use crate::video::{self, Frame};
 use crate::{
     AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientScreenInfo, CodecPreference, CursorImage,
     CursorPlacement, HostAudioEndpoint, HostIdentity, HostMicrophoneCable, HostMonitorInfo, HostPlatform, LockKeyState,
-    MediaRoute, QualityPreference, SessionDelegate, SessionEnd, SessionState, SignInFailure, SignInOption,
-    StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplayOffer,
+    MediaRoute, QualityPreference, SessionDelegate, SessionEnd, SessionEndWarningReason, SessionState, SignInFailure,
+    SignInOption, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplayOffer,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -856,6 +856,17 @@ impl Worker {
             }),
             Body::HostLog(tail) => {
                 self.delegate.on_host_log(tail.name, tail.size, String::from_utf8_lossy(&tail.text).into_owned())
+            }
+            Body::SessionEndWarning(warning) => {
+                let reason = match SessionEndReason::try_from(warning.reason) {
+                    Ok(SessionEndReason::IdleTimeout) => SessionEndWarningReason::IdleTimeout,
+                    Ok(SessionEndReason::TimeLimit) => SessionEndWarningReason::TimeLimit,
+                    Ok(SessionEndReason::Unspecified) | Err(_) => {
+                        tracing::warn!(reason = warning.reason, "session end warning without a known reason");
+                        return Ok(());
+                    }
+                };
+                self.delegate.on_session_end_warning(reason, warning.seconds_left, warning.withdrawn);
             }
             Body::AudioEndpoints(list) => self.delegate.on_host_audio_endpoints(
                 list.endpoints

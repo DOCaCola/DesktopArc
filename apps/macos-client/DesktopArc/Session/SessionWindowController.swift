@@ -200,6 +200,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var virtualDisplaySize: VirtualDisplaySize?
     /// Windows of the host displays after the first, while they show in windows of their own.
     private var displayWindows: [DisplayWindowController] = []
+    /// The banner that counts down to the end the host announced, and its countdown.
+    private var endWarning: (banner: OverlayView, countdown: Task<Void, Never>)?
 
     init(
         computer: Computer,
@@ -531,6 +533,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             menuState.isMicrophoneSending = false
             stopSessionAudio()
             closeDisplayWindows()
+            hideSessionEndWarning()
             for view in arrangementView.videoViews {
                 view.session = nil
             }
@@ -564,6 +567,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .hostOutdated: "\(name) runs an older version of DesktopArc. Update it there."
         case .hostRestarted: "\(name) restarted, so the session ended. Connect again to sign in."
         case .accessRemoved: "This Mac no longer has access to \(name). Connecting again needs an account on \(name)."
+        case .idleTimeout: "\(name) ended the session because it had no keyboard or mouse input for a while."
+        case .timeLimit: "The session reached the time limit that \(name) sets for sessions."
         case .failed: reason
         }
     }
@@ -581,6 +586,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .notPaired: "\(name) no longer knows this Mac. Sign in with an account on \(name)."
         case .resumeExpired: "The session on \(name) can no longer resume. Sign in again."
         case .hostError: "\(name) could not check the sign-in (\(message))."
+        case .computerInUse: "Someone is using the keyboard or mouse of \(name), which accepts new sessions only after they were idle for a while."
         case .unspecified: message
         }
         return retryAfterSeconds > 0 ? "\(reason) Try again in \(retryAfterSeconds) seconds." : reason
@@ -648,6 +654,55 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         sound.usesMicrophone = false
         setSound(sound)
         showMessage("The microphone is off, because \(message).")
+    }
+
+    /// Shows a banner that counts down to the end of the session, until the
+    /// session ends or input withdraws an idle timeout.
+    fileprivate func showSessionEndWarning(_ reason: SessionEndWarningReason, secondsLeft: UInt32, withdrawn: Bool) {
+        Self.logger.notice("Session end warning: \(String(describing: reason), privacy: .public), \(secondsLeft) s, withdrawn \(withdrawn)")
+        hideSessionEndWarning()
+        guard !withdrawn, let content = window?.contentView else { return }
+        let label = NSTextField(labelWithString: "")
+        label.font = .systemFont(ofSize: 15, weight: .semibold)
+        label.alignment = .center
+        label.maximumNumberOfLines = 2
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let banner = OverlayView()
+        banner.material = .hudWindow
+        banner.state = .active
+        banner.wantsLayer = true
+        banner.layer?.cornerRadius = 12
+        banner.translatesAutoresizingMaskIntoConstraints = false
+        banner.addSubview(label)
+        content.addSubview(banner)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: banner.leadingAnchor, constant: 24),
+            label.trailingAnchor.constraint(equalTo: banner.trailingAnchor, constant: -24),
+            label.topAnchor.constraint(equalTo: banner.topAnchor, constant: 12),
+            label.bottomAnchor.constraint(equalTo: banner.bottomAnchor, constant: -12),
+            banner.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            banner.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor, constant: 12),
+            banner.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, constant: -40),
+        ])
+        let name = computer.name
+        let end = ContinuousClock.now + .seconds(secondsLeft)
+        let countdown = Task {
+            while !Task.isCancelled {
+                let seconds = max(0, Int(((end - .now) / .seconds(1)).rounded(.up)))
+                label.stringValue = switch reason {
+                case .idleTimeout: "\(name) ends this session in \(seconds) s because it had no input. Move the mouse or press a key to keep it."
+                case .timeLimit: "This session reaches the time limit of \(name) in \(seconds) s."
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        endWarning = (banner, countdown)
+    }
+
+    private func hideSessionEndWarning() {
+        endWarning?.countdown.cancel()
+        endWarning?.banner.removeFromSuperview()
+        endWarning = nil
     }
 
     private func mouseCaptureChanged(_ captures: Bool) {
@@ -1625,6 +1680,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         wakeRetry?.cancel()
         pendingResize?.cancel()
         closeDisplayWindows()
+        hideSessionEndWarning()
         if let session {
             // No frame reaches the decoder once this returns.
             arc_client_set_video_sink(session.id(), nil, nil)
@@ -1859,6 +1915,10 @@ private final class SessionEvents: SessionDelegate {
                 transfers.apply(update, to: transfer)
             }
         }
+    }
+
+    func onSessionEndWarning(reason: SessionEndWarningReason, secondsLeft: UInt32, withdrawn: Bool) {
+        deliver { $0.showSessionEndWarning(reason, secondsLeft: secondsLeft, withdrawn: withdrawn) }
     }
 
     private func deliver(_ action: @escaping @MainActor (SessionWindowController) -> Void) {

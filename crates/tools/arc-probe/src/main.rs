@@ -24,8 +24,8 @@ use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
     AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientSession, ClipboardData, ClipboardOptions,
     CodecPreference, CursorImage, CursorPlacement, FileOptions, FileTransferId, FileTransferUpdate, HostAudioEndpoint,
-    HostMicrophoneCable, LockKeyState, QualityPreference, SessionDelegate, SessionState, StreamStatistics,
-    StreamedDisplayInfo, VideoSettings, VirtualDisplaySize, device_fingerprint,
+    HostMicrophoneCable, LockKeyState, QualityPreference, SessionDelegate, SessionEndWarningReason, SessionState,
+    StreamStatistics, StreamedDisplayInfo, VideoSettings, VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_TEXT};
 use clap::Parser;
@@ -243,6 +243,13 @@ impl SessionDelegate for Printer {
 
     fn on_file_transfer(&self, transfer: FileTransferId, update: FileTransferUpdate) {
         println!("file transfer {:?} {}: {update:?}", transfer.direction, transfer.number);
+    }
+
+    fn on_session_end_warning(&self, reason: SessionEndWarningReason, seconds_left: u32, withdrawn: bool) {
+        match withdrawn {
+            true => println!("session end warning withdrawn ({reason:?})"),
+            false => println!("session ends in {seconds_left} s ({reason:?})"),
+        }
     }
 
     fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>) {
