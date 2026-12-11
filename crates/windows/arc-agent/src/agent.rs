@@ -161,6 +161,7 @@ impl Agent {
             }
             Command::ClipboardSettings(settings) => self.window.send(WindowCommand::Settings(settings)),
             Command::Clipboard(message) => self.window.send(WindowCommand::Remote(message)),
+            Command::ClipboardFileList(list) => self.window.send(WindowCommand::FileList(list)),
             Command::LocalRestoreShortcut(shortcut) => {
                 *self.shared.restore_shortcut.lock().expect("shortcut lock") = shortcut.virtual_keys;
             }

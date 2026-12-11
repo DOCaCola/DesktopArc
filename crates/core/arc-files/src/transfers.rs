@@ -165,6 +165,12 @@ impl FileTransfers {
         vec![send(Body::Request(FileRequest { request, list, entries }))]
     }
 
+    /// Stops serving the shared list, as when the peer may no longer
+    /// receive files. Requests for it get an unavailable answer.
+    pub fn stop_sharing(&mut self) {
+        self.shared = None;
+    }
+
     /// Cancels a transfer of either direction. The peer learns of it, and
     /// the receiving side deletes the file that was still arriving.
     pub fn cancel(&mut self, id: TransferId) -> Vec<TransferEvent> {

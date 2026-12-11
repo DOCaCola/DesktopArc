@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use arc_proto::v1::agent_event::Body as Event;
-use arc_proto::v1::{ClipboardMessage, ClipboardSettings, TopologyApplied};
+use arc_proto::v1::{ClipboardFileList, ClipboardMessage, ClipboardSettings, TopologyApplied};
 use crossbeam_channel::{Receiver, Sender};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
@@ -32,6 +32,8 @@ pub const WM_COMMANDS: u32 = WM_APP + 1;
 pub enum WindowCommand {
     Settings(ClipboardSettings),
     Remote(ClipboardMessage),
+    /// The list of files the host user copied, from the helper.
+    FileList(ClipboardFileList),
     /// The input desktop changed. Clipboard sharing pauses on the secure desktop.
     Desktop {
         secure: bool,

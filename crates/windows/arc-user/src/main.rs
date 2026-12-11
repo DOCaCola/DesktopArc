@@ -10,9 +10,13 @@
 //! While the client may receive files, the helper puts an entry for it in
 //! File Explorer's Send to menu. The entry starts `arc-user send` with the
 //! chosen files, which hands them to the running helper on its send pipe.
+//!
+//! The helper also watches the clipboard for copied files, which it lists
+//! for the agent's clipboard offer and serves to the client on request.
 
 #![windows_subsystem = "windows"]
 
+mod clipboard;
 mod send_to;
 
 use std::fs::File;
@@ -28,8 +32,8 @@ use arc_proto::framing::{read_message, write_message};
 use arc_proto::v1::user_command::Body as Command;
 use arc_proto::v1::user_event::Body as Event;
 use arc_proto::v1::{
-    FileRefusal, FileTransferReport, FileTransferStage, SendFilesReply, SendFilesRequest, UserCommand, UserEvent,
-    UserFilePolicy, UserReady,
+    ClipboardFileList, ClipboardFiles, FileRefusal, FileTransferReport, FileTransferStage, SendFilesReply,
+    SendFilesRequest, UserCommand, UserEvent, UserFilePolicy, UserReady,
 };
 use clap::{Parser, Subcommand};
 use crossbeam_channel::{Receiver, Sender, select};
@@ -113,6 +117,7 @@ fn serve(command_pipe: &str, event_pipe: &str, service_pid: u32) -> anyhow::Resu
         RequestPipe::create(&send_pipe_name(std::process::id()), &own_account_only()?).context("the send pipe")?;
     let commands = read_commands(commands);
     let requests = serve_send_requests(send_pipe);
+    let copies = clipboard::watch().context("the clipboard watcher")?;
     let mut helper =
         Helper { folder, transfers: FileTransfers::new(not_allowed_yet()), events, send_to: SendTo::new()? };
     helper.send(Event::Ready(UserReady { session_id, process_id: std::process::id() }))?;
@@ -130,6 +135,11 @@ fn serve(command_pipe: &str, event_pipe: &str, service_pid: u32) -> anyhow::Resu
                 if let Ok(request) = request {
                     let error = helper.send_files(&request.paths)?;
                     let _ = request.reply.send(error);
+                }
+            },
+            recv(copies) -> files => {
+                if let Ok(files) = files {
+                    helper.send(Event::CopiedFiles(files))?;
                 }
             }
         }
@@ -255,9 +265,13 @@ impl Helper {
     fn handle(&mut self, command: Command) -> anyhow::Result<bool> {
         match command {
             Command::FilePolicy(policy) => {
+                if !policy.may_send {
+                    self.transfers.stop_sharing();
+                }
                 self.send_to.show(policy.may_send.then_some(policy.client_name.as_str()));
                 self.transfers.set_policy(receive_policy(policy, &self.folder));
             }
+            Command::ShareFiles(files) => self.share_files(files)?,
             Command::Files(data) => match self.transfers.peer_message(&data) {
                 Ok(events) => self.forward(events)?,
                 Err(error) => tracing::warn!(%error, "a files channel message does not decode"),
@@ -290,6 +304,32 @@ impl Helper {
             }
             Err(error) => Ok(error.to_string()),
         }
+    }
+
+    /// Lists the files the host user copied for the agent's clipboard offer.
+    /// The client's requests for them are served from the list until the
+    /// next copy replaces it. Files that cannot be listed are not offered.
+    fn share_files(&mut self, files: ClipboardFiles) -> anyhow::Result<()> {
+        let paths: Vec<PathBuf> = files.paths.iter().map(PathBuf::from).collect();
+        let shared = match self.transfers.share(&paths) {
+            Ok(shared) => shared,
+            Err(error) => {
+                tracing::warn!(%error, "the copied files cannot be shared");
+                return Ok(());
+            }
+        };
+        tracing::info!(
+            entries = shared.list.entries.len(),
+            skipped_links = shared.skipped.len(),
+            "copied files shared with the client"
+        );
+        let names: Vec<String> =
+            paths.iter().filter_map(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned()).collect();
+        self.send(Event::SharedFiles(ClipboardFileList {
+            copy: files.copy,
+            list: shared.list.encode_to_vec(),
+            names: names.join("\n"),
+        }))
     }
 
     /// Sends files channel messages to the service and reports how
