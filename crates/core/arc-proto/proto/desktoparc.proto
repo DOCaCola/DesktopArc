@@ -514,6 +514,101 @@ message ClipboardMessage {
 }
 
 // ---------------------------------------------------------------------------
+// File transfer on the files channel, design document 16
+// ---------------------------------------------------------------------------
+
+// A file or folder of a transfer.
+message FileEntry {
+  // Relative to the transfer's folder, with forward slashes. A folder comes
+  // before its contents.
+  string path = 1;
+  uint64 size = 2;
+  // Milliseconds since the Unix epoch, 0 when unknown.
+  int64 modified_ms = 3;
+  bool directory = 4;
+}
+
+// The sender numbers its transfers. Messages from the sender, the offer,
+// chunks, entry results, and the sender's cancel, name the sender's number,
+// and so do the receiver's answers.
+message FileOffer {
+  uint64 transfer = 1;
+  repeated FileEntry entries = 2;
+  uint64 total_size = 3;
+}
+
+message FileAccept {
+  uint64 transfer = 1;
+}
+
+enum FileRefusal {
+  FILE_REFUSAL_UNSPECIFIED = 0;
+  // File transfer in this direction is off on the receiving side.
+  FILE_REFUSAL_OFF = 1;
+  // The client does not own input, or its role does not allow transfers.
+  FILE_REFUSAL_NOT_PERMITTED = 2;
+  FILE_REFUSAL_TOO_LARGE = 3;
+  // A path breaks the rules of design document 16.
+  FILE_REFUSAL_BAD_PATH = 4;
+  // The receiving side has no folder to write to, for example no user is signed in on the host.
+  FILE_REFUSAL_NO_DESTINATION = 5;
+}
+
+message FileRefuse {
+  uint64 transfer = 1;
+  FileRefusal reason = 2;
+  string message = 3;
+}
+
+message FileChunk {
+  uint64 transfer = 1;
+  // Index into the offer's entries.
+  uint32 entry = 2;
+  uint64 offset = 3;
+  // At most 64 KB.
+  bytes data = 4;
+}
+
+// The last chunk of a file went out. Empty files send only this.
+message FileEntryDone {
+  uint64 transfer = 1;
+  uint32 entry = 2;
+  bytes sha256 = 3;
+}
+
+// The receiver wrote this many bytes of the transfer in total.
+message FileAck {
+  uint64 transfer = 1;
+  uint64 bytes = 2;
+}
+
+// The receiver wrote and checked every entry.
+message FileComplete {
+  uint64 transfer = 1;
+}
+
+// Either side ends a transfer before it completes, after a user's cancel or a failure.
+message FileCancel {
+  uint64 transfer = 1;
+  // True when the receiving side cancels.
+  bool by_receiver = 2;
+  string message = 3;
+}
+
+message FileMessage {
+  oneof body {
+    FileOffer offer = 1;
+    FileAccept accept = 2;
+    FileRefuse refuse = 3;
+    FileChunk chunk = 4;
+    FileEntryDone entry_done = 5;
+    FileAck ack = 6;
+    FileComplete complete = 7;
+    FileCancel cancel = 8;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // IPC between arc-host and arc-agent on Windows hosts
 // ---------------------------------------------------------------------------
 

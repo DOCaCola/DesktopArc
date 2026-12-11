@@ -20,11 +20,19 @@ pub enum Channel {
     Cursor,
     CursorPos,
     Clipboard,
+    Files,
 }
 
 impl Channel {
-    pub const ALL: [Channel; 6] =
-        [Channel::Control, Channel::Input, Channel::Pointer, Channel::Cursor, Channel::CursorPos, Channel::Clipboard];
+    pub const ALL: [Channel; 7] = [
+        Channel::Control,
+        Channel::Input,
+        Channel::Pointer,
+        Channel::Cursor,
+        Channel::CursorPos,
+        Channel::Clipboard,
+        Channel::Files,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -34,6 +42,7 @@ impl Channel {
             Channel::Cursor => "cursor",
             Channel::CursorPos => "cursor-pos",
             Channel::Clipboard => "clipboard",
+            Channel::Files => "files",
         }
     }
 
@@ -44,7 +53,9 @@ impl Channel {
     pub fn delivery(self) -> Delivery {
         match self {
             Channel::Pointer | Channel::CursorPos => Delivery::Unreliable,
-            Channel::Control | Channel::Input | Channel::Cursor | Channel::Clipboard => Delivery::Reliable,
+            Channel::Control | Channel::Input | Channel::Cursor | Channel::Clipboard | Channel::Files => {
+                Delivery::Reliable
+            }
         }
     }
 }

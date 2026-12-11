@@ -17,6 +17,7 @@ anyhow.workspace = true
 arc-clipboard.workspace = true
 arc-discovery.workspace = true
 arc-audio.workspace = true
+arc-files.workspace = true
 arc-identity.workspace = true
 arc-keymap.workspace = true
 arc-proto.workspace = true
