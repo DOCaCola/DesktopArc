@@ -324,6 +324,21 @@ message RemoveAccess {}
 // An owner asks for the end of the host's logs, for a problem report.
 message LogRequest {}
 
+// A render endpoint on the host whose sound the agent can capture.
+message AudioEndpoint {
+  // The ID for StreamSettings.audio_endpoint_id.
+  string id = 1;
+  // Friendly name, such as "Speakers (Realtek Audio)".
+  string name = 2;
+  // Windows plays sound on it by default.
+  bool is_default = 3;
+}
+
+// The host's active render endpoints, sent after sign-in and on every change.
+message AudioEndpoints {
+  repeated AudioEndpoint endpoints = 1;
+}
+
 // The end of one host log file. The host answers a LogRequest with one per file.
 message HostLogTail {
   // The file name, for example "arc-host.log.2026-12-11".
@@ -365,6 +380,7 @@ message ControlMessage {
     RemoveAccess remove_access = 20;
     LogRequest log_request = 21;
     HostLogTail host_log = 22;
+    AudioEndpoints audio_endpoints = 23;
   }
 }
 
@@ -622,5 +638,7 @@ message AgentEvent {
     TopologyApplied monitors_changed = 15;
     // The restore file from save_topology is written.
     bool topology_saved = 16;
+    // The render endpoints changed, and once after the agent starts.
+    AudioEndpoints audio_endpoints = 17;
   }
 }

@@ -21,8 +21,8 @@ use arc_client::audio::arc_client_read_audio;
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
     AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientSession, ClipboardData, ClipboardOptions,
-    CodecPreference, CursorImage, CursorPlacement, LockKeyState, QualityPreference, SessionDelegate, SessionState,
-    StreamStatistics, StreamedDisplayInfo, VideoSettings, device_fingerprint,
+    CodecPreference, CursorImage, CursorPlacement, HostAudioEndpoint, LockKeyState, QualityPreference, SessionDelegate,
+    SessionState, StreamStatistics, StreamedDisplayInfo, VideoSettings, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_TEXT};
 use clap::Parser;
@@ -78,6 +78,10 @@ struct Args {
     /// 32-bit float, pulled in 10 ms blocks like an audio output.
     #[arg(long)]
     sound: Option<PathBuf>,
+    /// Captures this host output device, by an ID the probe printed, in
+    /// place of the host's default.
+    #[arg(long, requires = "sound")]
+    sound_endpoint: Option<String>,
     /// Puts this text on the host's clipboard after the sign-in.
     #[arg(long)]
     clipboard: Option<String>,
@@ -192,6 +196,13 @@ impl SessionDelegate for Printer {
         }
     }
 
+    fn on_host_audio_endpoints(&self, endpoints: Vec<HostAudioEndpoint>) {
+        for endpoint in endpoints {
+            let marker = if endpoint.is_default { " (default)" } else { "" };
+            println!("host sound output: {}{marker}, ID {}", endpoint.name, endpoint.id);
+        }
+    }
+
     fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>) {
         println!("host pastes {mimes:?} of offer {sequence}");
         let Some(session) = self.session.get().and_then(Weak::upgrade) else {
@@ -290,6 +301,7 @@ fn main() -> anyhow::Result<()> {
                 high_quality: false,
                 sync_delay_ms: 0,
                 low_latency: false,
+                endpoint_id: args.sound_endpoint.clone(),
             });
             File::create(path).with_context(|| format!("{} cannot be created", path.display()))
         })

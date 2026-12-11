@@ -18,6 +18,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] Install and uninstall steps for the service, firewall rules, SAS policy, and VDD
 - [x] Audit log without content
 - [x] Last lock key report and capture hint for clients that sign in after the agent reported them
+- [x] Forwarding of the agent's render endpoint list, and the last list for clients that sign in later
 - [x] Access rules on `%ProgramData%\DesktopArc` for SYSTEM and Administrators, and SYSTEM only on the DPAPI key file
 - [x] A bye reason at every session end, design document 05
 - [x] Video pause from the client, combined with the pause for a standing network queue, and a keyframe on resume

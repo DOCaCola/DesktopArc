@@ -25,7 +25,7 @@ use crate::audio::AudioCapture;
 use crate::input::InputCommand;
 use crate::stream::{StreamCommand, StreamHandle};
 use crate::window::{WindowCommand, WindowHandle};
-use crate::{Shared, hints, hook, input, monitors, window};
+use crate::{Shared, audio, hints, hook, input, monitors, window};
 
 /// How long VDD's monitors may take to arrive after the service enabled the device.
 const VIRTUAL_MONITOR_TIMEOUT: Duration = Duration::from_secs(10);
@@ -44,6 +44,7 @@ impl Agent {
         let input = input::start(shared.clone())?;
         let window = window::start(shared.clone())?;
         hints::start(shared.clone(), window.clone())?;
+        audio::watch_endpoints(shared.clone())?;
         hook::start(shared.clone())?;
         Ok(Agent { shared, input, window, streams: HashMap::new(), audio: None })
     }

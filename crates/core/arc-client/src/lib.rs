@@ -472,6 +472,17 @@ pub struct CaptureHint {
     pub fullscreen_window: bool,
 }
 
+/// A sound output device on the host, design document 13.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct HostAudioEndpoint {
+    /// The identifier to put into `AudioSettings.endpoint_id`.
+    pub id: String,
+    /// The name Windows shows for the device.
+    pub name: String,
+    /// The device is the host's default output.
+    pub is_default: bool,
+}
+
 /// How the host sets the video bitrate, design document 13.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Bandwidth {
@@ -503,13 +514,15 @@ pub struct VideoSettings {
     pub frame_rate_limit: u32,
 }
 
-/// Host sound settings, design document 13. The host captures its default
-/// output device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+/// Host sound settings, design document 13.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct AudioSettings {
     pub enabled: bool,
     /// 256 kbps in place of 128 kbps.
     pub high_quality: bool,
+    /// The host output device to capture, by its ID from
+    /// `on_host_audio_endpoints`. None follows the host's default device.
+    pub endpoint_id: Option<String>,
     /// Holds host sound back by 0 to 500 ms, for a picture that trails the sound.
     pub sync_delay_ms: u32,
     /// Keeps the client's sound buffer between 10 and 40 ms in place of 20
@@ -590,6 +603,10 @@ pub trait SessionDelegate: Send + Sync {
     /// The host's signs that the app in front wants relative mouse input,
     /// sent when they change. Game mode captures the mouse while `capture` is set.
     fn on_capture_hint(&self, hint: CaptureHint);
+    /// The host's output devices, sent after sign-in and whenever one is
+    /// added, removed, renamed, or becomes the default. A chosen device that
+    /// is missing from the list plays no sound until it returns.
+    fn on_host_audio_endpoints(&self, endpoints: Vec<HostAudioEndpoint>);
     /// The end of one host log file, after `ClientSession::request_host_log`.
     /// `size` is the whole file's size in bytes, `text` at most its last 64 KiB.
     fn on_host_log(&self, name: String, size: u64, text: String);
