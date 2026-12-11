@@ -92,6 +92,8 @@ final class VideoView: NSView {
     }
 
     private let videoLayerView: VideoLayerView
+    /// Draws the local pointer trail over the video.
+    let inputTrail = InputTrailView()
     /// Where the pointer is in the view, from 0 to 1 on each axis. A zoomed
     /// video larger than the view shows the same fraction of itself there,
     /// so moving the pointer pans across the whole video.
@@ -124,6 +126,7 @@ final class VideoView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         addSubview(videoLayerView)
+        addSubview(inputTrail)
     }
 
     @available(*, unavailable)
@@ -162,6 +165,7 @@ final class VideoView: NSView {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        inputTrail.frame = bounds
         layoutVideo()
     }
 
@@ -405,6 +409,9 @@ final class VideoView: NSView {
     /// Pans a zoomed video, then sends the pointer's position.
     private func movePointer(_ event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        if session != nil {
+            inputTrail.add(point)
+        }
         switch PanningMode.current {
         case .continuous:
             panAnchor = CGPoint(

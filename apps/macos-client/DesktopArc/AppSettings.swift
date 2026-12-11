@@ -52,6 +52,14 @@ enum AppSettings {
     /// Frames reach the screen without waiting for the next refresh, which
     /// lowers latency and may tear.
     static let presentsWithoutVerticalSync = "presentsWithoutVerticalSync"
+    /// A short trail follows the pointer over sessions.
+    static let showsInputTrail = "showsInputTrail"
+    /// Six hexadecimal digits of the trail's color in sRGB.
+    static let inputTrailColor = "inputTrailColor"
+    /// Width of the trail in points.
+    static let inputTrailWidth = "inputTrailWidth"
+    /// How long the trail lasts, 0 to follow the round trip to the host.
+    static let inputTrailMilliseconds = "inputTrailMilliseconds"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -67,6 +75,10 @@ enum AppSettings {
             fullScreenShowsName: true,
             startsObserving: false,
             presentsWithoutVerticalSync: false,
+            showsInputTrail: false,
+            inputTrailColor: "FF9500",
+            inputTrailWidth: 3.0,
+            inputTrailMilliseconds: 0,
         ])
     }
 }
@@ -183,6 +195,10 @@ private struct KeyboardAndMouseSettings: View {
     @AppStorage(AppSettings.appShortcutsInSessions) private var appShortcutsInSessions = true
     @AppStorage(AppSettings.systemShortcutsInSessions) private var systemShortcutsInSessions = false
     @AppStorage(AppSettings.pinchSensitivity) private var pinchSensitivity = 1.0
+    @AppStorage(AppSettings.showsInputTrail) private var showsInputTrail = false
+    @AppStorage(AppSettings.inputTrailColor) private var inputTrailColor = "FF9500"
+    @AppStorage(AppSettings.inputTrailWidth) private var inputTrailWidth = 3.0
+    @AppStorage(AppSettings.inputTrailMilliseconds) private var inputTrailMilliseconds = 0
 
     var body: some View {
         Form {
@@ -212,6 +228,25 @@ private struct KeyboardAndMouseSettings: View {
                 Text("A pinch on the trackpad zooms apps on the remote computer as Ctrl with the mouse wheel does.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+            }
+            Section("Input Trail") {
+                Toggle("Draw a trail behind the pointer", isOn: $showsInputTrail)
+                Text("The trail shows your movements at once, while the remote computer's cursor follows after the network delay.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                ColorPicker("Color", selection: trailColor, supportsOpacity: false)
+                    .disabled(!showsInputTrail)
+                Slider(value: $inputTrailWidth, in: 1...8) {
+                    Text("Thickness")
+                }
+                .disabled(!showsInputTrail)
+                Picker("Fade after", selection: $inputTrailMilliseconds) {
+                    Text("The network delay").tag(0)
+                    ForEach([100, 250, 500, 1000], id: \.self) { milliseconds in
+                        Text("\(milliseconds) ms").tag(milliseconds)
+                    }
+                }
+                .disabled(!showsInputTrail)
             }
             Section("Shared Keyboard Profiles") {
                 if computers.keyboardProfiles.isEmpty {
@@ -243,6 +278,13 @@ private struct KeyboardAndMouseSettings: View {
                 renamed.name = name
                 computers.saveKeyboardProfile(renamed)
             }
+        )
+    }
+
+    private var trailColor: Binding<Color> {
+        Binding(
+            get: { Color(nsColor: NSColor(hex: inputTrailColor) ?? .systemOrange) },
+            set: { inputTrailColor = NSColor($0).hex }
         )
     }
 
