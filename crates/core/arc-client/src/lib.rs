@@ -538,6 +538,7 @@ pub struct HostMicrophoneCable {
     /// The side the host plays the microphone into.
     pub render_name: String,
     /// The side apps on the host record from, which users pick as their microphone there.
+    /// Empty for a cable that the host settings name by its render side alone.
     pub capture_name: String,
 }
 
