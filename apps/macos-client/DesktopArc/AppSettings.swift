@@ -73,6 +73,14 @@ enum AppSettings {
     static let displaysInSeparateWindows = "displaysInSeparateWindows"
     /// Path of the folder that receives files from remote computers, empty for the Downloads folder.
     static let fileReceiveFolder = "fileReceiveFolder"
+    /// Address of the broker of the account, with an optional #sha256= certificate fingerprint.
+    static let brokerURL = "brokerURL"
+    /// This Mac enrolled in the broker's account and connects at launch.
+    static let isSignedInToAccount = "isSignedInToAccount"
+    /// Raw value of an `AccountConnectionMode`.
+    static let accountConnectionMode = "accountConnectionMode"
+    /// HTTP proxy for the broker and for relays over TCP, empty for the system's proxy.
+    static let accountProxy = "accountProxy"
 
     /// The folder that receives files from remote computers.
     static var fileReceiveFolderURL: URL {
@@ -104,6 +112,10 @@ enum AppSettings {
             keepsCrashReports: false,
             displaysInSeparateWindows: false,
             fileReceiveFolder: "",
+            brokerURL: "",
+            isSignedInToAccount: false,
+            accountConnectionMode: AccountConnectionMode.automatic.rawValue,
+            accountProxy: "",
         ])
     }
 }
@@ -138,11 +150,18 @@ enum FullScreenMode: String, CaseIterable {
 struct SettingsView: View {
     let computers: ComputerStore
     let sync: ComputerSync
+    let account: AccountModel
 
     var body: some View {
         TabView {
             Tab("General", systemImage: "gearshape") {
                 GeneralSettings()
+            }
+            Tab("Account", systemImage: "person.crop.circle") {
+                AccountSettings(account: account)
+            }
+            Tab("Network", systemImage: "network") {
+                NetworkSettings(account: account)
             }
             Tab("Keyboard and Mouse", systemImage: "keyboard") {
                 KeyboardAndMouseSettings(computers: computers)
@@ -161,7 +180,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 500)
+        .frame(width: 640)
     }
 }
 

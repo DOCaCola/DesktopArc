@@ -11,10 +11,11 @@ final class ComputerListState {
 }
 
 /// A row of the computer list. Nearby hosts go by their names, which are
-/// unique on the local network.
+/// unique on the local network, and hosts of the account by their device IDs.
 private enum ListItem: Hashable {
     case saved(Computer.ID)
     case nearby(String)
+    case account(String)
 }
 
 /// How the computer list shows its computers.
@@ -33,6 +34,7 @@ private struct EditedComputers: Identifiable {
 struct ComputerListView: View {
     let computers: ComputerStore
     let nearby: NearbyComputers
+    let account: AccountModel
     let windows: SessionWindows
     @Bindable var state: ComputerListState
 
@@ -64,6 +66,12 @@ struct ComputerListView: View {
         }
         .onChange(of: nearby.hosts) { previous, current in
             markSeen(previous + current)
+        }
+        .onChange(of: account.hosts.isEmpty) { _, isEmpty in
+            // The Account filter leaves the sidebar with the account's last host.
+            if isEmpty, filter == .account {
+                filter = .all
+            }
         }
         .onDisappear {
             nearby.stop()
@@ -108,6 +116,11 @@ struct ComputerListView: View {
                     .tag(ComputerFilter.offline)
                     .help("Computers that do not answer on the local network")
             }
+            if !account.hosts.isEmpty {
+                Label("Account", systemImage: "person.crop.circle")
+                    .tag(ComputerFilter.account)
+                    .help("Computers of your account")
+            }
             if !tagTree.isEmpty {
                 Section("Tags") {
                     OutlineGroup(tagTree, children: \.children) { node in
@@ -137,12 +150,12 @@ struct ComputerListView: View {
         }
         .searchable(text: $searchText, placement: .toolbar, prompt: "Search or enter an address")
         .onSubmit(of: .search) {
-            if shownComputers.isEmpty, shownNearbyHosts.isEmpty, let address = typedAddress {
+            if shownItems.isEmpty, let address = typedAddress {
                 connect(to: address)
             }
         }
         .overlay {
-            if computers.computers.isEmpty, nearbyOnlyHosts.isEmpty, searchText.isEmpty {
+            if computers.computers.isEmpty, nearbyOnlyHosts.isEmpty, accountOnlyHosts.isEmpty, searchText.isEmpty {
                 ContentUnavailableView {
                     Label("No Computers", systemImage: "desktopcomputer")
                 } description: {
@@ -151,7 +164,7 @@ struct ComputerListView: View {
                     Button("Add Computer…") { edited = EditedComputers(computers: [newComputer()]) }
                     Button("Connect to Address…") { state.isConnectingToAddress = true }
                 }
-            } else if shownComputers.isEmpty, shownNearbyHosts.isEmpty, typedAddress == nil {
+            } else if shownItems.isEmpty, typedAddress == nil {
                 ContentUnavailableView("No Matching Computers", systemImage: "line.3.horizontal.decrease.circle")
             }
         }
@@ -205,6 +218,11 @@ struct ComputerListView: View {
                     ForEach(shownNearbyHosts, id: \.name, content: nearbyRow)
                 }
             }
+            if !shownAccountHosts.isEmpty {
+                Section("Account") {
+                    ForEach(shownAccountHosts, id: \.deviceId, content: accountRow)
+                }
+            }
         }
         .contextMenu(forSelectionType: ListItem.self) { items in
             menu(for: items)
@@ -233,6 +251,15 @@ struct ComputerListView: View {
                         ForEach(shownNearbyHosts, id: \.name) { host in
                             tile(.nearby(host.name), name: host.name, iconName: platformIconName(host.platform.map(Platform.init))) {
                                 newerClientMarker(for: host)
+                            }
+                        }
+                    }
+                }
+                if !shownAccountHosts.isEmpty {
+                    iconSection("Account") {
+                        ForEach(shownAccountHosts, id: \.deviceId) { host in
+                            tile(.account(host.deviceId), name: host.name, iconName: platformIconName(host.platform.map(Platform.init))) {
+                                accountMarker(for: host)
                             }
                         }
                     }
@@ -289,12 +316,14 @@ struct ComputerListView: View {
     /// The items in the order the list shows them.
     private var shownItems: [ListItem] {
         shownComputers.map { ListItem.saved($0.id) } + shownNearbyHosts.map { ListItem.nearby($0.name) }
+            + shownAccountHosts.map { ListItem.account($0.deviceId) }
     }
 
     @ViewBuilder
     private func menu(for items: Set<ListItem>) -> some View {
         let chosen = savedComputers(in: items)
         let hosts = nearbyHosts(in: items)
+        let accountHosts = accountHosts(in: items)
         let connected = chosen.filter { windows.sessionComputerIDs.contains($0.id) }
         if !items.isEmpty {
             Button("Connect") { connect(items) }
@@ -311,8 +340,11 @@ struct ComputerListView: View {
                 }
             }
         }
-        if !hosts.isEmpty {
-            Button("Add to Computers") { hosts.forEach(add) }
+        if !hosts.isEmpty || !accountHosts.isEmpty {
+            Button("Add to Computers") {
+                hosts.forEach(add)
+                accountHosts.forEach(add)
+            }
         }
         if !chosen.isEmpty {
             let areFavorites = chosen.allSatisfy { $0.isFavorite == true }
@@ -329,7 +361,10 @@ struct ComputerListView: View {
     }
 
     private func savedRow(_ computer: Computer) -> some View {
-        ComputerRow(name: computer.name, address: HostAddress(host: computer.address, port: computer.port), iconName: computer.iconName) {
+        let detail = computer.address.isEmpty
+            ? "Through your account"
+            : HostAddress(host: computer.address, port: computer.port).text
+        return ComputerRow(name: computer.name, detail: detail, iconName: computer.iconName) {
             presenceMarker(for: computer)
             if let lastConnected = computer.lastConnected {
                 Text(lastConnected, format: .relative(presentation: .named))
@@ -343,13 +378,21 @@ struct ComputerListView: View {
 
     private func nearbyRow(_ host: NearbyHostInfo) -> some View {
         let address = HostAddress(host: host.connectAddress, port: host.port)
-        return ComputerRow(name: host.name, address: address, iconName: platformIconName(host.platform.map(Platform.init))) {
+        return ComputerRow(name: host.name, detail: address.text, iconName: platformIconName(host.platform.map(Platform.init))) {
             newerClientMarker(for: host)
         }
         .tag(ListItem.nearby(host.name))
     }
 
-    /// Whether the computer answers on the local network, or when it last did.
+    private func accountRow(_ host: AccountHost) -> some View {
+        ComputerRow(name: host.name, detail: "Through your account", iconName: platformIconName(host.platform.map(Platform.init))) {
+            accountMarker(for: host)
+        }
+        .tag(ListItem.account(host.deviceId))
+    }
+
+    /// Whether the computer answers on the local network, or when it last
+    /// did, and whether it is online in the account.
     @ViewBuilder
     private func presenceMarker(for computer: Computer) -> some View {
         if let host = nearby.host(matching: computer) {
@@ -362,6 +405,36 @@ struct ComputerListView: View {
                 .foregroundStyle(.tertiary)
                 .help("Last seen on the local network \(lastSeen.formatted(.relative(presentation: .named)))")
                 .accessibilityLabel("Not on the local network")
+        }
+        if let host = account.host(matching: computer) {
+            accountMarker(for: host)
+        }
+    }
+
+    /// Whether the host is online in the account, who is in its session,
+    /// or when it was last online.
+    @ViewBuilder
+    private func accountMarker(for host: AccountHost) -> some View {
+        if host.online {
+            if host.userCount > 0 {
+                Label("\(host.userCount)", systemImage: "person.2")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .help(host.users.isEmpty
+                        ? "\(host.userCount) in a session"
+                        : "In a session: \(host.users.formatted(.list(type: .and)))")
+            }
+            Image(systemName: "person.crop.circle.badge.checkmark")
+                .foregroundStyle(.green)
+                .help("Online in your account")
+                .accessibilityLabel("Online in your account")
+        } else {
+            Image(systemName: "person.crop.circle")
+                .foregroundStyle(.tertiary)
+                .help(host.lastSeen.map {
+                    "Last online in your account \(Date(timeIntervalSince1970: TimeInterval($0)).formatted(.relative(presentation: .named)))"
+                } ?? "Offline in your account")
+                .accessibilityLabel("Offline in your account")
         }
     }
 
@@ -391,7 +464,7 @@ struct ComputerListView: View {
     private var shownComputers: [Computer] {
         let filter = filter ?? .all
         let filtered = computers.computers.filter { computer in
-            filter.includes(computer, nearby: nearby, sessions: windows)
+            filter.includes(computer, nearby: nearby, account: account, sessions: windows)
                 && (searchText.isEmpty || computer.name.localizedStandardContains(searchText)
                     || computer.address.localizedStandardContains(searchText))
         }
@@ -410,6 +483,23 @@ struct ComputerListView: View {
         return nearbyOnlyHosts.filter { host in
             host.name.localizedStandardContains(searchText) || host.addresses.contains { $0.localizedStandardContains(searchText) }
         }
+    }
+
+    /// Hosts of the account that match no saved computer and no nearby
+    /// host, which show them themselves.
+    private var accountOnlyHosts: [AccountHost] {
+        let savedFingerprints = Set(computers.computers.compactMap(\.pinnedFingerprint))
+        let savedIDs = Set(computers.computers.compactMap(\.hostID))
+        let nearbyIDs = Set(nearby.hosts.compactMap(\.id))
+        return account.hosts.filter { host in
+            !savedFingerprints.contains(host.fingerprint) && !savedIDs.contains(host.shortId) && !nearbyIDs.contains(host.shortId)
+        }
+    }
+
+    private var shownAccountHosts: [AccountHost] {
+        guard (filter ?? .all).includesAccountHosts else { return [] }
+        guard !searchText.isEmpty else { return accountOnlyHosts }
+        return accountOnlyHosts.filter { $0.name.localizedStandardContains(searchText) }
     }
 
     /// The search text as an address, unless it is the address of a saved computer.
@@ -432,6 +522,11 @@ struct ComputerListView: View {
         nearby.hosts.filter { items.contains(.nearby($0.name)) }
     }
 
+    /// The hosts of the account among the items, in list order.
+    private func accountHosts(in items: Set<ListItem>) -> [AccountHost] {
+        account.hosts.filter { items.contains(.account($0.deviceId)) }
+    }
+
     private func newComputer() -> Computer {
         Computer(name: "", address: "", port: HostAddress.defaultPort)
     }
@@ -441,6 +536,7 @@ struct ComputerListView: View {
     private func connect(_ items: Set<ListItem>, asTabs: Bool = false) {
         let sessions = savedComputers(in: items).map { ($0, true) }
             + nearbyHosts(in: items).map { ($0.computer(saving: false), false) }
+            + accountHosts(in: items).map { ($0.computer, false) }
         for (computer, isSaved) in sessions {
             if asTabs {
                 windows.connectInNewTab(to: computer, isSaved: isSaved)
@@ -452,6 +548,10 @@ struct ComputerListView: View {
 
     private func add(_ host: NearbyHostInfo) {
         computers.save(host.computer(saving: true))
+    }
+
+    private func add(_ host: AccountHost) {
+        computers.save(host.computer)
     }
 
     private func setFavorite(_ isFavorite: Bool, for chosen: [Computer]) {
@@ -1016,7 +1116,8 @@ private struct ComputerTile<Marker: View>: View {
 /// A computer with an icon for its platform, its name and address, and an accessory at the end.
 private struct ComputerRow<Accessory: View>: View {
     let name: String
-    let address: HostAddress
+    /// The address, or how the list reaches the computer.
+    let detail: String
     let iconName: String
     @ViewBuilder let accessory: Accessory
 
@@ -1030,7 +1131,7 @@ private struct ComputerRow<Accessory: View>: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(name)
                     .font(.headline)
-                Text(verbatim: address.text)
+                Text(verbatim: detail)
                     .foregroundStyle(.secondary)
             }
             Spacer()

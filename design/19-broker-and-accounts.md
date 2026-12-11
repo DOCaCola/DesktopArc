@@ -27,7 +27,7 @@ Every device in an account is a client or a host with the device key it already 
 | `device_id` | Random 128-bit ID that the broker assigns at enrollment |
 | `key` | The device's P-256 public key as an uncompressed SEC1 point, which never changes for a record |
 | `role` | `host` or `client` |
-| `name`, `platform` | From the device, updated at each connection |
+| `name`, `platform` | From the device, updated at each connection. The platform is `windows` or `macos` |
 | `last_seen` | The end of the device's last broker connection |
 
 A host whose key changes, after a reinstall that lost the key, enrolls as a new device, and the user removes the old record. The broker never replaces the key of a record. A client pins each host's key by its device ID, and a key that differs from the pin ends the connection with the host key warning that direct mode shows ([05](05-connectivity-and-protocol.md)). A broker that hands out a different key for a known host therefore cannot go unnoticed.
