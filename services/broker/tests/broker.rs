@@ -42,7 +42,7 @@ async fn start() -> Broker {
         r#"
 listen = "{address}"
 public_url = "{origin}/"
-database = "{database}"
+database = '{database}'
 
 [relays]
 urls = ["turn:turn.example.com:3478?transport=udp"]

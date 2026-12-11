@@ -51,11 +51,11 @@ fn start_broker(runtime: &tokio::runtime::Runtime, directory: &Path) -> String {
         r#"
 listen = "127.0.0.1:{port}"
 public_url = "https://127.0.0.1:{port}/"
-database = "{database}"
+database = '{database}'
 
 [tls]
-certificate = "{certificate}"
-key = "{key}"
+certificate = '{certificate}'
+key = '{key}'
 "#,
         database = directory.join("broker.sqlite").display(),
         certificate = certificate.display(),
