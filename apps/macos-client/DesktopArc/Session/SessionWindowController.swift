@@ -230,8 +230,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// A virtual display follows the window once its size stayed the same this long.
     private static let resizeDelay = Duration.milliseconds(500)
     private var pendingResize: Task<Void, Never>?
-    /// The size of the last virtual display request.
-    private var virtualDisplaySize: VirtualDisplaySize?
+    /// The displays of the last virtual display request, empty while the session shows host monitors.
+    private var virtualDisplays: [PlacedVirtualDisplay] = []
     /// Windows of the host displays after the first, while they show in windows of their own.
     private var displayWindows: [DisplayWindowController] = []
     /// The banner that counts down to the end the host announced, and its countdown.
@@ -299,6 +299,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             restoreFrame()
         }
         followKeyboardSettings()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(screensDidChange),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
         connectToComputer()
     }
 
@@ -384,7 +390,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         showStatus(connectingStatus)
         wakeButton.isHidden = true
         self.route = route
-        virtualDisplaySize = nil
+        virtualDisplays = []
         stopClipboard()
         let keyPath: String
         do {
@@ -1527,39 +1533,76 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     func selectDisplays(_ monitorIndexes: [UInt32]) {
         menuState.shownMonitors = monitorIndexes
         menuState.showsVirtualDisplay = false
-        virtualDisplaySize = nil
+        virtualDisplays = []
         displayPopUp.selectItem(withTag: monitorIndexes.count > 1 ? Self.allDisplaysTag : Int(monitorIndexes[0]))
         session?.requestHostDisplays(monitorIndexes: monitorIndexes)
     }
 
-    /// Streams one virtual display of the size the settings choose, while
-    /// the host's monitors stay dark. The host turns them back on when the
-    /// session ends or streams them again.
+    /// Streams the virtual displays the settings choose, while the host's
+    /// monitors stay dark. The host turns them back on when the session
+    /// ends or streams them again.
     private func requestVirtualDisplay() {
-        guard let size = currentVirtualDisplaySize(), size != virtualDisplaySize else { return }
-        Self.logger.notice("Virtual display \(size.width) × \(size.height) at \(size.scalePercent)%, \(size.refreshMhz) mHz")
+        guard let displays = currentVirtualDisplays(), displays != virtualDisplays else { return }
+        for display in displays {
+            let size = display.size
+            Self.logger.notice(
+                "Virtual display \(size.width) × \(size.height) at \(display.x),\(display.y), \(size.scalePercent)%, \(size.refreshMhz) mHz"
+            )
+        }
         menuState.shownMonitors = []
         menuState.showsVirtualDisplay = true
-        virtualDisplaySize = size
+        virtualDisplays = displays
         displayPopUp.selectItem(withTag: Self.virtualDisplayTag)
-        session?.requestVirtualDisplay(size: size, keepAfterDisconnect: menuState.display.keepsVirtualDisplay ?? false)
+        session?.requestVirtualDisplays(displays: displays, keepAfterDisconnect: menuState.display.keepsVirtualDisplay ?? false)
     }
 
-    /// The virtual display for the window's screen and the settings, in
-    /// pixels of that screen. Design document 04 sizes it by the video area.
-    private func currentVirtualDisplaySize() -> VirtualDisplaySize? {
+    /// The virtual displays for the window's screen and the settings, in
+    /// pixels of the Mac screens. Design document 04 sizes a display by the video area.
+    private func currentVirtualDisplays() -> [PlacedVirtualDisplay]? {
         guard let offer = menuState.virtualDisplayOffer, let screen = window?.screen else { return nil }
-        let scale = screen.backingScaleFactor
-        let pixels: CGSize = switch menuState.display.resolution {
+        let pixels: CGSize
+        switch menuState.display.resolution {
         case .matchWindow:
-            CGSize(width: arrangementView.bounds.width * scale, height: arrangementView.bounds.height * scale)
+            let scale = screen.backingScaleFactor
+            pixels = CGSize(width: arrangementView.bounds.width * scale, height: arrangementView.bounds.height * scale)
         case .matchScreen:
-            CGSize(width: screen.frame.width * scale, height: (screen.frame.height - screen.safeAreaInsets.top) * scale)
+            pixels = Self.fullScreenPixels(of: screen)
+        case .matchAllScreens:
+            return matchedScreenDisplays(offer: offer)
         case .fixed(let width, let height):
-            CGSize(width: width, height: height)
+            pixels = CGSize(width: width, height: height)
         }
+        return [PlacedVirtualDisplay(size: virtualDisplaySize(pixels: pixels, screen: screen, offer: offer), x: 0, y: 0)]
+    }
+
+    /// One display per Mac screen in the order of `NSScreen.screens`, so
+    /// the main screen's display becomes the host's primary display and
+    /// Full Screen on All Mac Screens puts each display on its own screen.
+    /// The host places them side by side from left to right as the Mac
+    /// screens are, all with their tops at the same height.
+    private func matchedScreenDisplays(offer: VirtualDisplayOffer) -> [PlacedVirtualDisplay] {
+        let screens = Array(NSScreen.screens.prefix(min(Int(offer.maxDisplays), Self.maxDisplays)))
+        let sizes = screens.map { virtualDisplaySize(pixels: Self.fullScreenPixels(of: $0), screen: $0, offer: offer) }
+        var positions = [Int32](repeating: 0, count: screens.count)
+        var nextX: Int32 = 0
+        for position in screens.indices.sorted(by: { screens[$0].frame.minX < screens[$1].frame.minX }) {
+            positions[position] = nextX
+            nextX += Int32(sizes[position].width)
+        }
+        return zip(sizes, positions).map { PlacedVirtualDisplay(size: $0, x: $1, y: 0) }
+    }
+
+    /// The pixels of a full-screen window on this screen, below the camera housing.
+    private static func fullScreenPixels(of screen: NSScreen) -> CGSize {
+        let scale = screen.backingScaleFactor
+        return CGSize(width: screen.frame.width * scale, height: (screen.frame.height - screen.safeAreaInsets.top) * scale)
+    }
+
+    /// A virtual display of these pixels with the settings' scale and the
+    /// settings' refresh rate or that of the screen it shows on.
+    private func virtualDisplaySize(pixels: CGSize, screen: NSScreen, offer: VirtualDisplayOffer) -> VirtualDisplaySize {
         // The host rounds odd sizes down to even ones.
-        return VirtualDisplaySize(
+        VirtualDisplaySize(
             width: UInt32(pixels.width) & ~1,
             height: UInt32(pixels.height) & ~1,
             refreshMhz: UInt32((menuState.display.refreshRate ?? screen.maximumFramesPerSecond) * 1000),
@@ -1630,15 +1673,20 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     /// Shows the streamed displays in this window the way the host arranges
-    /// its monitors, or the first here and each further one in a window of
-    /// its own, as the settings choose.
+    /// its monitors or the session placed its virtual displays, or the
+    /// first here and each further one in a window of its own, as the settings choose.
     private func placeDisplays(count: Int) {
         let separate = UserDefaults.standard.bool(forKey: AppSettings.displaysInSeparateWindows) && count > 1
-        arrangementView.arrangement = separate ? [] : menuState.shownMonitors.compactMap { index in
-            menuState.monitors.first { $0.index == index }.map {
-                CGRect(x: Int($0.x), y: Int($0.y), width: Int($0.width), height: Int($0.height))
+        let rects = virtualDisplays.isEmpty
+            ? menuState.shownMonitors.compactMap { index in
+                menuState.monitors.first { $0.index == index }.map {
+                    CGRect(x: Int($0.x), y: Int($0.y), width: Int($0.width), height: Int($0.height))
+                }
             }
-        }
+            : virtualDisplays.map {
+                CGRect(x: Int($0.x), y: Int($0.y), width: Int($0.size.width), height: Int($0.size.height))
+            }
+        arrangementView.arrangement = separate ? [] : rects
         let windowCount = separate ? count - 1 : 0
         guard displayWindows.count != windowCount else { return }
         closeDisplayWindows()
@@ -1973,6 +2021,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     func windowDidChangeScreen(_ notification: Notification) {
         applyVideoSettings()
         // Another screen may have another scale or refresh rate.
+        if menuState.showsVirtualDisplay {
+            requestVirtualDisplay()
+        }
+    }
+
+    /// Virtual displays that match Mac screens follow their sizes and number.
+    @objc private func screensDidChange(_ notification: Notification) {
         if menuState.showsVirtualDisplay {
             requestVirtualDisplay()
         }

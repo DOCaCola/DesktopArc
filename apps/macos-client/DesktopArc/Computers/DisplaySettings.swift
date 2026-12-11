@@ -6,8 +6,8 @@ import SwiftUI
 enum DisplayModeSetting: String, Codable, CaseIterable {
     /// The host's own monitors, one or all of them.
     case hostDisplays
-    /// One virtual display sized for this Mac, while the host's monitors
-    /// stay dark, which keeps the session private.
+    /// Virtual displays sized for this Mac, while the host's monitors stay
+    /// dark, which keeps the session private.
     case virtualDisplay
 
     var title: String {
@@ -24,6 +24,10 @@ enum VirtualResolution: Codable, Hashable {
     case matchWindow
     /// A full-screen window on the screen the session window is on.
     case matchScreen
+    /// One display per Mac screen, each the size of a full-screen window
+    /// there, as many as the host creates. The main screen's display
+    /// becomes the host's primary display.
+    case matchAllScreens
     /// A size in pixels.
     case fixed(width: Int, height: Int)
 
@@ -42,6 +46,7 @@ enum VirtualResolution: Codable, Hashable {
         switch self {
         case .matchWindow: "Match Window"
         case .matchScreen: "Match Screen"
+        case .matchAllScreens: "One per Mac Screen"
         case .fixed(let width, let height): "\(width) × \(height)"
         }
     }
@@ -79,6 +84,7 @@ struct DisplaySettingsPickers: View {
         Picker("Virtual Display Size", selection: $settings.resolution) {
             Text(VirtualResolution.matchWindow.title).tag(VirtualResolution.matchWindow)
             Text(VirtualResolution.matchScreen.title).tag(VirtualResolution.matchScreen)
+            Text(VirtualResolution.matchAllScreens.title).tag(VirtualResolution.matchAllScreens)
             Divider()
             ForEach(resolutionChoices, id: \.self) { resolution in
                 Text(resolution.title).tag(resolution)

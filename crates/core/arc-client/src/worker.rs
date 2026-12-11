@@ -1406,6 +1406,7 @@ fn client_screen(screen: &ClientScreenInfo) -> ClientScreen {
 fn virtual_display_offer(offer: &DisplayOffer) -> Option<VirtualDisplayOffer> {
     let offered = offer.modes.contains(&(DisplayMode::VirtualDisplaysOnly as i32)) && offer.max_virtual_displays > 0;
     offered.then_some(VirtualDisplayOffer {
+        max_displays: offer.max_virtual_displays,
         max_width: offer.max_virtual_width,
         max_height: offer.max_virtual_height,
         default_scale_percent: offer.default_scale_percent,

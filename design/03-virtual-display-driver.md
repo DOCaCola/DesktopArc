@@ -68,7 +68,7 @@ sequenceDiagram
     S->>V: Disable Root\MttVDD
 ```
 
-1. The client sends its display request with the display mode, the sizing of the virtual displays, matched or fixed, and each virtual display's width, height, refresh rate, scale, and position.
+1. The client sends its display request with the display mode, the sizing of the virtual displays, matched or fixed, and each virtual display's width, height, refresh rate, scale, and position. The display offer tells the client how many virtual displays the host creates, four on Windows hosts, and the first display of the request becomes primary. The Mac client's size choice One per Mac Screen asks for one display per Mac screen, each the size of a full-screen window there, with the main screen's display first and the displays side by side from left to right as the Mac screens are.
 2. The agent saves the current display topology to `%ProgramData%\DesktopArc\display-restore.json`.
 3. The service writes the monitor count, the mode catalog, the render GPU, and the options to the settings file.
 4. The service enables the device node and waits for the monitors to arrive.

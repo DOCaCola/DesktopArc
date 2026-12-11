@@ -32,8 +32,9 @@ use arc_client::{
     ClipboardOptions, CodecPreference, ColorFormat, CursorImage, CursorPlacement, DecoderFormat, EnrollmentCode,
     EnrollmentDelegate, FileOptions, FileTransferId, FileTransferUpdate, GamepadFeedback, GamepadInfo, GamepadInput,
     GamepadKind, HostAudioEndpoint, HostFileList, HostMicrophoneCable, LockKeyState, ParticipantPlacement,
-    QualityPreference, SessionDelegate, SessionEndWarningReason, SessionParticipant, SessionState, SpeakerLayout,
-    StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplaySize, device_fingerprint,
+    PlacedVirtualDisplay, QualityPreference, SessionDelegate, SessionEndWarningReason, SessionParticipant,
+    SessionState, SpeakerLayout, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings,
+    VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_FILE_LIST, MIME_TEXT};
 use clap::Parser;
@@ -125,12 +126,14 @@ struct Args {
     /// place of the host's default.
     #[arg(long, requires = "sound")]
     sound_endpoint: Option<String>,
-    /// Streams one virtual display of this size, such as 1920x1080, in
-    /// place of host monitors. Needs the virtual display driver on the host.
-    #[arg(long, value_parser = parse_size, conflicts_with = "monitors")]
-    virtual_display: Option<(u32, u32)>,
-    /// Asks the host to keep the --virtual-display after the probe disconnects.
-    #[arg(long, requires = "virtual_display")]
+    /// Streams a virtual display of this size, such as 1920x1080, in place
+    /// of host monitors. Repeats for several displays side by side from
+    /// left to right, the first one primary. Needs the virtual display
+    /// driver on the host.
+    #[arg(long = "virtual-display", value_parser = parse_size, conflicts_with = "monitors")]
+    virtual_displays: Vec<(u32, u32)>,
+    /// Asks the host to keep the --virtual-display displays after the probe disconnects.
+    #[arg(long, requires = "virtual_displays")]
     keep_virtual_display: bool,
     /// Puts this text on the host's clipboard after the sign-in.
     #[arg(long)]
@@ -644,12 +647,21 @@ fn main() -> anyhow::Result<()> {
                         if monitor.primary { ", primary" } else { "" }
                     );
                 }
-                match args.virtual_display {
-                    Some((width, height)) => session.request_virtual_display(
-                        Some(VirtualDisplaySize { width, height, refresh_mhz: 0, scale_percent: 100 }),
-                        args.keep_virtual_display,
-                    ),
-                    None => session.request_host_displays(args.monitors.clone()),
+                if args.virtual_displays.is_empty() {
+                    session.request_host_displays(args.monitors.clone());
+                } else {
+                    let mut x = 0;
+                    let displays = args
+                        .virtual_displays
+                        .iter()
+                        .map(|&(width, height)| {
+                            let size = VirtualDisplaySize { width, height, refresh_mhz: 0, scale_percent: 100 };
+                            let display = PlacedVirtualDisplay { size, x, y: 0 };
+                            x += width as i32;
+                            display
+                        })
+                        .collect();
+                    session.request_virtual_displays(displays, args.keep_virtual_display);
                 }
             }
             SessionState::Streaming { displays, notice } => {
