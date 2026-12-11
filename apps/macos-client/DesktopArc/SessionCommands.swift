@@ -125,6 +125,8 @@ private struct SessionMenu: View {
             .disabled(!isStreaming || state?.isSaved != false)
         Button("Remove My Access…") { session?.confirmRemoveMyAccess() }
             .disabled(!isStreaming || state?.isPaired != true)
+        Button("Save Host Logs…") { session?.saveHostLogs() }
+            .disabled(!isStreaming)
         Button("Disconnect") { session?.close() }
             .keyboardShortcut("w", modifiers: appShortcutModifiers)
             .disabled(session == nil)
