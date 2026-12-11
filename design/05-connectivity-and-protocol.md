@@ -182,7 +182,7 @@ One peer connection with BUNDLE carries the whole session over a single UDP flow
 | `cursor-pos` | Unordered, no retransmissions | Host cursor position and visibility, with the sequence number of the last applied pointer record |
 | `clipboard` | Reliable, ordered | Clipboard offers, requests, and data chunks ([12](12-clipboard.md)) |
 | `gamepad` | Unordered, no retransmissions | Controller state records and feedback such as rumble, Phase 4 or later ([11](11-keyboard-cursor-and-game-mode.md)) |
-| `file-*` | Reliable, ordered, one channel per transfer | File transfer, Phase 4 |
+| `files` | Reliable, ordered | File transfer offers, chunks, acknowledgments, and hashes, one transfer at a time, Phase 4 ([16](16-file-transfer.md)) |
 
 Button and wheel records carry their own coordinates, so a click lands in the right place even when an earlier motion record was lost.
 
