@@ -1,0 +1,25 @@
+# Configuration of arc-broker, design document 19.
+listen = "0.0.0.0:443"
+# The address devices use, which is also the origin that devices sign.
+public_url = "https://broker.example.com"
+database = "/var/lib/arc-broker/broker.sqlite"
+# "open" lets people create accounts on the sign-in page.
+registration = "closed"
+
+# Leave out [tls] behind a TLS front end. "arc-broker certificate" writes a
+# self-signed pair and prints the fingerprint that devices pin as
+# https://broker.example.com/#sha256=<fingerprint>.
+[tls]
+certificate = "/etc/arc-broker/certificate.pem"
+key = "/etc/arc-broker/key.pem"
+
+# STUN and TURN servers. The secret matches coturn's static-auth-secret with
+# use-auth-secret. Leave out [relays] for a broker without relays.
+[relays]
+urls = [
+    "stun:turn.example.com:3478",
+    "turn:turn.example.com:3478?transport=udp",
+    "turn:turn.example.com:3478?transport=tcp",
+    "turns:turn.example.com:443?transport=tcp",
+]
+secret = "change me"

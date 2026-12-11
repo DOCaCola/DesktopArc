@@ -1,0 +1,40 @@
+[package]
+name = "arc-broker"
+description = "DesktopArc broker: accounts, enrollment, presence, and signaling between devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-broker-proto.workspace = true
+arc-identity.workspace = true
+argon2 = { version = "0.5", features = ["std"] }
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "query", "tokio", "ws"] }
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+clap.workspace = true
+data-encoding.workspace = true
+futures-util.workspace = true
+hmac = "0.12"
+rand.workspace = true
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1 = "0.10"
+sha2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies.tower]
+version = "0.5"
+features = ["util"]
