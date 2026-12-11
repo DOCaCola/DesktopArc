@@ -26,6 +26,12 @@ final class SessionMenuState {
     init(isSaved: Bool) {
         self.isSaved = isSaved
     }
+
+    /// The key layout the session applies, known once the host answered.
+    var keyLayout: Platform? {
+        guard let hostPlatform, let keyboard else { return nil }
+        return keyboard.layout(host: hostPlatform)
+    }
 }
 
 /// A sign-in the window started without the sign-in sheet.
@@ -162,9 +168,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         )
         let session = ClientSession.connect(config: config, delegate: SessionEvents(controller: self))
         Self.logger.notice("Session \(session.id()) connecting")
-        if let keyboard = computer.keyboard {
-            session.setKeyboardProfile(profile: keyboard.profile)
-        }
         // The decoder lives as long as this controller, which removes the
         // sink before it lets go of the session.
         arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoder).toOpaque())
@@ -298,8 +301,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func awaitSignIn(host: HostIdentity, options: [SignInOption]) {
         computer.pinnedFingerprint = host.fingerprint
         computer.hostID = host.shortId
+        computer.platform = Platform(host.platform)
         menuState.hostPlatform = host.platform
-        menuState.keyboard = computer.keyboard ?? KeyboardSettings(defaultKeyboardProfile(host: host.platform))
+        let keyboard = computer.keyboard ?? KeyboardSettings()
+        menuState.keyboard = keyboard
+        // The profile depends on the host's platform, and keys reach the host only once video runs.
+        session?.setKeyboardProfile(profile: keyboard.profile(host: host.platform))
         menuState.sendKeys = sendKeysMenu(host: host.platform)
         fillSendKeysMenu()
         if computer.isPaired, options.contains(.pairedDevice) {
@@ -469,10 +476,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     /// Applies the settings to the session and keeps them for the computer.
+    /// The Session menu offers this once the host answered.
     func setKeyboard(_ settings: KeyboardSettings) {
+        guard let hostPlatform = menuState.hostPlatform else { return }
         menuState.keyboard = settings
         computer.keyboard = settings
-        session?.setKeyboardProfile(profile: settings.profile)
+        session?.setKeyboardProfile(profile: settings.profile(host: hostPlatform))
         if menuState.isSaved {
             save(computer)
         }

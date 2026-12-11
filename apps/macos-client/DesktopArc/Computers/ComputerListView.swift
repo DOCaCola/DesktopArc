@@ -182,7 +182,21 @@ private struct ComputerEditor: View {
     @State var computer: Computer
     let onSave: (Computer) -> Void
 
+    @State private var keyboard: KeyboardSettings
+    /// The mapping in the editor sheet, a new one without an existing mapping.
+    @State private var editedMapping: EditedMapping?
     @Environment(\.dismiss) private var dismiss
+
+    init(computer: Computer, onSave: @escaping (Computer) -> Void) {
+        _computer = State(initialValue: computer)
+        _keyboard = State(initialValue: computer.keyboard ?? KeyboardSettings())
+        self.onSave = onSave
+    }
+
+    /// Names target keys for the host's platform, or for Windows before the first sign-in.
+    private var host: Platform {
+        computer.platform ?? .windows
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -191,13 +205,28 @@ private struct ComputerEditor: View {
                 TextField("Port", value: $computer.port, format: .number.grouping(.never))
                 TextField("Name", text: $computer.name, prompt: Text("Same as the address"))
                 Section("Keyboard") {
-                    Picker("Key layout", selection: keyLayout) {
-                        Text("Automatic").tag(KeyboardSettings.Layout?.none)
-                        Text("Mac (Control, Option, Command)").tag(KeyboardSettings.Layout?.some(.mac))
-                        Text("Windows (Ctrl, Win, Alt)").tag(KeyboardSettings.Layout?.some(.windows))
+                    Picker("Key layout", selection: $keyboard.layout) {
+                        Text("Automatic").tag(Platform?.none)
+                        Text("Mac (Control, Option, Command)").tag(Platform?.some(.mac))
+                        Text("Windows (Ctrl, Win, Alt)").tag(Platform?.some(.windows))
                     }
-                    Toggle("Convert Mac shortcuts such as Command+C on Windows hosts", isOn: convertsShortcuts)
-                        .disabled(computer.keyboard?.layout != .mac)
+                    Toggle("Convert Mac shortcuts such as Command+C on Windows hosts", isOn: $keyboard.convertsShortcuts)
+                        .disabled(keyboard.layout == .windows)
+                }
+                Section("Key Mappings") {
+                    ForEach(keyboard.mappings) { mapping in
+                        HStack {
+                            Text(mapping.title(host: host))
+                            Spacer()
+                            Button("Edit…") { editedMapping = EditedMapping(mapping: mapping) }
+                            Button("Remove", systemImage: "minus.circle") {
+                                keyboard.mappings.removeAll { $0.id == mapping.id }
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    Button("Add Key Mapping…") { editedMapping = EditedMapping(mapping: nil) }
                 }
             }
             .formStyle(.grouped)
@@ -214,41 +243,36 @@ private struct ComputerEditor: View {
             }
             .padding()
         }
-        .frame(width: 400)
+        .frame(width: 460)
+        .sheet(item: $editedMapping) { edited in
+            KeyMappingEditor(mapping: edited.mapping, host: host) { mapping in
+                if let index = keyboard.mappings.firstIndex(where: { $0.id == mapping.id }) {
+                    keyboard.mappings[index] = mapping
+                } else {
+                    keyboard.mappings.append(mapping)
+                }
+            }
+        }
     }
 
     private var address: String {
         computer.address.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Automatic leaves the computer without settings, so sessions use the
-    /// default profile for the host's platform.
-    private var keyLayout: Binding<KeyboardSettings.Layout?> {
-        Binding(
-            get: { computer.keyboard?.layout },
-            set: { layout in
-                computer.keyboard = layout.map {
-                    KeyboardSettings(layout: $0, convertsShortcuts: computer.keyboard?.convertsShortcuts ?? true)
-                }
-            }
-        )
-    }
-
-    /// Automatic converts shortcuts on Windows hosts.
-    private var convertsShortcuts: Binding<Bool> {
-        Binding(
-            get: { computer.keyboard?.convertsShortcuts ?? true },
-            set: { computer.keyboard?.convertsShortcuts = $0 }
-        )
-    }
-
     private func save() {
         var saved = computer
         saved.address = address
+        saved.keyboard = keyboard
         saved.name = computer.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if saved.name.isEmpty {
             saved.name = address
         }
         onSave(saved)
     }
+}
+
+/// The mapping in the key mapping sheet, nil for a new one.
+private struct EditedMapping: Identifiable {
+    let id = UUID()
+    let mapping: KeyMapping?
 }

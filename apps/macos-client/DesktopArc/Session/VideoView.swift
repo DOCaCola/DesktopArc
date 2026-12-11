@@ -323,8 +323,7 @@ final class VideoView: NSView {
     }
 
     private func sendKey(_ keyCode: UInt16, down: Bool, to session: ClientSession) {
-        let isoKeyboard = KBGetLayoutType(Int16(LMGetKbdType())) == PhysicalKeyboardLayoutType(kKeyboardISO)
-        if let usage = macKeyUsage(keyCode: keyCode, isoKeyboard: isoKeyboard) {
+        if let usage = MacKeyboard.usage(forKeyCode: keyCode) {
             session.sendKey(usage: usage, down: down)
         }
     }

@@ -68,12 +68,12 @@ private struct SessionMenu: View {
         .disabled(!isStreaming)
         Divider()
         Picker("Key Layout", selection: keyLayout) {
-            Text("Mac (Control, Option, Command)").tag(KeyboardSettings.Layout.mac)
-            Text("Windows (Ctrl, Win, Alt)").tag(KeyboardSettings.Layout.windows)
+            Text("Mac (Control, Option, Command)").tag(Platform.mac)
+            Text("Windows (Ctrl, Win, Alt)").tag(Platform.windows)
         }
-        .disabled(state?.keyboard == nil)
+        .disabled(state?.keyLayout == nil)
         Toggle("Convert Mac Shortcuts", isOn: convertsShortcuts)
-            .disabled(state?.keyboard?.layout != .mac || state?.hostPlatform != .windows)
+            .disabled(state?.keyLayout != .mac || state?.hostPlatform != .windows)
         Divider()
         Button("Add to Computers") { session?.addToComputers() }
             .disabled(!isStreaming || state?.isSaved != false)
@@ -89,9 +89,9 @@ private struct SessionMenu: View {
         )
     }
 
-    private var keyLayout: Binding<KeyboardSettings.Layout> {
+    private var keyLayout: Binding<Platform> {
         Binding(
-            get: { state?.keyboard?.layout ?? .mac },
+            get: { state?.keyLayout ?? .mac },
             set: { layout in
                 guard let session, var keyboard = session.menuState.keyboard else { return }
                 keyboard.layout = layout

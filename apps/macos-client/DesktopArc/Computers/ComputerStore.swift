@@ -4,36 +4,66 @@ import Foundation
 import Observation
 import os
 
-/// Keyboard settings the user chose for a computer, applied as its keyboard profile.
+/// A host's platform, and the key layout of that platform's keyboards.
+enum Platform: String, Codable {
+    case mac
+    case windows
+
+    init(_ platform: HostPlatform) {
+        self = switch platform {
+        case .mac: .mac
+        case .windows: .windows
+        }
+    }
+
+    init(_ layout: KeyLayout) {
+        self = switch layout {
+        case .mac: .mac
+        case .windows: .windows
+        }
+    }
+
+    var keyLayout: KeyLayout {
+        switch self {
+        case .mac: .mac
+        case .windows: .windows
+        }
+    }
+
+    var hostPlatform: HostPlatform {
+        switch self {
+        case .mac: .mac
+        case .windows: .windows
+        }
+    }
+}
+
+/// Sends a physical key of the Mac as other keys, pressed in order. All are HID keyboard usages.
+struct KeyMapping: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var from: UInt16
+    var to: [UInt16]
+}
+
+/// Keyboard settings of a computer, applied as the session's keyboard profile.
 struct KeyboardSettings: Codable, Hashable {
-    enum Layout: String, Codable {
-        case mac
-        case windows
-    }
-
-    var layout: Layout
+    /// Places the keys beside the space bar where this platform's keyboards
+    /// have them. Without it, the layout follows the host's platform.
+    var layout: Platform?
     /// Converts Mac shortcuts such as Command+C for Windows hosts. Applies with the Mac layout.
-    var convertsShortcuts: Bool
+    var convertsShortcuts = true
+    var mappings: [KeyMapping] = []
 
-    init(layout: Layout, convertsShortcuts: Bool) {
-        self.layout = layout
-        self.convertsShortcuts = convertsShortcuts
+    func layout(host: HostPlatform) -> Platform {
+        layout ?? Platform(defaultKeyboardProfile(host: host).layout)
     }
 
-    init(_ profile: KeyboardProfile) {
-        layout = switch profile.layout {
-        case .mac: .mac
-        case .windows: .windows
-        }
-        convertsShortcuts = profile.shortcutConversions
-    }
-
-    var profile: KeyboardProfile {
-        let keyLayout: KeyLayout = switch layout {
-        case .mac: .mac
-        case .windows: .windows
-        }
-        return KeyboardProfile(layout: keyLayout, shortcutConversions: convertsShortcuts, remaps: [])
+    func profile(host: HostPlatform) -> KeyboardProfile {
+        KeyboardProfile(
+            layout: layout(host: host).keyLayout,
+            shortcutConversions: convertsShortcuts,
+            remaps: mappings.map { KeyRemap(from: $0.from, to: $0.to) }
+        )
     }
 }
 
@@ -49,11 +79,13 @@ struct Computer: Identifiable, Codable, Hashable {
     var pinnedFingerprint: String?
     /// The host remembers this Mac and lets it sign in without a password.
     var isPaired: Bool
-    /// Without settings, sessions use the default profile for the host's platform.
+    /// Computers without settings use the defaults of `KeyboardSettings`.
     var keyboard: KeyboardSettings?
     /// The `id` key of the host's local network advertisement, learned at
     /// the first sign-in, which matches a nearby host to this computer.
     var hostID: String?
+    /// The host's platform, learned at the first sign-in.
+    var platform: Platform?
     var lastConnected: Date?
 
     init(name: String, address: String, port: UInt16) {
