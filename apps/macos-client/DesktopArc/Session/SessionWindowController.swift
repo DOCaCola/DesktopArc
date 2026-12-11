@@ -42,6 +42,11 @@ private enum AutomaticSignIn {
     case savedPassword
 }
 
+/// A message over the video that leaves all mouse events to the video.
+private final class OverlayView: NSVisualEffectView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 extension LockKeyState {
     /// Whether the lock key that a Send keys entry toggles is on, nil for other entries.
     func isOn(_ action: SendKeysAction) -> Bool? {
@@ -110,6 +115,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         window.isReleasedWhenClosed = false
         window.title = computer.name
         window.collectionBehavior.insert(.fullScreenPrimary)
+        // Session windows join each other's tabs, also when macOS prefers tabs.
+        window.tabbingIdentifier = "DesktopArc Session"
         super.init(window: window)
         videoView.capturesSystemShortcuts = menuState.capturesSystemShortcuts
         window.delegate = self
@@ -572,6 +579,41 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         // while another window had focus.
         videoView.releaseAll()
         videoView.updateSystemShortcutTap()
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        showNameOverlay()
+    }
+
+    /// Shows the computer's name for a moment at the top of the screen, so
+    /// the user sees which computer fills it.
+    private func showNameOverlay() {
+        guard let content = window?.contentView else { return }
+        let label = NSTextField(labelWithString: computer.name)
+        label.font = .systemFont(ofSize: 24, weight: .semibold)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let overlay = OverlayView()
+        overlay.material = .hudWindow
+        overlay.state = .active
+        overlay.wantsLayer = true
+        overlay.layer?.cornerRadius = 12
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(label)
+        content.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: overlay.leadingAnchor, constant: 24),
+            label.trailingAnchor.constraint(equalTo: overlay.trailingAnchor, constant: -24),
+            label.topAnchor.constraint(equalTo: overlay.topAnchor, constant: 12),
+            label.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -12),
+            overlay.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            overlay.topAnchor.constraint(equalTo: content.topAnchor, constant: 40),
+        ])
+        Task {
+            try await Task.sleep(for: .seconds(2))
+            overlay.animator().alphaValue = 0
+            try await Task.sleep(for: .seconds(0.5))
+            overlay.removeFromSuperview()
+        }
     }
 
     func windowWillClose(_ notification: Notification) {

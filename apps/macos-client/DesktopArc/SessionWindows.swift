@@ -19,6 +19,8 @@ final class SessionWindows: NSObject {
     @ObservationIgnored private var controllers: [NSWindowController] = []
     /// The video window the user works in.
     private(set) var keyVideoWindow: VideoWindowController?
+    /// The session window that was key last, which takes new tabs.
+    @ObservationIgnored private weak var lastSession: SessionWindowController?
 
     var keySession: SessionWindowController? {
         keyVideoWindow as? SessionWindowController
@@ -39,15 +41,36 @@ final class SessionWindows: NSObject {
     @objc private func windowDidBecomeKey(_ notification: Notification) {
         let window = notification.object as! NSWindow
         keyVideoWindow = window.windowController as? VideoWindowController
+        if let session = window.windowController as? SessionWindowController {
+            lastSession = session
+        }
     }
 
     /// Opens a session. Sessions of saved computers save the computer after
     /// each sign-in and change, and sessions to a typed address once the user adds them.
     func connect(to computer: Computer, isSaved: Bool) {
+        open(makeSession(computer: computer, isSaved: isSaved))
+    }
+
+    /// Opens a session as a tab of the session window that was key last, or
+    /// in its own window when there is none.
+    func connectInNewTab(to computer: Computer, isSaved: Bool) {
+        let controller = makeSession(computer: computer, isSaved: isSaved)
+        if let tabbedWindow = lastSession?.window {
+            tabbedWindow.addTabbedWindow(controller.window!, ordered: .above)
+        }
+        open(controller)
+    }
+
+    private func makeSession(computer: Computer, isSaved: Bool) -> SessionWindowController {
         let controller = SessionWindowController(computer: computer, isSaved: isSaved, computers: computers, nearby: nearby)
         controller.onClose = { [weak self, weak controller] in
             self?.windowClosed(controller)
         }
+        return controller
+    }
+
+    private func open(_ controller: NSWindowController) {
         controllers.append(controller)
         controller.showWindow(nil)
     }
@@ -72,8 +95,7 @@ final class SessionWindows: NSObject {
             controller.onClose = { [weak self, weak controller] in
                 self?.windowClosed(controller)
             }
-            controllers.append(controller)
-            controller.showWindow(nil)
+            open(controller)
         } catch {
             NSAlert(error: error).runModal()
         }
