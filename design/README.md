@@ -62,6 +62,7 @@ The research behind these documents was checked on 3 December 2026, and for loca
 | D26 | Game controllers travel as full state records on an unordered `gamepad` channel, repeated every 100 ms, with button bits in SDL3's order. Hosts that create virtual controllers say so in their hello and answer each arrival with a status, and rumble and light come back as feedback that the client stops after 250 ms without news. The Mac client reads controllers through the GameController framework and plays rumble through Core Haptics | Proposed | [11](11-keyboard-cursor-and-game-mode.md) |
 | D27 | Devices enroll in an account through the OAuth 2.0 device authorization grant with their device key bound to the request, and sign in to the broker with that key. The broker forwards direct-mode signals between client and host, so device keys keep signing the DTLS fingerprints end to end | Proposed | [19](19-broker-and-accounts.md) |
 | D28 | The broker is a self-hostable Rust service with an SQLite database, and it hands out coturn credentials from a shared secret that stay valid for 24 hours | Proposed, open questions 4 and 13 | [19](19-broker-and-accounts.md) |
+| D29 | Sessions that own input sign accounts in at a Windows host's sign-in and lock screens through a DesktopArc credential provider in LogonUI, which the service feeds over a SYSTEM-only pipe. Setup registers the provider only on request | Proposed | [06](06-security.md) |
 
 ## Working assumptions
 

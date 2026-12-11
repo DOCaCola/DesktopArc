@@ -16,6 +16,7 @@ use crate::admin::AdminContext;
 use crate::agent::{AgentSettings, Supervisor};
 use crate::broker::BrokerHost;
 use crate::config::HostConfig;
+use crate::console::ConsoleSignIn;
 use crate::discovery::Discovery;
 use crate::host_loop::{Channels, HostLoop};
 use crate::paths::Paths;
@@ -93,13 +94,22 @@ pub fn run(stop: Stop, session_changes: Receiver<()>) -> anyhow::Result<()> {
     let supervisor = Supervisor::start(settings, notice_tx, session_changes)?;
     let (user_notice_tx, user_notice_rx) = crossbeam_channel::unbounded();
     let user_supervisor = UserSupervisor::start(user_notice_tx)?;
+    let (console_outcome_tx, console_outcomes) = crossbeam_channel::unbounded();
+    let console = ConsoleSignIn::start(runtime.handle(), console_outcome_tx);
 
     let host = HostLoop::new(
         paths,
         config,
         key,
         device_name,
-        Channels { agent: supervisor.commands(), media: supervisor.media(), user: user_supervisor.commands(), broker },
+        Channels {
+            agent: supervisor.commands(),
+            media: supervisor.media(),
+            user: user_supervisor.commands(),
+            broker,
+            console,
+            console_outcomes,
+        },
     )?;
     host.run(&stop, &connection_rx, &notice_rx, &user_notice_rx);
 

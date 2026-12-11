@@ -11,6 +11,7 @@
 //! connection from the device of a connected client replaces that client.
 
 mod approval;
+mod console_sign_in;
 mod control;
 mod display;
 mod files;
@@ -51,6 +52,7 @@ use crate::auth::WindowsAuthenticator;
 use crate::broker::BrokerHandle;
 use crate::config::HostConfig;
 use crate::connection::{IncomingConnection, Origin};
+use crate::console::{ConsoleSignIn, Outcome};
 use crate::displays;
 use crate::gamepads::{Gamepads, Motors};
 use crate::paths::Paths;
@@ -76,7 +78,7 @@ const SHUTDOWN_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
 const END_WARNING: Duration = Duration::from_secs(60);
 
 /// The receivers the run loop waits on before those of the clients.
-const HOST_SOURCES: usize = 7;
+const HOST_SOURCES: usize = 8;
 
 /// Numbers the clients of the host, and the participants of design document 18.
 type ClientId = u32;
@@ -342,14 +344,22 @@ pub struct HostLoop {
     /// The motors games set on virtual controllers, from the driver's threads.
     motors_sender: Sender<Motors>,
     motors: Receiver<Motors>,
+    /// Requests to the credential provider and their outcomes.
+    console: ConsoleSignIn,
+    console_outcomes: Receiver<Outcome>,
+    /// The account of the running sign-in at the console.
+    console_request: Option<String>,
 }
 
-/// The host loop's ways to the agent, the arc-user helper, and the broker connection.
+/// The host loop's ways to the agent, the arc-user helper, the broker
+/// connection, and the credential provider.
 pub struct Channels {
     pub agent: AgentCommands,
     pub media: Arc<MediaSink>,
     pub user: UserCommands,
     pub broker: BrokerHandle,
+    pub console: ConsoleSignIn,
+    pub console_outcomes: Receiver<Outcome>,
 }
 
 impl HostLoop {
@@ -360,7 +370,7 @@ impl HostLoop {
         device_name: String,
         channels: Channels,
     ) -> anyhow::Result<HostLoop> {
-        let Channels { agent, media, user, broker } = channels;
+        let Channels { agent, media, user, broker, console, console_outcomes } = channels;
         let (motors_sender, motors) = crossbeam_channel::unbounded();
         Ok(HostLoop {
             paired: PairedDeviceStore::load(&paths.paired_devices)?,
@@ -394,6 +404,9 @@ impl HostLoop {
             gamepads: None,
             motors_sender,
             motors,
+            console,
+            console_outcomes,
+            console_request: None,
         })
     }
 
@@ -406,6 +419,7 @@ impl HostLoop {
     ) {
         let ticker = crossbeam_channel::tick(Duration::from_secs(1));
         let motors = self.motors.clone();
+        let console_outcomes = self.console_outcomes.clone();
         loop {
             // The handlers change the clients, so the loop waits on copies of their receivers.
             let clients: Vec<(ClientId, Receiver<TransportEvent>, Receiver<Signal>)> = self
@@ -427,6 +441,7 @@ impl HostLoop {
             select.recv(&ticker);
             select.recv(&motors);
             select.recv(&feedback_repeat);
+            select.recv(&console_outcomes);
             for (_, events, signals) in &clients {
                 select.recv(events);
                 select.recv(signals);
@@ -462,6 +477,12 @@ impl HostLoop {
                 6 => {
                     let _ = operation.recv(&feedback_repeat);
                     self.repeat_gamepad_feedback();
+                }
+                7 => {
+                    // The pipe server holds a sender for the life of the runtime.
+                    if let Ok(outcome) = operation.recv(&console_outcomes) {
+                        self.console_outcome(outcome);
+                    }
                 }
                 index => {
                     let (id, events, signals) = &clients[(index - HOST_SOURCES) / 2];
@@ -574,6 +595,7 @@ impl HostLoop {
             pen_input: true,
             gamepad_input: self.gamepads_available(),
             host_chooses_codec: !self.config.clients_choose_codec,
+            console_sign_in: crate::install::credential_provider_registered(),
         };
         let host = HostSession::new(info, self.host_fingerprint, client_key, connection.origin.address());
         let id = self.next_client;

@@ -642,6 +642,9 @@ pub enum SessionState {
         gamepad_input: bool,
         /// The host picks the codec itself and ignores `ClientConfig::codec`.
         host_chooses_codec: bool,
+        /// The host signs in accounts at its sign-in or lock screen through
+        /// `ClientSession::console_sign_in` while the session owns input.
+        console_sign_in: bool,
     },
     /// Video runs for these displays. Sent again when a display changes, for
     /// example when the host switched encoders.
@@ -991,6 +994,9 @@ pub trait SessionDelegate: Send + Sync {
     /// The host answers again each time input returns to the session, and
     /// only an answer that differs from the last for the controller arrives here.
     fn on_gamepad_status(&self, index: u32, attached: bool, emulated: GamepadKind, message: String);
+    /// The host's answer to `ClientSession::console_sign_in`. `message`
+    /// says why the account was not signed in.
+    fn on_console_sign_in_result(&self, signed_in: bool, message: String);
     /// A game on the host set the rumble or the light of a controller. The
     /// session sends all-zero motors when the host's feedback stops for 250
     /// ms, when the controller disconnects, and when the session loses input.
@@ -1207,6 +1213,14 @@ impl ClientSession {
     /// Sends Ctrl+Alt+Del.
     pub fn secure_attention(&self) {
         self.request(Request::SecureAttention);
+    }
+
+    /// Asks the host to sign in this account at its sign-in screen, or to
+    /// unlock it at its lock screen, for hosts whose signed-in state sets
+    /// `console_sign_in`, while the session owns input. The answer arrives
+    /// through `on_console_sign_in_result`.
+    pub fn console_sign_in(&self, user_name: String, password: String) {
+        self.request(Request::ConsoleSignIn { user_name, password });
     }
 
     /// Sets the host's Caps Lock to the client's state. Clients call it when

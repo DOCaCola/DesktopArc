@@ -12,6 +12,7 @@ Local IPC between arc-host and arc-agent. Design references are [04](../design/0
 - [x] Ring records for the sound layout, an encoded AudioFormat ahead of the sound packets in that layout
 - [x] Frame record header with kind, display, codec, flags, and timestamps
 - [x] System-wide monotonic clock in microseconds from the performance counter
+- [x] Pipe name, credential provider class ID, and the JSON messages between the service and the credential provider, design document 06
 
 ## Later
 

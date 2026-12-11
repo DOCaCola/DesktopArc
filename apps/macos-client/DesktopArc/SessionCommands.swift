@@ -113,6 +113,8 @@ private struct SessionMenu: View {
                 .keyboardShortcut("v", modifiers: appShortcutModifiers)
         }
         .disabled(!isStreaming || state?.ownsInput != true)
+        Button("Sign In on Remote Computer…") { session?.signInOnHost() }
+            .disabled(!isStreaming || state?.ownsInput != true || state?.hostSignsInAtConsole != true)
         Divider()
         StreamSettingsPickers(settings: stream, screenRate: state?.screenRate ?? 60)
             .disabled(session == nil)

@@ -25,5 +25,6 @@ The workspace builds with Rust 1.100.1 for x86_64-pc-windows-msvc, and clippy an
 | [17](17-arc-host.md) | Windows service | `crates/windows/arc-host` | Built |
 | [18](18-arc-client.md) | Client core, probe, and bindings generator | `crates/core/arc-client`, `crates/tools` | Built |
 | [19](19-arc-user.md) | User helper for file transfer | `crates/windows/arc-user` | Built |
+| [20](20-arc-credprov.md) | Credential provider for sign-in at the sign-in and lock screens | `crates/windows/arc-credprov` | Built |
 
 Status values are Planned, Written, Built, and Tested.

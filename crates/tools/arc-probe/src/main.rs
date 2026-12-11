@@ -173,6 +173,11 @@ struct Args {
     /// session that owns input and a host that creates virtual controllers.
     #[arg(long, conflicts_with = "observe")]
     gamepad: bool,
+    /// Signs in this account at the host's sign-in screen, or unlocks it at
+    /// the lock screen, with the password from ARC_CONSOLE_PASSWORD, and
+    /// prints the host's answer. Needs a host that offers it.
+    #[arg(long, conflicts_with = "observe")]
+    console_sign_in: Option<String>,
 }
 
 /// Forwards states to the main thread, prints cursor and clipboard updates,
@@ -334,6 +339,13 @@ impl SessionDelegate for Printer {
         }
     }
 
+    fn on_console_sign_in_result(&self, signed_in: bool, message: String) {
+        match signed_in {
+            true => println!("signed in at the host's sign-in screen"),
+            false => println!("not signed in at the host's sign-in screen: {message}"),
+        }
+    }
+
     fn on_gamepad_feedback(&self, feedback: GamepadFeedback) {
         println!("controller feedback {feedback:?}");
     }
@@ -425,6 +437,11 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let password = match &args.user {
         Some(_) => std::env::var("ARC_PASSWORD").context("set ARC_PASSWORD to the account's password")?,
+        None => String::new(),
+    };
+    let console_password = match &args.console_sign_in {
+        Some(_) => std::env::var("ARC_CONSOLE_PASSWORD")
+            .context("set ARC_CONSOLE_PASSWORD to the password of the account to sign in at the host")?,
         None => String::new(),
     };
     let key_path = args.key.to_string_lossy().into_owned();
@@ -629,11 +646,13 @@ fn main() -> anyhow::Result<()> {
                 pen_input,
                 gamepad_input,
                 host_chooses_codec,
+                console_sign_in,
             } => {
                 println!("signed in as {account} ({role:?}), Wake-on-LAN addresses {mac_addresses:?}");
                 println!(
                     "virtual displays: {virtual_display:?} {virtual_display_absence:?}, pen input: {pen_input}, \
-                     controllers: {gamepad_input}, host chooses codec: {host_chooses_codec}"
+                     controllers: {gamepad_input}, host chooses codec: {host_chooses_codec}, \
+                     console sign-in: {console_sign_in}"
                 );
                 for monitor in &monitors {
                     println!(
@@ -662,6 +681,9 @@ fn main() -> anyhow::Result<()> {
                         })
                         .collect();
                     session.request_virtual_displays(displays, args.keep_virtual_display);
+                }
+                if let Some(user) = &args.console_sign_in {
+                    session.console_sign_in(user.clone(), console_password.clone());
                 }
             }
             SessionState::Streaming { displays, notice } => {

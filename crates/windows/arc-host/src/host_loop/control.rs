@@ -405,6 +405,7 @@ impl HostLoop {
             HostAction::Microphone(on) => self.microphone(id, on),
             HostAction::GamepadArrived(arrived) => self.gamepad_arrived(id, arrived),
             HostAction::GamepadRemoved(index) => self.gamepad_removed(index),
+            HostAction::ConsoleSignIn(request) => self.console_sign_in(id, request),
             HostAction::AskApproval(request) => self.ask_approval(id, request),
             HostAction::End(report) => {
                 let message = report.message.clone();

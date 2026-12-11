@@ -44,8 +44,8 @@ use arc_proto::channel::Channel;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
-    AttendedRequest, BandwidthMode, ChromaFormat, ClientScreen, Codec, CodecCapability, ControlMessage, CursorMessage,
-    CursorPosition, DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, ErrorCode, FocusLockKeys,
+    AttendedRequest, BandwidthMode, ChromaFormat, ClientScreen, Codec, CodecCapability, ConsoleSignIn, ControlMessage,
+    CursorMessage, CursorPosition, DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, ErrorCode, FocusLockKeys,
     HostAccountCredentials, HostMonitor, HostStatistics, InputOwnership, LogRequest, MicrophoneState,
     PairedDeviceProof, ParticipantPointer, Platform, PresencePointer, RemoveAccess, Role, SecureAttention,
     SessionEndReason, SignIn, SignInFailure as ProtoSignInFailure, SignInMethod, StreamSettings, StreamedDisplay,
@@ -143,6 +143,10 @@ pub(crate) enum Request {
     KeyCombination(Vec<u16>),
     SecureAttention,
     FocusCapsLock(bool),
+    ConsoleSignIn {
+        user_name: String,
+        password: String,
+    },
     Keyframe(u32),
     VideoSettings(VideoSettings),
     AudioSettings(AudioSettings),
@@ -272,6 +276,8 @@ struct Worker {
     host_gamepad_input: bool,
     /// The host's hello said that it picks codecs itself.
     host_chooses_codec: bool,
+    /// The host's hello offered sign-in at its sign-in and lock screens.
+    host_console_sign_in: bool,
     gamepads: Gamepads,
     /// Ticks every `gamepad::REPEAT_PERIOD` while `gamepad_ticking` is set.
     gamepad_ticks: Receiver<Instant>,
@@ -372,6 +378,7 @@ impl Worker {
             host_pen_input: false,
             host_gamepad_input: false,
             host_chooses_codec: false,
+            host_console_sign_in: false,
             gamepads: Gamepads::default(),
             gamepad_ticks: never(),
             gamepad_ticking: false,
@@ -578,6 +585,9 @@ impl Worker {
                 self.send_key_actions(actions)?;
             }
             Request::SecureAttention => self.send_control(Body::SecureAttention(SecureAttention {}))?,
+            Request::ConsoleSignIn { user_name, password } => {
+                self.send_control(Body::ConsoleSignIn(ConsoleSignIn { user_name, password }))?
+            }
             Request::FocusCapsLock(caps_lock) => self.send_control(Body::FocusLockKeys(FocusLockKeys { caps_lock }))?,
             Request::Keyframe(display) => {
                 self.awaiting_keyframe.insert(display);
@@ -1009,6 +1019,7 @@ impl Worker {
                 self.host_pen_input = hello.pen_input;
                 self.host_gamepad_input = hello.gamepad_input;
                 self.host_chooses_codec = hello.host_chooses_codec;
+                self.host_console_sign_in = hello.console_sign_in;
             }
             Body::SignInChallenge(_) if self.resuming => {
                 let token = self.resume_token.clone().expect("a resuming session has a resume token");
@@ -1067,6 +1078,7 @@ impl Worker {
                         pen_input: self.host_pen_input,
                         gamepad_input: self.host_gamepad_input,
                         host_chooses_codec: self.host_chooses_codec,
+                        console_sign_in: self.host_console_sign_in,
                     });
                 }
             },
@@ -1143,6 +1155,9 @@ impl Worker {
                         status.message,
                     );
                 }
+            }
+            Body::ConsoleSignInResult(result) => {
+                self.delegate.on_console_sign_in_result(result.signed_in, result.message);
             }
             Body::AudioFormat(format) => {
                 let layout = MultistreamLayout {

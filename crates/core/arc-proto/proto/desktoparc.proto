@@ -158,6 +158,9 @@ message Hello {
   // Host only. The host ignores the preferred codec of its clients and
   // picks codecs in its own order.
   bool host_chooses_codec = 15;
+  // Host only. The host signs in an account at its own sign-in or lock
+  // screen for the session that owns input, design document 06.
+  bool console_sign_in = 16;
 }
 
 message SignIn {
@@ -473,6 +476,21 @@ message Participants {
   uint32 your_id = 2;
 }
 
+// The session that owns input asks the host to sign in this account at
+// the sign-in screen or to unlock it at the lock screen, design document 06.
+message ConsoleSignIn {
+  // A local account, DOMAIN\name, or name@domain.
+  string user_name = 1;
+  string password = 2;
+}
+
+// The host's answer to ConsoleSignIn.
+message ConsoleSignInResult {
+  bool signed_in = 1;
+  // Why the account was not signed in, from Windows when it refused.
+  string message = 2;
+}
+
 enum SessionEndReason {
   SESSION_END_REASON_UNSPECIFIED = 0;
   // The session sent no input for the host's idle timeout.
@@ -582,6 +600,8 @@ message ControlMessage {
     GamepadStatus gamepad_status = 28;
     AudioFormat audio_format = 29;
     Participants participants = 30;
+    ConsoleSignIn console_sign_in = 31;
+    ConsoleSignInResult console_sign_in_result = 32;
   }
 }
 

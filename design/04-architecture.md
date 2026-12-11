@@ -267,6 +267,7 @@ crates/
     arc-host           Windows service
     arc-agent          Windows session agent
     arc-user           Windows helper with the signed-in user's token, file transfer
+    arc-credprov       Windows credential provider for sign-in at the sign-in and lock screens
     arc-render-win     Windows client decoding and presentation, Phase 2
   macos/
     arc-hostd          Mac host launch daemon, Phase 3
