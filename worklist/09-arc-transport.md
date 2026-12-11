@@ -4,7 +4,7 @@ The WebRTC peer connection on str0m, with UDP sockets in the host's ICE port ran
 
 ## Tasks
 
-- [x] Host candidate gathering on local IPv4 and global IPv6 addresses, with sockets bound in UDP 40401 to 40499 from a random port of the range on. The previous version took the first free port, so a host whose process stopped without deleting its TURN allocation sent its next allocation from the same address and port, which coturn answers with an unsigned 437 Allocation Mismatch until the old allocation expires, reproduced against the test coturn
+- [x] Host candidate gathering on local IPv4 and global IPv6 addresses, with sockets bound in UDP 40401 to 40499 from a random port of the range on. The previous version took the first free port, so a host whose process stopped without deleting its TURN allocation sent its next allocation from the same address and port, which coturn answers with an unsigned 437 Allocation Mismatch until the old allocation expires, reproduced against the test coturn. After the Windows host was killed during a relay session, its next two relay sessions allocated without errors. The transport logs its socket addresses at start
 - [x] Run loop on its own thread that follows str0m's drain-to-timeout rule
 - [x] Answer to the client's first offer, which carries data channels only
 - [x] Renegotiation that adds one video track per display and one audio track
