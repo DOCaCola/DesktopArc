@@ -49,33 +49,30 @@ impl HostLoop {
         }
     }
 
-    /// Tells the helper whether the session may send files to the host.
+    /// Tells the helper which directions the session may transfer files in.
     pub(super) fn send_file_policy(&self) {
         self.user.send(UserCommand::FilePolicy(self.file_policy()));
     }
 
     /// Files travel only for a signed-in client that owns input, in the
-    /// directions the host settings allow.
+    /// directions the host settings allow. The size limit applies to files
+    /// the client sends.
     fn file_policy(&self) -> UserFilePolicy {
-        let may_control =
-            self.session.as_ref().is_some_and(|session| session.signed_in() && session.host.may_control());
-        let refused = |refusal: FileRefusal, message: &str| UserFilePolicy {
-            allowed: false,
-            max_bytes: 0,
+        let controlling = self.session.as_ref().filter(|session| session.signed_in() && session.host.may_control());
+        let (refusal, message) = if !self.config.receives_files() {
+            (FileRefusal::Off, "file transfer to this host is turned off")
+        } else if controlling.is_none() {
+            (FileRefusal::NotPermitted, "only a client that owns input transfers files")
+        } else {
+            (FileRefusal::Unspecified, "")
+        };
+        UserFilePolicy {
+            allowed: refusal == FileRefusal::Unspecified,
+            max_bytes: self.config.file_transfer_max_bytes,
             refusal: refusal as i32,
             message: message.into(),
-        };
-        if !self.config.receives_files() {
-            refused(FileRefusal::Off, "file transfer to this host is turned off")
-        } else if !may_control {
-            refused(FileRefusal::NotPermitted, "only a client that owns input transfers files")
-        } else {
-            UserFilePolicy {
-                allowed: true,
-                max_bytes: self.config.file_transfer_max_bytes,
-                refusal: FileRefusal::Unspecified as i32,
-                message: String::new(),
-            }
+            may_send: controlling.is_some() && self.config.sends_files(),
+            client_name: controlling.map(|session| session.client_name.clone()).unwrap_or_default(),
         }
     }
 
