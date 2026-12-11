@@ -833,7 +833,10 @@ impl Worker {
                     ByeReason::Busy => SessionEnd::HostBusy,
                     ByeReason::Replaced => SessionEnd::Replaced,
                     ByeReason::Shutdown => SessionEnd::HostShutdown,
-                    ByeReason::ConnectionLost => SessionEnd::ConnectionLost,
+                    // The host lost its side of the connection, which a new connection repairs.
+                    ByeReason::ConnectionLost => {
+                        return Err(ConnectionLost(format!("the host lost the connection: {message}")).into());
+                    }
                     ByeReason::ClientOutdated => SessionEnd::ClientOutdated,
                     ByeReason::HostOutdated => SessionEnd::HostOutdated,
                     ByeReason::AccessRemoved => SessionEnd::AccessRemoved,
