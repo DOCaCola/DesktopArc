@@ -5,9 +5,9 @@
 //!
 //! It sends the hello and the first offer with every data channel, answers
 //! the host's renegotiation offers that add the video tracks, and turns
-//! control, cursor, and video messages into delegate calls and video sink
-//! frames. Requests from the client arrive on a channel, so every change to
-//! the session happens on this thread.
+//! control, cursor, clipboard, and video messages into delegate calls and
+//! video sink frames. Requests from the client arrive on a channel, so every
+//! change to the session happens on this thread.
 //!
 //! When the connection drops after sign-in, the thread reconnects to the
 //! same host key and signs in with the resume token, which the host accepts
@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
+use arc_clipboard::SyncAction;
 use arc_identity::{DeviceKey, Fingerprint, PeerRole, SoftwareKey};
 use arc_keymap::profile::{self as keymap, KeyAction};
 use arc_proto::Message;
@@ -37,6 +38,7 @@ use arc_transport::{ReceivedVideo, Transport, TransportConfig, TransportEvent, V
 use crossbeam_channel::{Receiver, RecvTimeoutError, select};
 
 use crate::audio::SoundReceiver;
+use crate::clipboard::{Clipboard, ClipboardOptions, ClipboardRequest};
 use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
@@ -84,6 +86,8 @@ pub(crate) enum Request {
     Keyframe(u32),
     VideoSettings(VideoSettings),
     AudioSettings(AudioSettings),
+    Clipboard(ClipboardRequest),
+    ClipboardOptions(ClipboardOptions),
     DropConnection,
     Disconnect,
 }
@@ -147,6 +151,7 @@ struct Worker {
     /// What reached the client per display since the host's last statistics.
     received: HashMap<u32, Received>,
     sound: SoundReceiver,
+    clipboard: Clipboard,
 }
 
 /// Frames, bytes, and keyframe requests of one display since a point in time.
@@ -215,6 +220,7 @@ impl Worker {
             stream_settings: StreamSettings::default(),
             received: HashMap::new(),
             sound: SoundReceiver::new(id)?,
+            clipboard: Clipboard::new(config.clipboard.clone()),
         })
     }
 
@@ -265,6 +271,8 @@ impl Worker {
     /// the resume window. Returns the reason the session ends when none does.
     fn reconnect(&mut self, lost: anyhow::Error) -> Result<(), anyhow::Error> {
         let reason = format!("{lost:#}");
+        let ended = self.clipboard.connection_lost();
+        self.clipboard_actions(ended)?;
         let deadline = Instant::now() + RESUME_WINDOW;
         let mut delays = RECONNECT_DELAYS.iter().copied().chain(std::iter::repeat(RECONNECT_DELAYS[3]));
         for attempt in 1.. {
@@ -294,8 +302,8 @@ impl Worker {
     }
 
     /// Waits between reconnection attempts. Input has no host to go to, a
-    /// display request or a profile applies to the resumed session, and a
-    /// disconnect ends the session.
+    /// display request, a profile, or a clipboard change applies to the
+    /// resumed session, and a disconnect ends the session.
     fn wait_offline(&mut self, delay: Duration) -> anyhow::Result<()> {
         let until = Instant::now() + delay;
         loop {
@@ -308,6 +316,11 @@ impl Worker {
                 }
                 Ok(Request::VideoSettings(settings)) => apply_video_settings(&mut self.stream_settings, settings),
                 Ok(Request::AudioSettings(settings)) => apply_audio_settings(&mut self.stream_settings, settings),
+                Ok(Request::Clipboard(request)) => {
+                    let actions = self.clipboard.request(request);
+                    self.clipboard_actions(actions)?;
+                }
+                Ok(Request::ClipboardOptions(options)) => self.clipboard.set_options(options),
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => return Ok(()),
                 Err(RecvTimeoutError::Disconnected) => bail!("the client released the session"),
@@ -383,6 +396,11 @@ impl Worker {
                     self.send_control(Body::StreamSettings(self.stream_settings.clone()))?;
                 }
             }
+            Request::Clipboard(request) => {
+                let actions = self.clipboard.request(request);
+                self.clipboard_actions(actions)?;
+            }
+            Request::ClipboardOptions(options) => self.clipboard.set_options(options),
             Request::Disconnect => bail!("the client disconnected"),
             Request::DropConnection => {
                 return Err(ConnectionLost("the client dropped the connection to test reconnecting".into()).into());
@@ -478,6 +496,27 @@ impl Worker {
         Ok(())
     }
 
+    /// Carries out what the clipboard sync asks for, on the clipboard channel or at the delegate.
+    fn clipboard_actions(&self, actions: Vec<SyncAction>) -> anyhow::Result<()> {
+        for action in actions {
+            match action {
+                SyncAction::Send(message) => self
+                    .transport
+                    .send(Channel::Clipboard, message.encode_to_vec())
+                    .map_err(|error| ConnectionLost(error.to_string()))?,
+                SyncAction::PlaceDelayed { sequence, mimes, sensitive } => {
+                    self.delegate.on_clipboard_offer(sequence, mimes, sensitive)
+                }
+                SyncAction::FormatReady { sequence, mime, data } => {
+                    self.delegate.on_clipboard_data(sequence, mime, data)
+                }
+                SyncAction::TransferCancelled { sequence } => self.delegate.on_clipboard_cancelled(sequence),
+                SyncAction::ReadLocal { sequence, mimes } => self.delegate.on_clipboard_read(sequence, mimes),
+            }
+        }
+        Ok(())
+    }
+
     fn channel_data(&mut self, channel: Channel, data: &[u8]) -> anyhow::Result<()> {
         match channel {
             Channel::Control => {
@@ -514,7 +553,10 @@ impl Worker {
                     visible: position.visible && !position.suppressed,
                 });
             }
-            Channel::Clipboard => tracing::debug!("clipboard sharing is not built into the client yet"),
+            Channel::Clipboard => {
+                let actions = self.clipboard.host_message(data)?;
+                self.clipboard_actions(actions)?;
+            }
             Channel::Input | Channel::Pointer => {
                 tracing::debug!(channel = channel.label(), "the host sent on a client channel")
             }
@@ -558,6 +600,8 @@ impl Worker {
                 self.role = access_role(result.role);
                 self.resume_token = Some(result.resume_token);
                 self.send_control(Body::StreamSettings(self.stream_settings.clone()))?;
+                let actions = self.clipboard.signed_in();
+                self.clipboard_actions(actions)?;
             }
             Body::SignInResult(result) if self.resuming => {
                 bail!("the host did not resume the session: {}", result.message)

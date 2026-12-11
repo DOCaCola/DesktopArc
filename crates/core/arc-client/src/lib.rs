@@ -14,6 +14,7 @@
 //! fingerprint as the pin for later sessions.
 
 pub mod audio;
+mod clipboard;
 mod input;
 mod key;
 mod nearby;
@@ -21,6 +22,7 @@ mod signaling;
 pub mod video;
 mod worker;
 
+pub use clipboard::{ClipboardData, ClipboardOptions};
 pub use nearby::{NearbyBrowser, NearbyDelegate, NearbyHostInfo};
 
 use std::path::Path;
@@ -33,6 +35,7 @@ use arc_keymap::profile as keymap;
 use arc_keymap::send_keys;
 use crossbeam_channel::Sender;
 
+use crate::clipboard::ClipboardRequest;
 use crate::input::InputEvent;
 use crate::worker::Request;
 
@@ -58,6 +61,24 @@ pub fn device_fingerprint(key_path: String) -> Result<String, ClientError> {
 #[uniffi::export]
 pub fn protocol_major() -> u32 {
     arc_proto::PROTOCOL_MAJOR
+}
+
+/// Sends the core's log to the system log, on macOS with subsystem
+/// `org.desktoparc.client` and category `core`. The `RUST_LOG` environment
+/// variable sets the level, info by default. Call it once at launch.
+#[uniffi::export]
+pub fn start_logging() {
+    use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let filter = EnvFilter::builder().with_default_directive(LevelFilter::INFO.into()).from_env_lossy();
+    let registry = tracing_subscriber::registry().with(filter);
+    #[cfg(target_os = "macos")]
+    registry.with(tracing_oslog::OsLogger::new("org.desktoparc.client", "core")).init();
+    #[cfg(not(target_os = "macos"))]
+    registry.with(tracing_subscriber::fmt::layer()).init();
 }
 
 /// HID keyboard usage of a macOS virtual key code from `NSEvent.keyCode`.
@@ -225,6 +246,8 @@ pub struct ClientConfig {
     pub pinned_fingerprint: Option<String>,
     /// The client decodes HEVC as well as H.264.
     pub hevc: bool,
+    /// Clipboard sharing from the start of the session. `ClientSession::set_clipboard_options` changes it.
+    pub clipboard: ClipboardOptions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -442,6 +465,17 @@ pub trait SessionDelegate: Send + Sync {
     fn on_error(&self, message: String);
     /// Arrives once a second for each streamed display.
     fn on_statistics(&self, statistics: StreamStatistics);
+    /// The host's clipboard changed. The client places these formats as
+    /// delayed formats. Their data arrives with `on_clipboard_data`, and a
+    /// paste that comes first calls `ClientSession::clipboard_format_needed` and waits.
+    fn on_clipboard_offer(&self, sequence: u64, mimes: Vec<String>, sensitive: bool);
+    /// A format of the host's offer arrived in full.
+    fn on_clipboard_data(&self, sequence: u64, mime: String, data: Vec<u8>);
+    /// The rest of the host's offer will not arrive, so waiting pastes end empty.
+    fn on_clipboard_cancelled(&self, sequence: u64);
+    /// The host pastes formats of the client's last types-only offer. The
+    /// client reads them and answers with `ClientSession::provide_clipboard`.
+    fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>);
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -555,6 +589,46 @@ impl ClientSession {
     /// through `arc_client_read_audio`, declared in `include/arc_client.h`.
     pub fn set_audio_settings(&self, settings: AudioSettings) {
         self.request(Request::AudioSettings(settings));
+    }
+
+    /// Changes clipboard sharing for the rest of the session.
+    pub fn set_clipboard_options(&self, options: ClipboardOptions) {
+        self.request(Request::ClipboardOptions(options));
+    }
+
+    /// The client's clipboard changed, read in full. Text is UTF-8
+    /// `text/plain`. The client skips changes it made itself when it placed
+    /// the host's formats, so they never echo back.
+    pub fn clipboard_changed(&self, formats: Vec<ClipboardData>, sensitive: bool) {
+        self.request(Request::Clipboard(ClipboardRequest::Changed { formats, sensitive }));
+    }
+
+    /// The client's clipboard changed, and the client may read it only when
+    /// the host pastes, as on a Mac whose pasteboard access asks the user.
+    /// The host's paste arrives as `on_clipboard_read`.
+    pub fn clipboard_types_changed(&self, mimes: Vec<String>, sensitive: bool) {
+        self.request(Request::Clipboard(ClipboardRequest::TypesChanged { mimes, sensitive }));
+    }
+
+    /// Answers `on_clipboard_read`. No formats tell the host that the content is gone.
+    pub fn provide_clipboard(&self, sequence: u64, formats: Vec<ClipboardData>) {
+        self.request(Request::Clipboard(ClipboardRequest::Read { sequence, formats }));
+    }
+
+    /// Sends the client's clipboard once, also when sending is off.
+    pub fn send_clipboard(&self, formats: Vec<ClipboardData>, sensitive: bool) {
+        self.request(Request::Clipboard(ClipboardRequest::Send { formats, sensitive }));
+    }
+
+    /// Takes the host's latest clipboard once while receiving is off. It
+    /// arrives as `on_clipboard_offer` when the host offered anything.
+    pub fn get_host_clipboard(&self) {
+        self.request(Request::Clipboard(ClipboardRequest::GetHost));
+    }
+
+    /// A paste on the client needs a format of the host's offer before its data arrived.
+    pub fn clipboard_format_needed(&self, sequence: u64, mime: String) {
+        self.request(Request::Clipboard(ClipboardRequest::FormatNeeded { sequence, mime }));
     }
 
     pub fn disconnect(&self) {

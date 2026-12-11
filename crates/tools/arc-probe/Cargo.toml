@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+arc-clipboard.workspace = true
 arc-client.workspace = true
 arc-proto.workspace = true
 clap.workspace = true

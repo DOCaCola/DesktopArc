@@ -154,6 +154,7 @@ impl Clipboard {
                     placed.cancelled = true;
                 }
             }
+            SyncAction::ReadLocal { .. } => unreachable!("the agent reads its clipboard before it offers it"),
         }
     }
 
@@ -244,11 +245,18 @@ impl Clipboard {
     }
 
     /// An app pastes a delayed format. The clipboard is already open for the
-    /// requesting app, so the data goes in without opening it.
+    /// requesting app, so the data goes in without opening it. Formats of an
+    /// on-demand offer are requested now, and the client reads them then.
     pub fn render(&mut self, format: u32) {
         let Some(mime) = self.mime_for(format) else {
             return;
         };
+        let Some(sequence) = self.placed.as_ref().map(|placed| placed.sequence) else {
+            return;
+        };
+        for action in self.sync.format_needed(sequence, mime) {
+            self.apply(action);
+        }
         match self.wait_for(mime) {
             Some(data) => match self.native_bytes(format, &data) {
                 Some(bytes) => self.set_data(format, &bytes),
