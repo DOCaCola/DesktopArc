@@ -37,5 +37,6 @@ toml.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+vigem-client.workspace = true
 windows.workspace = true
 windows-service.workspace = true

@@ -42,6 +42,7 @@ New libraries need a permissive license or MPL 2.0. Platform frameworks and runt
 | libopus | BSD-3-Clause | Audio encoding and decoding |
 | mdns-sd | Apache-2.0 or MIT | mDNS responder on Windows hosts ([15](15-local-discovery.md)) |
 | simple-dns | MIT | One-shot mDNS queries from both clients |
+| vigem-client | MIT | Virtual game controllers on Windows hosts through a ViGEmBus driver that the user installed ([11](11-keyboard-cursor-and-game-mode.md)) |
 | Sparkle | MIT, with parts under BSD-2-Clause, MIT, and zlib licenses | Updates of the Mac client |
 | coturn | BSD-3-Clause | Runs on DesktopArc's relay servers and ships to no user |
 | screen-relay | Apache-2.0, with an engine that links x264 under GPL-2.0-or-later | Measurement baseline in spike S1, its engine code stays out |

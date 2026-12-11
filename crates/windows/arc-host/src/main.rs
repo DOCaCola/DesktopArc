@@ -19,6 +19,7 @@ mod connection;
 mod discovery;
 mod displays;
 mod firewall;
+mod gamepads;
 mod host_loop;
 mod install;
 mod keystore;

@@ -529,6 +529,9 @@ impl HostSession {
             Body::GamepadArrived(arrived) if arrived.index >= MAX_GAMEPADS => {
                 vec![invalid("controller indexes run from 0 to 3")]
             }
+            Body::GamepadRemoved(removed) if removed.index >= MAX_GAMEPADS => {
+                vec![invalid("controller indexes run from 0 to 3")]
+            }
             Body::GamepadArrived(arrived) if !self.info.gamepad_input => {
                 vec![HostAction::Send(Body::GamepadStatus(GamepadStatus {
                     index: arrived.index,

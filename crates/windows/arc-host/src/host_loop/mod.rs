@@ -14,6 +14,7 @@ mod approval;
 mod control;
 mod display;
 mod files;
+mod gamepad;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -39,7 +40,7 @@ use arc_session::signaling::{ByeReason, Signal, decode_device_key, sign_descript
 use arc_session::signin::RateLimiter;
 use arc_session::{HostInfo, HostSession, SessionState};
 use arc_transport::{MediaOffer, PathStatistics, Transport, TransportConfig, TransportEvent};
-use crossbeam_channel::{Receiver, Select};
+use crossbeam_channel::{Receiver, Select, Sender};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -51,6 +52,7 @@ use crate::broker::BrokerHandle;
 use crate::config::HostConfig;
 use crate::connection::{IncomingConnection, Origin};
 use crate::displays;
+use crate::gamepads::{Gamepads, Motors};
 use crate::paths::Paths;
 use crate::user_helper::{UserCommands, UserNotice};
 
@@ -74,7 +76,7 @@ const SHUTDOWN_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
 const END_WARNING: Duration = Duration::from_secs(60);
 
 /// The receivers the run loop waits on before those of the clients.
-const HOST_SOURCES: usize = 5;
+const HOST_SOURCES: usize = 7;
 
 /// Numbers the clients of the host, and the participants of design document 18.
 type ClientId = u32;
@@ -174,6 +176,20 @@ impl Client {
 
     fn fingerprint_hex(&self) -> String {
         self.host.client_fingerprint().to_hex()
+    }
+
+    /// Keyboard, mouse, or controller input came from the client, which
+    /// restarts the idle timeout and withdraws its warning.
+    fn input_arrived(&mut self) {
+        self.last_input = Instant::now();
+        if self.end_warning == Some(SessionEndReason::IdleTimeout) {
+            self.end_warning = None;
+            self.send(Body::SessionEndWarning(SessionEndWarning {
+                reason: SessionEndReason::IdleTimeout as i32,
+                seconds_left: 0,
+                withdrawn: true,
+            }));
+        }
     }
 }
 
@@ -321,6 +337,11 @@ pub struct HostLoop {
     restoring: Option<AfterRestore>,
     /// Time of the restore after a session with virtual displays ended.
     restore_at: Option<Instant>,
+    /// The connection to ViGEmBus once a client found it installed.
+    gamepads: Option<Gamepads>,
+    /// The motors games set on virtual controllers, from the driver's threads.
+    motors_sender: Sender<Motors>,
+    motors: Receiver<Motors>,
 }
 
 /// The host loop's ways to the agent, the arc-user helper, and the broker connection.
@@ -340,6 +361,7 @@ impl HostLoop {
         channels: Channels,
     ) -> anyhow::Result<HostLoop> {
         let Channels { agent, media, user, broker } = channels;
+        let (motors_sender, motors) = crossbeam_channel::unbounded();
         Ok(HostLoop {
             paired: PairedDeviceStore::load(&paths.paired_devices)?,
             audit: AuditLog::open(&paths.audit_log)?,
@@ -369,6 +391,9 @@ impl HostLoop {
             next_client: 1,
             restoring: None,
             restore_at: None,
+            gamepads: None,
+            motors_sender,
+            motors,
         })
     }
 
@@ -380,6 +405,7 @@ impl HostLoop {
         user_notices: &Receiver<UserNotice>,
     ) {
         let ticker = crossbeam_channel::tick(Duration::from_secs(1));
+        let motors = self.motors.clone();
         loop {
             // The handlers change the clients, so the loop waits on copies of their receivers.
             let clients: Vec<(ClientId, Receiver<TransportEvent>, Receiver<Signal>)> = self
@@ -388,12 +414,19 @@ impl HostLoop {
                 .flat_map(|session| &session.clients)
                 .map(|client| (client.id, client.transport.events().clone(), client.signals_in.clone()))
                 .collect();
+            let feedback_repeat = self
+                .gamepads
+                .as_ref()
+                .and_then(Gamepads::repeat_at)
+                .map_or_else(crossbeam_channel::never, crossbeam_channel::at);
             let mut select = Select::new();
             select.recv(stop);
             select.recv(connections);
             select.recv(notices);
             select.recv(user_notices);
             select.recv(&ticker);
+            select.recv(&motors);
+            select.recv(&feedback_repeat);
             for (_, events, signals) in &clients {
                 select.recv(events);
                 select.recv(signals);
@@ -419,6 +452,16 @@ impl HostLoop {
                 4 => {
                     let _ = operation.recv(&ticker);
                     self.tick();
+                }
+                5 => {
+                    // The loop holds a sender, so the channel stays open.
+                    if let Ok(motors) = operation.recv(&motors) {
+                        self.gamepad_motors(motors);
+                    }
+                }
+                6 => {
+                    let _ = operation.recv(&feedback_repeat);
+                    self.repeat_gamepad_feedback();
                 }
                 index => {
                     let (id, events, signals) = &clients[(index - HOST_SOURCES) / 2];
@@ -529,7 +572,7 @@ impl HostLoop {
             instance_id: self.instance_id,
             mac_addresses: crate::discovery::wake_mac_addresses(),
             pen_input: true,
-            gamepad_input: false,
+            gamepad_input: self.gamepads_available(),
             host_chooses_codec: !self.config.clients_choose_codec,
         };
         let host = HostSession::new(info, self.host_fingerprint, client_key, connection.origin.address());
@@ -645,6 +688,7 @@ impl HostLoop {
             self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(false)));
             self.user.send(UserCommand::SessionEnded(true));
         }
+        self.remove_gamepads();
         let keep = self.config.keep_virtual_displays
             && session.request.as_ref().is_some_and(|request| request.keep_after_disconnect);
         for client in session.clients {

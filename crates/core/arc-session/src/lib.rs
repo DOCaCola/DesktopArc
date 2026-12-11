@@ -16,7 +16,8 @@ pub mod signin;
 pub mod version;
 
 pub use host::{
-    ApprovalAnswer, ApprovalRequest, HostAction, HostInfo, HostSession, SessionState, SignInKind, SignInServices,
+    ApprovalAnswer, ApprovalRequest, HostAction, HostInfo, HostSession, MAX_GAMEPADS, SessionState, SignInKind,
+    SignInServices,
 };
 
 #[derive(Debug, thiserror::Error)]

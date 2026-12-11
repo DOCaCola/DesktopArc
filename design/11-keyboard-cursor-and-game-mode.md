@@ -202,6 +202,14 @@ A host needs a virtual controller that games accept, and every option depends on
 
 Spike S12 tests usbip-win2 with VIIPER, an existing ViGEmBus installation, and `InputInjector`, and records which of XInput, Windows.Gaming.Input, GameInput, DirectInput, and SDL see each option. A self-signed certificate in the machine's trusted store weakens the host's security, so HIDMaestro's approach stays out unless the user installs it separately.
 
+Until spike S12 picks a backend, the Windows host uses an existing ViGEmBus installation through the vigem-client crate ([vigem-client](https://github.com/CasualX/vigem-client)).
+
+- The host connects to the driver when a client connects and sets `gamepad_input` in its hello only when the driver answers, so a driver installed while the service runs serves the next client.
+- Every client controller becomes a wired Xbox 360 controller, whatever its kind, and `GamepadStatus` reports Xbox as the emulated kind. Xbox 360 controllers have no paddles, touchpad, motion sensors, trigger motors, or light bar, so those parts of a client controller have no effect on the host.
+- Button bits map to the Xbox 360 buttons, triggers go from 0 to 65535 down to 0 to 255, and sticks pass through, since both count from -32768 to 32767 with up positive.
+- The driver reports the grip motors from 0 to 255 on a thread of its own, and the host sends them to the client that owns input scaled to 0 to 65535.
+- A controller state with a new sequence that leaves the Xbox 360 report unchanged does not count as input for the idle timeout, because the client repeats its states every 100 ms.
+
 ### Mac hosts
 
 A virtual HID controller on macOS needs an entitlement that Apple grants on request ([01](01-scope-and-requirements.md)). Mac hosts get controllers only after Apple grants it.
