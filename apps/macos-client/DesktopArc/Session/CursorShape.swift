@@ -10,6 +10,8 @@ struct CursorShape: Sendable {
     let width: Int
     let height: Int
     let hotspot: CGPoint
+    /// The host display's scale the shape was drawn for, times 100.
+    let scalePercent: Int
     /// Width times height pixels, 4 bytes each, in A, R, G, B order with
     /// premultiplied alpha.
     let argb: [UInt8]
