@@ -559,6 +559,9 @@ pub enum SpeakerLayout {
 pub struct StreamedDisplayInfo {
     /// Display index for input, cursor updates, and the video sink.
     pub display: u32,
+    /// The index of the host monitor the display shows, in the monitors of
+    /// the Streaming state.
+    pub monitor_index: u32,
     pub codec: VideoCodecKind,
     pub width: u32,
     pub height: u32,
@@ -647,6 +650,10 @@ pub enum SessionState {
     /// example when the host switched encoders.
     Streaming {
         displays: Vec<StreamedDisplayInfo>,
+        /// The host's monitors as they are now. They change when the host
+        /// restores its monitors after virtual displays, or when a monitor
+        /// is plugged in or removed.
+        monitors: Vec<HostMonitorInfo>,
         /// The host streams virtual displays. False after the host moved the
         /// session to its own monitors, for example after the local restore
         /// shortcut or when another program removed the virtual displays.
@@ -1092,8 +1099,18 @@ impl ClientSession {
     /// of the list. The host turns its monitors back on when the session
     /// ends or when the client requests host displays, and
     /// `keep_after_disconnect` asks hosts that keep virtual displays to
-    /// leave them running after the session ends.
-    pub fn request_virtual_displays(&self, displays: Vec<PlacedVirtualDisplay>, keep_after_disconnect: bool) {
+    /// leave them running after the session ends. With
+    /// `fit_running_modes`, a host that already runs one virtual display
+    /// shows it at the largest size of its running modes that fits in the
+    /// requested size, without restarting the display driver, which would
+    /// turn its monitors on for a moment. Clients set it for sizes that
+    /// follow a window, and the Streaming state reports the size the host chose.
+    pub fn request_virtual_displays(
+        &self,
+        displays: Vec<PlacedVirtualDisplay>,
+        keep_after_disconnect: bool,
+        fit_running_modes: bool,
+    ) {
         self.request(Request::Display(DisplayRequest {
             mode: DisplayMode::VirtualDisplaysOnly as i32,
             sizing: VirtualDisplaySizing::Fixed as i32,
@@ -1109,6 +1126,7 @@ impl ClientSession {
                 })
                 .collect(),
             keep_after_disconnect,
+            fit_running_modes,
             ..Default::default()
         }));
     }

@@ -122,6 +122,7 @@ impl Engine {
                 }
             };
             if !self.rtc.is_alive() {
+                tracing::warn!("the peer connection ended");
                 break;
             }
             // Sending through a relay can bring a candidate.
@@ -137,7 +138,10 @@ impl Engine {
             let wait = deadline.saturating_duration_since(Instant::now());
             let result = select! {
                 recv(commands) -> command => match command {
-                    Ok(Command::Close) | Err(_) => break,
+                    Ok(Command::Close) | Err(_) => {
+                        tracing::info!("the session closed the transport");
+                        break;
+                    }
                     Ok(command) => self.command(command),
                 },
                 recv(packet_rx) -> packet => match packet {
@@ -429,8 +433,11 @@ impl Engine {
     fn event(&mut self, event: Event) {
         match event {
             Event::Connected => self.emit(TransportEvent::Connected),
-            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                self.emit(TransportEvent::Disconnected)
+            Event::IceConnectionStateChange(state) => {
+                tracing::info!(?state, "ICE connection state changed");
+                if state == IceConnectionState::Disconnected {
+                    self.emit(TransportEvent::Disconnected)
+                }
             }
             Event::ChannelOpen(id, label) => match Channel::from_label(&label) {
                 Some(channel) => {

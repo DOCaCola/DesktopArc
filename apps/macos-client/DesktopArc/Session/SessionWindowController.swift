@@ -576,12 +576,15 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             if menuState.display.mode == .virtualDisplay, let virtualDisplayAbsence {
                 showMessage(Self.explanation(of: virtualDisplayAbsence))
             }
-        case .streaming(let displays, let virtualDisplays, let notice):
+        case .streaming(let displays, let monitors, let virtualDisplays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
             guard !displays.isEmpty else { return }
             hideStatus()
-            if !virtualDisplays, menuState.showsVirtualDisplay {
-                showHostPrimaryMonitor()
+            listMonitors(monitors)
+            if virtualDisplays {
+                displayPopUp.selectItem(withTag: Self.virtualDisplayTag)
+            } else {
+                showStreamedMonitors(displays.map(\.monitorIndex))
             }
             menuState.isStreaming = true
             updateStatisticsOverlay()
@@ -1502,6 +1505,21 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Lists the host's monitors and streams a virtual display when the
     /// settings ask for one and the host offers it, else the primary monitor.
     private func showMonitors(_ monitors: [HostMonitorInfo]) {
+        listMonitors(monitors)
+        showStatus("Starting the stream…")
+        if menuState.display.mode == .virtualDisplay, menuState.virtualDisplayOffer != nil {
+            requestVirtualDisplay()
+            return
+        }
+        guard let monitor = monitors.first(where: \.primary) ?? monitors.first else {
+            showStatus("\(computer.name) has no active display.")
+            return
+        }
+        selectDisplays([monitor.index])
+    }
+
+    /// Fills the Display menus with the host's monitors. Selects nothing.
+    private func listMonitors(_ monitors: [HostMonitorInfo]) {
         menuState.monitors = monitors
         displayPopUp.removeAllItems()
         for monitor in monitors {
@@ -1519,16 +1537,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             displayPopUp.lastItem?.tag = Self.virtualDisplayTag
         }
         displayPopUp.isEnabled = displayPopUp.numberOfItems > 1
-        showStatus("Starting the stream…")
-        if menuState.display.mode == .virtualDisplay, menuState.virtualDisplayOffer != nil {
-            requestVirtualDisplay()
-            return
-        }
-        guard let monitor = monitors.first(where: \.primary) ?? monitors.first else {
-            showStatus("\(computer.name) has no active display.")
-            return
-        }
-        selectDisplays([monitor.index])
     }
 
     /// The tags of All Displays and Virtual Display in the toolbar's display menu.
@@ -1544,25 +1552,28 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         session?.requestHostDisplays(monitorIndexes: monitorIndexes)
     }
 
-    /// Follows the host to its primary monitor, where it moved the session
-    /// after the local restore shortcut or after another program removed
-    /// the virtual displays. Window and screen changes then request no
-    /// virtual display, and the computer keeps its setting for later sessions.
-    private func showHostPrimaryMonitor() {
-        menuState.display.mode = .hostDisplays
-        menuState.showsVirtualDisplay = false
-        virtualDisplays = []
-        let primary = menuState.monitors.first(where: \.primary) ?? menuState.monitors.first
-        menuState.shownMonitors = primary.map { [$0.index] } ?? []
-        if let primary {
-            displayPopUp.selectItem(withTag: Int(primary.index))
+    /// Shows the host monitors that the host streams, which can differ from
+    /// the requested ones after the host restored its monitors. A session
+    /// that showed virtual displays follows the host to its monitors, where
+    /// it moved the session after the local restore shortcut or after
+    /// another program removed the virtual displays. Window and screen
+    /// changes then request no virtual display, and the computer keeps its
+    /// setting for later sessions.
+    private func showStreamedMonitors(_ monitorIndexes: [UInt32]) {
+        if menuState.showsVirtualDisplay {
+            menuState.display.mode = .hostDisplays
+            menuState.showsVirtualDisplay = false
+            virtualDisplays = []
         }
+        menuState.shownMonitors = monitorIndexes
+        displayPopUp.selectItem(withTag: monitorIndexes.count > 1 ? Self.allDisplaysTag : Int(monitorIndexes[0]))
     }
 
     /// Streams the virtual displays the settings choose, while the host's
     /// monitors stay dark. The host turns them back on when the session
-    /// ends or streams them again.
-    private func requestVirtualDisplay() {
+    /// ends or streams them again. With `fitsRunningModes` the host may
+    /// pick a smaller size it already runs, and the video scales to the window.
+    private func requestVirtualDisplay(fitsRunningModes: Bool = false) {
         guard let displays = currentVirtualDisplays(), displays != virtualDisplays else { return }
         for display in displays {
             let size = display.size
@@ -1574,7 +1585,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menuState.showsVirtualDisplay = true
         virtualDisplays = displays
         displayPopUp.selectItem(withTag: Self.virtualDisplayTag)
-        session?.requestVirtualDisplays(displays: displays, keepAfterDisconnect: menuState.display.keepsVirtualDisplay ?? false)
+        session?.requestVirtualDisplays(
+            displays: displays,
+            keepAfterDisconnect: menuState.display.keepsVirtualDisplay ?? false,
+            fitRunningModes: fitsRunningModes
+        )
     }
 
     /// The virtual displays for the window's screen and the settings, in
@@ -2140,7 +2155,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
-    /// A virtual display that matches the window follows its size once the resize settles.
+    /// A virtual display that matches the window follows its size once the
+    /// resize settles, at a size the host already runs where one fits.
     func windowDidResize(_ notification: Notification) {
         guard menuState.showsVirtualDisplay, menuState.display.resolution == .matchWindow else { return }
         pendingResize?.cancel()
@@ -2150,7 +2166,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             } catch {
                 return
             }
-            self?.requestVirtualDisplay()
+            self?.requestVirtualDisplay(fitsRunningModes: true)
         }
     }
 
