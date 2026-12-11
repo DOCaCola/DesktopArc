@@ -456,6 +456,15 @@ pub enum SessionState {
     },
 }
 
+/// Why the host is about to end the session, design document 06.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SessionEndWarningReason {
+    /// The session sent no input for the host's idle timeout.
+    IdleTimeout,
+    /// The session reaches the host's time limit.
+    TimeLimit,
+}
+
 /// Why a session ended, so the app can say what to do next.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SessionEnd {
@@ -719,6 +728,10 @@ pub trait SessionDelegate: Send + Sync {
     /// design document 16. Every transfer ends with one of Finished,
     /// Cancelled, or Failed, at the latest when the session closes.
     fn on_file_transfer(&self, transfer: FileTransferId, update: FileTransferUpdate);
+    /// The host ends the session in `seconds_left` seconds, sent about a
+    /// minute ahead. Input withdraws an idle timeout, which arrives again
+    /// with `withdrawn` set so the app hides the warning.
+    fn on_session_end_warning(&self, reason: SessionEndWarningReason, seconds_left: u32, withdrawn: bool);
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
