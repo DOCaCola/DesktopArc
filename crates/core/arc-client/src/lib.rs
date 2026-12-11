@@ -46,6 +46,13 @@ pub fn device_fingerprint(key_path: String) -> Result<String, ClientError> {
     Ok(key.fingerprint().to_hex())
 }
 
+/// HID keyboard usage of a macOS virtual key code from `NSEvent.keyCode`.
+/// `iso_keyboard` swaps the two keys that ISO Apple keyboards report swapped, design document 05.
+#[uniffi::export]
+pub fn mac_key_usage(key_code: u16, iso_keyboard: bool) -> Option<u16> {
+    arc_keymap::macos::usage_for_key_code(key_code, iso_keyboard)
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct ClientConfig {
     /// Host name or IP address.

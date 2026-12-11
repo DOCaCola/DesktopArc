@@ -112,6 +112,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arc-identity",
+ "arc-keymap",
  "arc-proto",
  "arc-session",
  "arc-transport",
