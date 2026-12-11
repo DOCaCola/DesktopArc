@@ -117,7 +117,7 @@ struct NetworkSettings: View {
                     .foregroundStyle(.secondary)
             }
             Section("Proxy") {
-                TextField("HTTP proxy", text: $proxy, prompt: Text(verbatim: AccountModel.systemProxy ?? "http://proxy.example.com:8080"))
+                TextField("HTTP proxy", text: $proxy, prompt: Text(verbatim: account.systemProxy ?? "http://proxy.example.com:8080"))
                     .onSubmit { account.applyNetworkSettings() }
                 Text(proxyExplanation)
                     .font(.callout)
@@ -141,8 +141,7 @@ struct NetworkSettings: View {
     }
 
     private var proxyExplanation: String {
-        let system = AccountModel.systemProxy.map { "the HTTPS proxy of this Mac's network settings, now \($0)" }
-            ?? "the HTTPS proxy of this Mac's network settings, which has none now"
-        return "Carries the connection to the broker and relayed sessions over TCP. Without an entry, DesktopArc uses \(system). Applies when you press Return or close Settings."
+        let system = account.systemProxy.map { "now \($0)" } ?? "and they choose none now"
+        return "Carries the connection to the broker and relayed sessions over TCP. Without an entry, DesktopArc uses the proxy that this Mac's network settings choose for the broker, including automatic proxy configuration, \(system). Applies when you press Return or close Settings."
     }
 }
