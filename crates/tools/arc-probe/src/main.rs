@@ -129,6 +129,9 @@ struct Args {
     /// place of host monitors. Needs the virtual display driver on the host.
     #[arg(long, value_parser = parse_size, conflicts_with = "monitors")]
     virtual_display: Option<(u32, u32)>,
+    /// Asks the host to keep the --virtual-display after the probe disconnects.
+    #[arg(long, requires = "virtual_display")]
+    keep_virtual_display: bool,
     /// Puts this text on the host's clipboard after the sign-in.
     #[arg(long)]
     clipboard: Option<String>,
@@ -642,12 +645,10 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
                 match args.virtual_display {
-                    Some((width, height)) => session.request_virtual_display(Some(VirtualDisplaySize {
-                        width,
-                        height,
-                        refresh_mhz: 0,
-                        scale_percent: 100,
-                    })),
+                    Some((width, height)) => session.request_virtual_display(
+                        Some(VirtualDisplaySize { width, height, refresh_mhz: 0, scale_percent: 100 }),
+                        args.keep_virtual_display,
+                    ),
                     None => session.request_host_displays(args.monitors.clone()),
                 }
             }

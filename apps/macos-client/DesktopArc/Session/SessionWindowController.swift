@@ -1542,7 +1542,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menuState.showsVirtualDisplay = true
         virtualDisplaySize = size
         displayPopUp.selectItem(withTag: Self.virtualDisplayTag)
-        session?.requestVirtualDisplay(size: size)
+        session?.requestVirtualDisplay(size: size, keepAfterDisconnect: menuState.display.keepsVirtualDisplay ?? false)
     }
 
     /// The virtual display for the window's screen and the settings, in

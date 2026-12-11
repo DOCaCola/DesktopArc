@@ -36,6 +36,10 @@ pub struct HostConfig {
     pub clipboard_sync_sensitive: bool,
     /// Offers virtual displays only mode when VDD is installed.
     pub virtual_displays: bool,
+    /// Keeps virtual displays after a session when its client asks, until
+    /// a later session asks for another layout or someone here presses the
+    /// restore shortcut. Off turns the monitors back on after every session.
+    pub keep_virtual_displays: bool,
     /// Clients pick the video codec among the codecs this host encodes. Off
     /// picks AV1, HEVC, and H.264 in that order for every client.
     pub clients_choose_codec: bool,
@@ -109,6 +113,7 @@ impl Default for HostConfig {
             clipboard_max_format_bytes: 32 * 1024 * 1024,
             clipboard_sync_sensitive: false,
             virtual_displays: true,
+            keep_virtual_displays: true,
             clients_choose_codec: true,
             restore_shortcut: vec![0x11, 0x12, 0x10, 0x7B],
             openh264_path: String::new(),

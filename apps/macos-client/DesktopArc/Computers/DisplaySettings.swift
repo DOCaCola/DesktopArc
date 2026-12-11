@@ -56,6 +56,9 @@ struct DisplaySettings: Codable, Hashable {
     var scalePercent: Int?
     /// The virtual display's refresh rate in hertz, nil for the rate of the Mac screen the window is on.
     var refreshRate: Int?
+    /// The host keeps the virtual display and its monitors dark after the
+    /// session ends. Nil, as in computers saved before the setting, is off.
+    var keepsVirtualDisplay: Bool?
 
     static let scales = [100, 125, 150, 175, 200, 225, 250, 300]
     static let refreshRates = [30, 60, 75, 90, 120, 144, 165, 240]
@@ -64,6 +67,8 @@ struct DisplaySettings: Codable, Hashable {
 /// Controls for the display settings, in a menu and in a form.
 struct DisplaySettingsPickers: View {
     @Binding var settings: DisplaySettings
+    /// The host keeps virtual displays after a session, as far as the app knows.
+    let hostKeepsDisplays: Bool
 
     var body: some View {
         Picker("Display Mode", selection: $settings.mode) {
@@ -96,6 +101,16 @@ struct DisplaySettingsPickers: View {
             }
         }
         .disabled(settings.mode != .virtualDisplay)
+        Toggle("Keep Virtual Display After Disconnecting", isOn: keepsVirtualDisplay)
+            .disabled(settings.mode != .virtualDisplay || !hostKeepsDisplays)
+            .help("The remote computer's monitors stay dark until the next session asks for another display or someone there presses the restore shortcut. Applies when the session asks for the virtual display, at the next connection or the next size change.")
+    }
+
+    private var keepsVirtualDisplay: Binding<Bool> {
+        Binding(
+            get: { settings.keepsVirtualDisplay ?? false },
+            set: { settings.keepsVirtualDisplay = $0 }
+        )
     }
 
     /// The usual sizes, and the current one if it is another, for example from an imported file.

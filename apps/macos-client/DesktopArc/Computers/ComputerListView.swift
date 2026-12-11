@@ -737,7 +737,7 @@ private struct ComputerEditor: View {
                     .help("Applies when a session connects. 4:4:4 keeps colored text sharp and 10-bit removes banding, at a higher bitrate. Hosts that cannot encode the format stream 4:2:0 8-bit.")
                 }
                 Section("Display") {
-                    DisplaySettingsPickers(settings: $display)
+                    DisplaySettingsPickers(settings: $display, hostKeepsDisplays: true)
                     CustomVirtualSizeFields(settings: $display)
                     Text("A virtual display needs a host that offers one. Sessions with other hosts show the host's monitors.")
                         .font(.callout)

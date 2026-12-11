@@ -248,6 +248,8 @@ message DisplayOffer {
   uint32 max_virtual_height = 5;
   uint32 default_scale_percent = 6;
   VirtualDisplayAbsence virtual_display_absence = 7;
+  // The host honors keep_after_disconnect in display requests.
+  bool keeps_virtual_displays = 8;
 }
 
 message VirtualDisplaySpec {
@@ -267,6 +269,9 @@ message DisplayRequest {
   // Host displays mode streams these monitors, each on its own track, up to
   // the host's maximum. Without any it streams the primary monitor.
   repeated uint32 host_monitor_indexes = 4;
+  // Asks the host to keep virtual displays and its monitors dark after the
+  // session ends, until a later session asks for another layout or someone
+  // at the host presses the restore shortcut, design document 03.
   bool keep_after_disconnect = 5;
 }
 

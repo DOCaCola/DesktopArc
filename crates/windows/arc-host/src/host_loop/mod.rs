@@ -645,7 +645,8 @@ impl HostLoop {
             self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(false)));
             self.user.send(UserCommand::SessionEnded(true));
         }
-        let keep = session.request.as_ref().is_some_and(|request| request.keep_after_disconnect);
+        let keep = self.config.keep_virtual_displays
+            && session.request.as_ref().is_some_and(|request| request.keep_after_disconnect);
         for client in session.clients {
             self.client_gone(client, reason, message);
         }

@@ -1409,6 +1409,7 @@ fn virtual_display_offer(offer: &DisplayOffer) -> Option<VirtualDisplayOffer> {
         max_width: offer.max_virtual_width,
         max_height: offer.max_virtual_height,
         default_scale_percent: offer.default_scale_percent,
+        keeps_after_disconnect: offer.keeps_virtual_displays,
     })
 }
 
