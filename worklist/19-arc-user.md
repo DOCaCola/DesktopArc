@@ -21,12 +21,12 @@ The Windows helper that runs with the token of the user signed in at the console
 - [x] The dialog's buttons accept clicks and keys one second after it appears, after a request from the Mac client was declined half a second after the dialog took focus
 - [x] Client copies of files pasted on the host as virtual files, design document 16. A paste thread with OLE puts a data object with `FileGroupDescriptorW`, a `FileContents` stream per file, and a copy drop effect on the clipboard, requests each entry from the client when an app opens its stream, and takes the files off the clipboard at session end and when the client may no longer send files, while the clipboard still holds that placement
 - [x] Client copies tested with arc-probe `--copy` and a File Explorer paste of a 30 MiB file, an empty file, and a subfolder, all with matching hashes and write times, and no offer back to the client
+- [x] Both directions tested with the Mac client. A folder copied in the Finder pasted in File Explorer, and a folder copied on the host pasted the way the Finder pastes, each with a file over 10 MiB, an empty file, and a subfolder, all with matching hashes
 
 ## Later
 
 - [ ] Entry in the host setup script once `installers/windows` exists
-- [ ] Test sending and host copies of files with the Mac client
-- [ ] Test pasting the Mac client's copied files on the host
+- [ ] Test the Send to entry with the Mac client
 
 ## Notes
 
