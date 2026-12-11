@@ -35,6 +35,8 @@ enum VirtualResolution: Codable, Hashable {
         .fixed(width: 2560, height: 1600),
         .fixed(width: 3840, height: 2160),
     ]
+    /// The range of a custom width or height in pixels.
+    static let customRange = 640...7680
 
     var title: String {
         switch self {
@@ -52,8 +54,11 @@ struct DisplaySettings: Codable, Hashable {
     var resolution = VirtualResolution.matchWindow
     /// The host's scale for text and apps in percent, nil for the scale the host suggests.
     var scalePercent: Int?
+    /// The virtual display's refresh rate in hertz, nil for the rate of the Mac screen the window is on.
+    var refreshRate: Int?
 
     static let scales = [100, 125, 150, 175, 200, 225, 250, 300]
+    static let refreshRates = [30, 60, 75, 90, 120, 144, 165, 240]
 }
 
 /// Controls for the display settings, in a menu and in a form.
@@ -83,6 +88,14 @@ struct DisplaySettingsPickers: View {
             }
         }
         .disabled(settings.mode != .virtualDisplay)
+        Picker("Refresh Rate", selection: $settings.refreshRate) {
+            Text("Match This Mac").tag(Int?.none)
+            Divider()
+            ForEach(refreshRateChoices, id: \.self) { rate in
+                Text("\(rate) Hz").tag(Int?.some(rate))
+            }
+        }
+        .disabled(settings.mode != .virtualDisplay)
     }
 
     /// The usual sizes, and the current one if it is another, for example from an imported file.
@@ -93,5 +106,63 @@ struct DisplaySettingsPickers: View {
         default:
             VirtualResolution.fixedSizes
         }
+    }
+
+    /// The usual rates, and the current one if it is another, for example from an imported file.
+    private var refreshRateChoices: [Int] {
+        guard let rate = settings.refreshRate, !DisplaySettings.refreshRates.contains(rate) else {
+            return DisplaySettings.refreshRates
+        }
+        return (DisplaySettings.refreshRates + [rate]).sorted()
+    }
+}
+
+/// Width and height fields for a virtual display size of the user's own, in a form.
+struct CustomVirtualSizeFields: View {
+    @Binding var settings: DisplaySettings
+
+    var body: some View {
+        LabeledContent("Custom Size") {
+            HStack {
+                TextField("Width", value: width, format: .number.grouping(.never))
+                Text("×")
+                TextField("Height", value: height, format: .number.grouping(.never))
+            }
+            .labelsHidden()
+        }
+        .help("From \(VirtualResolution.customRange.lowerBound) to \(VirtualResolution.customRange.upperBound) pixels on each side")
+        .disabled(settings.mode != .virtualDisplay)
+    }
+
+    /// The fixed size, nil while the size follows the window or the screen.
+    private var fixedSize: (width: Int, height: Int)? {
+        guard case .fixed(let width, let height) = settings.resolution else { return nil }
+        return (width, height)
+    }
+
+    /// Typing one side while the size follows the window or the screen
+    /// picks a fixed size with the other side of 1920 × 1080.
+    private var width: Binding<Int?> {
+        Binding(
+            get: { fixedSize?.width },
+            set: { width in
+                guard let width else { return }
+                settings.resolution = .fixed(width: Self.clamped(width), height: fixedSize?.height ?? 1080)
+            }
+        )
+    }
+
+    private var height: Binding<Int?> {
+        Binding(
+            get: { fixedSize?.height },
+            set: { height in
+                guard let height else { return }
+                settings.resolution = .fixed(width: fixedSize?.width ?? 1920, height: Self.clamped(height))
+            }
+        )
+    }
+
+    private static func clamped(_ side: Int) -> Int {
+        min(max(side, VirtualResolution.customRange.lowerBound), VirtualResolution.customRange.upperBound)
     }
 }
