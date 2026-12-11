@@ -336,6 +336,7 @@ private struct ComputerEditor: View {
     let onSave: (Computer) -> Void
 
     @State private var keyboard: KeyboardSettings
+    @State private var stream: StreamSettings
     /// Tags separated by commas, as the user types them.
     @State private var tagsText: String
     /// The mapping in the editor sheet, a new one without an existing mapping.
@@ -345,6 +346,7 @@ private struct ComputerEditor: View {
     init(computer: Computer, onSave: @escaping (Computer) -> Void) {
         _computer = State(initialValue: computer)
         _keyboard = State(initialValue: computer.keyboard ?? KeyboardSettings())
+        _stream = State(initialValue: computer.stream ?? StreamSettings())
         _tagsText = State(initialValue: (computer.tags ?? []).joined(separator: ", "))
         self.onSave = onSave
     }
@@ -362,6 +364,9 @@ private struct ComputerEditor: View {
                 TextField("Name", text: $computer.name, prompt: Text("Same as the address"))
                 Toggle("Favorite", isOn: isFavorite)
                 TextField("Tags", text: $tagsText, prompt: Text("Home, Work/Servers"))
+                Section("Video") {
+                    StreamSettingsPickers(settings: $stream, screenRate: NSScreen.main?.maximumFramesPerSecond ?? 60)
+                }
                 Section("Keyboard") {
                     Picker("Key layout", selection: $keyboard.layout) {
                         Text("Automatic").tag(Platform?.none)
@@ -452,6 +457,7 @@ private struct ComputerEditor: View {
         var saved = computer
         saved.address = address
         saved.keyboard = keyboard
+        saved.stream = stream
         let tags = TagNode.tags(parsing: tagsText)
         saved.tags = tags.isEmpty ? nil : tags
         saved.name = computer.name.trimmingCharacters(in: .whitespacesAndNewlines)

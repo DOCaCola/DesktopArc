@@ -34,6 +34,8 @@ enum AppSettings {
     static let showsNearbyComputers = "showsNearbyComputers"
     /// Factor for the wheel motion a pinch sends, from 0.5 to 2.
     static let pinchSensitivity = "pinchSensitivity"
+    /// New sessions show the statistics overlay, as the user left it last.
+    static let showsStatistics = "showsStatistics"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
