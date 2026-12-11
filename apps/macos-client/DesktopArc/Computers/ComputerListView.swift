@@ -7,6 +7,7 @@ import SwiftUI
 @Observable
 final class ComputerListState {
     var isConnectingToAddress = false
+    var isImportingFromURL = false
 }
 
 /// A row of the computer list. Nearby hosts go by their names, which are
@@ -78,6 +79,9 @@ struct ComputerListView: View {
         }
         .sheet(isPresented: $state.isConnectingToAddress) {
             ConnectToAddressView(recentAddresses: computers.recentAddresses) { connect(to: $0) }
+        }
+        .sheet(isPresented: $state.isImportingFromURL) {
+            ImportFromURLView(computers: computers)
         }
         .frame(minWidth: 560, minHeight: 280)
     }
@@ -606,6 +610,8 @@ private struct ComputerEditor: View {
                             Text("Middle click").tag(UInt16?.some(3))
                         }
                     }
+                    Button("Restore Keyboard and Mouse Defaults") { keyboard = KeyboardSettings() }
+                        .disabled(keyboard == KeyboardSettings())
                 }
             }
             .formStyle(.grouped)
