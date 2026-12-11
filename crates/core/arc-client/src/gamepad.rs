@@ -50,6 +50,10 @@ pub(crate) struct Gamepads {
     feedback_sequences: HashMap<u32, u32>,
     /// When the last feedback with a running motor arrived, per controller.
     running: HashMap<u32, Instant>,
+    /// The host's last answer to each controller's arrival. The host answers
+    /// again whenever input returns to the session, and only a different
+    /// answer reaches the delegate.
+    statuses: HashMap<u32, v1::GamepadStatus>,
 }
 
 impl Gamepads {
@@ -74,6 +78,7 @@ impl Gamepads {
     /// A controller connected, or one with the same index changed.
     pub(crate) fn connected(&mut self, info: GamepadInfo) -> Vec<Outgoing> {
         let outgoing = if self.active { vec![arrival(&info)] } else { Vec::new() };
+        self.statuses.remove(&info.index);
         self.pads.insert(info.index, Pad { info, state: None });
         outgoing
     }
@@ -82,6 +87,7 @@ impl Gamepads {
     pub(crate) fn disconnected(&mut self, index: u32) -> (Vec<Outgoing>, Option<GamepadFeedback>) {
         self.pads.remove(&index);
         self.feedback_sequences.remove(&index);
+        self.statuses.remove(&index);
         let outgoing = if self.active {
             vec![Outgoing::Control(Body::GamepadRemoved(v1::GamepadRemoved { index }))]
         } else {
@@ -101,6 +107,14 @@ impl Gamepads {
             return Vec::new();
         }
         vec![self.encode(&input)]
+    }
+
+    /// The host's answer to an arrival, returned when it differs from the
+    /// last answer for the same controller.
+    pub(crate) fn status(&mut self, status: v1::GamepadStatus) -> Option<v1::GamepadStatus> {
+        let changed = self.statuses.get(&status.index) != Some(&status);
+        self.statuses.insert(status.index, status.clone());
+        changed.then_some(status)
     }
 
     /// The repeat tick runs while states go out or motors run.
@@ -322,5 +336,22 @@ mod tests {
         assert!(outgoing.is_empty());
         assert_eq!(stopped[0].index, 1);
         assert!(pads.input(input(1, 1)).is_empty());
+    }
+
+    #[test]
+    fn the_same_answer_after_input_returns_is_reported_once() {
+        let mut pads = Gamepads::default();
+        pads.connected(info(1));
+        let attached = v1::GamepadStatus { index: 1, attached: true, ..Default::default() };
+        assert!(pads.status(attached.clone()).is_some());
+        pads.set_active(false);
+        pads.set_active(true);
+        assert!(pads.status(attached.clone()).is_none());
+        let refused =
+            v1::GamepadStatus { index: 1, attached: false, message: "no driver".into(), ..Default::default() };
+        assert!(pads.status(refused).is_some());
+        pads.disconnected(1);
+        pads.connected(info(1));
+        assert!(pads.status(attached).is_some());
     }
 }

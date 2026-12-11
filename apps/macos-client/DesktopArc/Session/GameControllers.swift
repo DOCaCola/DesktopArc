@@ -370,7 +370,9 @@ private final class HapticMotor {
             return nil
         }
         self.engine = engine
-        // A stopped or reset engine loses its players, and the next strength starts it again.
+        // A stopped or reset engine loses its players. The host repeats the
+        // rumble every 100 ms while a motor runs, so its next strength
+        // starts the engine again at that pace.
         engine.stoppedHandler = { [weak self] _ in
             Task { @MainActor in self?.engineStopped() }
         }
@@ -418,8 +420,6 @@ private final class HapticMotor {
 
     private func engineStopped() {
         player = nil
-        let running = strength
         strength = 0
-        play(running)
     }
 }

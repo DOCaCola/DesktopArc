@@ -119,11 +119,15 @@ final class VideoView: NSView {
         didSet {
             if oldValue, !sendsPen {
                 session?.sendPenLeave(display: display)
+                lastPenSample = nil
             }
         }
     }
     /// The eraser end of the pen points at the tablet, from the last proximity event.
     private var penInverted = false
+    /// The last pen sample while the pen is in range, which edge panning
+    /// sends again at the pen's new place on the host.
+    private var lastPenSample: PenSample?
     /// Size of the video in host pixels.
     var videoSize = CGSize.zero {
         didSet { layoutVideo() }
@@ -343,7 +347,8 @@ final class VideoView: NSView {
 
     /// Builds the cursor at the scale of the video, so it keeps its size
     /// relative to the host's screen content. Without control the Mac keeps
-    /// its arrow and the host cursor shows over the video.
+    /// its arrow, and the host cursor shows over the video, as it does while
+    /// the captured mouse hides the Mac's pointer, for games that show a cursor.
     private func updateHostCursor() {
         let shape: NSCursor? = if !cursorVisible {
             nil
@@ -353,7 +358,7 @@ final class VideoView: NSView {
             NSCursor.arrow
         }
         hostCursor = ownsInput ? shape ?? Self.hiddenCursor : NSCursor.arrow
-        sharedPointers.hostCursorShape = ownsInput ? nil : shape
+        sharedPointers.hostCursorShape = !ownsInput || capturesMouse ? shape : nil
         window?.invalidateCursorRects(for: self)
         if let window, window.isKeyWindow, videoRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) {
             hostCursor.set()
@@ -674,8 +679,15 @@ final class VideoView: NSView {
         }
         panAnchor = anchor
         placeVideo()
-        // The host's pointer moves with the video under the Mac's pointer.
-        sendPointer(at: point)
+        // The host's pointer or pen moves with the video under the Mac's pointer.
+        if var sample = lastPenSample {
+            let position = hostPosition(at: point)
+            (sample.x, sample.y) = (position.x, position.y)
+            session?.sendPen(sample: sample)
+            lastPenSample = sample
+        } else {
+            sendPointer(at: point)
+        }
     }
 
     /// The anchor on one axis after one step of edge panning, which moves
@@ -718,6 +730,7 @@ final class VideoView: NSView {
             lastRawMotion = nil
         }
         capturesMouse = captures
+        updateHostCursor()
         onMouseCaptureChange?(captures)
     }
 
@@ -764,7 +777,9 @@ final class VideoView: NSView {
 
     override func tabletProximity(with event: NSEvent) {
         penInverted = event.pointingDeviceType == .eraser
-        if sendsPen, !event.isEnteringProximity {
+        guard !event.isEnteringProximity else { return }
+        lastPenSample = nil
+        if sendsPen {
             session?.sendPenLeave(display: display)
         }
     }
@@ -792,7 +807,7 @@ final class VideoView: NSView {
         let touching = buttons.contains(.penTip)
         let counterclockwise = Double(event.rotation).truncatingRemainder(dividingBy: 360)
         let clockwise = (360 - counterclockwise).truncatingRemainder(dividingBy: 360)
-        session.sendPen(sample: PenSample(
+        let sample = PenSample(
             display: display,
             x: position.x,
             y: position.y,
@@ -803,7 +818,9 @@ final class VideoView: NSView {
             touching: touching,
             barrel: !buttons.isDisjoint(with: [.penLowerSide, .penUpperSide]),
             inverted: penInverted
-        ))
+        )
+        session.sendPen(sample: sample)
+        lastPenSample = sample
         return true
     }
 
