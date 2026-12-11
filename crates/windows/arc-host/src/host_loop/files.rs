@@ -3,10 +3,11 @@
 //! File transfer, design document 16.
 //!
 //! The arc-user helper reads and writes the files with the signed-in user's
-//! token, and the host loop passes the files channel through. While no
-//! helper runs, because nobody is signed in at the console, the session's
-//! own `FileTransfers` refuses every offer, so the client always gets an
-//! answer.
+//! token, and the host loop passes the files channel of the client that
+//! owns input through. The other clients of a shared session, and every
+//! client while no helper runs because nobody is signed in at the console,
+//! get their offers refused by their own `FileTransfers`, so a client
+//! always gets an answer.
 
 use arc_files::{ReceivePolicy, TransferEvent};
 use arc_proto::Message;
@@ -19,31 +20,34 @@ use arc_proto::v1::{
 };
 use serde_json::json;
 
-use super::HostLoop;
+use super::{Client, ClientId, HostLoop};
 use crate::user_helper::UserNotice;
 
 impl HostLoop {
     /// A message from the client's files channel.
-    pub(super) fn files_from_client(&mut self, data: Vec<u8>) {
-        if self.user_session.is_some() {
+    pub(super) fn files_from_client(&mut self, id: ClientId, data: Vec<u8>) {
+        let controlling = self
+            .session
+            .as_ref()
+            .and_then(|session| session.client(id))
+            .is_some_and(|client| client.host.may_control());
+        if controlling && self.user_session.is_some() {
             self.user.send(UserCommand::Files(data));
             return;
         }
-        let policy = self.file_policy();
-        let Some(session) = self.session.as_mut() else {
+        let (reason, message) = match self.file_refusal(controlling) {
+            (FileRefusal::Unspecified, _) => (FileRefusal::NoDestination, "nobody is signed in on the host"),
+            refusal => refusal,
+        };
+        let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) else {
             return;
         };
-        let (reason, message) = if policy.allowed {
-            (FileRefusal::NoDestination, "nobody is signed in on the host".to_string())
-        } else {
-            (policy.refusal(), policy.message)
-        };
-        session.file_refusals.set_policy(ReceivePolicy::Refused { reason, message });
-        match session.file_refusals.peer_message(&data) {
+        client.file_refusals.set_policy(ReceivePolicy::Refused { reason, message: message.into() });
+        match client.file_refusals.peer_message(&data) {
             Ok(events) => {
                 for event in events {
                     if let TransferEvent::Send(message) = event {
-                        session.send_files(message.encode_to_vec());
+                        client.send_files(message.encode_to_vec());
                     }
                 }
             }
@@ -77,18 +81,23 @@ impl HostLoop {
         }
     }
 
-    /// Files travel only for a signed-in client that owns input, in the
-    /// directions the host settings allow. The size limit applies to files
-    /// the client sends.
-    fn file_policy(&self) -> UserFilePolicy {
-        let controlling = self.session.as_ref().filter(|session| session.signed_in() && session.host.may_control());
-        let (refusal, message) = if !self.config.receives_files() {
+    /// Why files may not travel for a client, `Unspecified` when they may.
+    fn file_refusal(&self, controlling: bool) -> (FileRefusal, &'static str) {
+        if !self.config.receives_files() {
             (FileRefusal::Off, "file transfer to this host is turned off")
-        } else if controlling.is_none() {
+        } else if !controlling {
             (FileRefusal::NotPermitted, "only a client that owns input transfers files")
         } else {
             (FileRefusal::Unspecified, "")
-        };
+        }
+    }
+
+    /// Files travel only for the client that owns input, in the directions
+    /// the host settings allow. The size limit applies to files the client
+    /// sends.
+    fn file_policy(&self) -> UserFilePolicy {
+        let controlling = self.session.as_ref().and_then(|session| session.controller());
+        let (refusal, message) = self.file_refusal(controlling.is_some());
         UserFilePolicy {
             allowed: refusal == FileRefusal::Unspecified,
             max_bytes: self.config.file_transfer_max_bytes,
@@ -112,8 +121,8 @@ impl HostLoop {
                 self.approval_helper_stopped();
             }
             UserNotice::Event(UserEvent::Files(data)) => {
-                if let Some(session) = &self.session {
-                    session.send_files(data);
+                if let Some(client) = self.files_client() {
+                    client.send_files(data);
                 }
             }
             UserNotice::Event(UserEvent::Report(report)) => self.transfer_report(report),
@@ -124,20 +133,30 @@ impl HostLoop {
         }
     }
 
+    /// The client the user helper's transfers belong to.
+    fn files_client(&self) -> Option<&Client> {
+        let session = self.session.as_ref()?;
+        session.client(session.files_client?)
+    }
+
     /// The helper's running transfers ended with it, so the client hears
     /// that they were cancelled.
     fn cancel_helper_transfers(&mut self) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        for (sending, transfer) in std::mem::take(&mut session.running_transfers) {
+        let running = std::mem::take(&mut session.running_transfers);
+        let Some(client) = self.files_client() else {
+            return;
+        };
+        for (sending, transfer) in running {
             let cancel = FileCancel {
                 transfer,
                 by_receiver: !sending,
                 message: "the host's file helper stopped, for example because the user signed out".into(),
             };
             let message = FileMessage { body: Some(file_message::Body::Cancel(cancel)) };
-            session.send_files(message.encode_to_vec());
+            client.send_files(message.encode_to_vec());
         }
     }
 
@@ -155,10 +174,14 @@ impl HostLoop {
         } else {
             session.running_transfers.retain(|running| *running != key);
         }
+        let (device, device_name) = self
+            .files_client()
+            .map(|client| (client.fingerprint_hex(), client.client_name.clone()))
+            .unwrap_or_default();
         let direction = if report.sending { "host_to_client" } else { "client_to_host" };
         let mut details = json!({
-            "device": session.fingerprint_hex(),
-            "device_name": session.client_name,
+            "device": device,
+            "device_name": device_name,
             "direction": direction,
             "transfer": report.transfer,
             "stage": stage.as_str_name(),

@@ -18,8 +18,9 @@ use arc_proto::v1::control_message::Body;
 use arc_proto::v1::user_command::Body as UserCommand;
 use arc_proto::v1::{
     AgentError, AgentReady, ClipboardMessage, ControlMessage, DisplayMode, DisplayOffer, EncoderStatistics, ErrorCode,
-    ErrorReport, HostLogTail, HostStatistics, InputRecords, LocalRestoreShortcut, PauseCapture, RequestKeyframe, Role,
-    SessionEndReason, SessionEndWarning, StartAudio, StartMicrophone, StreamSettings, VideoPause, clipboard_message,
+    ErrorReport, HostLogTail, HostStatistics, InputRecords, LocalRestoreShortcut, ParticipantPointer, PauseCapture,
+    PresencePointer, RequestKeyframe, Role, SessionEndReason, SessionEndWarning, StartAudio, StartMicrophone,
+    StreamSettings, VideoPause, clipboard_message,
 };
 use arc_session::bandwidth::{desired_kbps, per_display_kbps, session_target_kbps};
 use arc_session::signaling::{ByeReason, Signal};
@@ -27,7 +28,7 @@ use arc_session::{HostAction, SignInKind, SignInServices};
 use arc_transport::TransportEvent;
 use serde_json::json;
 
-use super::{Flow, HostLoop, Session};
+use super::{Client, ClientId, Flow, HostLoop, Session, Standing, error_body};
 use crate::agent::AgentNotice;
 use crate::audit;
 
@@ -36,79 +37,103 @@ pub(super) const MAX_VIRTUAL_WIDTH: u32 = 7680;
 pub(super) const MAX_VIRTUAL_HEIGHT: u32 = 4320;
 
 /// The most channels the client plays, 0 when its hello names none.
-fn client_audio_channels(session: &Session) -> u32 {
-    session.host.client_hello().map_or(0, |hello| hello.audio_channels)
+fn client_audio_channels(client: &Client) -> u32 {
+    client.host.client_hello().map_or(0, |hello| hello.audio_channels)
 }
 
-/// Bitrate of the sound track, 0 while sound is off. For a client with
-/// surround speakers it is the rate of their channels, the most the agent
-/// sends, since a captured endpoint with fewer speakers lowers it.
-pub(super) fn audio_kbps(session: &Session) -> u32 {
-    match session.settings.audio_enabled {
-        false => 0,
-        true => host_sound_kbps(client_audio_channels(session), session.settings.high_audio_quality),
+/// Bitrate of a client's sound track, 0 while its sound is off. For
+/// surround speakers it is the rate of the channels the capture asks for,
+/// the most the agent sends, since a captured endpoint with fewer speakers
+/// lowers it.
+fn audio_kbps(session: &Session, client: &Client) -> u32 {
+    match (&session.audio, client.settings.audio_enabled) {
+        (Some(audio), true) => host_sound_kbps(audio.max_channels, audio.high_quality),
+        _ => 0,
     }
 }
 
-fn start_audio(session: &Session) -> Command {
-    Command::StartAudio(StartAudio {
-        endpoint_id: session.settings.audio_endpoint_id.clone(),
-        high_quality: session.settings.high_audio_quality,
-        max_channels: client_audio_channels(session),
+/// The sound capture for the signed-in clients with sound on, `None` when
+/// no client has sound on. The first of them picks the endpoint and the
+/// quality, and the capture has no more channels than the client with the
+/// fewest plays, because every client gets the same sound.
+fn wanted_audio(session: &Session) -> Option<StartAudio> {
+    let listeners: Vec<&Client> = session.signed_in_clients().filter(|client| client.settings.audio_enabled).collect();
+    let max_channels = listeners.iter().map(|client| client_audio_channels(client)).min()?;
+    Some(StartAudio {
+        endpoint_id: listeners[0].settings.audio_endpoint_id.clone(),
+        high_quality: listeners[0].settings.high_audio_quality,
+        max_channels,
     })
 }
 
+/// The encoder target of each display, the smallest share any signed-in
+/// client takes of its own rate, because every client gets the same
+/// stream. `None` without a signed-in client.
+pub(super) fn shared_display_kbps(session: &Session) -> Option<u32> {
+    let displays = session.targets.len().max(1) as u32;
+    session
+        .signed_in_clients()
+        .map(|client| {
+            let client_kbps = session_target_kbps(&client.settings, client.estimate_kbps);
+            per_display_kbps(client_kbps, audio_kbps(session, client), displays)
+        })
+        .min()
+}
+
 impl HostLoop {
-    pub(super) fn signal(&mut self, signal: Signal) {
+    pub(super) fn signal(&mut self, id: ClientId, signal: Signal) {
         match signal {
-            Signal::Answer { sdp, signature } => self.answer(sdp, signature),
+            Signal::Answer { sdp, signature } => self.answer(id, sdp, signature),
             Signal::Bye { reason, message } => {
-                self.end_session(ByeReason::Ended, &format!("the client ended the session ({reason:?}): {message}"))
+                self.end_client(id, ByeReason::Ended, &format!("the client ended the session ({reason:?}): {message}"))
             }
-            Signal::Hello { .. } | Signal::Offer { .. } => tracing::warn!("unexpected signal during a session"),
+            Signal::Hello { .. } | Signal::Offer { .. } => {
+                tracing::warn!(client = id, "unexpected signal during a session")
+            }
         }
     }
 
-    pub(super) fn transport_event(&mut self, event: TransportEvent) {
+    pub(super) fn transport_event(&mut self, id: ClientId, event: TransportEvent) {
         match event {
-            TransportEvent::Connected => tracing::info!("peer connection established"),
+            TransportEvent::Connected => tracing::info!(client = id, "peer connection established"),
             TransportEvent::Disconnected => {
-                self.end_session(ByeReason::ConnectionLost, "the connection to the client was lost")
+                self.end_client(id, ByeReason::ConnectionLost, "the connection to the client was lost")
             }
             TransportEvent::ChannelOpen(channel) => tracing::debug!(channel = channel.label(), "data channel open"),
             TransportEvent::ChannelClosed(channel) => tracing::debug!(channel = channel.label(), "data channel closed"),
-            TransportEvent::ChannelData(channel, data) => self.channel_data(channel, data),
+            TransportEvent::ChannelData(channel, data) => self.channel_data(id, channel, data),
             TransportEvent::KeyframeRequest { display: display_id } => {
-                tracing::debug!(display = display_id, "the client asked for a keyframe");
+                tracing::debug!(client = id, display = display_id, "the client asked for a keyframe");
                 self.agent.send(Command::RequestKeyframe(RequestKeyframe { display: display_id }));
             }
             TransportEvent::BitrateEstimate { kbps } => {
-                if let Some(session) = self.session.as_mut() {
-                    session.estimate_kbps = kbps;
+                if let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) {
+                    client.estimate_kbps = kbps;
                 }
                 self.apply_bitrates();
             }
             TransportEvent::CaptureAdmission { paused } => {
-                let Some(session) = self.session.as_mut() else {
+                let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) else {
                     return;
                 };
-                session.admission_paused = paused;
+                client.admission_paused = paused;
                 self.apply_pauses();
             }
             TransportEvent::Path(path) => {
-                let Some(session) = self.session.as_mut() else {
+                let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) else {
                     return;
                 };
-                if path.route != session.path.route
+                if path.route != client.path.route
                     && let Some(route) = &path.route
                 {
-                    tracing::info!(local = %route.local, remote = %route.remote, protocol = %route.protocol, "media route");
+                    tracing::info!(client = id, local = %route.local, remote = %route.remote, protocol = %route.protocol, "media route");
                 }
-                session.path = path;
+                client.path = path;
             }
-            TransportEvent::Closed => self.end_session(ByeReason::ConnectionLost, "the connection closed"),
+            TransportEvent::Closed => self.end_client(id, ByeReason::ConnectionLost, "the connection closed"),
             TransportEvent::Audio(audio) => {
-                if self.session.as_ref().is_some_and(|session| session.microphone) {
+                if self.session.as_ref().and_then(|session| session.client(id)).is_some_and(|client| client.microphone)
+                {
                     self.agent.send(Command::MicrophonePacket(audio.data.to_vec()));
                 }
             }
@@ -116,14 +141,22 @@ impl HostLoop {
         }
     }
 
-    /// Tells the agent which streamed displays capture. A display waits
-    /// while the client paused it or while the network queue stands.
+    /// Tells the agent which streamed displays capture. Every client gets
+    /// the same stream, so all displays wait while the network queue of any
+    /// client stands, and a display waits while every client that gets the
+    /// stream paused it.
     pub(super) fn apply_pauses(&self) {
         let Some(session) = &self.session else {
             return;
         };
+        let admission_paused = session.clients.iter().any(|client| client.admission_paused);
         for streamed in &session.streamed {
-            let paused = session.admission_paused || session.client_paused.contains(&streamed.display);
+            let hidden = session
+                .clients
+                .iter()
+                .filter(|client| client.receiving)
+                .all(|client| client.client_paused.contains(&streamed.display));
+            let paused = admission_paused || hidden;
             self.agent.send(Command::PauseCapture(PauseCapture { display: streamed.display, paused }));
         }
     }
@@ -131,16 +164,21 @@ impl HostLoop {
     /// The client hid or showed a display's window. A display that shows
     /// again starts with a keyframe, because the client may have dropped
     /// its decoder while the window was hidden.
-    fn video_pause(&mut self, pause: VideoPause) {
-        let Some(session) = self.session.as_mut() else {
+    fn video_pause(&mut self, id: ClientId, pause: VideoPause) {
+        let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) else {
             return;
         };
         if pause.paused {
-            session.client_paused.insert(pause.display);
+            client.client_paused.insert(pause.display);
         } else {
-            session.client_paused.remove(&pause.display);
+            client.client_paused.remove(&pause.display);
         }
-        tracing::info!(display = pause.display, paused = pause.paused, "the client paused or resumed video");
+        tracing::info!(
+            client = id,
+            display = pause.display,
+            paused = pause.paused,
+            "the client paused or resumed video"
+        );
         self.apply_pauses();
         if !pause.paused {
             self.agent.send(Command::RequestKeyframe(RequestKeyframe { display: pause.display }));
@@ -149,53 +187,83 @@ impl HostLoop {
 
     /// The client removed its own pairing. Its resume tokens go too, so
     /// the device needs a new sign-in with a host account.
-    fn remove_access(&mut self) {
-        let Some(session) = &self.session else {
+    fn remove_access(&mut self, id: ClientId) {
+        let Some(client) = self.session.as_ref().and_then(|session| session.client(id)) else {
             return;
         };
-        let device = session.host.client_fingerprint();
+        let device = client.host.client_fingerprint();
         let result = self.paired.unpair(&device);
         self.resume.revoke_device(device);
         self.audit.record(
             "access_removed",
-            json!({ "device": device.to_hex(), "device_name": session.client_name, "saved": result.is_ok() }),
+            json!({ "device": device.to_hex(), "device_name": client.client_name, "saved": result.is_ok() }),
         );
         match result {
-            Ok(()) => self.end_session(ByeReason::AccessRemoved, "the device removed its access"),
+            Ok(()) => self.end_client(id, ByeReason::AccessRemoved, "the device removed its access"),
             Err(error) => {
                 tracing::warn!(%error, "the pairing could not be removed");
-                self.end_session(ByeReason::Error, &format!("the pairing could not be removed: {error}"));
+                self.end_client(id, ByeReason::Error, &format!("the pairing could not be removed: {error}"));
             }
         }
     }
 
-    fn channel_data(&mut self, channel: Channel, data: Vec<u8>) {
+    fn channel_data(&mut self, id: ClientId, channel: Channel, data: Vec<u8>) {
         match channel {
             Channel::Control => match ControlMessage::decode(data.as_slice()) {
-                Ok(message) => self.control_message(message),
+                Ok(message) => self.control_message(id, message),
                 Err(error) => {
-                    self.send_error(ErrorCode::InvalidMessage, format!("control message does not decode: {error}"))
+                    self.send_error(id, ErrorCode::InvalidMessage, format!("control message does not decode: {error}"))
                 }
             },
-            Channel::Input | Channel::Pointer | Channel::Pen => self.input(channel, data),
-            Channel::Clipboard => self.clipboard_from_client(data),
-            Channel::Files => self.files_from_client(data),
+            Channel::Input | Channel::Pointer | Channel::Pen => self.input(id, channel, data),
+            Channel::Clipboard => self.clipboard_from_client(id, data),
+            Channel::Files => self.files_from_client(id, data),
             // The hello does not offer game controllers yet, so clients send no states.
             Channel::Gamepad => tracing::debug!("controller state on a host without virtual controllers"),
-            // A shared session relays these to the other clients, design document 18.
-            Channel::Presence => tracing::debug!("pointer presence on a host that serves one client"),
+            Channel::Presence => self.relay_pointer(id, data),
             Channel::Cursor | Channel::CursorPos => {
                 tracing::debug!(channel = channel.label(), "the client sent on a host channel")
             }
         }
     }
 
-    fn control_message(&mut self, message: ControlMessage) {
-        let computer_in_use = self.computer_in_use();
-        let Some(session) = self.session.as_mut() else {
+    /// Relays the pointer of a signed-in client without input to the other
+    /// clients, design document 18.
+    fn relay_pointer(&self, id: ClientId, data: Vec<u8>) {
+        let Some(session) = &self.session else {
             return;
         };
-        let could_control = session.host.may_control();
+        if !session.client(id).is_some_and(|client| client.signed_in() && !client.host.may_control()) {
+            return;
+        }
+        let pointer = match PresencePointer::decode(data.as_slice()) {
+            Ok(pointer) => pointer,
+            Err(error) => {
+                self.send_error(id, ErrorCode::InvalidMessage, format!("pointer presence does not decode: {error}"));
+                return;
+            }
+        };
+        let relayed = ParticipantPointer {
+            participant: id,
+            display: pointer.display,
+            x: pointer.x,
+            y: pointer.y,
+            visible: pointer.visible,
+        }
+        .encode_to_vec();
+        for client in session.signed_in_clients().filter(|client| client.id != id) {
+            if let Err(error) = client.transport.send(Channel::Presence, relayed.clone()) {
+                tracing::debug!(%error, client = client.id, "pointer presence not relayed");
+            }
+        }
+    }
+
+    fn control_message(&mut self, id: ClientId, message: ControlMessage) {
+        let computer_in_use = self.computer_in_use();
+        let before = self.standing(id);
+        let Some(client) = self.session.as_mut().and_then(|session| session.client_for_sign_in(id)) else {
+            return;
+        };
         let mut services = SignInServices {
             authenticator: &self.authenticator,
             paired: &mut self.paired,
@@ -205,67 +273,120 @@ impl HostLoop {
             unix_time: audit::unix_time(),
             computer_in_use,
         };
-        let actions = session.host.handle(message, &mut services, clock::now_micros());
-        self.session_actions(could_control, actions);
+        let actions = client.host.handle(message, &mut services, clock::now_micros());
+        self.session_actions(id, before, actions);
     }
 
-    /// Carries out the session's actions, and lets the clipboard, file
-    /// transfer, and the microphone follow a change of input control.
-    pub(super) fn session_actions(&mut self, could_control: bool, actions: Vec<HostAction>) {
-        let may_control = self.session.as_ref().is_some_and(|session| session.host.may_control());
+    /// Which client owns input and whether the client is signed in, taken
+    /// before its session handles a message.
+    pub(super) fn standing(&self, id: ClientId) -> Standing {
+        let session = self.session.as_ref();
+        Standing {
+            controller: session.and_then(Session::controller).map(|client| client.id),
+            signed_in: session.and_then(|session| session.client(id)).is_some_and(Client::signed_in),
+        }
+    }
+
+    /// Carries out a client's session actions. A client that takes input
+    /// takes it from the client that had it, design document 18. Every
+    /// client hears of a sign-in and of a change of input.
+    pub(super) fn session_actions(&mut self, id: ClientId, before: Standing, actions: Vec<HostAction>) {
         for action in actions {
-            self.host_action(action);
+            self.host_action(id, action);
         }
-        // Clipboard sharing follows input ownership, design document 12.
-        if may_control != could_control && self.session.is_some() {
-            self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(may_control)));
-            // And file transfer, design document 16.
-            self.send_file_policy();
+        let owns_input = self
+            .session
+            .as_ref()
+            .and_then(|session| session.client(id))
+            .is_some_and(|client| client.host.may_control());
+        if owns_input {
+            self.take_input_from_others(id);
         }
-        // So does the microphone, design document 13.
-        if could_control && !may_control {
-            self.microphone(false);
+        let after = self.standing(id);
+        if after.controller != before.controller {
+            self.control_changed(before.controller, after.controller);
+        }
+        if after.controller != before.controller || after.signed_in != before.signed_in {
+            self.send_participants();
+        }
+    }
+
+    /// Releases input from every client other than the one that took it.
+    fn take_input_from_others(&mut self, id: ClientId) {
+        let others: Vec<ClientId> = self
+            .session
+            .iter()
+            .flat_map(|session| &session.clients)
+            .filter(|client| client.id != id && client.host.may_control())
+            .map(|client| client.id)
+            .collect();
+        for other in others {
+            let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(other)) else {
+                continue;
+            };
+            tracing::info!(from = other, to = id, "input moves to another client");
+            for action in client.host.release_input() {
+                self.host_action(other, action);
+            }
+        }
+    }
+
+    /// Input moved between clients, or a client took or gave it up. The
+    /// clipboard, file transfer, and the microphone follow input, design
+    /// documents 12, 13, and 16. Clipboard sharing restarts when input moves
+    /// between clients, so the host drops what the previous client offered.
+    pub(super) fn control_changed(&mut self, before: Option<ClientId>, after: Option<ClientId>) {
+        if let Some(before) = before {
+            self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(false)));
+            self.microphone(before, false);
             self.user.send(UserCommand::CancelFiles("the client no longer owns input".into()));
         }
+        if after.is_some() {
+            self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(true)));
+            if let Some(session) = self.session.as_mut() {
+                session.files_client = after;
+            }
+        }
+        self.send_file_policy();
     }
 
-    fn host_action(&mut self, action: HostAction) {
+    fn host_action(&mut self, id: ClientId, action: HostAction) {
         match action {
-            HostAction::Send(body) => self.send_control(body),
-            HostAction::SignedIn { role, account, kind } => self.signed_in(role, &account, kind),
+            HostAction::Send(body) => self.send_to(id, body),
+            HostAction::SignedIn { role, account, kind } => self.signed_in(id, role, &account, kind),
             HostAction::SignInFailed { kind, reason } => {
-                let Some(session) = &self.session else {
+                let Some(client) = self.session.as_ref().and_then(|session| session.client(id)) else {
                     return;
                 };
                 self.audit.record(
                     "sign_in_failed",
                     json!({
-                        "device": session.fingerprint_hex(),
-                        "device_name": session.client_name,
-                        "peer": session.peer.to_string(),
+                        "device": client.fingerprint_hex(),
+                        "device_name": client.client_name,
+                        "peer": client.peer.to_string(),
                         "method": format!("{kind:?}"),
                         "reason": reason,
                     }),
                 );
             }
-            HostAction::DisplayRequest(request) => self.display_request(request),
-            HostAction::StreamSettings(settings) => self.stream_settings(settings),
+            HostAction::DisplayRequest(request) => self.display_request(id, request),
+            HostAction::StreamSettings(settings) => self.stream_settings(id, settings),
             HostAction::InputReleased => self.agent.send(Command::ReleaseAllInput(true)),
             HostAction::SecureAttention => {
-                if let Some(session) = &self.session {
+                if let Some(client) = self.session.as_ref().and_then(|session| session.client(id)) {
                     self.audit.record(
                         "secure_attention",
-                        json!({ "device": session.fingerprint_hex(), "account": session.host.account() }),
+                        json!({ "device": client.fingerprint_hex(), "account": client.host.account() }),
                     );
                 }
                 arc_input_win::send_sas();
             }
             HostAction::FocusLockKeys(keys) => self.agent.send(Command::FocusLockKeys(keys)),
             HostAction::FrameTimes(times) => tracing::trace!(display = times.display, "frame times"),
-            HostAction::VideoPause(pause) => self.video_pause(pause),
-            HostAction::RemoveAccess => self.remove_access(),
-            HostAction::SendLogs => self.send_logs(),
-            HostAction::Microphone(on) => self.microphone(on),
+            HostAction::VideoPause(pause) => self.video_pause(id, pause),
+            HostAction::RemoveAccess => self.remove_access(id),
+            HostAction::SendLogs => self.send_logs(id),
+            HostAction::Microphone(on) => self.microphone(id, on),
             // The hello does not offer game controllers yet, so sessions answer arrivals before they get here.
             HostAction::GamepadArrived(arrived) => {
                 tracing::warn!(index = arrived.index, "controller arrived on a host without virtual controllers")
@@ -273,29 +394,33 @@ impl HostLoop {
             HostAction::GamepadRemoved(index) => {
                 tracing::warn!(index, "controller removed on a host without virtual controllers")
             }
-            HostAction::AskApproval(request) => self.ask_approval(request),
+            HostAction::AskApproval(request) => self.ask_approval(id, request),
             HostAction::End(report) => {
                 let message = report.message.clone();
                 let reason = ByeReason::for_report(&report);
-                self.send_control(Body::Error(report));
-                self.end_session(reason, &message);
+                self.send_to(id, Body::Error(report));
+                self.end_client(id, reason, &message);
             }
         }
     }
 
     /// Audits the sign-in, hands the agent the local restore shortcut, and
     /// offers the displays. The monitor layout only goes to signed-in clients.
-    fn signed_in(&mut self, role: Role, account: &str, kind: SignInKind) {
-        let Some(session) = &self.session else {
+    fn signed_in(&mut self, id: ClientId, role: Role, account: &str, kind: SignInKind) {
+        let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) else {
             return;
         };
-        tracing::info!(account, ?role, ?kind, "signed in");
+        // An attended request named the person when it asked.
+        if kind != SignInKind::AttendedApproval {
+            client.participant_name = account.to_string();
+        }
+        tracing::info!(client = id, account, ?role, ?kind, "signed in");
         self.audit.record(
             "sign_in",
             json!({
-                "device": session.fingerprint_hex(),
-                "device_name": session.client_name,
-                "peer": session.peer.to_string(),
+                "device": client.fingerprint_hex(),
+                "device_name": client.client_name,
+                "peer": client.peer.to_string(),
                 "account": account,
                 "role": format!("{role:?}"),
                 "method": format!("{kind:?}"),
@@ -309,83 +434,117 @@ impl HostLoop {
         if virtual_available {
             modes.push(DisplayMode::VirtualDisplaysOnly as i32);
         }
-        self.send_control(Body::DisplayOffer(DisplayOffer {
-            modes,
-            monitors: self.monitors.clone(),
-            max_virtual_displays: u32::from(virtual_available),
-            max_virtual_width: MAX_VIRTUAL_WIDTH,
-            max_virtual_height: MAX_VIRTUAL_HEIGHT,
-            default_scale_percent: 100,
-        }));
+        self.send_to(
+            id,
+            Body::DisplayOffer(DisplayOffer {
+                modes,
+                monitors: self.monitors.clone(),
+                max_virtual_displays: u32::from(virtual_available),
+                max_virtual_width: MAX_VIRTUAL_WIDTH,
+                max_virtual_height: MAX_VIRTUAL_HEIGHT,
+                default_scale_percent: 100,
+            }),
+        );
         if let Some(keys) = &self.lock_keys {
-            self.send_control(Body::LockKeys(*keys));
+            self.send_to(id, Body::LockKeys(*keys));
         }
         if let Some(hint) = &self.capture_hint {
-            self.send_control(Body::CaptureHint(*hint));
+            self.send_to(id, Body::CaptureHint(*hint));
         }
         if let Some(endpoints) = &self.audio_endpoints {
-            self.send_control(Body::AudioEndpoints(endpoints.clone()));
+            self.send_to(id, Body::AudioEndpoints(endpoints.clone()));
         }
     }
 
-    fn stream_settings(&mut self, settings: StreamSettings) {
-        let Some(session) = self.session.as_mut() else {
+    fn stream_settings(&mut self, id: ClientId, settings: StreamSettings) {
+        let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) else {
             return;
         };
-        let previous = std::mem::replace(&mut session.settings, settings);
-        let current = &session.settings;
-        if current.frame_rate_limit != previous.frame_rate_limit {
-            self.agent.send(Command::FrameRateLimit(current.frame_rate_limit));
-        }
-        if current.quality != previous.quality {
-            self.agent.send(Command::QualityPreference(current.quality));
-        }
-        let audio_changed = current.audio_enabled != previous.audio_enabled
-            || current.audio_endpoint_id != previous.audio_endpoint_id
-            || current.high_audio_quality != previous.high_audio_quality;
-        if audio_changed {
-            self.agent.send(if current.audio_enabled { start_audio(session) } else { Command::StopAudio(true) });
-        }
+        client.settings = settings;
+        self.apply_encoder_settings();
+        self.apply_audio();
         self.apply_bitrates();
     }
 
-    /// Splits the session's rate between sound and the displays and tells
-    /// the encoders and the bandwidth estimator.
+    /// The lead client's frame rate limit and quality go to the encoders.
+    pub(super) fn apply_encoder_settings(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(lead) = session.lead() else {
+            return;
+        };
+        let (frame_rate_limit, quality) = (lead.settings.frame_rate_limit, lead.settings.quality);
+        if frame_rate_limit != session.frame_rate_limit {
+            session.frame_rate_limit = frame_rate_limit;
+            self.agent.send(Command::FrameRateLimit(frame_rate_limit));
+        }
+        if quality != session.quality {
+            session.quality = quality;
+            self.agent.send(Command::QualityPreference(quality));
+        }
+    }
+
+    /// Starts, changes, or stops the sound capture after a client changed
+    /// its sound settings, signed in, or left. Each client's transport gets
+    /// the sound while the client has it on.
+    pub(super) fn apply_audio(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        for client in &session.clients {
+            self.media.set_audio(client.id, client.signed_in() && client.settings.audio_enabled);
+        }
+        let wanted = wanted_audio(session);
+        if wanted == session.audio {
+            return;
+        }
+        self.agent.send(match &wanted {
+            Some(start) => Command::StartAudio(start.clone()),
+            None => Command::StopAudio(true),
+        });
+        session.audio = wanted;
+    }
+
+    /// Tells the encoders the shared stream's rate and each transport's
+    /// bandwidth estimator its client's own rate.
     pub(super) fn apply_bitrates(&mut self) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        let session_kbps = session_target_kbps(&session.settings, session.estimate_kbps);
-        let displays = session.targets.len().max(1) as u32;
-        session.display_kbps = per_display_kbps(session_kbps, audio_kbps(session), displays);
-        for display in &session.streamed {
-            self.agent.send(Command::SetBitrate(arc_proto::v1::SetBitrate {
-                display: display.display,
-                bitrate_kbps: session.display_kbps,
-            }));
+        if let Some(display_kbps) = shared_display_kbps(session) {
+            session.display_kbps = display_kbps;
+            for display in &session.streamed {
+                self.agent.send(Command::SetBitrate(arc_proto::v1::SetBitrate {
+                    display: display.display,
+                    bitrate_kbps: display_kbps,
+                }));
+            }
         }
-        if let Err(error) = session.transport.set_desired_bitrate(desired_kbps(&session.settings)) {
-            tracing::debug!(%error, "desired bitrate not passed to the transport");
+        for client in &session.clients {
+            if let Err(error) = client.transport.set_desired_bitrate(desired_kbps(&client.settings)) {
+                tracing::debug!(%error, client = client.id, "desired bitrate not passed to the transport");
+            }
         }
     }
 
-    /// Keyboard and pointer records reach the agent only from a session that
-    /// may control the host, and only when every record decodes.
-    fn input(&mut self, channel: Channel, data: Vec<u8>) {
-        let Some(session) = self.session.as_mut() else {
+    /// Keyboard and pointer records reach the agent only from the client
+    /// that owns input, and only when every record decodes.
+    fn input(&mut self, id: ClientId, channel: Channel, data: Vec<u8>) {
+        let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) else {
             return;
         };
-        if !session.host.may_control() {
+        if !client.host.may_control() {
             return;
         }
         if let Err(error) = InputRecord::decode_all(&data) {
-            self.send_error(ErrorCode::InvalidMessage, format!("input records do not decode: {error}"));
+            client.send(error_body(ErrorCode::InvalidMessage, format!("input records do not decode: {error}")));
             return;
         }
-        session.last_input = Instant::now();
-        if session.end_warning == Some(SessionEndReason::IdleTimeout) {
-            session.end_warning = None;
-            session.send(Body::SessionEndWarning(SessionEndWarning {
+        client.last_input = Instant::now();
+        if client.end_warning == Some(SessionEndReason::IdleTimeout) {
+            client.end_warning = None;
+            client.send(Body::SessionEndWarning(SessionEndWarning {
                 reason: SessionEndReason::IdleTimeout as i32,
                 seconds_left: 0,
                 withdrawn: true,
@@ -396,17 +555,18 @@ impl HostLoop {
         self.agent.send(if channel == Channel::Input { Command::Input(records) } else { Command::Pointer(records) });
     }
 
-    fn clipboard_from_client(&mut self, data: Vec<u8>) {
-        let Some(session) = &self.session else {
+    fn clipboard_from_client(&mut self, id: ClientId, data: Vec<u8>) {
+        let Some(client) = self.session.as_ref().and_then(|session| session.client(id)) else {
             return;
         };
-        if !session.host.may_control() {
+        if !client.host.may_control() {
             return;
         }
         let message = match ClipboardMessage::decode(data.as_slice()) {
             Ok(message) => message,
             Err(error) => {
-                self.send_error(ErrorCode::InvalidMessage, format!("clipboard message does not decode: {error}"));
+                client
+                    .send(error_body(ErrorCode::InvalidMessage, format!("clipboard message does not decode: {error}")));
                 return;
             }
         };
@@ -414,42 +574,44 @@ impl HostLoop {
         if let Some(clipboard_message::Body::Request(request)) = &message.body {
             self.audit.record(
                 "clipboard",
-                json!({ "device": session.fingerprint_hex(), "direction": "to_client", "formats": request.mimes }),
+                json!({ "device": client.fingerprint_hex(), "direction": "to_client", "formats": request.mimes }),
             );
         }
         self.agent.send(Command::Clipboard(message));
     }
 
+    /// The host's clipboard travels only to and from the client that owns input.
     fn clipboard_to_client(&mut self, message: ClipboardMessage) {
-        let Some(session) = &self.session else {
+        let Some(client) = self.session.as_ref().and_then(Session::controller) else {
             return;
         };
-        if !session.host.may_control() {
-            return;
-        }
         // An app on the host pastes, so the client's content travels to the host.
         if let Some(clipboard_message::Body::Request(request)) = &message.body {
             self.audit.record(
                 "clipboard",
-                json!({ "device": session.fingerprint_hex(), "direction": "to_host", "formats": request.mimes }),
+                json!({ "device": client.fingerprint_hex(), "direction": "to_host", "formats": request.mimes }),
             );
         }
-        self.forward(Channel::Clipboard, message.encode_to_vec());
+        if let Err(error) = client.transport.send(Channel::Clipboard, message.encode_to_vec()) {
+            tracing::debug!(%error, "clipboard message not sent");
+        }
     }
 
-    /// Sends agent output to a signed-in client.
+    /// Sends agent output to every signed-in client.
     fn forward(&self, channel: Channel, data: Vec<u8>) {
-        let Some(session) = self.session.as_ref().filter(|session| session.signed_in()) else {
+        let Some(session) = &self.session else {
             return;
         };
-        if let Err(error) = session.transport.send(channel, data) {
-            tracing::debug!(%error, channel = channel.label(), "agent output not sent");
+        for client in session.signed_in_clients() {
+            if let Err(error) = client.transport.send(channel, data.clone()) {
+                tracing::debug!(%error, client = client.id, channel = channel.label(), "agent output not sent");
+            }
         }
     }
 
     fn forward_control(&self, body: Body) {
-        if self.session.as_ref().is_some_and(|session| session.signed_in()) {
-            self.send_control(body);
+        if let Some(session) = &self.session {
+            session.broadcast(body);
         }
     }
 
@@ -459,9 +621,10 @@ impl HostLoop {
             AgentNotice::Event(event) => self.agent_event(event),
             AgentNotice::Stopped => {
                 self.agent_ready = None;
-                if self.session.as_ref().is_some_and(|session| session.signed_in()) {
-                    self.send_error(ErrorCode::AgentUnavailable, "the host agent stopped and restarts shortly");
-                }
+                self.forward_control(error_body(
+                    ErrorCode::AgentUnavailable,
+                    "the host agent stopped and restarts shortly",
+                ));
             }
         }
     }
@@ -488,26 +651,30 @@ impl HostLoop {
             }
         }
 
-        let Some(session) = self.session.as_mut().filter(|session| session.signed_in()) else {
+        let Some(session) = self.session.as_mut().filter(|session| session.lead().is_some()) else {
             return;
         };
-        self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(session.host.may_control())));
+        let controlled = session.controller().is_some();
+        self.agent.send(Command::ClipboardSettings(self.config.clipboard_settings(controlled)));
         self.agent.send(Command::LocalRestoreShortcut(LocalRestoreShortcut {
             virtual_keys: self.config.restore_shortcut.clone(),
         }));
-        if session.settings.frame_rate_limit != 0 {
-            self.agent.send(Command::FrameRateLimit(session.settings.frame_rate_limit));
+        if session.frame_rate_limit != 0 {
+            self.agent.send(Command::FrameRateLimit(session.frame_rate_limit));
         }
-        if session.settings.audio_enabled {
-            self.agent.send(start_audio(session));
+        if let Some(audio) = &session.audio {
+            self.agent.send(Command::StartAudio(audio.clone()));
         }
         match &mut session.flow {
             Flow::StartingStreams(started) => started.clear(),
-            Flow::Negotiating { .. } | Flow::Streaming => {}
+            Flow::Streaming => {}
             Flow::Idle => return,
             Flow::SavingTopology(..) | Flow::ApplyingTopology | Flow::ListingMonitors(_) => {
                 session.flow = Flow::Idle;
-                self.send_error(ErrorCode::AgentUnavailable, "the display change was interrupted, request it again");
+                self.send_lead_error(
+                    ErrorCode::AgentUnavailable,
+                    "the display change was interrupted, request it again",
+                );
                 return;
             }
         }
@@ -553,7 +720,7 @@ impl HostLoop {
         }
     }
 
-    /// Passes the agent's error to the client and moves a display request
+    /// Passes the agent's error to the clients and moves a display request
     /// that it belongs to.
     fn agent_error(&mut self, error: AgentError) {
         self.forward_control(Body::Error(ErrorReport {
@@ -573,9 +740,10 @@ impl HostLoop {
     }
 
     /// Sends the overlay's statistics for a display once a second, when the
-    /// agent reports its encoder.
+    /// agent reports its encoder. Each client gets its own connection's
+    /// figures.
     fn statistics(&mut self, statistics: EncoderStatistics) {
-        let Some(session) = self.session.as_mut().filter(|session| session.signed_in()) else {
+        let Some(session) = self.session.as_mut() else {
             return;
         };
         let now = Instant::now();
@@ -584,33 +752,37 @@ impl HostLoop {
             .statistics_at
             .insert(statistics.display, now)
             .map_or(0, |since| (bytes * 8 / (now - since).as_millis().max(1) as u64) as u32);
-        session.send(Body::Statistics(HostStatistics {
-            display: statistics.display,
-            encoder_name: statistics.encoder_name,
-            target_kbps: session.display_kbps,
-            estimate_kbps: session.estimate_kbps,
-            actual_kbps,
-            frame_rate: statistics.frames,
-            encode_p50_us: statistics.encode_p50_us,
-            encode_p95_us: statistics.encode_p95_us,
-            round_trip_us: session.path.round_trip.map_or(0, |round_trip| round_trip.as_micros() as u32),
-            loss_fraction: session.path.egress_loss.unwrap_or(0.0),
-        }));
+        for client in session.signed_in_clients() {
+            client.send(Body::Statistics(HostStatistics {
+                display: statistics.display,
+                encoder_name: statistics.encoder_name.clone(),
+                target_kbps: session.display_kbps,
+                estimate_kbps: client.estimate_kbps,
+                actual_kbps,
+                frame_rate: statistics.frames,
+                encode_p50_us: statistics.encode_p50_us,
+                encode_p95_us: statistics.encode_p95_us,
+                round_trip_us: client.path.round_trip.map_or(0, |round_trip| round_trip.as_micros() as u32),
+                loss_fraction: client.path.egress_loss.unwrap_or(0.0),
+            }));
+        }
     }
 
     /// Sends an owner the end of the newest host and agent log, and audits it.
-    fn send_logs(&mut self) {
-        let Some(session) = &self.session else {
+    fn send_logs(&mut self, id: ClientId) {
+        let Some(client) = self.session.as_ref().and_then(|session| session.client(id)) else {
             return;
         };
-        self.audit
-            .record("logs_read", json!({ "device": session.fingerprint_hex(), "account": session.host.account() }));
+        self.audit.record("logs_read", json!({ "device": client.fingerprint_hex(), "account": client.host.account() }));
         for prefix in ["arc-host.log", "arc-agent.log"] {
             match log_tail(&self.paths.logs, prefix) {
-                Ok(tail) => session.send(Body::HostLog(tail)),
+                Ok(tail) => client.send(Body::HostLog(tail)),
                 Err(error) => {
                     tracing::warn!(%error, prefix, "a log could not be read");
-                    self.send_error(ErrorCode::Unspecified, format!("the {prefix} file could not be read: {error}"));
+                    client.send(error_body(
+                        ErrorCode::Unspecified,
+                        format!("the {prefix} file could not be read: {error}"),
+                    ));
                 }
             }
         }
@@ -618,29 +790,32 @@ impl HostLoop {
 
     /// Has the agent play the client's microphone into the cable it
     /// reported, or stops it.
-    pub(super) fn microphone(&mut self, on: bool) {
-        let Some(session) = self.session.as_mut() else {
+    pub(super) fn microphone(&mut self, id: ClientId, on: bool) {
+        let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) else {
             return;
         };
         if !on {
-            if session.microphone {
-                session.microphone = false;
+            if client.microphone {
+                client.microphone = false;
                 self.agent.send(Command::StopMicrophone(true));
-                tracing::info!("microphone off");
+                tracing::info!(client = id, "microphone off");
             }
             return;
         }
         let cable = self.audio_endpoints.as_ref().and_then(|endpoints| endpoints.microphone_cable.as_ref());
         let Some(endpoint_id) = cable.map(|cable| cable.render_id.clone()) else {
-            self.send_error(ErrorCode::DeviceUnavailable, "this host has no virtual audio cable for the microphone");
+            client.send(error_body(
+                ErrorCode::DeviceUnavailable,
+                "this host has no virtual audio cable for the microphone",
+            ));
             return;
         };
-        session.microphone = true;
+        client.microphone = true;
         self.audit.record(
             "microphone_on",
-            json!({ "device": session.fingerprint_hex(), "account": session.host.account(), "endpoint": endpoint_id }),
+            json!({ "device": client.fingerprint_hex(), "account": client.host.account(), "endpoint": endpoint_id }),
         );
-        tracing::info!(endpoint = %endpoint_id, "microphone on");
+        tracing::info!(client = id, endpoint = %endpoint_id, "microphone on");
         self.agent.send(Command::StartMicrophone(StartMicrophone { endpoint_id }));
     }
 }

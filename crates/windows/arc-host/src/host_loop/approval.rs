@@ -6,7 +6,9 @@
 //! allow its session. The arc-user helper shows the request in a dialog on
 //! that person's desktop, so the request needs a running helper and an
 //! unlocked console. The host declines a request that stays unanswered for
-//! 60 seconds, and closes the dialog when the client leaves first.
+//! 60 seconds, and closes the dialog when the client leaves first. The
+//! helper shows one dialog at a time, so while one waits the host declines
+//! the request of another client that joins the session.
 
 use std::time::{Duration, Instant};
 
@@ -19,7 +21,7 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::core::PWSTR;
 
-use super::HostLoop;
+use super::{ClientId, HostLoop};
 use crate::audit;
 
 /// How long the person at the console has to answer.
@@ -35,22 +37,33 @@ pub(super) struct PendingApproval {
 
 impl HostLoop {
     /// Shows the request to the person at the console, or answers it at once
-    /// when no one is signed in there or the console is locked.
-    pub(super) fn ask_approval(&mut self, request: ApprovalRequest) {
-        let Some(session) = &self.session else {
+    /// when no one is signed in there, the console is locked, or another
+    /// request waits.
+    pub(super) fn ask_approval(&mut self, id: ClientId, request: ApprovalRequest) {
+        let Some(session) = self.session.as_mut() else {
             return;
         };
-        tracing::info!(requester = request.requester_name, control = request.control, "attended request");
+        let another_waits = session.clients.iter().any(|client| client.approval.is_some());
+        let Some(client) = session.client_mut(id) else {
+            return;
+        };
+        client.participant_name = request.requester_name.clone();
+        tracing::info!(client = id, requester = request.requester_name, control = request.control, "attended request");
         self.audit.record(
             "approval_request",
             json!({
-                "device": session.fingerprint_hex(),
+                "device": client.fingerprint_hex(),
                 "device_name": request.device_name,
-                "peer": session.peer.to_string(),
+                "peer": client.peer.to_string(),
                 "requester": request.requester_name,
                 "control": request.control,
             }),
         );
+        if another_waits {
+            let reason = "the person at the host is answering another request, try again shortly";
+            self.answer_approval(id, ApprovalAnswer::Declined(reason.into()), "another request waits");
+            return;
+        }
         let account = match self.user_session.map(unlocked_console_user).transpose() {
             Ok(account) => account.flatten(),
             Err(error) => {
@@ -59,7 +72,7 @@ impl HostLoop {
             }
         };
         let Some(account) = account else {
-            self.answer_approval(ApprovalAnswer::NoOnePresent, "no one present");
+            self.answer_approval(id, ApprovalAnswer::NoOnePresent, "no one present");
             return;
         };
         self.approval_requests += 1;
@@ -72,19 +85,19 @@ impl HostLoop {
             control: request.control,
             seconds: ANSWER_TIME.as_secs() as u32,
         }));
-        if let Some(session) = self.session.as_mut() {
-            session.approval =
+        if let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) {
+            client.approval =
                 Some(PendingApproval { request: request_number, deadline: Instant::now() + ANSWER_TIME, account });
         }
     }
 
     /// The person at the console chose in the dialog.
     pub(super) fn approval_reply(&mut self, reply: ApprovalReply) {
-        let Some(pending) = self
-            .session
-            .as_mut()
-            .and_then(|session| session.approval.take_if(|pending| pending.request == reply.request))
-        else {
+        let Some((id, pending)) = self.session.as_mut().and_then(|session| {
+            session.clients.iter_mut().find_map(|client| {
+                client.approval.take_if(|pending| pending.request == reply.request).map(|pending| (client.id, pending))
+            })
+        }) else {
             return;
         };
         let (answer, outcome) = match reply.choice() {
@@ -96,39 +109,50 @@ impl HostLoop {
                 (ApprovalAnswer::Declined("the person at the host declined the request".into()), "declined")
             }
         };
-        self.answer_approval(answer, outcome);
+        self.answer_approval(id, answer, outcome);
     }
 
-    /// Declines a request that stayed unanswered for too long.
-    pub(super) fn check_approval(&mut self, now: Instant) {
-        let Some(pending) =
-            self.session.as_mut().and_then(|session| session.approval.take_if(|pending| pending.deadline <= now))
-        else {
-            return;
-        };
-        self.user.send(UserCommand::CloseApproval(pending.request));
-        let reason = "the person at the host did not answer in time";
-        self.answer_approval(ApprovalAnswer::Declined(reason.into()), "not answered");
+    /// Declines requests that stayed unanswered for too long.
+    pub(super) fn check_approvals(&mut self, now: Instant) {
+        let expired: Vec<(ClientId, PendingApproval)> = self
+            .session
+            .iter_mut()
+            .flat_map(|session| session.clients.iter_mut())
+            .filter_map(|client| {
+                client.approval.take_if(|pending| pending.deadline <= now).map(|pending| (client.id, pending))
+            })
+            .collect();
+        for (id, pending) in expired {
+            self.user.send(UserCommand::CloseApproval(pending.request));
+            let reason = "the person at the host did not answer in time";
+            self.answer_approval(id, ApprovalAnswer::Declined(reason.into()), "not answered");
+        }
     }
 
     /// The helper stopped while its dialog was open, as when the user signed out.
     pub(super) fn approval_helper_stopped(&mut self) {
-        if self.session.as_mut().and_then(|session| session.approval.take()).is_some() {
-            self.answer_approval(ApprovalAnswer::NoOnePresent, "the user signed out");
+        let waiting: Vec<ClientId> = self
+            .session
+            .iter_mut()
+            .flat_map(|session| session.clients.iter_mut())
+            .filter_map(|client| client.approval.take().map(|_| client.id))
+            .collect();
+        for id in waiting {
+            self.answer_approval(id, ApprovalAnswer::NoOnePresent, "the user signed out");
         }
     }
 
-    fn answer_approval(&mut self, answer: ApprovalAnswer, outcome: &str) {
+    fn answer_approval(&mut self, id: ClientId, answer: ApprovalAnswer, outcome: &str) {
         let computer_in_use = self.computer_in_use();
-        let Some(session) = self.session.as_mut() else {
+        let before = self.standing(id);
+        let Some(client) = self.session.as_mut().and_then(|session| session.client_for_sign_in(id)) else {
             return;
         };
-        tracing::info!(outcome, "attended request answered");
+        tracing::info!(client = id, outcome, "attended request answered");
         self.audit.record(
             "approval_answer",
-            json!({ "device": session.fingerprint_hex(), "peer": session.peer.to_string(), "answer": outcome }),
+            json!({ "device": client.fingerprint_hex(), "peer": client.peer.to_string(), "answer": outcome }),
         );
-        let could_control = session.host.may_control();
         let mut services = SignInServices {
             authenticator: &self.authenticator,
             paired: &mut self.paired,
@@ -138,8 +162,8 @@ impl HostLoop {
             unix_time: audit::unix_time(),
             computer_in_use,
         };
-        let actions = session.host.approval_answered(answer, &mut services);
-        self.session_actions(could_control, actions);
+        let actions = client.host.approval_answered(answer, &mut services);
+        self.session_actions(id, before, actions);
     }
 }
 
