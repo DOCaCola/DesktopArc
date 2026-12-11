@@ -324,7 +324,7 @@ impl Agent {
     fn start_audio(&mut self, start: StartAudio) {
         // Dropping the running capture stops it before the new one opens its device.
         self.audio = None;
-        self.audio = Some(AudioCapture::start(self.shared.clone(), start.endpoint_id, start.bitrate_kbps));
+        self.audio = Some(AudioCapture::start(self.shared.clone(), start));
     }
 
     fn start_microphone(&mut self, start: StartMicrophone) {

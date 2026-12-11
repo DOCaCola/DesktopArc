@@ -23,10 +23,13 @@ use arc_display_vdd::device::VddDevice;
 use arc_ipc_win::pipe::{Direction, PipeServer, pipe_name};
 use arc_ipc_win::ring::{DEFAULT_CAPACITY, FrameRecord, RecordKind, RingConsumer};
 use arc_ipc_win::security::SecurityDescriptor;
+use arc_proto::Message;
+use arc_proto::channel::Channel;
 use arc_proto::framing::{read_message, write_message};
 use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::agent_event::Body as Event;
-use arc_proto::v1::{AgentCommand, AgentEvent, AgentReady, Codec};
+use arc_proto::v1::control_message::Body;
+use arc_proto::v1::{AgentCommand, AgentEvent, AgentReady, AudioFormat, Codec, ControlMessage};
 use arc_transport::{AudioPacket, MediaSender, VideoCodec, VideoFrame};
 use crossbeam_channel::{Receiver, Sender, select};
 use windows::Win32::Foundation::HANDLE;
@@ -75,21 +78,34 @@ impl AgentCommands {
     }
 }
 
-/// Hands encoded media from the frame ring to the session's transport.
+/// Hands encoded media from the frame ring to the session's transport. The
+/// sound layout goes to the client as an AudioFormat control message in the
+/// transport's queue ahead of the packets in that layout.
 #[derive(Default)]
 pub struct MediaSink {
     sender: Mutex<Option<MediaSender>>,
     video_bytes: Mutex<HashMap<u32, u64>>,
+    /// The encoded control message of the running capture's layout. The
+    /// capture can start before the session's media, which then gets it
+    /// when it attaches.
+    audio_format: Mutex<Option<Vec<u8>>>,
 }
 
 impl MediaSink {
     pub fn attach(&self, sender: MediaSender) {
-        *self.sender.lock().expect("media sender lock") = Some(sender);
+        let mut attached = self.sender.lock().expect("media sender lock");
+        if let Some(format) = self.audio_format.lock().expect("audio format lock").as_ref()
+            && let Err(error) = sender.send(Channel::Control, format.clone())
+        {
+            tracing::debug!(%error, "sound layout not sent");
+        }
+        *attached = Some(sender);
     }
 
     pub fn detach(&self) {
         *self.sender.lock().expect("media sender lock") = None;
         self.video_bytes.lock().expect("byte counter lock").clear();
+        *self.audio_format.lock().expect("audio format lock") = None;
     }
 
     /// Video bytes of a display since the last call, for the actual bitrate.
@@ -97,15 +113,18 @@ impl MediaSink {
         self.video_bytes.lock().expect("byte counter lock").remove(&display).unwrap_or(0)
     }
 
-    /// Without an attached session the record is dropped. The host requests
-    /// a keyframe when it attaches a session.
+    /// Without an attached session media is dropped, and the host requests a
+    /// keyframe when it attaches a session. A sound layout stays for the next
+    /// session.
     fn deliver(&self, record: FrameRecord) {
         let sender = self.sender.lock().expect("media sender lock");
-        let Some(sender) = sender.as_ref() else {
-            return;
-        };
-        let sent = match record.kind {
-            RecordKind::Video => {
+        let sent = match (record.kind, sender.as_ref()) {
+            (RecordKind::AudioFormat, sender) => {
+                self.audio_format_changed(&record.data, sender);
+                return;
+            }
+            (_, None) => return,
+            (RecordKind::Video, Some(sender)) => {
                 let display = u32::from(record.display);
                 *self.video_bytes.lock().expect("byte counter lock").entry(display).or_default() +=
                     record.data.len() as u64;
@@ -116,11 +135,32 @@ impl MediaSink {
                 };
                 sender.write_video(VideoFrame { display, codec, capture_us: record.capture_us, data: record.data })
             }
-            RecordKind::Audio => sender.write_audio(AudioPacket { capture_us: record.capture_us, data: record.data }),
+            (RecordKind::Audio, Some(sender)) => {
+                sender.write_audio(AudioPacket { capture_us: record.capture_us, data: record.data })
+            }
         };
         if let Err(error) = sent {
             tracing::debug!(%error, "media dropped");
         }
+    }
+
+    /// Keeps the capture's new layout for a session that attaches later and
+    /// sends it to the attached one.
+    fn audio_format_changed(&self, data: &[u8], sender: Option<&MediaSender>) {
+        let format = match AudioFormat::decode(data) {
+            Ok(format) => format,
+            Err(error) => {
+                tracing::warn!(%error, "the agent's sound layout does not decode");
+                return;
+            }
+        };
+        let message = ControlMessage { body: Some(Body::AudioFormat(format)) }.encode_to_vec();
+        if let Some(sender) = sender
+            && let Err(error) = sender.send(Channel::Control, message.clone())
+        {
+            tracing::debug!(%error, "sound layout not sent");
+        }
+        *self.audio_format.lock().expect("audio format lock") = Some(message);
     }
 }
 

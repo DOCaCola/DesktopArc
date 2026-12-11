@@ -29,6 +29,19 @@ pub enum AudioError {
 pub const HOST_SOUND_KBPS: u32 = 128;
 pub const HOST_SOUND_HIGH_KBPS: u32 = 256;
 
+/// Bitrate of host sound with this many channels, design document 13. Counts
+/// other than 6 and 8 travel as stereo.
+pub fn host_sound_kbps(channels: u32, high_quality: bool) -> u32 {
+    match (channels, high_quality) {
+        (8, false) => 448,
+        (8, true) => 576,
+        (6, false) => 320,
+        (6, true) => 448,
+        (_, false) => HOST_SOUND_KBPS,
+        (_, true) => HOST_SOUND_HIGH_KBPS,
+    }
+}
+
 /// Bitrate of the client's microphone, mono, design document 13.
 pub const MICROPHONE_KBPS: u32 = 32;
 /// Packet loss the microphone encoder plans for. In-band forward error

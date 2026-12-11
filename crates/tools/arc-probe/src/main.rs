@@ -99,10 +99,14 @@ struct Args {
     /// smoothness or sharpness.
     #[arg(long, value_parser = parse_quality, default_value = "balanced")]
     quality: QualityPreference,
-    /// Turns host sound on and writes it to this file as 48 kHz stereo
-    /// 32-bit float, pulled in 10 ms blocks like an audio output.
+    /// Turns host sound on and writes it to this file as 48 kHz 32-bit
+    /// float in the channels of --speakers, pulled in 10 ms blocks like an
+    /// audio output.
     #[arg(long)]
     sound: Option<PathBuf>,
+    /// The speakers the probe reports for host sound, stereo, 5.1, or 7.1.
+    #[arg(long, value_parser = parse_speakers, default_value = "stereo")]
+    speakers: SpeakerLayout,
     /// Captures this host output device, by an ID the probe printed, in
     /// place of the host's default.
     #[arg(long, requires = "sound")]
@@ -416,7 +420,7 @@ fn main() -> anyhow::Result<()> {
         codec: args.codec,
         color_format: args.color_format,
         decoders: probe_decoders(),
-        speakers: SpeakerLayout::Stereo,
+        speakers: args.speakers,
         clipboard: ClipboardOptions {
             send_to_host: args.clipboard.is_some() || !args.copy.is_empty(),
             receive_from_host: true,
@@ -466,7 +470,7 @@ fn main() -> anyhow::Result<()> {
             File::create(path).with_context(|| format!("{} cannot be created", path.display()))
         })
         .transpose()?
-        .map(|file| pull_sound(session.id(), file));
+        .map(|file| pull_sound(session.id(), file, speaker_count(args.speakers)));
     let tone = args.microphone.then(|| {
         session.set_microphone(true);
         send_tone(session.id())
@@ -667,8 +671,9 @@ fn main() -> anyhow::Result<()> {
     outcome?;
     if let Some((stop, puller)) = sound {
         stop.store(true, Ordering::Relaxed);
-        let (blocks, blocks_with_sound, peak) = puller.join().expect("the sound thread does not panic")?;
-        println!("sound: {blocks} blocks of 10 ms, {blocks_with_sound} with sound, peak {peak:.3}");
+        let (blocks, blocks_with_sound, peaks) = puller.join().expect("the sound thread does not panic")?;
+        let peaks: Vec<String> = peaks.iter().map(|peak| format!("{peak:.3}")).collect();
+        println!("sound: {blocks} blocks of 10 ms, {blocks_with_sound} with sound, peaks per channel {peaks:?}");
     }
     if let Some((stop, sender)) = tone {
         stop.store(true, Ordering::Relaxed);
@@ -681,34 +686,51 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-type SoundSummary = anyhow::Result<(u32, u32, f32)>;
+type SoundSummary = anyhow::Result<(u32, u32, Vec<f32>)>;
 
 /// Pulls 10 ms of sound every 10 ms, as an audio output's render callback
-/// would, until told to stop. Reports the blocks, those with sound, and the peak.
-fn pull_sound(session_id: u64, mut file: File) -> (Arc<AtomicBool>, std::thread::JoinHandle<SoundSummary>) {
+/// would, until told to stop. Reports the blocks, those with sound, and the
+/// peak of each channel in the order of `arc_client_read_audio`.
+fn pull_sound(
+    session_id: u64,
+    mut file: File,
+    channels: usize,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<SoundSummary>) {
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     let puller = std::thread::spawn(move || {
-        let mut block = [0f32; 960];
-        let (mut blocks, mut blocks_with_sound, mut peak) = (0, 0, 0f32);
+        let mut block = vec![0f32; 480 * channels];
+        let (mut blocks, mut blocks_with_sound, mut peaks) = (0, 0, vec![0f32; channels]);
         let start = Instant::now();
         while !stopped.load(Ordering::Relaxed) {
-            // The buffer holds 480 stereo frames.
-            let frames = unsafe { arc_client_read_audio(session_id, block.as_mut_ptr(), 480, 2) };
+            // The buffer holds 480 frames of `channels` samples.
+            let frames = unsafe { arc_client_read_audio(session_id, block.as_mut_ptr(), 480, channels) };
             blocks += 1;
             if frames > 0 {
                 blocks_with_sound += 1;
             }
-            peak = block.iter().fold(peak, |peak, sample| peak.max(sample.abs()));
+            for frame in block.chunks_exact(channels) {
+                for (peak, sample) in peaks.iter_mut().zip(frame) {
+                    *peak = peak.max(sample.abs());
+                }
+            }
             let bytes: Vec<u8> = block.iter().flat_map(|sample| sample.to_le_bytes()).collect();
             file.write_all(&bytes)?;
             std::thread::sleep(
                 (start + Duration::from_millis(10 * blocks as u64)).saturating_duration_since(Instant::now()),
             );
         }
-        Ok((blocks, blocks_with_sound, peak))
+        Ok((blocks, blocks_with_sound, peaks))
     });
     (stop, puller)
+}
+
+fn speaker_count(speakers: SpeakerLayout) -> usize {
+    match speakers {
+        SpeakerLayout::Stereo => 2,
+        SpeakerLayout::Surround51 => 6,
+        SpeakerLayout::Surround71 => 8,
+    }
 }
 
 /// Writes 10 ms of a 440 Hz tone every 10 ms, as an audio input's callback
@@ -760,6 +782,15 @@ fn parse_quality(text: &str) -> Result<QualityPreference, String> {
         "smoothness" => Ok(QualityPreference::Smoothness),
         "sharpness" => Ok(QualityPreference::Sharpness),
         other => Err(format!("{other}: use balanced, smoothness or sharpness")),
+    }
+}
+
+fn parse_speakers(text: &str) -> Result<SpeakerLayout, String> {
+    match text {
+        "stereo" => Ok(SpeakerLayout::Stereo),
+        "5.1" => Ok(SpeakerLayout::Surround51),
+        "7.1" => Ok(SpeakerLayout::Surround71),
+        other => Err(format!("{other}: use stereo, 5.1 or 7.1")),
     }
 }
 

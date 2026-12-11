@@ -195,6 +195,12 @@ impl MediaSender {
     pub fn write_audio(&self, packet: AudioPacket) -> Result<(), TransportError> {
         self.commands.send(Command::WriteAudio(packet)).map_err(|_| TransportError::Stopped)
     }
+
+    /// Sends a data channel message after the media written before it, as
+    /// the sound layout ahead of the first packet in that layout.
+    pub fn send(&self, channel: Channel, data: Vec<u8>) -> Result<(), TransportError> {
+        self.commands.send(Command::Send { channel, data }).map_err(|_| TransportError::Stopped)
+    }
 }
 
 impl Transport {

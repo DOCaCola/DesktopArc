@@ -61,6 +61,8 @@ pub const DEFAULT_CAPACITY: usize = 16 * 1024 * 1024;
 pub enum RecordKind {
     Video = 1,
     Audio = 2,
+    /// An encoded AudioFormat message for the packets that follow it.
+    AudioFormat = 3,
 }
 
 const KIND_WRAP: u8 = 0;
@@ -148,7 +150,11 @@ impl RingMemory {
             }
             let u64_at = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("8 bytes"));
             let record = FrameRecord {
-                kind: if head[8] == RecordKind::Audio as u8 { RecordKind::Audio } else { RecordKind::Video },
+                kind: match head[8] {
+                    kind if kind == RecordKind::Audio as u8 => RecordKind::Audio,
+                    kind if kind == RecordKind::AudioFormat as u8 => RecordKind::AudioFormat,
+                    _ => RecordKind::Video,
+                },
                 display: head[9],
                 keyframe: head[10] & FLAG_KEYFRAME != 0,
                 codec: head[11],
@@ -351,7 +357,11 @@ mod tests {
 
     fn record(sequence: u64, payload_len: usize) -> FrameRecord {
         FrameRecord {
-            kind: if sequence % 3 == 0 { RecordKind::Audio } else { RecordKind::Video },
+            kind: match sequence % 4 {
+                0 => RecordKind::Audio,
+                1 => RecordKind::AudioFormat,
+                _ => RecordKind::Video,
+            },
             display: (sequence % 4) as u8,
             keyframe: sequence % 5 == 0,
             codec: (sequence % 3) as u8,
