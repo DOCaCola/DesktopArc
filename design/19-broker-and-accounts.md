@@ -78,7 +78,7 @@ A host reports its session's people with `presence` whenever its participant lis
 
 ### Sessions
 
-A client starts a session with `connect` and the host's device ID. The broker checks that the host belongs to the client's account and is online, picks a random session ID, and sends `incoming` to the host with the session ID and the client's device ID, key, name, and account display name. Both sides get `session` with the session ID and fresh relay credentials. The relay credentials in `session` replace those from `welcome` for the session, so a host whose broker connection has lasted longer than their 24 hours still gets valid ones. In Phase 2 an account holds only its own devices, so `incoming` only reaches hosts of the client's own account. Otherwise the client gets `connect_failed` with one of these reasons.
+A client starts a session with `connect` and the host's device ID. The broker checks that the host belongs to the client's account and is online, picks a random session ID, and sends `incoming` to the host with the session ID and the client's device ID, key, name, and account display name, and the client gets `session` with the session ID. Both messages carry fresh relay credentials, which replace those from `welcome` for the session, so a host whose broker connection has lasted longer than their 24 hours still gets valid ones. In Phase 2 an account holds only its own devices, so `incoming` only reaches hosts of the client's own account. Otherwise the client gets `connect_failed` with one of these reasons.
 
 | Reason | Sent when |
 | --- | --- |
