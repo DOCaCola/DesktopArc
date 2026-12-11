@@ -10,7 +10,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 arc-audio.workspace = true
-arc-discovery.workspace = true
+arc-discovery = { workspace = true, features = ["advertiser"] }
 arc-display-vdd.workspace = true
 arc-identity.workspace = true
 arc-input-win.workspace = true

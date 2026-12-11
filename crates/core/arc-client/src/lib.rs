@@ -15,9 +15,12 @@
 
 mod input;
 mod key;
+mod nearby;
 mod signaling;
 pub mod video;
 mod worker;
+
+pub use nearby::{NearbyBrowser, NearbyDelegate, NearbyHostInfo};
 
 use std::path::Path;
 use std::sync::Arc;

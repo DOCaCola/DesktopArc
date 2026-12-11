@@ -14,6 +14,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
 anyhow.workspace = true
+arc-discovery.workspace = true
 arc-identity.workspace = true
 arc-keymap.workspace = true
 arc-proto.workspace = true

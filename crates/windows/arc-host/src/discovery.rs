@@ -56,6 +56,7 @@ impl Discovery {
                 if let Err(error) = advertiser.set_addresses(addresses) {
                     tracing::warn!(%error, "advertising update failed");
                 }
+                advertiser.log_name_changes();
                 match stop_rx.recv_timeout(REFRESH) {
                     Err(RecvTimeoutError::Timeout) => continue,
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => break,

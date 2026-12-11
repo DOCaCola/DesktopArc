@@ -27,7 +27,7 @@ sequenceDiagram
 | --- | --- |
 | Service type | `_desktoparc._tcp` |
 | Instance name | The host's display name from the host settings, the computer name by default |
-| SRV | The host's `.local` name and its signaling port, TCP 40400 by default ([05](05-connectivity-and-protocol.md)) |
+| SRV | A `.local` host name and the signaling port, TCP 40400 by default ([05](05-connectivity-and-protocol.md)). Mac hosts use the computer's own name. Windows hosts use the computer name with the suffix `-desktoparc`, such as `studio-pc-desktoparc.local`, because the DNS Client service already answers for the computer's own `.local` name with the addresses of every adapter, and the responder would detect that as a name conflict |
 | A and AAAA | The addresses of every interface the host advertises on |
 | TXT | The keys in the next table |
 

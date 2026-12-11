@@ -14,6 +14,7 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] Send keys menu and `send_key_combination`
 - [x] Host lock key states through the delegate, and the client's Caps Lock when the session window gains focus
 - [x] Automatic reconnect after a lost connection, signing in again with the resume token for up to 60 seconds and requesting the same display, with `Reconnecting` session states and `drop_connection` for tests
+- [x] `NearbyBrowser` with `NearbyDelegate` for the computer list, querying every 5 seconds while it exists, and `examples/nearby.rs`
 - [x] `arc-probe`, a command-line client that signs in, saves video samples, checks cursor shapes, and tests reconnecting with `--drop-after`
 - [x] `uniffi-bindgen` for the Swift and Kotlin bindings
 - [x] Build with Rust 1.100.1 for Windows and Apple targets, clippy and rustfmt clean

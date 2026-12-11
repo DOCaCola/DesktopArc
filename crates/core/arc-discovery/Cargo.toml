@@ -1,14 +1,22 @@
 [package]
 name = "arc-discovery"
-description = "DesktopArc local network advertising over mDNS and DNS-SD"
+description = "DesktopArc local network advertising and browsing over mDNS and DNS-SD"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# The mdns-sd responder for Windows hosts. Clients only send queries.
+advertiser = ["dep:mdns-sd"]
+
 [dependencies]
 arc-proto.workspace = true
-mdns-sd.workspace = true
+if-addrs.workspace = true
+mdns-sd = { workspace = true, optional = true }
+simple-dns.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true

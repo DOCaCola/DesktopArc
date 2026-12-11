@@ -11,7 +11,10 @@ Local network advertising of `_desktoparc._tcp`. Design reference is [15 Local d
 
 ## Later
 
-- [ ] One-shot query browser for both clients, Phase 1 Mac client and Phase 2 Windows client
+- [x] One-shot query browser `OneShotBrowser` on simple-dns, with follow-up queries for missing records, addresses on the client's own subnets first, and hosts dropped after three missed rounds. Found the Windows host from the same computer
+- [x] SRV host name with the suffix `-desktoparc`, apart from the computer's own `.local` name that the Windows DNS Client service answers for, and name changes after conflicts in the host log
+- [x] The advertiser behind the feature `advertiser`, so clients link without mdns-sd
+- [ ] Test the browser from the Mac client and against a Mac host
 - [ ] Registration through mDNSResponder for Mac hosts, Phase 3
 - [ ] Windows DNS-SD API as the alternative responder, decided in spike S15
 - [ ] Fuzz target for TXT parsing
