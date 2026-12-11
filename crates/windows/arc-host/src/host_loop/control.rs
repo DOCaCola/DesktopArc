@@ -567,8 +567,8 @@ impl HostLoop {
         }
     }
 
-    /// Has the agent play the client's microphone into the cable from the
-    /// host settings, or else into the VB-CABLE the agent found, or stops it.
+    /// Has the agent play the client's microphone into the cable it
+    /// reported, or stops it.
     pub(super) fn microphone(&mut self, on: bool) {
         let Some(session) = self.session.as_mut() else {
             return;
@@ -582,16 +582,9 @@ impl HostLoop {
             return;
         }
         let cable = self.audio_endpoints.as_ref().and_then(|endpoints| endpoints.microphone_cable.as_ref());
-        let endpoint_id = match (self.config.microphone_endpoint_id.as_str(), cable) {
-            ("", Some(cable)) => cable.render_id.clone(),
-            ("", None) => {
-                self.send_error(
-                    ErrorCode::DeviceUnavailable,
-                    "this host has no virtual audio cable for the microphone",
-                );
-                return;
-            }
-            (configured, _) => configured.to_string(),
+        let Some(endpoint_id) = cable.map(|cable| cable.render_id.clone()) else {
+            self.send_error(ErrorCode::DeviceUnavailable, "this host has no virtual audio cable for the microphone");
+            return;
         };
         session.microphone = true;
         self.audit.record(

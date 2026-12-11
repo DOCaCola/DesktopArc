@@ -31,8 +31,9 @@ pub struct HostConfig {
     pub restore_shortcut: Vec<u32>,
     /// Cisco's OpenH264 binary. Empty when it is not installed.
     pub openh264_path: String,
-    /// Render endpoint ID of a virtual audio cable for the client microphone.
-    /// Empty uses a VB-CABLE that the agent finds, design document 13.
+    /// Render endpoint ID of the device that carries the client microphone,
+    /// for cables the agent does not recognize. Empty uses a VB-CABLE that
+    /// the agent finds, design document 13.
     pub microphone_endpoint_id: String,
 }
 
@@ -101,5 +102,9 @@ impl HostConfig {
 
     pub fn openh264(&self) -> Option<std::path::PathBuf> {
         (!self.openh264_path.is_empty()).then(|| std::path::PathBuf::from(&self.openh264_path))
+    }
+
+    pub fn microphone_endpoint(&self) -> Option<String> {
+        (!self.microphone_endpoint_id.is_empty()).then(|| self.microphone_endpoint_id.clone())
     }
 }
