@@ -73,8 +73,6 @@ enum AppSettings {
     static let fullScreenHidesMenuBar = "fullScreenHidesMenuBar"
     /// Entering full screen shows the computer's name for a moment.
     static let fullScreenShowsName = "fullScreenShowsName"
-    /// New sessions start as view only, without input to the host.
-    static let startsObserving = "startsObserving"
     /// Frames reach the screen without waiting for the next refresh, which
     /// lowers latency and may tear.
     static let presentsWithoutVerticalSync = "presentsWithoutVerticalSync"
@@ -128,7 +126,6 @@ enum AppSettings {
             fullScreenMode: FullScreenMode.space.rawValue,
             fullScreenHidesMenuBar: false,
             fullScreenShowsName: true,
-            startsObserving: false,
             presentsWithoutVerticalSync: false,
             showsInputTrail: false,
             inputTrailColor: "FF9500",
@@ -217,7 +214,6 @@ private struct GeneralSettings: View {
     let updates: AppUpdates
     @AppStorage(AppSettings.showsNearbyComputers) private var showsNearbyComputers = true
     @AppStorage(AppSettings.sharesUniversalClipboard) private var sharesUniversalClipboard = false
-    @AppStorage(AppSettings.startsObserving) private var startsObserving = false
     @AppStorage(AppSettings.presentsWithoutVerticalSync) private var presentsWithoutVerticalSync = false
     @AppStorage(AppSettings.keepsCrashReports) private var keepsCrashReports = false
     @AppStorage(AppSettings.displaysInSeparateWindows) private var displaysInSeparateWindows = false
@@ -226,12 +222,6 @@ private struct GeneralSettings: View {
     var body: some View {
         Form {
             Toggle("Show computers on the local network", isOn: $showsNearbyComputers)
-            Section {
-                Toggle("Start sessions in observe mode", isOn: $startsObserving)
-                Text("In observe mode a session shows the remote computer without sending keys, clicks, or the clipboard. Session > Observe Only switches each session, also with Control-Option-Command-O.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
             Section("Video") {
                 Toggle("Show frames without waiting for the display refresh", isOn: $presentsWithoutVerticalSync)
                 Text("Lowers latency by up to one refresh interval, mostly in full screen, and the picture may tear. Applies to new sessions.")

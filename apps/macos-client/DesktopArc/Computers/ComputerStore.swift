@@ -163,6 +163,8 @@ struct Computer: Identifiable, Codable, Hashable {
     var sound: SoundSettings?
     /// Computers without settings use the defaults of `DisplaySettings`.
     var display: DisplaySettings?
+    /// Sessions start in observe mode, without sending input. Nil means false.
+    var startsObserving: Bool?
     /// SF Symbol of the computer in the computer list, nil for the symbol of its platform.
     var icon: String?
     /// When the fields that other Macs share last changed, for the sync of
