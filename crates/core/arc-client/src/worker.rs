@@ -17,15 +17,17 @@
 //! client owns input, design document 13. A 10 ms tick drains it while it runs.
 //!
 //! File transfers run on a thread of their own, design document 16, whose
-//! messages for the files channel this thread sends.
+//! messages for the files channel this thread sends. Clipboard content with
+//! copied files passes through that thread, which lists the files, and
+//! comes back unless a newer clipboard change overtook it.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use arc_clipboard::SyncAction;
+use arc_clipboard::{MIME_FILE_LIST, SyncAction};
 use arc_identity::{DeviceKey, Fingerprint, PeerRole, SoftwareKey};
 use arc_keymap::profile::{self as keymap, KeyAction};
 use arc_proto::Message;
@@ -46,7 +48,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, never, select, tick};
 
 use crate::audio::{MicrophoneSender, SoundReceiver};
 use crate::clipboard::{Clipboard, ClipboardOptions, ClipboardRequest};
-use crate::files::{Files, FilesRequest, OutgoingMessage};
+use crate::files::{Files, FilesOutput, FilesRequest, HostFileList};
 use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
 use crate::video::{self, Frame};
@@ -108,7 +110,11 @@ enum Ending {
 }
 
 pub(crate) enum Request {
-    SignInHostAccount { user_name: String, password: String, pair_device: bool },
+    SignInHostAccount {
+        user_name: String,
+        password: String,
+        pair_device: bool,
+    },
     SignInPairedDevice,
     Display(DisplayRequest),
     Input(InputEvent),
@@ -122,9 +128,16 @@ pub(crate) enum Request {
     Observe(bool),
     RemoveAccess,
     HostLog,
-    Clipboard(ClipboardRequest),
+    /// A clipboard request, with the paths of the copied files the client read.
+    Clipboard {
+        request: ClipboardRequest,
+        files: Vec<PathBuf>,
+    },
     ClipboardOptions(ClipboardOptions),
-    VideoPause { display: u32, paused: bool },
+    VideoPause {
+        display: u32,
+        paused: bool,
+    },
     Microphone(bool),
     Files(FilesRequest),
     DropConnection,
@@ -195,6 +208,9 @@ struct Worker {
     received: HashMap<u32, Received>,
     sound: SoundReceiver,
     clipboard: Clipboard,
+    /// Counts the changes of the client's clipboard, so content whose files
+    /// were still being listed never replaces a newer change.
+    clipboard_change: u64,
     /// The user chose to watch the host without controlling it.
     observing: bool,
     /// The host's last input ownership answer. Input requests wait for it.
@@ -286,6 +302,7 @@ impl Worker {
             received: HashMap::new(),
             sound: SoundReceiver::new(id)?,
             clipboard: Clipboard::new(config.clipboard.clone()),
+            clipboard_change: 0,
             observing: config.start_observing,
             owns_input: false,
             microphone_on: false,
@@ -336,7 +353,7 @@ impl Worker {
                     Err(_) => Err(ConnectionLost("the transport stopped".into()).into()),
                 },
                 recv(microphone_ticks) -> _ => self.send_microphone(),
-                recv(file_messages) -> message => self.send_file_message(message.expect("the file transfer thread runs while the session does")),
+                recv(file_messages) -> output => self.files_output(output.expect("the file transfer thread runs while the session does")),
             };
             match step {
                 Ok(()) => {}
@@ -404,10 +421,7 @@ impl Worker {
                     apply_audio_settings(&mut self.stream_settings, &settings);
                     self.sound.set_playout(settings.sync_delay_ms, settings.low_latency);
                 }
-                Ok(Request::Clipboard(request)) => {
-                    let actions = self.clipboard.request(request);
-                    self.clipboard_actions(actions)?;
-                }
+                Ok(Request::Clipboard { request, files }) => self.clipboard_request(request, files)?,
                 Ok(Request::ClipboardOptions(options)) => self.clipboard.set_options(options),
                 Ok(Request::VideoPause { display, paused }) => mark_paused(&mut self.paused_displays, display, paused),
                 Ok(Request::Observe(observing)) => self.observing = observing,
@@ -499,10 +513,7 @@ impl Worker {
                     self.send_control(Body::StreamSettings(self.stream_settings.clone()))?;
                 }
             }
-            Request::Clipboard(request) => {
-                let actions = self.clipboard.request(request);
-                self.clipboard_actions(actions)?;
-            }
+            Request::Clipboard { request, files } => self.clipboard_request(request, files)?,
             Request::ClipboardOptions(options) => self.clipboard.set_options(options),
             Request::VideoPause { display, paused } => {
                 mark_paused(&mut self.paused_displays, display, paused);
@@ -585,11 +596,35 @@ impl Worker {
         Ok(())
     }
 
-    /// Sends a message of the file transfer thread, unless it belongs to a lost connection.
-    fn send_file_message(&self, message: OutgoingMessage) -> anyhow::Result<()> {
-        if message.connection == self.connection {
-            self.transport.send(Channel::Files, message.data).map_err(|error| ConnectionLost(error.to_string()))?;
+    /// Sends a message of the file transfer thread, unless it belongs to a
+    /// lost connection, or applies clipboard content whose files it listed.
+    fn files_output(&mut self, output: FilesOutput) -> anyhow::Result<()> {
+        match output {
+            FilesOutput::Message { connection, data } if connection == self.connection => {
+                self.transport.send(Channel::Files, data).map_err(|error| ConnectionLost(error.to_string()).into())
+            }
+            FilesOutput::Message { .. } => Ok(()),
+            FilesOutput::Listed { change, request } if request.is_local_change() && change != self.clipboard_change => {
+                Ok(())
+            }
+            FilesOutput::Listed { request, .. } => {
+                let actions = self.clipboard.request(request);
+                self.clipboard_actions(actions)
+            }
         }
+    }
+
+    /// Applies a clipboard request at once, or after the file transfer
+    /// thread listed its files when the client copied any.
+    fn clipboard_request(&mut self, request: ClipboardRequest, files: Vec<PathBuf>) -> anyhow::Result<()> {
+        if request.is_local_change() {
+            self.clipboard_change += 1;
+        }
+        if files.is_empty() {
+            let actions = self.clipboard.request(request);
+            return self.clipboard_actions(actions);
+        }
+        self.files.request(FilesRequest::ListClipboard { change: self.clipboard_change, request, files });
         Ok(())
     }
 
@@ -683,6 +718,7 @@ impl Worker {
     }
 
     /// Carries out what the clipboard sync asks for, on the clipboard channel or at the delegate.
+    /// A list of the host's files reaches the delegate decoded.
     fn clipboard_actions(&self, actions: Vec<SyncAction>) -> anyhow::Result<()> {
         for action in actions {
             match action {
@@ -692,6 +728,15 @@ impl Worker {
                     .map_err(|error| ConnectionLost(error.to_string()))?,
                 SyncAction::PlaceDelayed { sequence, mimes, sensitive } => {
                     self.delegate.on_clipboard_offer(sequence, mimes, sensitive)
+                }
+                SyncAction::FormatReady { sequence, mime, data } if mime == MIME_FILE_LIST => {
+                    match HostFileList::decode(&data) {
+                        Ok(files) => self.delegate.on_clipboard_files(sequence, files),
+                        Err(error) => {
+                            tracing::warn!(%error, "the host's file list does not decode");
+                            self.delegate.on_clipboard_cancelled(sequence);
+                        }
+                    }
                 }
                 SyncAction::FormatReady { sequence, mime, data } => {
                     self.delegate.on_clipboard_data(sequence, mime, data)

@@ -17,6 +17,8 @@ pub const MIME_TEXT: &str = "text/plain";
 pub const MIME_HTML: &str = "text/html";
 pub const MIME_RTF: &str = "text/rtf";
 pub const MIME_PNG: &str = "image/png";
+/// Files on the clipboard, as an encoded FileList of the files channel, design document 16.
+pub const MIME_FILE_LIST: &str = "application/x-desktoparc-file-list";
 
 /// Size of one data chunk on the clipboard channel.
 pub const CHUNK_SIZE: usize = 64 * 1024;

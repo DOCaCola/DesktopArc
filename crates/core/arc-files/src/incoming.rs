@@ -56,8 +56,11 @@ pub(crate) struct Incoming {
 
 impl Incoming {
     /// Checks every path, picks unique names for the items in the folder,
-    /// and creates the folders of the transfer.
+    /// and creates the folders of the transfer. A transfer this side
+    /// requested keeps its names and merges into the folder, replacing
+    /// files of the same name, since the requester picked the folder for it.
     pub(crate) fn accept(offer: &FileOffer, folder: &Path) -> Result<Incoming, ReceiveError> {
+        let requested = offer.request != 0;
         fs::create_dir_all(folder)
             .map_err(|error| ReceiveError::Write { path: folder.to_path_buf(), source: error })?;
         let mut renamed: HashMap<String, String> = HashMap::new();
@@ -66,8 +69,13 @@ impl Incoming {
         for entry in &offer.entries {
             let names = check_path(&entry.path)?;
             let top = renamed.entry(names[0].to_string()).or_insert_with(|| {
-                let unique = (1..).map(|number| numbered_name(names[0], number)).find(|name| is_free(folder, name));
-                let unique = unique.expect("some number is free");
+                let unique = match requested {
+                    true => names[0].to_string(),
+                    false => (1..)
+                        .map(|number| numbered_name(names[0], number))
+                        .find(|name| is_free(folder, name))
+                        .expect("some number is free"),
+                };
                 top_paths.push(folder.join(&unique));
                 unique
             });
@@ -197,7 +205,8 @@ impl Incoming {
             let partial = PathBuf::from(partial);
             let file = OpenOptions::new()
                 .write(true)
-                .create_new(true)
+                .create(true)
+                .truncate(true)
                 .open(&partial)
                 .map_err(|error| ReceiveError::Write { path: partial.clone(), source: error })?;
             self.writing = Some(Writing { file, partial, offset: 0, hasher: Sha256::new() });

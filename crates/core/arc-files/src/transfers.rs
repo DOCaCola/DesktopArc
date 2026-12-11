@@ -2,16 +2,19 @@
 
 //! Both sides' view of the transfers of a session.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use arc_proto::Message;
 use arc_proto::v1::file_message::Body;
-use arc_proto::v1::{FileAccept, FileAck, FileCancel, FileComplete, FileMessage, FileOffer, FileRefusal, FileRefuse};
+use arc_proto::v1::{
+    FileAccept, FileAck, FileCancel, FileComplete, FileList, FileMessage, FileOffer, FileRefusal, FileRefuse,
+    FileRequest, FileUnavailable,
+};
 
 use crate::ACK_INTERVAL;
 use crate::incoming::{Incoming, ReceiveError};
-use crate::outgoing::{Outgoing, SendError};
+use crate::outgoing::{Outgoing, SendError, SharedList};
 
 /// Whether this side sends or receives a transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -48,11 +51,13 @@ pub enum TransferEvent {
     Send(FileMessage),
     /// A transfer started, with the names of the items the sender chose.
     /// A sending side lists the symbolic links inside folders that stay behind.
+    /// A transfer of files on the clipboard names the receiving side's request.
     Started {
         id: TransferId,
         names: Vec<String>,
         total_bytes: u64,
         skipped: Vec<String>,
+        request: Option<u64>,
     },
     /// The receiver wrote this many bytes so far.
     Progress {
@@ -73,21 +78,50 @@ pub enum TransferEvent {
         id: TransferId,
         message: String,
     },
+    /// A request of this side for files on the peer's clipboard brings no
+    /// transfer, because the peer cannot answer it or the connection was lost.
+    Unavailable {
+        request: u64,
+        message: String,
+    },
+}
+
+/// Files this side put on the clipboard, design document 16.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedFiles {
+    /// Travels encoded as the clipboard format `application/x-desktoparc-file-list`.
+    pub list: FileList,
+    /// The symbolic links inside folders that stay behind, as paths of the list.
+    pub skipped: Vec<String>,
 }
 
 /// The transfers of one session. Sent transfers wait in line, and one
 /// received transfer runs at a time, since the peer sends one at a time too.
+/// It also keeps the files this side shares on the clipboard, and the
+/// requests this side made for files on the peer's clipboard.
 pub struct FileTransfers {
     policy: ReceivePolicy,
     next_number: u64,
     /// The running transfer first, then those that wait for it.
     outgoing: VecDeque<Outgoing>,
     incoming: Option<Incoming>,
+    next_list: u64,
+    shared: Option<SharedList>,
+    /// The folder each of this side's requests receives into, until its transfer arrives.
+    requests: HashMap<u64, PathBuf>,
 }
 
 impl FileTransfers {
     pub fn new(policy: ReceivePolicy) -> FileTransfers {
-        FileTransfers { policy, next_number: 1, outgoing: VecDeque::new(), incoming: None }
+        FileTransfers {
+            policy,
+            next_number: 1,
+            outgoing: VecDeque::new(),
+            incoming: None,
+            next_list: 1,
+            shared: None,
+            requests: HashMap::new(),
+        }
     }
 
     /// Applies to offers that arrive from now on.
@@ -105,12 +139,30 @@ impl FileTransfers {
             names: outgoing.top_names(),
             total_bytes: outgoing.total(),
             skipped: outgoing.skipped.clone(),
+            request: None,
         }];
-        self.outgoing.push_back(outgoing);
-        if self.outgoing.len() == 1 {
-            events.extend(self.offer_next());
-        }
+        events.extend(self.line_up(outgoing));
         Ok(events)
+    }
+
+    /// Lists the files and folders at these paths as this side's files on
+    /// the clipboard, replacing the previous list. Their data travels when
+    /// the peer requests entries.
+    pub fn share(&mut self, paths: &[PathBuf]) -> Result<SharedFiles, SendError> {
+        let shared = SharedList::new(self.next_list, paths)?;
+        self.next_list += 1;
+        let files = SharedFiles { list: shared.file_list(), skipped: shared.skipped.clone() };
+        self.shared = Some(shared);
+        Ok(files)
+    }
+
+    /// Asks the peer for entries of a list it shared, which arrive in the
+    /// folder as a transfer that names the request. The caller numbers its
+    /// requests. The folder keeps the entries' paths, and their files replace
+    /// files of the same name there.
+    pub fn request(&mut self, request: u64, list: u64, entries: Vec<u32>, folder: PathBuf) -> Vec<TransferEvent> {
+        self.requests.insert(request, folder);
+        vec![send(Body::Request(FileRequest { request, list, entries }))]
     }
 
     /// Cancels a transfer of either direction. The peer learns of it, and
@@ -148,7 +200,7 @@ impl FileTransfers {
     }
 
     /// Ends every transfer, as when this side may no longer transfer files,
-    /// and tells the peer about the running ones.
+    /// and tells the peer about the running ones. The files this side shares stay.
     pub fn cancel_all(&mut self, message: &str) -> Vec<TransferEvent> {
         let mut events = Vec::new();
         if let Some(outgoing) = self.outgoing.front() {
@@ -161,7 +213,7 @@ impl FileTransfers {
         events
     }
 
-    /// Reports every transfer as failed and deletes the file that was still arriving.
+    /// Reports every transfer and open request as failed and deletes the file that was still arriving.
     fn fail_all(&mut self, message: &str) -> Vec<TransferEvent> {
         let message = message.to_string();
         let mut events: Vec<TransferEvent> = self
@@ -169,6 +221,9 @@ impl FileTransfers {
             .drain(..)
             .map(|outgoing| TransferEvent::Failed { id: sending(outgoing.number), message: message.clone() })
             .collect();
+        events.extend(
+            self.requests.drain().map(|(request, _)| TransferEvent::Unavailable { request, message: message.clone() }),
+        );
         if let Some(mut incoming) = self.incoming.take() {
             incoming.discard();
             events.push(TransferEvent::Failed { id: receiving(incoming.number), message });
@@ -238,44 +293,102 @@ impl FileTransfers {
                 let number = done.transfer;
                 self.receive(number, |incoming| incoming.entry_done(&done))
             }
+            Body::Request(request) => self.requested(request),
+            Body::Unavailable(unavailable) => match self.requests.remove(&unavailable.request) {
+                Some(_) => {
+                    vec![TransferEvent::Unavailable { request: unavailable.request, message: unavailable.message }]
+                }
+                None => Vec::new(),
+            },
         })
     }
 
-    /// Accepts an offer under the policy, or refuses it with the reason.
-    fn offered(&mut self, offer: FileOffer) -> Vec<TransferEvent> {
-        let refuse = |reason: FileRefusal, message: String| {
-            vec![send(Body::Refuse(FileRefuse { transfer: offer.transfer, reason: reason as i32, message }))]
-        };
-        let (folder, max_bytes) = match &self.policy {
-            ReceivePolicy::Refused { reason, message } => return refuse(*reason, message.clone()),
-            ReceivePolicy::Allowed { folder, max_bytes } => (folder.clone(), *max_bytes),
-        };
-        if self.incoming.is_some() {
-            return refuse(FileRefusal::Unspecified, "another transfer is still arriving".into());
-        }
-        if max_bytes > 0 && offer.total_size > max_bytes {
-            return refuse(FileRefusal::TooLarge, format!("transfers can be at most {max_bytes} bytes"));
-        }
-        match Incoming::accept(&offer, &folder) {
-            Ok(incoming) => {
-                let id = receiving(offer.transfer);
-                let started = TransferEvent::Started {
-                    id,
-                    names: incoming.top_names(),
-                    total_bytes: incoming.total(),
-                    skipped: Vec::new(),
-                };
-                let mut events = vec![started, send(Body::Accept(FileAccept { transfer: offer.transfer }))];
-                // A transfer of empty folders is complete at once.
-                if incoming.is_complete() {
-                    events.extend(self.complete(incoming));
-                } else {
-                    self.incoming = Some(incoming);
-                }
-                events
+    /// Lines up the entries the peer requested of this side's list, or tells it why not.
+    fn requested(&mut self, request: FileRequest) -> Vec<TransferEvent> {
+        let outgoing = match &self.shared {
+            Some(shared) if shared.number == request.list => {
+                shared.requested(self.next_number, request.request, &request.entries)
             }
-            Err(ReceiveError::Path(error)) => refuse(FileRefusal::BadPath, error.to_string()),
-            Err(error) => refuse(FileRefusal::Unspecified, error.to_string()),
+            _ => {
+                let message = "the files are no longer on the clipboard".to_string();
+                return vec![send(Body::Unavailable(FileUnavailable { request: request.request, message }))];
+            }
+        };
+        let Some(outgoing) = outgoing else {
+            let message = "the request names no entry of the list".to_string();
+            return vec![send(Body::Unavailable(FileUnavailable { request: request.request, message }))];
+        };
+        self.next_number += 1;
+        let mut events = vec![TransferEvent::Started {
+            id: sending(outgoing.number),
+            names: outgoing.top_names(),
+            total_bytes: outgoing.total(),
+            skipped: Vec::new(),
+            request: Some(request.request),
+        }];
+        events.extend(self.line_up(outgoing));
+        events
+    }
+
+    /// Queues a transfer and offers it when no other one runs.
+    fn line_up(&mut self, outgoing: Outgoing) -> Vec<TransferEvent> {
+        self.outgoing.push_back(outgoing);
+        match self.outgoing.len() {
+            1 => self.offer_next(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Accepts an offer under the policy, or refuses it with the reason. An
+    /// offer that answers this side's request goes to the request's folder.
+    fn offered(&mut self, offer: FileOffer) -> Vec<TransferEvent> {
+        let request = Some(offer.request).filter(|&request| request != 0);
+        let folder = match request {
+            None => self.policy_folder(offer.total_size),
+            Some(request) => self
+                .requests
+                .remove(&request)
+                .ok_or_else(|| (FileRefusal::Unspecified, "this side made no such request".to_string())),
+        };
+        let requested = request.filter(|_| folder.is_ok());
+        let accepted = folder.and_then(|folder| match self.incoming {
+            Some(_) => Err((FileRefusal::Unspecified, "another transfer is still arriving".to_string())),
+            None => Incoming::accept(&offer, &folder).map_err(refusal),
+        });
+        let incoming = match accepted {
+            Ok(incoming) => incoming,
+            Err((reason, message)) => {
+                let refuse = FileRefuse { transfer: offer.transfer, reason: reason as i32, message: message.clone() };
+                let mut events = vec![send(Body::Refuse(refuse))];
+                events.extend(requested.map(|request| TransferEvent::Unavailable { request, message }));
+                return events;
+            }
+        };
+        let started = TransferEvent::Started {
+            id: receiving(offer.transfer),
+            names: incoming.top_names(),
+            total_bytes: incoming.total(),
+            skipped: Vec::new(),
+            request,
+        };
+        let mut events = vec![started, send(Body::Accept(FileAccept { transfer: offer.transfer }))];
+        // A transfer of empty folders is complete at once.
+        if incoming.is_complete() {
+            events.extend(self.complete(incoming));
+        } else {
+            self.incoming = Some(incoming);
+        }
+        events
+    }
+
+    /// The folder for an offer this side did not request, or why the policy refuses it.
+    fn policy_folder(&self, total_size: u64) -> Result<PathBuf, (FileRefusal, String)> {
+        match &self.policy {
+            ReceivePolicy::Refused { reason, message } => Err((*reason, message.clone())),
+            ReceivePolicy::Allowed { max_bytes, .. } if *max_bytes > 0 && total_size > *max_bytes => {
+                Err((FileRefusal::TooLarge, format!("transfers can be at most {max_bytes} bytes")))
+            }
+            ReceivePolicy::Allowed { folder, .. } => Ok(folder.clone()),
         }
     }
 
@@ -360,6 +473,15 @@ fn sending(number: u64) -> TransferId {
 
 fn receiving(number: u64) -> TransferId {
     TransferId { direction: Direction::Receiving, number }
+}
+
+/// The refusal of an offer that cannot be received.
+fn refusal(error: ReceiveError) -> (FileRefusal, String) {
+    let reason = match error {
+        ReceiveError::Path(_) => FileRefusal::BadPath,
+        _ => FileRefusal::Unspecified,
+    };
+    (reason, error.to_string())
 }
 
 fn send(body: Body) -> TransferEvent {

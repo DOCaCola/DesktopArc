@@ -559,6 +559,8 @@ message FileOffer {
   uint64 transfer = 1;
   repeated FileEntry entries = 2;
   uint64 total_size = 3;
+  // The receiver's FileRequest this transfer answers, 0 for files the sender's user chose.
+  uint64 request = 4;
 }
 
 message FileAccept {
@@ -631,7 +633,37 @@ message FileMessage {
     FileAck ack = 6;
     FileComplete complete = 7;
     FileCancel cancel = 8;
+    FileRequest request = 9;
+    FileUnavailable unavailable = 10;
   }
+}
+
+// Files on the clipboard. The side whose user copied files lists them, and
+// the encoded list travels as the clipboard format
+// application/x-desktoparc-file-list. Each new list replaces the side's
+// previous one. The other side asks for entries with FileRequest when an
+// app reads them, and the lister sends them as a transfer whose offer names
+// the request.
+message FileList {
+  // The lister numbers its lists.
+  uint64 list = 1;
+  repeated FileEntry entries = 2;
+  uint64 total_size = 3;
+}
+
+message FileRequest {
+  // The requesting side numbers its requests.
+  uint64 request = 1;
+  uint64 list = 2;
+  // Indexes into the list's entries. The transfer keeps the entries' paths,
+  // and the receiver creates the folders above them.
+  repeated uint32 entries = 3;
+}
+
+// The lister cannot answer a request, for example because a newer list replaced the one it names.
+message FileUnavailable {
+  uint64 request = 1;
+  string message = 2;
 }
 
 // ---------------------------------------------------------------------------

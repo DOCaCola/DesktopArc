@@ -7,6 +7,10 @@
 //! reach the client as delayed formats, whose data follows in the background.
 //! Changes before the sign-in or during a reconnect wait, and the latest one
 //! goes out once the session signs in.
+//!
+//! Files on the client's clipboard travel as a list of the files channel,
+//! design document 16. The transfer thread lists them and adds the list as
+//! one more format before the content reaches [`ClipboardSync`].
 
 use anyhow::Context;
 use arc_clipboard::{ClipboardSettings, ClipboardSync, LocalContent, MIME_TEXT, SyncAction, text};
@@ -58,6 +62,28 @@ pub(crate) enum ClipboardRequest {
     GetHost,
 }
 
+impl ClipboardRequest {
+    /// Whether the client's own clipboard changed, as opposed to an answer or a wish for the host's content.
+    pub(crate) fn is_local_change(&self) -> bool {
+        matches!(
+            self,
+            ClipboardRequest::Changed { .. } | ClipboardRequest::TypesChanged { .. } | ClipboardRequest::Send { .. }
+        )
+    }
+
+    /// Adds a format to content the client read, such as the list of its copied files.
+    pub(crate) fn add_format(&mut self, format: ClipboardData) {
+        match self {
+            ClipboardRequest::Changed { formats, .. }
+            | ClipboardRequest::Send { formats, .. }
+            | ClipboardRequest::Read { formats, .. } => formats.push(format),
+            ClipboardRequest::TypesChanged { .. }
+            | ClipboardRequest::FormatNeeded { .. }
+            | ClipboardRequest::GetHost => unreachable!("only content the client read carries files"),
+        }
+    }
+}
+
 pub(crate) struct Clipboard {
     sync: ClipboardSync,
     signed_in: bool,
@@ -76,12 +102,7 @@ impl Clipboard {
 
     pub(crate) fn request(&mut self, request: ClipboardRequest) -> Vec<SyncAction> {
         if !self.signed_in {
-            if matches!(
-                request,
-                ClipboardRequest::Changed { .. }
-                    | ClipboardRequest::TypesChanged { .. }
-                    | ClipboardRequest::Send { .. }
-            ) {
+            if request.is_local_change() {
                 self.unsent = Some(request);
             }
             return Vec::new();

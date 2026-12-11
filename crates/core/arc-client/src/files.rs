@@ -11,17 +11,23 @@
 //!
 //! Files cross only while this client owns input and the computer's
 //! settings allow the direction. Losing input cancels every transfer.
+//!
+//! Files on the clipboard use the same thread. It lists the files the
+//! client copied before the clipboard offer goes out, and fetches entries
+//! of the host's list into a folder the client picks when a paste needs them.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use arc_files::{Direction, FileTransfers, ReceivePolicy, TransferEvent, TransferId};
+use arc_clipboard::MIME_FILE_LIST;
+use arc_files::{Direction, FileTransfers, ReceivePolicy, SharedFiles, TransferEvent, TransferId};
 use arc_proto::Message;
-use arc_proto::v1::FileRefusal;
+use arc_proto::v1::{FileList, FileRefusal};
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::SessionDelegate;
+use crate::clipboard::{ClipboardData, ClipboardRequest};
 
 /// Which files cross between this client and the host, and where the
 /// host's files land. The host owner's settings can restrict it further.
@@ -51,8 +57,10 @@ pub enum FileTransferUpdate {
     /// The transfer was lined up or accepted. The names are the files and
     /// folders the sender chose, for files from the host as they landed. A
     /// transfer to the host lists the symbolic links inside folders that
-    /// stay behind, and their names as the host would have seen them.
-    Started { names: Vec<String>, total_bytes: u64, skipped: Vec<String> },
+    /// stay behind, and their names as the host would have seen them. A
+    /// transfer of files on the clipboard names the request it answers,
+    /// the host's for files to the host and the client's for files from it.
+    Started { names: Vec<String>, total_bytes: u64, skipped: Vec<String>, request: Option<u64> },
     /// The receiver wrote this many bytes so far.
     Progress { bytes: u64, total_bytes: u64 },
     /// Every file arrived. For files from the host, the paths of the chosen items.
@@ -64,16 +72,63 @@ pub enum FileTransferUpdate {
     Failed { message: String },
 }
 
+/// Files on the host's clipboard, design document 16.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct HostFileList {
+    pub list: u64,
+    /// The names of the files and folders the host's user copied, in order.
+    pub names: Vec<String>,
+    /// The entries with the folders' contents, which
+    /// `ClientSession::request_host_files` names by their index from 0.
+    pub entry_count: u32,
+    pub total_bytes: u64,
+}
+
+impl HostFileList {
+    pub(crate) fn decode(data: &[u8]) -> Result<HostFileList, arc_proto::DecodeError> {
+        let list = FileList::decode(data)?;
+        let mut names: Vec<String> = Vec::new();
+        for entry in &list.entries {
+            let name = entry.path.split('/').next().expect("split yields a first part");
+            if names.last().is_none_or(|last| last != name) {
+                names.push(name.to_string());
+            }
+        }
+        Ok(HostFileList {
+            list: list.list,
+            names,
+            entry_count: list.entries.len() as u32,
+            total_bytes: list.total_size,
+        })
+    }
+}
+
 pub(crate) enum FilesRequest {
     Send(Vec<PathBuf>),
     Cancel(FileTransferId),
     Options(FileOptions),
+    /// Lists the files of a clipboard request and hands the request back with the list as a format.
+    ListClipboard {
+        change: u64,
+        request: ClipboardRequest,
+        files: Vec<PathBuf>,
+    },
+    /// Asks the host for entries of its list, which arrive in the folder.
+    Fetch {
+        request: u64,
+        list: u64,
+        entries: Vec<u32>,
+        folder: PathBuf,
+    },
 }
 
-/// A message for the files channel, from the connection with this number.
-pub(crate) struct OutgoingMessage {
-    pub connection: u64,
-    pub data: Vec<u8>,
+/// What the transfer thread hands the session thread.
+pub(crate) enum FilesOutput {
+    /// A message for the files channel, from the connection with this number.
+    Message { connection: u64, data: Vec<u8> },
+    /// A clipboard request whose files were listed, with the number of the
+    /// client's clipboard change it belongs to.
+    Listed { change: u64, request: ClipboardRequest },
 }
 
 enum Command {
@@ -89,7 +144,7 @@ enum Command {
 /// The session thread's handle to the transfer thread.
 pub(crate) struct Files {
     commands: Sender<Command>,
-    pub(crate) outgoing: Receiver<OutgoingMessage>,
+    pub(crate) outgoing: Receiver<FilesOutput>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -154,7 +209,7 @@ struct TransferThread {
     /// Counts the connections, so messages of a lost one never reach the next.
     connection: u64,
     delegate: Arc<dyn SessionDelegate>,
-    outgoing: Sender<OutgoingMessage>,
+    outgoing: Sender<FilesOutput>,
 }
 
 impl TransferThread {
@@ -167,6 +222,19 @@ impl TransferThread {
                     self.options = options;
                     self.apply_policy();
                     Vec::new()
+                }
+                Command::Request(FilesRequest::ListClipboard { change, mut request, files }) => {
+                    if let Some(shared) = self.share(&files) {
+                        request.add_format(ClipboardData {
+                            mime: MIME_FILE_LIST.into(),
+                            data: shared.list.encode_to_vec(),
+                        });
+                    }
+                    self.output(FilesOutput::Listed { change, request });
+                    Vec::new()
+                }
+                Command::Request(FilesRequest::Fetch { request, list, entries, folder }) => {
+                    self.fetch(request, list, entries, folder)
                 }
                 Command::HostMessage(data) => match self.transfers.peer_message(&data) {
                     Ok(events) => events,
@@ -212,21 +280,58 @@ impl TransferThread {
         })
     }
 
+    /// Lists the copied files as this client's files on the clipboard while
+    /// the settings let files go to the host. Their names and other formats
+    /// cross without the list otherwise.
+    fn share(&mut self, files: &[PathBuf]) -> Option<SharedFiles> {
+        if !self.options.send_to_host {
+            tracing::info!("copied files stay on the client, since sending files to the host is off");
+            return None;
+        }
+        match self.transfers.share(files) {
+            Ok(shared) => {
+                if !shared.skipped.is_empty() {
+                    tracing::info!(links = ?shared.skipped, "symbolic links in copied folders stay behind");
+                }
+                Some(shared)
+            }
+            Err(error) => {
+                self.delegate.on_error(format!("the copied files are not shared with the host: {error}"));
+                None
+            }
+        }
+    }
+
+    /// Asks the host for entries of its list while this client may receive files.
+    fn fetch(&mut self, request: u64, list: u64, entries: Vec<u32>, folder: PathBuf) -> Vec<TransferEvent> {
+        match receive_policy(&self.options, self.permitted) {
+            ReceivePolicy::Allowed { .. } => self.transfers.request(request, list, entries, folder),
+            ReceivePolicy::Refused { message, .. } => vec![TransferEvent::Unavailable { request, message }],
+        }
+    }
+
     fn apply_policy(&mut self) {
         self.transfers.set_policy(receive_policy(&self.options, self.permitted));
+    }
+
+    fn output(&self, output: FilesOutput) {
+        // The session thread drops the receiver only after the End command.
+        self.outgoing.send(output).expect("the session thread receives until it ends the transfers");
     }
 
     fn report(&self, events: Vec<TransferEvent>) {
         for event in events {
             let (id, update) = match event {
                 TransferEvent::Send(message) => {
-                    let message = OutgoingMessage { connection: self.connection, data: message.encode_to_vec() };
-                    // The session thread drops the receiver only after the End command.
-                    self.outgoing.send(message).expect("the session thread receives until it ends the transfers");
+                    self.output(FilesOutput::Message { connection: self.connection, data: message.encode_to_vec() });
                     continue;
                 }
-                TransferEvent::Started { id, names, total_bytes, skipped } => {
-                    (id, FileTransferUpdate::Started { names, total_bytes, skipped })
+                TransferEvent::Unavailable { request, message } => {
+                    self.delegate.on_host_files_unavailable(request, message);
+                    continue;
+                }
+                TransferEvent::Started { id, names, total_bytes, skipped, request } => {
+                    (id, FileTransferUpdate::Started { names, total_bytes, skipped, request })
                 }
                 TransferEvent::Progress { id, bytes, total_bytes } => {
                     (id, FileTransferUpdate::Progress { bytes, total_bytes })
