@@ -274,7 +274,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     func windowDidResignKey(_ notification: Notification) {
         // The host must not keep keys or buttons down that the Mac released
         // while another window had focus.
-        session?.releaseAll()
+        videoView.releaseAll()
     }
 
     func windowWillClose(_ notification: Notification) {

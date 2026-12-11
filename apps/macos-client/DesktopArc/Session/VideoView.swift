@@ -4,6 +4,12 @@ import AppKit
 import AVFoundation
 import Carbon.HIToolbox
 
+/// A left or right modifier key.
+private struct ModifierKey {
+    let keyCode: UInt16
+    let deviceMask: UInt
+}
+
 /// Shows a host display, draws the host's cursor, and sends keyboard, mouse,
 /// and trackpad input to the session.
 @MainActor
@@ -13,17 +19,13 @@ final class VideoView: NSView {
     /// Windows scrolls three lines of text per notch, about 40 points.
     private static let wheelUnitsPerPoint: CGFloat = 3
     private static let capsLockKeyCode: UInt16 = 0x39
-    /// Device-dependent flags from IOLLEvent.h that tell whether a modifier
-    /// key is down, keyed by the modifier's key code.
-    private static let modifierFlagMasks: [UInt16: UInt] = [
-        0x3B: 0x0000_0001, // Left Control
-        0x38: 0x0000_0002, // Left Shift
-        0x3C: 0x0000_0004, // Right Shift
-        0x37: 0x0000_0008, // Left Command
-        0x36: 0x0000_0010, // Right Command
-        0x3A: 0x0000_0020, // Left Option
-        0x3D: 0x0000_0040, // Right Option
-        0x3E: 0x0000_2000, // Right Control
+    /// Key codes of the left and right modifier keys, each with the
+    /// device-dependent flag from IOLLEvent.h that tells whether it is down.
+    private static let modifierKeys: [(flag: NSEvent.ModifierFlags, left: ModifierKey, right: ModifierKey)] = [
+        (.control, ModifierKey(keyCode: 0x3B, deviceMask: 0x0000_0001), ModifierKey(keyCode: 0x3E, deviceMask: 0x0000_2000)),
+        (.shift, ModifierKey(keyCode: 0x38, deviceMask: 0x0000_0002), ModifierKey(keyCode: 0x3C, deviceMask: 0x0000_0004)),
+        (.command, ModifierKey(keyCode: 0x37, deviceMask: 0x0000_0008), ModifierKey(keyCode: 0x36, deviceMask: 0x0000_0010)),
+        (.option, ModifierKey(keyCode: 0x3A, deviceMask: 0x0000_0020), ModifierKey(keyCode: 0x3D, deviceMask: 0x0000_0040)),
     ]
     private static let hiddenCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero)
     /// The host sends a shape's pixels once, so the view keeps the last 64 shapes.
@@ -33,7 +35,10 @@ final class VideoView: NSView {
 
     /// Receives input while it is set.
     var session: ClientSession? {
-        didSet { updateKeyMonitor() }
+        didSet {
+            hostModifierKeys = []
+            updateKeyMonitor()
+        }
     }
     /// Display index of the shown host display in input records.
     var display: UInt32 = 0
@@ -43,6 +48,8 @@ final class VideoView: NSView {
     }
 
     private var keyMonitor: Any?
+    /// Key codes of the modifier keys the host holds down.
+    private var hostModifierKeys: Set<UInt16> = []
     private var trackingArea: NSTrackingArea?
     /// Wheel motion below one unit, kept for the next scroll event.
     private var wheelRemainder = CGVector.zero
@@ -83,6 +90,12 @@ final class VideoView: NSView {
 
     func requestKeyframe() {
         session?.requestKeyframe(display: display)
+    }
+
+    /// Releases every key and button on the host.
+    func releaseAll() {
+        session?.releaseAll()
+        hostModifierKeys = []
     }
 
     // MARK: - Cursor
@@ -152,6 +165,7 @@ final class VideoView: NSView {
         }
         switch event.type {
         case .keyDown, .keyUp:
+            syncModifiers(event.modifierFlags, to: session)
             sendKey(event.keyCode, down: event.type == .keyDown, to: session)
         case .flagsChanged where event.keyCode == Self.capsLockKeyCode:
             // macOS reports Caps Lock once per press, as a change of its lock
@@ -159,14 +173,38 @@ final class VideoView: NSView {
             sendKey(event.keyCode, down: true, to: session)
             sendKey(event.keyCode, down: false, to: session)
         case .flagsChanged:
-            // Fn has no usage and no device mask, and stays on the Mac.
-            if let mask = Self.modifierFlagMasks[event.keyCode] {
-                sendKey(event.keyCode, down: event.modifierFlags.rawValue & mask != 0, to: session)
-            }
+            // Fn is not among the modifier keys and stays on the Mac.
+            syncModifiers(event.modifierFlags, to: session)
         default:
             return false
         }
         return true
+    }
+
+    /// Presses and releases modifier keys on the host until they match the
+    /// flags of an event. Every input event carries the flags, so the host
+    /// also learns about modifiers held down while the window became key,
+    /// which sent no flagsChanged event to this window.
+    private func syncModifiers(_ flags: NSEvent.ModifierFlags, to session: ClientSession) {
+        var keysDown: Set<UInt16> = []
+        for modifier in Self.modifierKeys where flags.contains(modifier.flag) {
+            let rightDown = flags.rawValue & modifier.right.deviceMask != 0
+            if rightDown {
+                keysDown.insert(modifier.right.keyCode)
+            }
+            // Events that other software posts may carry only the
+            // device-independent flag, which stands for the left key.
+            if !rightDown || flags.rawValue & modifier.left.deviceMask != 0 {
+                keysDown.insert(modifier.left.keyCode)
+            }
+        }
+        for keyCode in hostModifierKeys.subtracting(keysDown) {
+            sendKey(keyCode, down: false, to: session)
+        }
+        for keyCode in keysDown.subtracting(hostModifierKeys) {
+            sendKey(keyCode, down: true, to: session)
+        }
+        hostModifierKeys = keysDown
     }
 
     private func sendKey(_ keyCode: UInt16, down: Bool, to session: ClientSession) {
@@ -205,8 +243,11 @@ final class VideoView: NSView {
 
     /// Buttons as numbered in button records: 1 left, 2 right, 3 middle, 4 back, 5 forward.
     private func sendButton(_ button: UInt16, down: Bool, _ event: NSEvent) {
+        guard let session else { return }
+        // Clicks such as Ctrl+click and Shift+click depend on the modifiers.
+        syncModifiers(event.modifierFlags, to: session)
         let position = hostPosition(of: event)
-        session?.sendButton(display: display, button: button, down: down, x: position.x, y: position.y)
+        session.sendButton(display: display, button: button, down: down, x: position.x, y: position.y)
     }
 
     private static func recordButton(forOtherMouseButton buttonNumber: Int) -> UInt16? {
@@ -251,6 +292,8 @@ final class VideoView: NSView {
     /// opposite of scrollingDeltaX.
     override func scrollWheel(with event: NSEvent) {
         guard let session else { return }
+        // Ctrl+wheel zooms on Windows.
+        syncModifiers(event.modifierFlags, to: session)
         let unitsPerDelta = event.hasPreciseScrollingDeltas ? Self.wheelUnitsPerPoint : Self.wheelNotch
         wheelRemainder.dy += event.scrollingDeltaY * unitsPerDelta
         wheelRemainder.dx -= event.scrollingDeltaX * unitsPerDelta
