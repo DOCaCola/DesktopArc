@@ -20,7 +20,7 @@ use arc_proto::v1::control_message::Body;
 use arc_proto::v1::{
     ApplyTopology, ClientScreen, CodecCapability, DisplayMode, DisplayRequest, DisplayStatus, EncoderSettings,
     ErrorCode, HostMonitor, RequestKeyframe, StartStream, StreamStarted, StreamTarget, StreamedDisplay,
-    TopologyApplied, VirtualDisplaySizing, VirtualDisplaySpec,
+    TopologyApplied, VirtualDisplayAbsence, VirtualDisplaySizing, VirtualDisplaySpec,
 };
 use arc_session::catalog;
 use arc_session::codec;
@@ -38,15 +38,20 @@ const LOCAL_RESTORE_NOTICE: &str =
     "Someone at the host turned its monitors back on, so the session shows a host monitor.";
 
 impl HostLoop {
-    /// VDD's device node when virtual displays are installed and turned on in the settings.
-    pub(super) fn vdd_device(&self) -> Option<VddDevice> {
+    /// VDD's device node when virtual displays are installed and turned on
+    /// in the settings, or the reason the host offers none.
+    pub(super) fn vdd_device(&self) -> Result<VddDevice, VirtualDisplayAbsence> {
         if !self.config.virtual_displays {
-            return None;
+            return Err(VirtualDisplayAbsence::TurnedOff);
         }
-        VddDevice::find().unwrap_or_else(|error| {
-            tracing::warn!(%error, "VDD lookup failed");
-            None
-        })
+        match VddDevice::find() {
+            Ok(Some(device)) => Ok(device),
+            Ok(None) => Err(VirtualDisplayAbsence::NotInstalled),
+            Err(error) => {
+                tracing::warn!(%error, "VDD lookup failed");
+                Err(VirtualDisplayAbsence::DriverFailed)
+            }
+        }
     }
 
     /// Display changes belong to the lead client, so their errors go to it.
@@ -175,12 +180,12 @@ impl HostLoop {
     }
 
     fn begin_virtual(&mut self, request: &DisplayRequest) {
-        let Some(device) = self.vdd_device() else {
-            self.send_lead_error(
-                ErrorCode::DisplayUnavailable,
-                "virtual displays are not installed or turned off on this host",
-            );
-            return;
+        let device = match self.vdd_device() {
+            Ok(device) => device,
+            Err(absence) => {
+                self.send_lead_error(ErrorCode::DisplayUnavailable, absence_message(absence));
+                return;
+            }
         };
         let Some(spec) = virtual_spec(request, &self.lead_screens()) else {
             self.send_lead_error(
@@ -538,6 +543,15 @@ impl HostLoop {
 
     fn restore_file(&self) -> String {
         self.paths.display_restore.to_string_lossy().into_owned()
+    }
+}
+
+fn absence_message(absence: VirtualDisplayAbsence) -> &'static str {
+    match absence {
+        VirtualDisplayAbsence::NotInstalled => "virtual displays are not installed on this host",
+        VirtualDisplayAbsence::TurnedOff => "virtual displays are turned off in the host settings",
+        VirtualDisplayAbsence::DriverFailed => "the virtual display driver did not answer on this host",
+        VirtualDisplayAbsence::Unspecified => unreachable!("vdd_device names a reason for every absence"),
     }
 }
 

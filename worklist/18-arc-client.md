@@ -37,6 +37,7 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] Microphone track. `set_microphone` and `arc_client_write_microphone` take mono 48 kHz input while the client owns input, encode 10 ms Opus packets with forward error correction, and send them on the two-way sound track. The host's cable arrives with the sound outputs, and a host without one turns the microphone off through `on_microphone_unavailable`. Tested with `arc-probe --microphone` against a host without a cable
 - [ ] Test the microphone into a virtual audio cable on the host
 - [x] Client screens in the hello, the host's virtual display offer in the signed-in state, and `request_virtual_display` for one matched or fixed virtual display. Tested only against a host without the virtual display driver, which refuses the request
+- [x] `SessionState::SignedIn` reports `virtual_display_absence` from the display offer, and the Mac client explains it when the computer's settings ask for a virtual display
 - [ ] Test a virtual display with the driver installed, and display changes during a session
 - [x] Video settings (bandwidth mode, quality preference, frame rate limit) sent after every sign-in and at once during a session, and statistics per display through `on_statistics`, with the host's encoder figures and what reached the client. Tested with a fixed 4 Mbit/s and a 30 fps limit
 - [x] An end reason in the closed state for every session end, with both fingerprints when the host key changed. Tested with a wrong pin, a closed port, a busy host, and a disconnect

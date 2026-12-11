@@ -70,7 +70,7 @@ use crate::{
     HostIdentity, HostMicrophoneCable, HostMonitorInfo, HostPlatform, LockKeyState, MediaRelay, MediaRoute,
     ParticipantPlacement, QualityPreference, SessionDelegate, SessionEnd, SessionEndWarningReason, SessionParticipant,
     SessionState, SignInFailure, SignInOption, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings,
-    VirtualDisplayOffer,
+    VirtualDisplayAbsence, VirtualDisplayOffer,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -1056,12 +1056,14 @@ impl Worker {
                 None => {
                     self.resuming = false;
                     let virtual_display = virtual_display_offer(&offer);
+                    let virtual_display_absence = virtual_display_absence(&offer);
                     self.delegate.on_state(SessionState::SignedIn {
                         account: self.account.clone(),
                         role: self.role,
                         monitors: offer.monitors.into_iter().map(monitor_info).collect(),
                         mac_addresses: self.host_mac_addresses.clone(),
                         virtual_display,
+                        virtual_display_absence,
                         pen_input: self.host_pen_input,
                         gamepad_input: self.host_gamepad_input,
                         host_chooses_codec: self.host_chooses_codec,
@@ -1408,6 +1410,15 @@ fn virtual_display_offer(offer: &DisplayOffer) -> Option<VirtualDisplayOffer> {
         max_height: offer.max_virtual_height,
         default_scale_percent: offer.default_scale_percent,
     })
+}
+
+fn virtual_display_absence(offer: &DisplayOffer) -> Option<VirtualDisplayAbsence> {
+    match offer.virtual_display_absence() {
+        arc_proto::v1::VirtualDisplayAbsence::Unspecified => None,
+        arc_proto::v1::VirtualDisplayAbsence::NotInstalled => Some(VirtualDisplayAbsence::NotInstalled),
+        arc_proto::v1::VirtualDisplayAbsence::TurnedOff => Some(VirtualDisplayAbsence::TurnedOff),
+        arc_proto::v1::VirtualDisplayAbsence::DriverFailed => Some(VirtualDisplayAbsence::DriverFailed),
+    }
 }
 
 /// The decoders the hello offers, in the client's order of preference. The
