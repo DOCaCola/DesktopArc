@@ -2,18 +2,44 @@
 
 import SwiftUI
 
+/// How a zoomed video that is larger than its window follows the pointer.
+enum PanningMode: String, CaseIterable {
+    /// The video moves with every pointer movement, so the pointer's
+    /// position in the window shows the same part of the video.
+    case continuous
+    /// The video moves only while the pointer rests near an edge of the window.
+    case edges
+
+    static var current: PanningMode {
+        PanningMode(rawValue: UserDefaults.standard.string(forKey: AppSettings.panning)!)!
+    }
+
+    var title: String {
+        switch self {
+        case .continuous: "Follow the pointer"
+        case .edges: "At the window edges"
+        }
+    }
+}
+
 /// Keys of the app's settings in the user defaults.
 enum AppSettings {
     /// Shortcuts with Control, Option, and Command run the app's menu items during sessions.
     static let appShortcutsInSessions = "appShortcutsInSessions"
+    /// Raw value of a `PanningMode`.
+    static let panning = "panning"
 
     static func registerDefaults() {
-        UserDefaults.standard.register(defaults: [appShortcutsInSessions: true])
+        UserDefaults.standard.register(defaults: [
+            appShortcutsInSessions: true,
+            panning: PanningMode.continuous.rawValue,
+        ])
     }
 }
 
 struct SettingsView: View {
     @AppStorage(AppSettings.appShortcutsInSessions) private var appShortcutsInSessions = true
+    @AppStorage(AppSettings.panning) private var panning = PanningMode.continuous
 
     var body: some View {
         Form {
@@ -22,6 +48,13 @@ struct SettingsView: View {
                 Text("Shortcuts with Control-Option-Command, such as Control-Option-Command-0 for Actual Size, control DesktopArc. All other keys go to the remote computer.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+            }
+            Section("Zoom") {
+                Picker("Pan a zoomed session", selection: $panning) {
+                    ForEach(PanningMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
             }
         }
         .formStyle(.grouped)

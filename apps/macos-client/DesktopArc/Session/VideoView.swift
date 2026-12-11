@@ -43,6 +43,13 @@ final class VideoView: NSView {
     private static let wheelNotch: CGFloat = 120
     /// Windows scrolls three lines of text per notch, about 40 points.
     private static let wheelUnitsPerPoint: CGFloat = 3
+    /// A pinch that doubles the size sends four notches, which zooms Windows
+    /// apps that change their zoom by 25 percent per notch about as much.
+    private static let wheelUnitsPerMagnification: CGFloat = 480
+    /// Width of the band along the edges of the view where edge panning works.
+    private static let panEdgeWidth: CGFloat = 48
+    /// Points the video moves per tick with the pointer at the very edge.
+    private static let panEdgeSpeed: CGFloat = 24
     private static let capsLockKeyCode: UInt16 = 0x39
     /// Key codes of the left and right modifier keys, each with the
     /// device-dependent flag from IOLLEvent.h that tells whether it is down.
@@ -88,6 +95,10 @@ final class VideoView: NSView {
     private var trackingArea: NSTrackingArea?
     /// Wheel motion below one unit, kept for the next scroll event.
     private var wheelRemainder = CGVector.zero
+    /// Pinch motion below one wheel unit, kept for the next magnify event.
+    private var pinchRemainder: CGFloat = 0
+    /// Runs while edge panning moves the video.
+    private var edgePanTimer: Timer?
     private var cursorShapes: [UInt64: CursorShape] = [:]
     /// Hashes of the cached shapes, oldest first.
     private var cursorHashes: [UInt64] = []
@@ -342,28 +353,81 @@ final class VideoView: NSView {
 
     /// Position on the host display from 0 to 65535 on each axis, clamped to
     /// the edges of the video.
-    private func hostPosition(of event: NSEvent) -> (x: UInt16, y: UInt16) {
-        let point = convert(event.locationInWindow, from: nil)
+    private func hostPosition(at point: CGPoint) -> (x: UInt16, y: UInt16) {
         let rect = videoRect
         let x = min(max((point.x - rect.minX) / rect.width, 0), 1)
         let y = min(max((point.y - rect.minY) / rect.height, 0), 1)
         return (UInt16((x * 65535).rounded()), UInt16((y * 65535).rounded()))
     }
 
-    /// Pans a zoomed video to the pointer, then sends the pointer's position.
+    private func hostPosition(of event: NSEvent) -> (x: UInt16, y: UInt16) {
+        hostPosition(at: convert(event.locationInWindow, from: nil))
+    }
+
+    private func sendPointer(at point: CGPoint) {
+        let position = hostPosition(at: point)
+        session?.sendPointer(display: display, x: position.x, y: position.y)
+    }
+
+    /// Pans a zoomed video, then sends the pointer's position.
     private func movePointer(_ event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        panAnchor = CGPoint(
-            x: min(max(point.x / bounds.width, 0), 1),
-            y: min(max(point.y / bounds.height, 0), 1)
-        )
-        if case .zoom = scaling {
-            // Panning moves the video only along the axes where it is larger
-            // than the view, so the cursor's size and area stay the same.
-            placeVideo()
+        switch PanningMode.current {
+        case .continuous:
+            panAnchor = CGPoint(
+                x: min(max(point.x / bounds.width, 0), 1),
+                y: min(max(point.y / bounds.height, 0), 1)
+            )
+            if case .zoom = scaling {
+                // Panning moves the video only along the axes where it is larger
+                // than the view, so the cursor's size and area stay the same.
+                placeVideo()
+            }
+        case .edges:
+            let isAtEdge = !bounds.insetBy(dx: Self.panEdgeWidth, dy: Self.panEdgeWidth).contains(point)
+            if case .zoom = scaling, isAtEdge, edgePanTimer == nil {
+                edgePanTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.panAtEdges() }
+                }
+            }
         }
-        let position = hostPosition(of: event)
-        session?.sendPointer(display: display, x: position.x, y: position.y)
+        sendPointer(at: point)
+    }
+
+    /// Moves a zoomed video one step while the pointer rests near an edge of
+    /// the view, and stops the timer once the pointer leaves the edges or the
+    /// video reaches its end.
+    private func panAtEdges() {
+        guard let window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        let rect = videoRect
+        let anchor = CGPoint(
+            x: Self.edgePanAnchor(panAnchor.x, pointer: point.x, viewLength: bounds.width, videoLength: rect.width),
+            y: Self.edgePanAnchor(panAnchor.y, pointer: point.y, viewLength: bounds.height, videoLength: rect.height)
+        )
+        guard case .zoom = scaling, bounds.contains(point), anchor != panAnchor else {
+            edgePanTimer?.invalidate()
+            edgePanTimer = nil
+            return
+        }
+        panAnchor = anchor
+        placeVideo()
+        // The host's pointer moves with the video under the Mac's pointer.
+        sendPointer(at: point)
+    }
+
+    /// The anchor on one axis after one step of edge panning, which moves
+    /// faster the closer the pointer is to the edge.
+    private static func edgePanAnchor(_ anchor: CGFloat, pointer: CGFloat, viewLength: CGFloat, videoLength: CGFloat) -> CGFloat {
+        guard videoLength > viewLength else { return anchor }
+        let depth = if pointer < panEdgeWidth {
+            -(1 - max(pointer, 0) / panEdgeWidth)
+        } else if pointer > viewLength - panEdgeWidth {
+            1 - max(viewLength - pointer, 0) / panEdgeWidth
+        } else {
+            CGFloat(0)
+        }
+        return min(max(anchor + depth * panEdgeSpeed / (videoLength - viewLength), 0), 1)
     }
 
     /// Buttons as numbered in button records: 1 left, 2 right, 3 middle, 4 back, 5 forward.
@@ -431,6 +495,24 @@ final class VideoView: NSView {
         }
         if horizontal != 0 {
             session.sendWheel(display: display, axis: 1, delta: Int32(horizontal))
+        }
+    }
+
+    /// A pinch becomes Ctrl plus wheel, which Windows apps treat as zoom.
+    /// Ctrl stays down on the host until the gesture ends.
+    override func magnify(with event: NSEvent) {
+        guard let session else { return }
+        if event.phase == .ended || event.phase == .cancelled {
+            syncModifiers(event.modifierFlags, to: session)
+            pinchRemainder = 0
+            return
+        }
+        syncModifiers(event.modifierFlags.union(.control), to: session)
+        pinchRemainder += event.magnification * Self.wheelUnitsPerMagnification
+        let delta = pinchRemainder.rounded(.towardZero)
+        pinchRemainder -= delta
+        if delta != 0 {
+            session.sendWheel(display: display, axis: 0, delta: Int32(delta))
         }
     }
 }
