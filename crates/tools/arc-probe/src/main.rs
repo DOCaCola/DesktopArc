@@ -708,18 +708,32 @@ fn main() -> anyhow::Result<()> {
                             display
                         })
                         .collect();
-                    session.request_virtual_displays(displays, args.keep_virtual_display);
+                    session.request_virtual_displays(displays, args.keep_virtual_display, false);
                 }
                 if let Some(user) = &args.console_sign_in {
                     session.console_sign_in(user.clone(), console_password.clone());
                 }
             }
-            SessionState::Streaming { displays, virtual_displays, notice } => {
+            SessionState::Streaming { displays, monitors, virtual_displays, notice } => {
                 println!("streaming {}", if virtual_displays { "virtual displays" } else { "host displays" });
+                for monitor in &monitors {
+                    println!(
+                        "host monitor {}: {} {}x{} at {},{}{}{}",
+                        monitor.index,
+                        monitor.name,
+                        monitor.width,
+                        monitor.height,
+                        monitor.x,
+                        monitor.y,
+                        if monitor.primary { " primary" } else { "" },
+                        if monitor.is_virtual { " virtual" } else { "" }
+                    );
+                }
                 for display in &displays {
                     println!(
-                        "streaming display {}: {:?} {:?}{} {}x{} @ {} mHz from {}",
+                        "streaming display {} of monitor {}: {:?} {:?}{} {}x{} @ {} mHz from {}",
                         display.display,
+                        display.monitor_index,
                         display.codec,
                         display.color_format,
                         if display.hdr { " HDR" } else { "" },

@@ -3,9 +3,12 @@
 import SwiftUI
 
 extension HostMonitorInfo {
+    /// The display number comes first, which tells identical monitors apart
+    /// and keeps the titles unique, as the toolbar's pop-up button needs them.
     var title: String {
-        let name = name.isEmpty ? "Display \(index + 1)" : name
-        return "\(name) (\(width) × \(height))"
+        let number = "Display \(index + 1)"
+        let label = name.isEmpty ? number : "\(number) – \(name)"
+        return "\(label) (\(width) × \(height))"
     }
 }
 

@@ -1197,8 +1197,9 @@ impl Worker {
             self.display_mids.insert(streamed.display, streamed.mid.clone());
         }
         let displays = status.displays.into_iter().map(streamed_info).collect();
+        let monitors = status.monitors.into_iter().map(monitor_info).collect();
         let virtual_displays = status.mode != DisplayMode::HostDisplays as i32;
-        self.delegate.on_state(SessionState::Streaming { displays, virtual_displays, notice: status.notice });
+        self.delegate.on_state(SessionState::Streaming { displays, monitors, virtual_displays, notice: status.notice });
     }
 
     /// Passes an access unit to the video sink. After loss, frames wait for
@@ -1493,6 +1494,7 @@ fn streamed_info(streamed: StreamedDisplay) -> StreamedDisplayInfo {
     };
     StreamedDisplayInfo {
         display: streamed.display,
+        monitor_index: streamed.monitor_index,
         codec,
         width: streamed.width_px,
         height: streamed.height_px,
