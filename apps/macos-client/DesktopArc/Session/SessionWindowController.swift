@@ -13,6 +13,9 @@ final class SessionMenuState {
     var monitors: [HostMonitorInfo] = []
     /// The host monitors the session asked for, in the order of display numbers.
     var shownMonitors: [UInt32] = []
+    /// The user chose All Displays, so a monitor the host turns on or gets
+    /// plugged in joins the session, also one that it lost before.
+    var showsAllDisplays = false
     /// What the host can do with virtual displays, nil while it offers none.
     var virtualDisplayOffer: VirtualDisplayOffer?
     /// The session shows a virtual display.
@@ -616,6 +619,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 showMessage(notice)
             }
             updateVideoPause()
+            // A host monitor came back or was plugged in while the user shows all of them.
+            if !virtualDisplays, menuState.showsAllDisplays,
+               !Set(menuState.allMonitorIndexes).isSubset(of: displays.map(\.monitorIndex)) {
+                selectDisplays(menuState.allMonitorIndexes)
+            }
         case .reconnecting(let attempt, let reason):
             Self.logger.notice("Reconnecting, attempt \(attempt): \(reason, privacy: .public)")
             // The last frame stays visible under the message. The core
@@ -1583,6 +1591,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         menuState.shownMonitors = []
         menuState.showsVirtualDisplay = true
+        menuState.showsAllDisplays = false
         virtualDisplays = displays
         displayPopUp.selectItem(withTag: Self.virtualDisplayTag)
         session?.requestVirtualDisplays(
@@ -1834,6 +1843,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 computers.update(computer.id) { $0.display = display }
             }
         }
+        menuState.showsAllDisplays = monitorIndexes.count > 1
         selectDisplays(monitorIndexes)
     }
 
