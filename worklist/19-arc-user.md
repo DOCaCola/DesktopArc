@@ -18,9 +18,17 @@ The Windows helper that runs with the token of the user signed in at the console
 - [x] Host copies of files listed for the agent's clipboard offer and served to the client's requests, and no longer served once the client may not receive files
 - [x] Host copies tested with arc-probe `--paste-files` and `Set-Clipboard -Path` with a 30 MiB file and a subfolder, all with matching hashes
 - [x] Dialog for attended requests, design document 06. A task dialog on its own thread, topmost, with Allow, Allow view only for requests for control, and Decline as the default, a countdown in the footer, and client text shown on one line with at most 64 characters. The host closes it without a reply. An embedded application manifest selects Common Controls 6 and per-monitor DPI awareness
+- [x] The dialog's buttons accept clicks and keys one second after it appears, after a request from the Mac client was declined half a second after the dialog took focus
+- [x] Client copies of files pasted on the host as virtual files, design document 16. A paste thread with OLE puts a data object with `FileGroupDescriptorW`, a `FileContents` stream per file, and a copy drop effect on the clipboard, requests each entry from the client when an app opens its stream, and takes the files off the clipboard at session end and when the client may no longer send files, while the clipboard still holds that placement
+- [x] Client copies tested with arc-probe `--copy` and a File Explorer paste of a 30 MiB file, an empty file, and a subfolder, all with matching hashes and write times, and no offer back to the client
 
 ## Later
 
-- [ ] Client copies of files pasted on the host, through the agent's virtual files
 - [ ] Entry in the host setup script once `installers/windows` exists
 - [ ] Test sending and host copies of files with the Mac client
+- [ ] Test pasting the Mac client's copied files on the host
+
+## Notes
+
+- A paste waits on the paste thread while its file transfers, so a second paste of the client's files waits for the first file to arrive.
+- A test script that pastes or reads `FileContents` must call `OleInitialize` first. PowerShell's STA thread only initializes COM, so its clipboard calls read the plain clipboard, where File Explorer's paste creates the folders from the list and then stops without an error.

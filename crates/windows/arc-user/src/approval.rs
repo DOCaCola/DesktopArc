@@ -5,9 +5,11 @@
 //! The helper runs with the token of the person signed in at the console,
 //! so its dialog appears on their desktop. Each request gets a task dialog
 //! on its own thread. It stays on top, has Decline as its default button,
-//! and counts down the time left in its footer. A dialog that the host
-//! closes, or whose time runs out, sends no reply, since the host already
-//! answered the client.
+//! and counts down the time left in its footer. Its buttons wait a second
+//! before they take clicks and keys, so a key the person was pressing in
+//! another window as the dialog appeared does not answer it. A dialog that
+//! the host closes, or whose time runs out, sends no reply, since the host
+//! already answered the client.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -19,8 +21,8 @@ use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{HWND, LPARAM, S_OK, WPARAM};
 use windows::Win32::UI::Controls::{
     TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_WARNING_ICON, TDE_FOOTER,
-    TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDM_CLICK_BUTTON, TDM_UPDATE_ELEMENT_TEXT, TDN_CREATED,
-    TDN_TIMER, TaskDialogIndirect,
+    TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDM_CLICK_BUTTON, TDM_ENABLE_BUTTON, TDM_UPDATE_ELEMENT_TEXT,
+    TDN_CREATED, TDN_TIMER, TaskDialogIndirect,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDCANCEL, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowPos,
@@ -33,6 +35,9 @@ const DECLINE: i32 = 102;
 
 /// Names from the client appear in the dialog with at most this many characters.
 const MAX_SHOWN_CHARS: usize = 64;
+
+/// How long the buttons wait after the dialog appears.
+const BUTTON_DELAY: Duration = Duration::from_secs(1);
 
 /// An open dialog.
 pub struct ApprovalDialog {
@@ -64,9 +69,13 @@ pub fn show(prompt: ApprovalPrompt, replies: Sender<ApprovalReply>) -> anyhow::R
 /// What the timer callback needs.
 struct Countdown<'a> {
     closed: &'a AtomicBool,
+    shown_at: Instant,
     deadline: Instant,
     /// The seconds the footer shows.
     shown: Cell<u64>,
+    buttons: Vec<i32>,
+    /// The buttons take clicks and keys.
+    enabled: Cell<bool>,
 }
 
 /// Runs the dialog until the person chooses, or until it closes without a choice.
@@ -91,8 +100,11 @@ fn run(prompt: &ApprovalPrompt, closed: &AtomicBool) -> windows::core::Result<Op
     buttons.push(TASKDIALOG_BUTTON { nButtonID: DECLINE, pszButtonText: w!("Decline") });
     let countdown = Countdown {
         closed,
+        shown_at: Instant::now(),
         deadline: Instant::now() + Duration::from_secs(prompt.seconds as u64),
         shown: Cell::new(prompt.seconds as u64),
+        buttons: buttons.iter().map(|button| button.nButtonID).collect(),
+        enabled: Cell::new(false),
     };
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
@@ -133,8 +145,12 @@ unsafe extern "system" fn callback(
     match notification {
         TDN_CREATED => unsafe {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            enable_buttons(hwnd, countdown, false);
         },
         TDN_TIMER => {
+            if !countdown.enabled.get() && countdown.shown_at.elapsed() >= BUTTON_DELAY {
+                enable_buttons(hwnd, countdown, true);
+            }
             let left = countdown.deadline.saturating_duration_since(Instant::now());
             if countdown.closed.load(Ordering::Acquire) || left.is_zero() {
                 countdown.closed.store(true, Ordering::Release);
@@ -158,6 +174,20 @@ unsafe extern "system" fn callback(
         _ => {}
     }
     S_OK
+}
+
+fn enable_buttons(hwnd: HWND, countdown: &Countdown, enabled: bool) {
+    for &button in &countdown.buttons {
+        unsafe {
+            SendMessageW(
+                hwnd,
+                TDM_ENABLE_BUTTON.0 as u32,
+                Some(WPARAM(button as usize)),
+                Some(LPARAM(enabled as isize)),
+            )
+        };
+    }
+    countdown.enabled.set(enabled);
 }
 
 fn footer_text(seconds: u64) -> String {

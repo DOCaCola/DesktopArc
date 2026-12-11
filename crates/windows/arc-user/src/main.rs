@@ -16,13 +16,18 @@
 //!
 //! Attended requests from clients appear in a dialog of the helper, since
 //! it runs on the desktop of the person the request asks.
+//!
+//! Files the client copied go on the clipboard as virtual files, and each
+//! file comes from the client when an app pastes it.
 
 #![windows_subsystem = "windows"]
 
 mod approval;
 mod clipboard;
+mod paste;
 mod send_to;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -36,7 +41,7 @@ use arc_proto::framing::{read_message, write_message};
 use arc_proto::v1::user_command::Body as Command;
 use arc_proto::v1::user_event::Body as Event;
 use arc_proto::v1::{
-    ApprovalReply, ClipboardFileList, ClipboardFiles, FileRefusal, FileTransferReport, FileTransferStage,
+    ApprovalReply, ClipboardFileList, ClipboardFiles, FileList, FileRefusal, FileTransferReport, FileTransferStage,
     SendFilesReply, SendFilesRequest, UserCommand, UserEvent, UserFilePolicy, UserReady,
 };
 use clap::{Parser, Subcommand};
@@ -114,6 +119,8 @@ fn serve(command_pipe: &str, event_pipe: &str, service_pid: u32) -> anyhow::Resu
     let commands = pipe::connect(command_pipe, Direction::ToAgent, service_pid)?;
     let events = pipe::connect(event_pipe, Direction::ToService, service_pid)?;
     let folder = known_folder(&FOLDERID_Downloads).context("the Downloads folder")?.join("DesktopArc");
+    let clipboard_folder = known_folder(&FOLDERID_LocalAppData)?.join("DesktopArc").join("Clipboard");
+    delete_clipboard_files(&clipboard_folder);
     let mut session_id = 0u32;
     unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id)? };
     tracing::info!(pid = std::process::id(), session_id, "user helper connected to the service");
@@ -123,14 +130,21 @@ fn serve(command_pipe: &str, event_pipe: &str, service_pid: u32) -> anyhow::Resu
     let commands = read_commands(commands);
     let requests = serve_send_requests(send_pipe);
     let copies = clipboard::watch().context("the clipboard watcher")?;
+    let (entry_requests, pastes) = crossbeam_channel::unbounded();
+    let paste = paste::start(entry_requests).context("the paste thread")?;
     let (approval_replies, replies) = crossbeam_channel::unbounded();
     let mut helper = Helper {
         folder,
+        clipboard_folder,
         transfers: FileTransfers::new(not_allowed_yet()),
         events,
         send_to: SendTo::new()?,
         approval: None,
         approval_replies,
+        paste,
+        next_request: 0,
+        entry_replies: HashMap::new(),
+        requested_transfers: HashMap::new(),
     };
     helper.send(Event::Ready(UserReady { session_id, process_id: std::process::id() }))?;
     loop {
@@ -158,11 +172,19 @@ fn serve(command_pipe: &str, event_pipe: &str, service_pid: u32) -> anyhow::Resu
                 if let Ok(reply) = reply {
                     helper.approval_replied(reply)?;
                 }
+            },
+            recv(pastes) -> request => {
+                if let Ok(request) = request {
+                    helper.request_entry(request)?;
+                }
             }
         }
     }
     // Deletes the file that was still arriving.
     helper.transfers.connection_lost();
+    // A paste that waits for a file fails, so the paste thread can stop.
+    helper.entry_replies.clear();
+    helper.paste.stop();
     helper.send_to.show(None);
     tracing::info!("user helper stops");
     Ok(())
@@ -272,12 +294,21 @@ fn own_account_only() -> anyhow::Result<SecurityDescriptor> {
 struct Helper {
     /// Where received files go.
     folder: PathBuf,
+    /// Where files the client copied arrive when an app pastes them.
+    clipboard_folder: PathBuf,
     transfers: FileTransfers,
     events: File,
     send_to: SendTo,
     /// The open dialog of an attended request.
     approval: Option<ApprovalDialog>,
     approval_replies: Sender<ApprovalReply>,
+    paste: paste::Paste,
+    /// Numbers the requests for files the client copied.
+    next_request: u64,
+    /// Pastes that wait for a requested file, by request.
+    entry_replies: HashMap<u64, Sender<Result<(), String>>>,
+    /// The request each running requested transfer answers.
+    requested_transfers: HashMap<TransferId, u64>,
 }
 
 impl Helper {
@@ -288,10 +319,21 @@ impl Helper {
                 if !policy.may_send {
                     self.transfers.stop_sharing();
                 }
+                if !policy.allowed {
+                    self.paste.clear();
+                }
                 self.send_to.show(policy.may_send.then_some(policy.client_name.as_str()));
                 self.transfers.set_policy(receive_policy(policy, &self.folder));
             }
             Command::ShareFiles(files) => self.share_files(files)?,
+            Command::PlaceClientFiles(data) => match FileList::decode(data.as_slice()) {
+                Ok(list) => {
+                    delete_clipboard_files(&self.clipboard_folder);
+                    let folder = self.clipboard_folder.join(list.list.to_string());
+                    self.paste.place(list, folder);
+                }
+                Err(error) => tracing::warn!(%error, "the client's file list does not decode"),
+            },
             Command::AskApproval(prompt) => {
                 tracing::info!(request = prompt.request, control = prompt.control, "attended request shown");
                 if let Some(previous) = self.approval.take() {
@@ -317,6 +359,7 @@ impl Helper {
                 self.forward(events)?;
                 self.transfers = FileTransfers::new(not_allowed_yet());
                 self.send_to.show(None);
+                self.paste.clear();
             }
             Command::Shutdown(_) => return Ok(false),
         }
@@ -373,6 +416,28 @@ impl Helper {
         }))
     }
 
+    /// An app pastes a file the client copied. The client sends it as a
+    /// requested transfer, which answers the paste when it ends.
+    fn request_entry(&mut self, request: paste::EntryRequest) -> anyhow::Result<()> {
+        self.next_request += 1;
+        self.entry_replies.insert(self.next_request, request.reply);
+        let events = self.transfers.request(self.next_request, request.list, vec![request.entry], request.folder);
+        self.forward(events)
+    }
+
+    /// A requested transfer ended, which answers the paste that waits for it.
+    fn requested_transfer_ended(&mut self, id: TransferId, result: Result<(), String>) {
+        if let Some(request) = self.requested_transfers.remove(&id) {
+            self.answer_request(request, result);
+        }
+    }
+
+    fn answer_request(&mut self, request: u64, result: Result<(), String>) {
+        if let Some(reply) = self.entry_replies.remove(&request) {
+            let _ = reply.send(result);
+        }
+    }
+
     /// Sends files channel messages to the service and reports how
     /// transfers start and end, for the audit log.
     fn forward(&mut self, events: Vec<TransferEvent>) -> anyhow::Result<()> {
@@ -385,9 +450,10 @@ impl Helper {
                 TransferEvent::Progress { .. } => continue,
                 TransferEvent::Unavailable { request, message } => {
                     tracing::info!(request, %message, "files on the client's clipboard are unavailable");
+                    self.answer_request(request, Err(message));
                     continue;
                 }
-                TransferEvent::Started { id, names, total_bytes, skipped, .. } => {
+                TransferEvent::Started { id, names, total_bytes, skipped, request } => {
                     tracing::info!(
                         ?id,
                         items = names.len(),
@@ -395,18 +461,24 @@ impl Helper {
                         skipped_links = skipped.len(),
                         "transfer started"
                     );
+                    if let Some(request) = request {
+                        self.requested_transfers.insert(id, request);
+                    }
                     report(id, FileTransferStage::Started, names.len() as u32, total_bytes, String::new())
                 }
                 TransferEvent::Finished { id, .. } => {
                     tracing::info!(?id, "transfer finished");
+                    self.requested_transfer_ended(id, Ok(()));
                     report(id, FileTransferStage::Finished, 0, 0, String::new())
                 }
                 TransferEvent::Cancelled { id } => {
                     tracing::info!(?id, "transfer cancelled");
+                    self.requested_transfer_ended(id, Err("the transfer was cancelled".into()));
                     report(id, FileTransferStage::Cancelled, 0, 0, String::new())
                 }
                 TransferEvent::Failed { id, message } => {
                     tracing::warn!(?id, %message, "transfer failed");
+                    self.requested_transfer_ended(id, Err(message.clone()));
                     report(id, FileTransferStage::Failed, 0, 0, message)
                 }
             };
@@ -451,6 +523,15 @@ fn not_allowed_yet() -> ReceivePolicy {
     ReceivePolicy::Refused {
         reason: FileRefusal::NotPermitted,
         message: "the host has not allowed file transfer for this session".into(),
+    }
+}
+
+/// Deletes the files of earlier client copies, which no paste needs anymore.
+fn delete_clipboard_files(folder: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(folder)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "files of an earlier client copy are not deleted");
     }
 }
 

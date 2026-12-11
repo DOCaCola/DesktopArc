@@ -58,7 +58,9 @@ sequenceDiagram
 - A requested transfer keeps the entries' paths in the requester's folder. Its top items keep their names, so requests for single files of one list land in one tree, and its files replace files of the same name there. The receiver creates the folders above each entry.
 - Requested transfers wait in line with the other transfers. Settings and permissions are those of file transfer, and the clipboard direction applies as well, so files cross on the clipboard only when both settings allow the direction.
 - On a Windows host the arc-user helper watches the clipboard for copied files. File Explorer puts them there through OLE, and the agent, which runs as SYSTEM, sees only the OLE data object, while a process of the signed-in user sees `CF_HDROP` with the paths. The helper reports each copy with its clipboard sequence number, lists the files, and serves the client's requests. The agent offers the list with the copy's other formats while the clipboard's sequence number still matches, so a list never joins a later copy.
-- Windows apps read the files as virtual files through `FileGroupDescriptorW` and `FileContents`, and the agent requests an entry when an app opens its stream.
+- Windows apps read the client's files as virtual files through `FileGroupDescriptorW` and `FileContents`. The agent passes the client's file list to the host as soon as it has it, asking the client for it when the offer named the format only, and the host hands the list to the arc-user helper. The helper puts an OLE data object with the list on the clipboard. When an app opens the stream of a file, the helper requests that entry, waits until it arrived in `%LOCALAPPDATA%\DesktopArc\Clipboard`, and returns a stream on the received file. The helper empties that folder when it starts and before it places the next list.
+- The helper owns the data object because it receives the files with the signed-in user's token, and because apps of that user reach the object through COM, which the default COM security allows within one user. A thread that pastes must have called `OleInitialize`, since without it Windows reads the plain clipboard, which carries the list but no single file.
+- The helper takes the files off the clipboard when the session ends and when the client may no longer send files, as long as the clipboard sequence number still shows its own placement, so a later copy of the user stays. The data object holds no text, so the agent finds nothing in it to offer back to the client.
 - The Finder pastes only file URLs. The Mac client puts one pasteboard item per copied item on the pasteboard and provides its file URL when an app reads it. A list within the clipboard size limit arrives in the background right after the copy. A larger one arrives when an app reads it, and the paste waits up to a minute for it. The files land in a folder of the client's caches, which the client empties when it starts and when the host's next offer replaces the list.
 
 ## Paths
@@ -71,7 +73,7 @@ The sender makes names portable before it offers them, because Mac names often h
 
 - On Windows hosts the arc-user helper writes and reads files with the signed-in user's token, so transfers respect that user's permissions ([04](04-architecture.md)). The service passes chunks to it and never opens user files itself.
 - While no user is signed in at the console, no helper runs and the host refuses transfers with the reason that it has no destination.
-- Pasting files on the host uses `FileGroupDescriptorW` and `FileContents` from the agent, whose streams ask the client for the data while the pasting app reads it.
+- Pasting files on the host uses `FileGroupDescriptorW` and `FileContents` from the arc-user helper, whose streams ask the client for the data while the pasting app reads it.
 - The Send to entry in File Explorer comes from the helper while a client that may receive files is connected. It is a shortcut named after the client that starts `arc-user send` with the helper's process ID, and File Explorer adds the chosen files to its arguments. That process hands the paths to the running helper on a pipe that admits only the signed-in user and SYSTEM, after it checks that the pipe's server is the helper, and shows a message when the transfer cannot start. The helper removes the entry when the client may no longer receive files, at session end, and at its next start after a crash.
 - The host's size limit applies to files the client sends. The client's own settings limit what it receives.
 
@@ -89,7 +91,7 @@ The sender makes names portable before it offers them, because Mac names often h
 | `arc-files` crate | Core | Entries from local files and folders, chunking with the send window, the receive side with path checks, partial files, hashes, and unique names |
 | `arc-proto` | Core | The `files` channel and its messages |
 | `arc-client` | Core | Sending paths, receiving into a folder, progress and results for the app |
-| arc-host service and arc-user helper | Windows host | Accepting transfers, writing and reading with the user's token, the Send to entry, the host settings, the audit log |
-| arc-agent | Windows host | Virtual files for pasting |
+| arc-host service and arc-user helper | Windows host | Accepting transfers, writing and reading with the user's token, the Send to entry, virtual files for pasting, the host settings, the audit log |
+| arc-agent | Windows host | The client's file list for pasting, taken from its clipboard offer |
 | Mac client | Client | Send Files…, dropping on the session window, the transfers window, file URLs for pasting that it fetches on demand |
 

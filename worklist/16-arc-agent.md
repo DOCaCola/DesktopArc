@@ -20,6 +20,7 @@ The session agent in the console session. Design references are [03](../design/0
 - [x] Clipboard images, HTML, and RTF, written ahead of their Phase 2 slot
 - [x] Log of the app that asks for delayed clipboard data
 - [x] Host copies of files offered with the helper's file list and the files' names as text, while the clipboard sequence number still matches the copy
+- [x] The client's file list passed to the host for the helper's virtual files, asked from the client when its offer named the format only
 
 ## Notes
 
