@@ -33,8 +33,8 @@ use arc_proto::v1::{
     BandwidthMode, ChromaFormat, ClientScreen, Codec, CodecCapability, ControlMessage, CursorMessage, CursorPosition,
     DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, ErrorCode, FocusLockKeys, HostAccountCredentials,
     HostMonitor, HostStatistics, InputOwnership, LogRequest, MicrophoneState, PairedDeviceProof, Platform,
-    RemoveAccess, Role, SecureAttention, SignIn, SignInMethod, StreamSettings, StreamedDisplay, VideoPause,
-    cursor_message,
+    RemoveAccess, Role, SecureAttention, SignIn, SignInFailure as ProtoSignInFailure, SignInMethod, StreamSettings,
+    StreamedDisplay, VideoPause, cursor_message,
 };
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
@@ -49,8 +49,8 @@ use crate::video::{self, Frame};
 use crate::{
     AccessRole, AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientScreenInfo, CodecPreference, CursorImage,
     CursorPlacement, HostAudioEndpoint, HostIdentity, HostMicrophoneCable, HostMonitorInfo, HostPlatform, LockKeyState,
-    MediaRoute, QualityPreference, SessionDelegate, SessionEnd, SessionState, SignInOption, StreamStatistics,
-    StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplayOffer,
+    MediaRoute, QualityPreference, SessionDelegate, SessionEnd, SessionState, SignInFailure, SignInOption,
+    StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplayOffer,
 };
 
 /// Start value of the bandwidth estimate. Clients send no media, so it only seeds str0m.
@@ -776,6 +776,7 @@ impl Worker {
                 return Err(SessionEnded { end: SessionEnd::ConnectionLost, message }.into());
             }
             Body::SignInResult(result) => self.delegate.on_state(SessionState::SignInFailed {
+                failure: sign_in_failure(result.failure),
                 message: result.message,
                 retry_after_seconds: result.retry_after_seconds,
             }),
@@ -1005,6 +1006,20 @@ fn access_role(role: i32) -> AccessRole {
         Ok(Role::Owner) => AccessRole::Owner,
         Ok(Role::Controller) => AccessRole::Controller,
         _ => AccessRole::Viewer,
+    }
+}
+
+fn sign_in_failure(failure: i32) -> SignInFailure {
+    match ProtoSignInFailure::try_from(failure) {
+        Ok(ProtoSignInFailure::WrongCredentials) => SignInFailure::WrongCredentials,
+        Ok(ProtoSignInFailure::PasswordChangeRequired) => SignInFailure::PasswordChangeRequired,
+        Ok(ProtoSignInFailure::EmptyPassword) => SignInFailure::EmptyPassword,
+        Ok(ProtoSignInFailure::TooManyAttempts) => SignInFailure::TooManyAttempts,
+        Ok(ProtoSignInFailure::MethodDisabled) => SignInFailure::MethodDisabled,
+        Ok(ProtoSignInFailure::NotPaired) => SignInFailure::NotPaired,
+        Ok(ProtoSignInFailure::ResumeExpired) => SignInFailure::ResumeExpired,
+        Ok(ProtoSignInFailure::HostError) => SignInFailure::HostError,
+        Ok(ProtoSignInFailure::Unspecified) | Err(_) => SignInFailure::Unspecified,
     }
 }
 

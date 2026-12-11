@@ -399,17 +399,17 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .awaitingSignIn(let host, let options):
             Self.logger.notice("Host answered, awaiting sign-in")
             awaitSignIn(host: host, options: options)
-        case .signInFailed(let message, let retryAfterSeconds):
-            Self.logger.notice("Sign-in failed: \(message, privacy: .public)")
-            let text = retryAfterSeconds > 0 ? "\(message) Try again in \(retryAfterSeconds) seconds." : message
+        case .signInFailed(let failure, let message, let retryAfterSeconds):
+            Self.logger.notice("Sign-in failed, \(String(describing: failure), privacy: .public): \(message, privacy: .public)")
+            if failure == .notPaired {
+                // The host no longer knows this Mac as a paired device.
+                computer.isPaired = false
+            }
+            let text = signInFailureText(failure, message: message, retryAfterSeconds: retryAfterSeconds)
             if let signInModel {
                 signInModel.message = text
                 signInModel.isSigningIn = false
             } else {
-                if automaticSignIn == .pairedDevice {
-                    // The host no longer knows this Mac as a paired device.
-                    computer.isPaired = false
-                }
                 automaticSignIn = nil
                 presentSignIn(message: text)
             }
@@ -530,6 +530,24 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .accessRemoved: "This Mac no longer has access to \(name). Connecting again needs an account on \(name)."
         case .failed: reason
         }
+    }
+
+    /// What the sign-in sheet says after the host refused a sign-in. The
+    /// host's message covers reasons this version does not know.
+    private func signInFailureText(_ failure: SignInFailure, message: String, retryAfterSeconds: UInt32) -> String {
+        let name = computer.name
+        let reason = switch failure {
+        case .wrongCredentials: "The user name or password is wrong."
+        case .passwordChangeRequired: "The password of this account has expired or has to be changed. Sign in at \(name) once to change it."
+        case .emptyPassword: "This account has no password. Signing in from another device needs an account with a password."
+        case .tooManyAttempts: "Too many sign-ins failed."
+        case .methodDisabled: "\(name) does not allow this way of signing in."
+        case .notPaired: "\(name) no longer knows this Mac. Sign in with an account on \(name)."
+        case .resumeExpired: "The session on \(name) can no longer resume. Sign in again."
+        case .hostError: "\(name) could not check the sign-in (\(message))."
+        case .unspecified: message
+        }
+        return retryAfterSeconds > 0 ? "\(reason) Try again in \(retryAfterSeconds) seconds." : reason
     }
 
     /// Switches between view only and control. The host confirms with an
