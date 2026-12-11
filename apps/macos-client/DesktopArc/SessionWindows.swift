@@ -52,6 +52,17 @@ final class SessionWindows: NSObject {
         controller.showWindow(nil)
     }
 
+    /// Connects to the saved computer at this address, or else without saving
+    /// the computer, and remembers the address for the next connection.
+    func connect(to address: HostAddress) {
+        if let saved = computers.computers.first(where: { $0.address == address.host && $0.port == address.port }) {
+            connect(to: saved, isSaved: true)
+            return
+        }
+        computers.addRecentAddress(address)
+        connect(to: Computer(name: address.host, address: address.host, port: address.port), isSaved: false)
+    }
+
     func openStreamCapture() {
         let panel = NSOpenPanel()
         panel.message = "Choose an H.264 or HEVC stream in Annex B format (.h264, .264, .h265, .265, .hevc)."

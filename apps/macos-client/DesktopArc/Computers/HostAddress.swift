@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import Foundation
+
 /// A host name or IP address with a port, as the user types it, for example
 /// `192.168.1.20`, `studio-pc.local:40410`, `2001:db8::20`, or `[2001:db8::20]:40400`.
 struct HostAddress: Equatable {
     /// TCP port of a host's direct-mode listener.
     static let defaultPort: UInt16 = 40400
+    /// Links such as desktoparc://studio-pc.local:40410 connect to the address they name.
+    static let urlScheme = "desktoparc"
 
     let host: String
     let port: UInt16
@@ -39,6 +43,17 @@ struct HostAddress: Equatable {
             self.init(host: String(host), port: port)
         } else {
             self.init(host: String(host), port: Self.defaultPort)
+        }
+    }
+
+    /// The address of a desktoparc link, for example desktoparc://[2001:db8::20]:40410.
+    init?(url: URL) {
+        guard url.scheme == Self.urlScheme, let host = url.host(), !host.isEmpty else { return nil }
+        if let port = url.port {
+            guard let port = UInt16(exactly: port), port > 0 else { return nil }
+            self.init(host: host, port: port)
+        } else {
+            self.init(host: host, port: Self.defaultPort)
         }
     }
 
