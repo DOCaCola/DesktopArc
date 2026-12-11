@@ -111,6 +111,7 @@ fn main() -> anyhow::Result<()> {
         .with_writer(writer)
         .with_ansi(false)
         .init();
+    log_panics();
 
     // Desktop Duplication, display configuration, and input injection all
     // work in physical pixels.
@@ -157,4 +158,13 @@ fn write_events(mut pipe: File, events: Receiver<AgentEvent>) {
             std::process::exit(1);
         }
     }
+}
+
+/// Logs a panic in any thread, which the service's missing console would lose.
+fn log_panics() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(thread = std::thread::current().name().unwrap_or("unnamed"), "{info}");
+        default_hook(info);
+    }));
 }

@@ -101,6 +101,7 @@ fn main() -> anyhow::Result<()> {
         .with_writer(writer)
         .with_ansi(false)
         .init();
+    log_panics();
     match args.mode {
         Mode::Serve { command_pipe, event_pipe, service_pid } => serve(&command_pipe, &event_pipe, service_pid),
         Mode::Send { helper_pid, paths } => {
@@ -540,4 +541,13 @@ pub(crate) fn known_folder(id: &GUID) -> anyhow::Result<PathBuf> {
     let text = unsafe { path.to_string() };
     unsafe { CoTaskMemFree(Some(path.0.cast_const().cast())) };
     Ok(PathBuf::from(text?))
+}
+
+/// Logs a panic in any thread, which the service's missing console would lose.
+fn log_panics() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(thread = std::thread::current().name().unwrap_or("unnamed"), "{info}");
+        default_hook(info);
+    }));
 }
