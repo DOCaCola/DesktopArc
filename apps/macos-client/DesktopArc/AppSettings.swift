@@ -40,6 +40,13 @@ enum AppSettings {
     static let sharesUniversalClipboard = "sharesUniversalClipboard"
     /// UID of the output device for host sound, empty for the system's default output.
     static let soundOutputDevice = "soundOutputDevice"
+    /// Raw value of a `FullScreenMode`.
+    static let fullScreenMode = "fullScreenMode"
+    /// Full screen hides the menu bar and the Dock for as long as it lasts,
+    /// instead of showing them when the pointer reaches them.
+    static let fullScreenHidesMenuBar = "fullScreenHidesMenuBar"
+    /// Entering full screen shows the computer's name for a moment.
+    static let fullScreenShowsName = "fullScreenShowsName"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -50,7 +57,37 @@ enum AppSettings {
             pinchSensitivity: 1.0,
             sharesUniversalClipboard: false,
             soundOutputDevice: "",
+            fullScreenMode: FullScreenMode.space.rawValue,
+            fullScreenHidesMenuBar: false,
+            fullScreenShowsName: true,
         ])
+    }
+}
+
+/// Where a session window goes in full screen.
+enum FullScreenMode: String, CaseIterable {
+    /// The system's full screen, which gives the window a Space of its own.
+    case space
+    /// The window covers its screen on the current desktop, so switching to
+    /// other windows needs no Space change.
+    case desktop
+
+    static var current: FullScreenMode {
+        FullScreenMode(rawValue: UserDefaults.standard.string(forKey: AppSettings.fullScreenMode)!)!
+    }
+
+    var title: String {
+        switch self {
+        case .space: "In its own Space"
+        case .desktop: "On the current desktop"
+        }
+    }
+
+    /// How the menu bar and the Dock behave over a session in full screen.
+    static var barOptions: NSApplication.PresentationOptions {
+        UserDefaults.standard.bool(forKey: AppSettings.fullScreenHidesMenuBar)
+            ? [.hideDock, .hideMenuBar]
+            : [.autoHideDock, .autoHideMenuBar]
     }
 }
 
@@ -65,6 +102,9 @@ struct SettingsView: View {
             }
             Tab("Zoom and Panning", systemImage: "plus.magnifyingglass") {
                 ZoomSettings()
+            }
+            Tab("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") {
+                FullScreenSettings()
             }
             Tab("Sound", systemImage: "speaker.wave.2") {
                 SoundDeviceSettings()
@@ -163,6 +203,30 @@ private struct ZoomSettings: View {
                     Text(mode.title).tag(mode)
                 }
             }
+        }
+    }
+}
+
+private struct FullScreenSettings: View {
+    @AppStorage(AppSettings.fullScreenMode) private var mode = FullScreenMode.space
+    @AppStorage(AppSettings.fullScreenHidesMenuBar) private var hidesMenuBar = false
+    @AppStorage(AppSettings.fullScreenShowsName) private var showsName = true
+
+    var body: some View {
+        Form {
+            Picker("Show sessions in full screen", selection: $mode) {
+                ForEach(FullScreenMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            Picker("Menu bar and Dock", selection: $hidesMenuBar) {
+                Text("Show when the pointer reaches them").tag(false)
+                Text("Keep hidden").tag(true)
+            }
+            Text("Control-Option-Command-F enters and leaves full screen, also while the menu bar is hidden.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Toggle("Show the computer's name when entering full screen", isOn: $showsName)
         }
     }
 }
