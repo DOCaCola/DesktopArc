@@ -536,7 +536,8 @@ final class VideoView: NSView {
             return
         }
         syncModifiers(event.modifierFlags.union(.control), to: session)
-        pinchRemainder += event.magnification * Self.wheelUnitsPerMagnification
+        let sensitivity = UserDefaults.standard.double(forKey: AppSettings.pinchSensitivity)
+        pinchRemainder += event.magnification * Self.wheelUnitsPerMagnification * sensitivity
         let delta = pinchRemainder.rounded(.towardZero)
         pinchRemainder -= delta
         if delta != 0 {
