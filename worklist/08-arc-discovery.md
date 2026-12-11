@@ -8,6 +8,7 @@ Local network advertising of `_desktoparc._tcp`. Design reference is [15 Local d
 - [x] Advertiser on mdns-sd for Windows hosts
 - [x] Restriction to a given set of interface addresses, which arc-host takes from the Private and Domain network profiles
 - [x] Rename and goodbye on stop
+- [x] Wake-on-LAN magic packets through `wake`, sent as a UDP broadcast to port 9 on every IPv4 interface with a broadcast address. Tested from the Mac with a listener on port 9, which received one 102-byte packet on each interface
 
 ## Later
 

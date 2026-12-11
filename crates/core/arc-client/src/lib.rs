@@ -47,6 +47,8 @@ uniffi::setup_scaffolding!();
 pub enum ClientError {
     #[error("{message}")]
     DeviceKey { message: String },
+    #[error("{message}")]
+    Wake { message: String },
 }
 
 /// Hex fingerprint of this device's key, which creates the key on first use.

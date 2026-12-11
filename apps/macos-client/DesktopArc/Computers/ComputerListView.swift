@@ -303,6 +303,14 @@ struct ComputerListView: View {
         if !connected.isEmpty {
             Button("Disconnect") { connected.forEach { windows.disconnect($0.id) } }
         }
+        let wakeable = chosen.filter(\.canWake)
+        if !wakeable.isEmpty {
+            Button("Wake") {
+                for computer in wakeable {
+                    guard computer.wake() else { return }
+                }
+            }
+        }
         if !hosts.isEmpty {
             Button("Add to Computers") { hosts.forEach(add) }
         }
@@ -366,11 +374,17 @@ struct ComputerListView: View {
         }
     }
 
-    /// Notes the time for saved computers whose hosts appeared on or left the local network.
+    /// Notes the time and the adapter addresses for saved computers whose
+    /// hosts appeared on or left the local network.
     private func markSeen(_ hosts: [NearbyHostInfo]) {
-        let hostIDs = Set(hosts.compactMap(\.id))
-        for computer in computers.computers where computer.hostID.map(hostIDs.contains) == true {
-            computers.update(computer.id) { $0.lastSeen = .now }
+        for host in hosts {
+            guard let hostID = host.id else { continue }
+            for computer in computers.computers where computer.hostID == hostID {
+                computers.update(computer.id) { saved in
+                    saved.lastSeen = .now
+                    saved.addMACAddresses(host.macAddresses)
+                }
+            }
         }
     }
 
