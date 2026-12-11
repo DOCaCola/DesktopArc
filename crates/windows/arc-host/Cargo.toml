@@ -12,6 +12,7 @@ anyhow.workspace = true
 arc-audio.workspace = true
 arc-discovery = { workspace = true, features = ["advertiser"] }
 arc-display-vdd.workspace = true
+arc-files.workspace = true
 arc-identity.workspace = true
 arc-input-win.workspace = true
 arc-ipc-win.workspace = true

@@ -25,6 +25,8 @@ pub enum Channel {
 }
 
 impl Channel {
+    /// Every channel, in the order the transport writes queued messages
+    /// when the send buffer frees up, so file chunks go last.
     pub const ALL: [Channel; 8] = [
         Channel::Control,
         Channel::Input,
@@ -32,8 +34,8 @@ impl Channel {
         Channel::Cursor,
         Channel::CursorPos,
         Channel::Clipboard,
-        Channel::Files,
         Channel::Pen,
+        Channel::Files,
     ];
 
     pub fn label(self) -> &'static str {

@@ -17,11 +17,13 @@ The WebRTC peer connection on str0m, with UDP sockets in the host's ICE port ran
 - [x] Frame admission from a send budget fed at the estimated rate
 - [x] Local DTLS fingerprint for signing, and the remote fingerprint from the SDP
 - [x] Path statistics once a second from str0m, with the round trip of the ICE checks, loss in both directions, and the selected address pair and protocol
+- [x] Send queue per reliable data channel for messages that str0m's send buffer has no room for, written as acknowledgements free room, control first and files last. Unreliable messages are dropped when the buffer is full. Tested with a 30 MiB file transfer from arc-probe
 
 ## Notes
 
 - str0m 0.26 configures bandwidth estimation with a minimum and a desired rate. The minimum is a padding floor, so the transport passes zero and only tells str0m the desired rate. Idle screens therefore send no padding.
 - Opus is negotiated without RED, the redundant audio payload that str0m 0.26 can add.
+- str0m's data channel send buffer is shared by all channels and holds written data until the peer acknowledges it. `Channel::write` returns false for a message that does not fit, 128 KiB by default. The transport ignored that result, so file chunks beyond the first 128 KiB were lost and the receiver failed the transfer. The buffer is now 1 MiB, which caps data channel throughput at about 1 MiB per round trip.
 - str0m packetizes one queued frame per timeout and refuses writes once 512 frames wait. The engine used to wait at least 1 ms for a due timeout, which lasts a whole 15.6 ms timer tick on Windows, so at 60 to 120 frames per second the queue filled up, latency grew by seconds, and frames were dropped. A due timeout now runs at once. A view-only session over the LAN address went from 34.6 to 86.8 frames per second with no dropped writes, and the host used about 6 % of one core at 118 frames per second.
 
 ## Later

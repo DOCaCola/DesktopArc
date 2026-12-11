@@ -6,7 +6,7 @@ DesktopArc installs on Windows with setup programs built by Inno Setup, for the 
 
 | Setup program | Installs | Rights | Architectures | Phase |
 | --- | --- | --- | --- | --- |
-| DesktopArc Host Setup | arc-host service, arc-agent, the host's tray app, VDD as an optional component | Administrator, for all users | x64, Arm64 once VDD's Arm64 package passes testing | 1 |
+| DesktopArc Host Setup | arc-host service, arc-agent, arc-user, the host's tray app, VDD as an optional component | Administrator, for all users | x64, Arm64 once VDD's Arm64 package passes testing | 1 |
 | DesktopArc Client Setup | The Windows client with its Rust render engine | Without administrator rights for the current user, or with them for all users | x64 and Arm64 in one setup program | 2 |
 
 Host and client ship as separate setup programs, because the host needs administrator rights and the client does not. A computer that is host and client runs both. The two scripts live in `installers/windows` and share include files for version information, branding, signing, and translations.
@@ -17,7 +17,7 @@ Host and client ship as separate setup programs, because the host needs administ
 
 | Component | Selected by default | Contents |
 | --- | --- | --- |
-| Host service | Yes, fixed | arc-host, arc-agent, the tray app, the firewall rules, the software SAS generation policy |
+| Host service | Yes, fixed | arc-host, arc-agent, arc-user, the tray app, the firewall rules, the software SAS generation policy |
 | Virtual displays | Yes | VDD's signed driver-only package ([03](03-virtual-display-driver.md)) |
 
 - A wizard page lists every system change before Setup applies it, which covers the service, VDD, the firewall rules, and the SAS policy, as SignPath Foundation's conditions require ([10](10-licensing.md)).

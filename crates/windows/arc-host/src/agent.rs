@@ -29,21 +29,19 @@ use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::{AgentCommand, AgentEvent, AgentReady, Codec};
 use arc_transport::{AudioPacket, MediaSender, VideoCodec, VideoFrame};
 use crossbeam_channel::{Receiver, Sender, select};
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TokenPrimary,
     TokenSessionId,
 };
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
-use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW,
-    TerminateProcess, WaitForSingleObject,
-};
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+use crate::process::{self, ChildProcess, Environment};
 
 /// `WTSGetActiveConsoleSessionId` returns this while no session is attached
 /// to the console, for example during a session switch.
-const NO_CONSOLE_SESSION: u32 = 0xFFFF_FFFF;
+pub const NO_CONSOLE_SESSION: u32 = 0xFFFF_FFFF;
 
 /// Time the agent has to connect both pipes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -321,27 +319,6 @@ fn read_events(mut pipe: File, notices: &Sender<AgentNotice>) {
     }
 }
 
-struct AgentProcess {
-    handle: OwnedHandle,
-    pid: u32,
-}
-
-impl AgentProcess {
-    fn raw(&self) -> HANDLE {
-        HANDLE(self.handle.as_raw_handle())
-    }
-
-    fn wait(&self, timeout: Duration) -> bool {
-        unsafe { WaitForSingleObject(self.raw(), timeout.as_millis() as u32) == WAIT_OBJECT_0 }
-    }
-
-    fn terminate(&self) {
-        if let Err(error) = unsafe { TerminateProcess(self.raw(), 1) } {
-            tracing::error!(%error, "TerminateProcess failed");
-        }
-    }
-}
-
 /// Starts arc-agent in the console session with a primary copy of the
 /// service's SYSTEM token that carries the session ID.
 fn spawn_agent(
@@ -351,7 +328,7 @@ fn spawn_agent(
     command_pipe: &str,
     event_pipe: &str,
     vdd: Option<&VddDevice>,
-) -> anyhow::Result<AgentProcess> {
+) -> anyhow::Result<ChildProcess> {
     let mut own_token = HANDLE::default();
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &mut own_token)? };
     let own_token = unsafe { OwnedHandle::from_raw_handle(own_token.0) };
@@ -376,9 +353,7 @@ fn spawn_agent(
         )?;
     }
 
-    let executable = std::env::current_exe()?.with_file_name("arc-agent.exe");
     let mut arguments = vec![
-        executable.to_string_lossy().into_owned(),
         "--command-pipe".into(),
         command_pipe.into(),
         "--event-pipe".into(),
@@ -399,52 +374,5 @@ fn spawn_agent(
     if let Some(endpoint) = &settings.microphone_endpoint {
         arguments.extend(["--microphone-endpoint".into(), endpoint.clone()]);
     }
-    let command_line = arguments.iter().map(|argument| quote(argument)).collect::<Vec<_>>().join(" ");
-    let mut command_line: Vec<u16> = command_line.encode_utf16().chain([0]).collect();
-    let mut desktop: Vec<u16> = r"winsta0\default".encode_utf16().chain([0]).collect();
-
-    let startup = STARTUPINFOW {
-        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        lpDesktop: PWSTR(desktop.as_mut_ptr()),
-        ..Default::default()
-    };
-    let mut information = PROCESS_INFORMATION::default();
-    unsafe {
-        CreateProcessAsUserW(
-            Some(HANDLE(token.as_raw_handle())),
-            &HSTRING::from(executable.as_os_str()),
-            Some(PWSTR(command_line.as_mut_ptr())),
-            None,
-            None,
-            false,
-            CREATE_NO_WINDOW,
-            None,
-            PCWSTR::null(),
-            &startup,
-            &mut information,
-        )?;
-    }
-    let process = unsafe { OwnedHandle::from_raw_handle(information.hProcess.0) };
-    drop(unsafe { OwnedHandle::from_raw_handle(information.hThread.0) });
-    Ok(AgentProcess { handle: process, pid: information.dwProcessId })
-}
-
-/// Quotes one argument for `CommandLineToArgvW`. Backslashes are literal
-/// except before a quote, where each one needs a second backslash.
-fn quote(argument: &str) -> String {
-    let mut quoted = String::from('"');
-    let mut backslashes = 0usize;
-    for character in argument.chars() {
-        if character == '\\' {
-            backslashes += 1;
-            continue;
-        }
-        let escapes = if character == '"' { backslashes * 2 + 1 } else { backslashes };
-        quoted.extend(std::iter::repeat_n('\\', escapes));
-        quoted.push(character);
-        backslashes = 0;
-    }
-    quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
-    quoted.push('"');
-    quoted
+    process::spawn(&token, "arc-agent.exe", &arguments, Environment::Service)
 }

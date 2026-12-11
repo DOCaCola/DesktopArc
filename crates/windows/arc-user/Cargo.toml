@@ -1,0 +1,19 @@
+[package]
+name = "arc-user"
+description = "DesktopArc helper that runs with the signed-in user's token on Windows hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-files.workspace = true
+arc-ipc-win.workspace = true
+arc-proto.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true

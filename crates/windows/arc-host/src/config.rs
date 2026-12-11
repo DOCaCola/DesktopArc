@@ -47,6 +47,20 @@ pub struct HostConfig {
     /// Refuses new sessions while someone used this computer's own keyboard
     /// or mouse within this many seconds. 0 turns the check off.
     pub local_use_refusal_seconds: u32,
+    /// Directions in which files travel, design document 16.
+    pub file_transfer: FileTransferDirections,
+    /// The largest transfer in bytes, 0 for no limit.
+    pub file_transfer_max_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferDirections {
+    Off,
+    ClientToHost,
+    HostToClient,
+    #[default]
+    Both,
 }
 
 impl Default for HostConfig {
@@ -70,6 +84,8 @@ impl Default for HostConfig {
             idle_timeout_minutes: 0,
             session_time_limit_minutes: 0,
             local_use_refusal_seconds: 0,
+            file_transfer: FileTransferDirections::Both,
+            file_transfer_max_bytes: 0,
         }
     }
 }
@@ -129,6 +145,10 @@ impl HostConfig {
 
     pub fn session_time_limit(&self) -> Option<Duration> {
         minutes(self.session_time_limit_minutes)
+    }
+
+    pub fn receives_files(&self) -> bool {
+        matches!(self.file_transfer, FileTransferDirections::ClientToHost | FileTransferDirections::Both)
     }
 }
 

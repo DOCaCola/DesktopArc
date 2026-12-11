@@ -30,6 +30,8 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] Wake-on-LAN addresses of the connected Ethernet and Wi-Fi adapters in the TXT record and the sign-in result, without virtual, VPN, and filter adapters. Tested with arc-probe
 - [x] Host displays mode with up to four monitors, each on its own track, and the codec chosen for the largest. Tested with arc-probe on a one-monitor host, including the errors for a missing monitor, a monitor named twice, and more than four
 - [x] Input state reset at every session end, so pointer sequence numbers and relative totals start over with the next session
+- [x] arc-user helper supervision in the console session with the signed-in user's token, restarts with a growing delay, and a new helper after a user change
+- [x] The files channel between the client and the helper, with the host settings `file_transfer` (off, client_to_host, host_to_client, or both) and `file_transfer_max_bytes`, the policy sent again when the client gains or loses input, transfers cancelled when it loses input, and an audit entry at each start and end. Refused with no destination while no user is signed in. Tested from arc-probe with a 30 MiB file, an empty file, and a subfolder, all with matching hashes
 
 ## Decisions made while writing
 

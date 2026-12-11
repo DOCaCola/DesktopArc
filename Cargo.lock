@@ -200,6 +200,7 @@ dependencies = [
  "arc-audio",
  "arc-discovery",
  "arc-display-vdd",
+ "arc-files",
  "arc-identity",
  "arc-input-win",
  "arc-ipc-win",
@@ -313,6 +314,21 @@ dependencies = [
  "str0m",
  "thiserror 2.0.21",
  "tracing",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "arc-user"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-files",
+ "arc-ipc-win",
+ "arc-proto",
+ "clap",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
  "windows 0.61.3",
 ]
 
