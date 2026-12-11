@@ -26,7 +26,7 @@ Session state, signaling messages, capability negotiation, the sign-in protocol,
 - [x] Attended approval, design document 06. A sign-in with `SignIn.attended` waits in `AwaitingApproval` while `HostAction::AskApproval` asks the person at the host, and `approval_answered` signs in as a Controller when control was allowed, as a Viewer otherwise, or fails with `Declined` or `NoOnePresent`. A decline counts toward the rate limit
 - [x] Game controller arrivals and removals from the input owner as `HostAction::GamepadArrived` and `GamepadRemoved`, a `GamepadStatus` refusal from hosts without virtual controllers, and `gamepad_input` in the hello, design document 11
 - [ ] Support links that use attended approval, Phase 4
-- [ ] Brokered signaling, Phase 2
+- [x] Brokered signaling, design document 19. `Signal::Candidate` carries trickled candidates, and `HostSession::new` takes the client address as an option, so brokered sessions count sign-in failures by the client key only
 - [ ] Optional PIN for paired devices
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
 - [ ] Test
