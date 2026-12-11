@@ -89,7 +89,11 @@ pub(crate) fn bind_host_sockets(ports: &RangeInclusive<u16>) -> Result<HostSocke
     let mut sockets = Vec::new();
     for interface in if_addrs::get_if_addrs()? {
         let ip = interface.ip();
-        if !usable(ip) || virtual_machine_interface(&interface.name) {
+        if !usable(ip) {
+            continue;
+        }
+        if virtual_machine_interface(&interface.name) {
+            tracing::debug!(interface = %interface.name, "virtual machine interface left out of ICE gathering");
             continue;
         }
         match ports.clone().find_map(|port| UdpSocket::bind(SocketAddr::new(ip, port)).ok()) {
@@ -123,16 +127,54 @@ fn virtual_machine_interface(name: &str) -> bool {
         || ["vmenet", "vmnet", "vboxnet"].iter().any(|prefix| name.starts_with(prefix))
 }
 
-/// Interfaces through which virtual machines reach this computer, by their
-/// friendly names. An external Hyper-V switch carries the computer's own
-/// network as a vEthernet adapter, so only the internal switches of Hyper-V
-/// and WSL and the host-only adapters of other hypervisors stay out.
+/// Interfaces through which virtual machines reach this computer. An
+/// external Hyper-V switch carries the computer's own network as a vEthernet
+/// adapter, so only the internal switches of Hyper-V and WSL stay out by
+/// their friendly names. Host-only adapters of other hypervisors stay out by
+/// their adapter descriptions, because Windows names them "Ethernet 2" and
+/// the like.
 #[cfg(windows)]
 fn virtual_machine_interface(name: &str) -> bool {
+    const HOST_ONLY_DESCRIPTIONS: [&str; 2] =
+        ["VirtualBox Host-Only Ethernet Adapter", "VMware Virtual Ethernet Adapter"];
     name == "vEthernet (Default Switch)"
         || name.starts_with("vEthernet (WSL")
-        || name.starts_with("VMware Network Adapter")
-        || name.starts_with("VirtualBox Host-Only")
+        || adapter_description(name)
+            .is_some_and(|description| HOST_ONLY_DESCRIPTIONS.iter().any(|prefix| description.starts_with(prefix)))
+}
+
+/// The description of the adapter with this friendly name, such as
+/// "Realtek PCIe 5GbE Family Controller".
+#[cfg(windows)]
+fn adapter_description(name: &str) -> Option<String> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+    let family = AF_UNSPEC.0 as u32;
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 0u32;
+    // The first call reports the size the adapter records need.
+    unsafe { GetAdaptersAddresses(family, flags, None, None, &mut size) };
+    // u64 elements give the records their 8-byte alignment.
+    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+    let result = unsafe { GetAdaptersAddresses(family, flags, None, Some(buffer.as_mut_ptr().cast()), &mut size) };
+    if result != 0 {
+        tracing::debug!(result, "network adapters could not be listed");
+        return None;
+    }
+    let mut adapter = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !adapter.is_null() {
+        // GetAdaptersAddresses filled the buffer with a linked list of records.
+        let record = unsafe { &*adapter };
+        if unsafe { record.FriendlyName.to_string() }.is_ok_and(|friendly_name| friendly_name == name) {
+            return unsafe { record.Description.to_string() }.ok();
+        }
+        adapter = record.Next;
+    }
+    None
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
