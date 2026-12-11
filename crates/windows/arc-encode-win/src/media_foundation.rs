@@ -40,11 +40,9 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR};
 
 use crate::convert::YuvConverter;
-use crate::{EncodeError, EncodedFrame, EncoderSettings, FrameKind, REFINEMENT_BITRATE_FACTOR, VideoEncoder};
-
-/// GOP length in seconds. Keyframes come on request, so the GOP only bounds
-/// recovery when a request gets lost.
-const GOP_SECONDS: u32 = 600;
+use crate::{
+    EncodeError, EncodedFrame, EncoderSettings, FrameKind, GOP_SECONDS, REFINEMENT_BITRATE_FACTOR, VideoEncoder,
+};
 
 pub fn startup() -> Result<(), EncodeError> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };

@@ -72,6 +72,7 @@ impl StreamHandle {
             shared,
             codec: Codec::try_from(encoder.codec).unwrap_or(Codec::H264),
             bit_depth: encoder.bit_depth,
+            chroma: ChromaFormat::try_from(encoder.chroma).unwrap_or(ChromaFormat::ChromaFormat420),
             hdr: false,
             bitrate_kbps: encoder.bitrate_kbps,
             frame_rate_limit: encoder.frame_rate_limit,
@@ -111,8 +112,9 @@ struct Stream {
     shared: Arc<Shared>,
     target: StreamTarget,
     codec: Codec,
-    /// 8 or 10, with 4:2:0 chroma.
+    /// 8 or 10.
     bit_depth: u32,
+    chroma: ChromaFormat,
     /// The open capture delivers HDR frames, which a 10-bit stream asks for.
     hdr: bool,
     bitrate_kbps: u32,
@@ -175,13 +177,17 @@ impl Stream {
             let candidates: Vec<Candidate> =
                 arc_encode_win::probe(duplicator.adapter_luid(), self.shared.openh264.as_deref())
                     .into_iter()
-                    .filter(|candidate| candidate.codec == self.codec && candidate.bit_depth == self.bit_depth)
+                    .filter(|candidate| {
+                        candidate.codec == self.codec
+                            && candidate.bit_depth == self.bit_depth
+                            && candidate.chroma == self.chroma
+                    })
                     .collect();
             let Some((encoder, index)) = self.open_encoder(&duplicator, &candidates, candidate_index) else {
                 self.shared.events.error(
                     ErrorCode::EncoderFailed,
                     display_id,
-                    format!("no {:?} encoder with {} bits opened", self.codec, self.bit_depth),
+                    format!("no {:?} encoder with {} bits and {:?} opened", self.codec, self.bit_depth, self.chroma),
                 );
                 return;
             };
@@ -260,6 +266,7 @@ impl Stream {
             frame_rate: self.opened_frame_rate,
             bitrate_kbps: self.encoder_bitrate(),
             bit_depth: self.bit_depth,
+            chroma: self.chroma,
             hdr: self.hdr,
         };
         for (index, candidate) in candidates.iter().enumerate().skip(start) {
@@ -424,6 +431,7 @@ impl Stream {
             width,
             height,
             bit_depth = self.bit_depth,
+            chroma = ?self.chroma,
             hdr = self.hdr,
             encoder = %self.encoder_name,
             "stream started"
@@ -435,7 +443,7 @@ impl Stream {
             height_px: height,
             refresh_mhz: self.refresh_mhz,
             encoder_name: self.encoder_name.clone(),
-            chroma: ChromaFormat::ChromaFormat420 as i32,
+            chroma: self.chroma as i32,
             bit_depth: self.bit_depth,
             hdr: self.hdr,
         }));
