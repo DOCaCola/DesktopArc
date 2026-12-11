@@ -12,12 +12,18 @@
 //! The low-latency mode works between 10 and 40 ms with a smaller margin,
 //! and the user's sync delay adds to the delay to hold sound back for a
 //! picture that trails it.
+//!
+//! The microphone runs the other way. The client's input callback writes
+//! mono samples at 48 kHz through `arc_client_write_microphone` into a ring
+//! buffer that exists only while the session sends its microphone. The
+//! session thread drains it every 10 ms and encodes 10 ms Opus packets.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use arc_audio::{OpusDecoder, SAMPLE_RATE};
+use arc_audio::{FRAME_SAMPLES, OpusDecoder, OpusEncoder, SAMPLE_RATE};
+use arc_transport::AudioPacket;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 const CHANNELS: usize = 2;
@@ -30,6 +36,10 @@ const DELAY_STEP_MS: usize = 10;
 const RELAX_AFTER: Duration = Duration::from_secs(30);
 /// The longest sync delay a user can set.
 const MAX_SYNC_DELAY_MS: u32 = 500;
+/// Room for microphone samples the session thread has not encoded yet.
+const MICROPHONE_RING_MS: usize = 200;
+/// Duration of one microphone packet in microseconds.
+const MICROPHONE_PACKET_US: u64 = FRAME_SAMPLES as u64 * 1_000_000 / SAMPLE_RATE as u64;
 
 /// Bounds of the jitter delay, and the margin beyond which sound is skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +56,11 @@ const LOW_LATENCY: Buffering = Buffering { min_delay_ms: 10, max_delay_ms: 40, s
 /// The playout side of every session, read by the clients' audio threads.
 /// The session thread only touches the map when a session starts or ends.
 static PLAYOUTS: LazyLock<Mutex<HashMap<u64, Playout>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The microphone input of every session that sends its microphone, written
+/// by the clients' audio threads. The session thread only touches the map
+/// when sending starts or stops.
+static MICROPHONES: LazyLock<Mutex<HashMap<u64, Producer<f32>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Fills `frames` stereo frames of `out`, 2 × `frames` floats, with the
 /// session's host sound, and the rest with silence. Returns the number of
@@ -66,6 +81,30 @@ pub unsafe extern "C" fn arc_client_read_audio(session_id: u64, out: *mut f32, f
             0
         }
     }
+}
+
+/// Passes `frames` mono samples at 48 kHz from the client's microphone to the
+/// session and returns the number it took. A session that does not send its
+/// microphone takes none, and one that falls behind by more than 200 ms
+/// takes only what fits.
+///
+/// # Safety
+/// `samples` must point to `frames` readable floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arc_client_write_microphone(session_id: u64, samples: *const f32, frames: usize) -> usize {
+    // The caller guarantees the buffer's size.
+    let samples = unsafe { std::slice::from_raw_parts(samples, frames) };
+    let mut microphones = MICROPHONES.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(producer) = microphones.get_mut(&session_id) else {
+        return 0;
+    };
+    let count = producer.slots().min(samples.len());
+    let mut chunk = producer.write_chunk(count).expect("the count fits");
+    let (first, second) = chunk.as_mut_slices();
+    first.copy_from_slice(&samples[..first.len()]);
+    second.copy_from_slice(&samples[first.len()..count]);
+    chunk.commit_all();
+    count
 }
 
 /// The session thread's side, which decodes packets into the ring buffer.
@@ -120,6 +159,50 @@ impl SoundReceiver {
 impl Drop for SoundReceiver {
     fn drop(&mut self) {
         PLAYOUTS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.session_id);
+    }
+}
+
+/// The session thread's side of the microphone, which exists while the
+/// session sends it and encodes what the client recorded.
+pub(crate) struct MicrophoneSender {
+    session_id: u64,
+    encoder: OpusEncoder,
+    consumer: Consumer<f32>,
+    /// Packets encoded since sending started, which give each packet its capture time.
+    packets: u64,
+}
+
+impl MicrophoneSender {
+    /// Opens the session's microphone input for `arc_client_write_microphone`.
+    pub(crate) fn start(session_id: u64) -> anyhow::Result<MicrophoneSender> {
+        let encoder = OpusEncoder::microphone()?;
+        let (producer, consumer) = RingBuffer::new(MICROPHONE_RING_MS * SAMPLE_RATE as usize / 1000);
+        MICROPHONES.lock().unwrap_or_else(PoisonError::into_inner).insert(session_id, producer);
+        Ok(MicrophoneSender { session_id, encoder, consumer, packets: 0 })
+    }
+
+    /// Encodes the samples recorded since the last call into whole packets.
+    pub(crate) fn drain(&mut self) -> anyhow::Result<Vec<AudioPacket>> {
+        let chunk = self.consumer.read_chunk(self.consumer.slots()).expect("the slots are available");
+        let (first, second) = chunk.as_slices();
+        let mut encoded = self.encoder.push(first)?;
+        encoded.extend(self.encoder.push(second)?);
+        chunk.commit_all();
+        let packets = encoded
+            .into_iter()
+            .map(|data| {
+                let capture_us = self.packets * MICROPHONE_PACKET_US;
+                self.packets += 1;
+                AudioPacket { capture_us, data }
+            })
+            .collect();
+        Ok(packets)
+    }
+}
+
+impl Drop for MicrophoneSender {
+    fn drop(&mut self) {
+        MICROPHONES.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.session_id);
     }
 }
 
@@ -250,5 +333,22 @@ mod tests {
         assert_eq!(playout.read(&mut out), 0);
         push_ms(&mut producer, 90);
         assert_eq!(playout.read(&mut out), out.len());
+    }
+
+    #[test]
+    fn the_microphone_encodes_whole_packets_while_it_runs() {
+        let session_id = u64::MAX;
+        let samples = vec![0.1; FRAME_SAMPLES * 2 + 100];
+        let write =
+            |samples: &[f32]| unsafe { arc_client_write_microphone(session_id, samples.as_ptr(), samples.len()) };
+
+        let mut microphone = MicrophoneSender::start(session_id).expect("the encoder starts");
+        assert_eq!(write(&samples), samples.len());
+        let packets = microphone.drain().expect("the samples encode");
+        let capture_times: Vec<u64> = packets.iter().map(|packet| packet.capture_us).collect();
+        assert_eq!(capture_times, [0, 10_000]);
+
+        drop(microphone);
+        assert_eq!(write(&samples), 0);
     }
 }

@@ -40,6 +40,8 @@ enum AppSettings {
     static let sharesUniversalClipboard = "sharesUniversalClipboard"
     /// UID of the output device for host sound, empty for the system's default output.
     static let soundOutputDevice = "soundOutputDevice"
+    /// UID of the input device for the microphone, empty for the system's default input.
+    static let microphoneInputDevice = "microphoneInputDevice"
     /// Raw value of a `FullScreenMode`.
     static let fullScreenMode = "fullScreenMode"
     /// Full screen hides the menu bar and the Dock for as long as it lasts,
@@ -79,6 +81,7 @@ enum AppSettings {
             pinchSensitivity: 1.0,
             sharesUniversalClipboard: false,
             soundOutputDevice: "",
+            microphoneInputDevice: "",
             fullScreenMode: FullScreenMode.space.rawValue,
             fullScreenHidesMenuBar: false,
             fullScreenShowsName: true,
@@ -363,7 +366,9 @@ private struct FullScreenSettings: View {
 
 private struct SoundDeviceSettings: View {
     @AppStorage(AppSettings.soundOutputDevice) private var deviceUID = ""
-    @State private var devices = OutputDevice.all()
+    @AppStorage(AppSettings.microphoneInputDevice) private var inputUID = ""
+    @State private var devices = AudioDevice.outputs()
+    @State private var inputs = AudioDevice.inputs()
 
     var body: some View {
         Form {
@@ -376,11 +381,23 @@ private struct SoundDeviceSettings: View {
                     Text("Chosen device, not connected").tag(deviceUID)
                 }
             }
-            Text("While the chosen device is not connected, sound plays on the system default and moves to the chosen device when it connects.")
+            Picker("Record the microphone from", selection: $inputUID) {
+                Text("System Default").tag("")
+                ForEach(inputs, id: \.uid) { device in
+                    Text(device.name).tag(device.uid)
+                }
+                if !inputUID.isEmpty, !inputs.contains(where: { $0.uid == inputUID }) {
+                    Text("Chosen device, not connected").tag(inputUID)
+                }
+            }
+            Text("While a chosen device is not connected, the system default takes its place until it connects.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
-        .onAppear { devices = OutputDevice.all() }
+        .onAppear {
+            devices = AudioDevice.outputs()
+            inputs = AudioDevice.inputs()
+        }
     }
 }
 private struct SyncSettings: View {

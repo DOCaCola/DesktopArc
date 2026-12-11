@@ -41,5 +41,7 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>DesktopArc connects to computers and finds DesktopArc hosts on your local network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>DesktopArc sends your microphone to the remote computer while you control it, when you turn the microphone on.</string>
 </dict>
 </plist>

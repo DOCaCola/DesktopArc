@@ -639,6 +639,12 @@ private struct ComputerEditor: View {
                         .help("From 0 to 500 ms, for a picture that trails the sound")
                         .disabled(!sound.playsOnMac)
                 }
+                Section("Microphone") {
+                    MicrophoneSettingsPickers(settings: $sound)
+                    Text("The microphone goes to the remote computer while this Mac controls it. Windows computers need a virtual audio cable for it.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
                 Section("Keyboard") {
                     Picker("Settings", selection: profileSelection) {
                         Text("For this computer").tag(SharedKeyboardProfile.ID?.none)

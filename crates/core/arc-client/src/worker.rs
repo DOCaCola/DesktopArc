@@ -12,6 +12,9 @@
 //! When the connection drops after sign-in, the thread reconnects to the
 //! same host key and signs in with the resume token, which the host accepts
 //! for 60 seconds, then requests the display it streamed before.
+//!
+//! The microphone goes to the host while the user turned it on and the
+//! client owns input, design document 13. A 10 ms tick drains it while it runs.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -35,9 +38,9 @@ use arc_proto::v1::{
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
 use arc_transport::{ReceivedVideo, Route, Transport, TransportConfig, TransportEvent, VideoCodec};
-use crossbeam_channel::{Receiver, RecvTimeoutError, select};
+use crossbeam_channel::{Receiver, RecvTimeoutError, never, select, tick};
 
-use crate::audio::SoundReceiver;
+use crate::audio::{MicrophoneSender, SoundReceiver};
 use crate::clipboard::{Clipboard, ClipboardOptions, ClipboardRequest};
 use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
@@ -61,6 +64,9 @@ const BYE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Waits between reconnection attempts. The last one repeats until the resume window ends.
 const RECONNECT_DELAYS: [Duration; 4] =
     [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(5)];
+
+/// How often the session encodes and sends what the microphone recorded.
+const MICROPHONE_PERIOD: Duration = Duration::from_millis(10);
 
 /// Marks errors after which the session can resume on a new connection.
 #[derive(Debug, thiserror::Error)]
@@ -114,6 +120,7 @@ pub(crate) enum Request {
     Clipboard(ClipboardRequest),
     ClipboardOptions(ClipboardOptions),
     VideoPause { display: u32, paused: bool },
+    Microphone(bool),
     DropConnection,
     Disconnect,
 }
@@ -186,6 +193,12 @@ struct Worker {
     observing: bool,
     /// The host's last input ownership answer. Input requests wait for it.
     owns_input: bool,
+    /// The user turned the microphone on.
+    microphone_on: bool,
+    /// The microphone while the session sends it.
+    microphone: Option<MicrophoneSender>,
+    /// Ticks every `MICROPHONE_PERIOD` while the session sends the microphone.
+    microphone_ticks: Receiver<Instant>,
     /// The host's instance ID from its first hello, which changes when the host restarts.
     host_instance: Option<u64>,
     /// The addresses the media flows between, from the transport.
@@ -263,6 +276,9 @@ impl Worker {
             clipboard: Clipboard::new(config.clipboard.clone()),
             observing: config.start_observing,
             owns_input: false,
+            microphone_on: false,
+            microphone: None,
+            microphone_ticks: never(),
             host_instance: None,
             route: None,
         })
@@ -289,6 +305,7 @@ impl Worker {
         let signals = self.signaling.incoming.clone();
         let events = self.transport.events().clone();
         loop {
+            let microphone_ticks = self.microphone_ticks.clone();
             let step = select! {
                 recv(requests) -> request => match request {
                     Ok(request) => self.request(request),
@@ -302,6 +319,7 @@ impl Worker {
                     Ok(event) => self.transport_event(event),
                     Err(_) => Err(ConnectionLost("the transport stopped".into()).into()),
                 },
+                recv(microphone_ticks) -> _ => self.send_microphone(),
             };
             match step {
                 Ok(()) => {}
@@ -317,6 +335,9 @@ impl Worker {
         let reason = format!("{lost:#}");
         let ended = self.clipboard.connection_lost();
         self.clipboard_actions(ended)?;
+        // Input and the microphone wait for the resumed session's ownership answer.
+        self.owns_input = false;
+        self.update_microphone()?;
         let deadline = Instant::now() + RESUME_WINDOW;
         let mut delays = RECONNECT_DELAYS.iter().copied().chain(std::iter::repeat(RECONNECT_DELAYS[3]));
         for attempt in 1.. {
@@ -331,7 +352,6 @@ impl Worker {
                     self.received.clear();
                     self.input = InputEncoder::default();
                     self.keyboard.release_all();
-                    self.owns_input = false;
                     self.resuming = true;
                     return Ok(());
                 }
@@ -372,6 +392,7 @@ impl Worker {
                 Ok(Request::ClipboardOptions(options)) => self.clipboard.set_options(options),
                 Ok(Request::VideoPause { display, paused }) => mark_paused(&mut self.paused_displays, display, paused),
                 Ok(Request::Observe(observing)) => self.observing = observing,
+                Ok(Request::Microphone(on)) => self.microphone_on = on,
                 Ok(Request::RemoveAccess) => {
                     self.delegate.on_error("the access can only be removed while the host is connected".into())
                 }
@@ -479,6 +500,10 @@ impl Worker {
                     self.send_control(Body::InputOwnership(InputOwnership { owns_input: !observing }))?;
                 }
             }
+            Request::Microphone(on) => {
+                self.microphone_on = on;
+                self.update_microphone()?;
+            }
             Request::RemoveAccess => self.send_control(Body::RemoveAccess(RemoveAccess {}))?,
             Request::HostLog => self.send_control(Body::LogRequest(LogRequest {}))?,
             Request::Disconnect => return Err(disconnected("the client disconnected")),
@@ -502,6 +527,34 @@ impl Worker {
                 KeyAction::Up(usage) => self.send_input(InputEvent::Key { usage, down: false })?,
                 KeyAction::SecureAttention => self.send_control(Body::SecureAttention(SecureAttention {}))?,
             }
+        }
+        Ok(())
+    }
+
+    /// Starts or stops sending the microphone. It runs while the user wants
+    /// it and the client owns input, which a client that observes never does.
+    fn update_microphone(&mut self) -> anyhow::Result<()> {
+        let sending = self.microphone_on && self.owns_input;
+        if sending == self.microphone.is_some() {
+            return Ok(());
+        }
+        if sending {
+            self.microphone = Some(MicrophoneSender::start(self.id)?);
+            self.microphone_ticks = tick(MICROPHONE_PERIOD);
+        } else {
+            self.microphone = None;
+            self.microphone_ticks = never();
+        }
+        self.delegate.on_microphone_sending(sending);
+        Ok(())
+    }
+
+    /// Encodes what the microphone recorded since the last tick and sends it.
+    fn send_microphone(&mut self) -> anyhow::Result<()> {
+        let microphone = self.microphone.as_mut().expect("the ticks run while the microphone does");
+        let sender = self.transport.media_sender();
+        for packet in microphone.drain()? {
+            sender.write_audio(packet).map_err(|error| ConnectionLost(error.to_string()))?;
         }
         Ok(())
     }
@@ -749,6 +802,7 @@ impl Worker {
                 if !ownership.owns_input {
                     self.keyboard.release_all();
                 }
+                self.update_microphone()?;
                 self.delegate.on_input_ownership(ownership.owns_input);
             }
             Body::Statistics(statistics) => self.statistics(statistics),

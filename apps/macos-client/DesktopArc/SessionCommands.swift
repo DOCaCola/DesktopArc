@@ -114,11 +114,32 @@ private struct SessionMenu: View {
         Divider()
         Menu("Sound") {
             SoundSettingsPickers(settings: sound, hostOutputs: state?.hostAudioEndpoints)
+            Divider()
+            Toggle("Microphone Echo Cancellation", isOn: Binding(
+                get: { state?.sound.cancelsEcho ?? true },
+                set: { cancelsEcho in
+                    guard let session else { return }
+                    var sound = session.menuState.sound
+                    sound.cancelsEcho = cancelsEcho
+                    session.setSound(sound)
+                }
+            ))
         }
         .disabled(session == nil)
         Toggle("Mute", isOn: muted)
             .keyboardShortcut("m", modifiers: appShortcutModifiers)
             .disabled(session == nil || state?.sound.playsOnMac != true)
+        Toggle("Microphone", isOn: Binding(
+            get: { state?.sound.usesMicrophone ?? false },
+            set: { usesMicrophone in
+                guard let session else { return }
+                var sound = session.menuState.sound
+                sound.usesMicrophone = usesMicrophone
+                session.setSound(sound)
+            }
+        ))
+        .keyboardShortcut("u", modifiers: appShortcutModifiers)
+        .disabled(session == nil)
         Divider()
         Picker("Key Layout", selection: keyLayout) {
             Text("Mac (Control, Option, Command)").tag(Platform.mac)
