@@ -89,7 +89,7 @@ The mode list is fixed per adapter initialization and capped at 100 entries, so 
 | --- | --- | --- |
 | Each client screen's native resolution, which on Retina Macs is the full panel resolution | The client's refresh rate and 60 Hz | Matched displays |
 | Each client screen's full-screen window size, which on MacBooks with a notch leaves out the menu bar strip beside the notch | The client's refresh rate | Matched displays in full screen |
-| Each client screen at 75 % and 50 % size | The client's refresh rate | Windowed sessions and lower bandwidth |
+| Each client screen at 90 %, 80 %, 75 %, 66 %, 60 %, and 50 % size | The client's refresh rate | Windowed sessions and lower bandwidth |
 | Fixed layouts the user saved | The saved refresh rate | Fixed displays |
 | Common sizes from 1280 × 720 to 3840 × 2160 | 60 Hz and each client screen's refresh rate | Resizing during the session |
 
