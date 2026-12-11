@@ -28,11 +28,14 @@ enum AppSettings {
     static let appShortcutsInSessions = "appShortcutsInSessions"
     /// Raw value of a `PanningMode`.
     static let panning = "panning"
+    /// The computer list shows DesktopArc hosts on the local network.
+    static let showsNearbyComputers = "showsNearbyComputers"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
             appShortcutsInSessions: true,
             panning: PanningMode.continuous.rawValue,
+            showsNearbyComputers: true,
         ])
     }
 }
@@ -40,9 +43,13 @@ enum AppSettings {
 struct SettingsView: View {
     @AppStorage(AppSettings.appShortcutsInSessions) private var appShortcutsInSessions = true
     @AppStorage(AppSettings.panning) private var panning = PanningMode.continuous
+    @AppStorage(AppSettings.showsNearbyComputers) private var showsNearbyComputers = true
 
     var body: some View {
         Form {
+            Section("Computers") {
+                Toggle("Show computers on the local network", isOn: $showsNearbyComputers)
+            }
             Section("Keyboard") {
                 Toggle("Use DesktopArc shortcuts during sessions", isOn: $appShortcutsInSessions)
                 Text("Shortcuts with Control-Option-Command, such as Control-Option-Command-0 for Actual Size, control DesktopArc. All other keys go to the remote computer.")
