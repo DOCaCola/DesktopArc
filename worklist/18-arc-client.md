@@ -23,12 +23,12 @@ The client core that the native clients call through UniFFI, plus the command-li
 ## Notes from the first test with the macOS client
 
 - The first connect after a fresh app build took 8 and 30 seconds to the first frame, later connects 1 to 2.3 seconds. A keyframe request on an idle desktop used to wait for the next screen change, and the agent now answers it from the last picture. One slow connect also showed a 4 second gap between the TCP connect and the DTLS key generation, which is not explained yet.
-- The client gathers ICE candidates on every local interface, including global IPv6 and virtual machine bridges.
+- The client gathers ICE candidates on every local interface, including global IPv6, and leaves out interfaces of local virtual machines.
 
 ## Later
 
 - [ ] Test the Command shortcut conversion, cursor shapes under the real pointer, and display switching with the macOS client
-- [x] Leave virtual machine bridge interfaces out of ICE gathering, in arc-transport for both roles. macOS skips bridge100 and up, vmenet, vmnet, and vboxnet. Windows skips the Default Switch and WSL vEthernet adapters and host-only adapters by friendly name
+- [x] Leave virtual machine bridge interfaces out of ICE gathering, in arc-transport for both roles. macOS skips bridge100 and up, vmenet, vmnet, and vboxnet. Windows skips the Default Switch and WSL vEthernet adapters and host-only adapters of VirtualBox and VMware by their adapter description, because Windows names them Ethernet 2 and the like
 - [ ] Clipboard sharing
 - [x] Host sound through `set_audio_settings` and `arc_client_read_audio`, decoded with Opus into a ring buffer per session. The playout delay starts at 20 ms, grows by 10 ms per underrun up to 80 ms and shrinks again after 30 s without one. Tested with arc-probe against the Windows host
 - [x] Choice of the host sound endpoint through `AudioSettings.endpoint_id`, with the host's list in `on_host_audio_endpoints`
