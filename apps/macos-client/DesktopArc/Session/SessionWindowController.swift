@@ -5,30 +5,65 @@ import arc_clientFFI
 import os
 import SwiftUI
 
+/// What the Session and View menus show for a session window.
+@MainActor
+@Observable
+final class SessionMenuState {
+    var monitors: [HostMonitorInfo] = []
+    var monitorIndex: UInt32?
+    var isStreaming = false
+    /// Known once the host answered.
+    var hostPlatform: HostPlatform?
+    /// The keyboard settings the session applies, known once the host answered.
+    var keyboard: KeyboardSettings?
+    /// Send keys entries for the host's platform, known once the host answered.
+    var sendKeys: [SendKeysGroup] = []
+    /// The computer is in the computer list, so sessions save changes to it.
+    var isSaved: Bool
+
+    init(isSaved: Bool) {
+        self.isSaved = isSaved
+    }
+}
+
+/// A sign-in the window started without the sign-in sheet.
+private enum AutomaticSignIn {
+    case pairedDevice
+    case savedPassword
+}
+
 /// One window per connection: it connects, verifies the host on first use,
 /// signs in, and shows one host display at a time.
 @MainActor
-final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation,
+    VideoWindowController
+{
     /// Records when each step of a connection happens, so slow steps show
     /// up in the unified log with their timestamps.
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "session")
 
     var onClose: (() -> Void)?
+    let menuState: SessionMenuState
+    let videoView: VideoView
 
-    /// The computer as it will be saved after a successful sign-in.
+    /// The computer as it will be saved after a successful sign-in and after changes in the session.
     private var computer: Computer
-    private let onSignedIn: (Computer) -> Void
-    private let videoView: VideoView
+    private let save: (Computer) -> Void
     private let decoder: VideoDecoder
     private let statusLabel = NSTextField(labelWithString: "")
     private let displayPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let sendKeysToolbarMenu = NSMenu(title: "Send Keys")
     private var session: ClientSession?
     private var signInSheet: NSWindow?
     private var signInModel: SignInModel?
+    private var automaticSignIn: AutomaticSignIn?
+    /// Keeps the Mac's display awake while video runs.
+    private var displaySleepActivity: NSObjectProtocol?
 
-    init(computer: Computer, onSignedIn: @escaping (Computer) -> Void) {
+    init(computer: Computer, isSaved: Bool, save: @escaping (Computer) -> Void) {
         self.computer = computer
-        self.onSignedIn = onSignedIn
+        self.save = save
+        menuState = SessionMenuState(isSaved: isSaved)
         let videoView = VideoView()
         self.videoView = videoView
         decoder = VideoDecoder(
@@ -44,6 +79,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         )
         window.isReleasedWhenClosed = false
         window.title = computer.name
+        window.collectionBehavior.insert(.fullScreenPrimary)
         super.init(window: window)
         window.delegate = self
         configureContent(of: window)
@@ -103,6 +139,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         )
         let session = ClientSession.connect(config: config, delegate: SessionEvents(controller: self))
         Self.logger.notice("Session \(session.id()) connecting")
+        if let keyboard = computer.keyboard {
+            session.setKeyboardProfile(profile: keyboard.profile)
+        }
         // The decoder lives as long as this controller, which removes the
         // sink before it lets go of the session.
         arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoder).toOpaque())
@@ -127,20 +166,36 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 signInModel.message = text
                 signInModel.isSigningIn = false
             } else {
-                // The host no longer knows this Mac as a paired device.
-                computer.isPaired = false
+                if automaticSignIn == .pairedDevice {
+                    // The host no longer knows this Mac as a paired device.
+                    computer.isPaired = false
+                }
+                automaticSignIn = nil
                 presentSignIn(message: text)
             }
         case .signedIn(_, _, let monitors):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
+            if let signInModel, menuState.isSaved {
+                storePassword(from: signInModel)
+            }
+            automaticSignIn = nil
             dismissSignIn()
-            onSignedIn(computer)
+            if menuState.isSaved {
+                save(computer)
+            }
             showMonitors(monitors)
         case .streaming(let displays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
             // Phase 1 streams one host display at a time.
             guard let display = displays.first else { return }
             hideStatus()
+            menuState.isStreaming = true
+            if displaySleepActivity == nil {
+                displaySleepActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated, .idleDisplaySleepDisabled],
+                    reason: "Showing a remote session"
+                )
+            }
             videoView.display = display.display
             videoView.videoSize = CGSize(width: Int(display.width), height: Int(display.height))
             window?.makeFirstResponder(videoView)
@@ -152,9 +207,19 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             dismissSignIn()
             showStatus(reason)
             displayPopUp.isEnabled = false
+            menuState.isStreaming = false
+            menuState.monitors = []
+            endDisplaySleepActivity()
             videoView.session = nil
             session = nil
         }
+    }
+
+    private func endDisplaySleepActivity() {
+        if let displaySleepActivity {
+            ProcessInfo.processInfo.endActivity(displaySleepActivity)
+        }
+        displaySleepActivity = nil
     }
 
     fileprivate func showMessage(_ message: String) {
@@ -177,18 +242,66 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         videoView.setCursorVisible(visible)
     }
 
-    /// Paired Macs sign in without a password. Otherwise the user compares
-    /// the fingerprint of a new host before entering a password, because
-    /// signing in accepts the host and pins its key.
+    /// Paired Macs sign in without a password, and saved computers with the
+    /// password from the keychain. Otherwise the user compares the
+    /// fingerprint of a new host before entering a password, because signing
+    /// in accepts the host and pins its key.
     private func awaitSignIn(host: HostIdentity, options: [SignInOption]) {
         computer.pinnedFingerprint = host.fingerprint
+        menuState.hostPlatform = host.platform
+        menuState.keyboard = computer.keyboard ?? KeyboardSettings(defaultKeyboardProfile(host: host.platform))
+        menuState.sendKeys = sendKeysMenu(host: host.platform)
+        fillSendKeysMenu()
         if computer.isPaired, options.contains(.pairedDevice) {
+            automaticSignIn = .pairedDevice
             showStatus("Signing in…")
             session?.signInPairedDevice()
         } else if host.firstUse {
             confirmHost(host)
+        } else if menuState.isSaved, options.contains(.hostAccount), !computer.userName.isEmpty {
+            signInWithSavedPassword()
         } else {
             presentSignIn(message: nil)
+        }
+    }
+
+    private func signInWithSavedPassword() {
+        let password: String?
+        do {
+            password = try PasswordStore.password(for: computer.id)
+        } catch {
+            presentSignIn(message: "The saved password could not be read. \(error.localizedDescription)")
+            return
+        }
+        guard let password else {
+            presentSignIn(message: nil)
+            return
+        }
+        automaticSignIn = .savedPassword
+        showStatus("Signing in…")
+        session?.signIn(userName: computer.userName, password: password, pairDevice: false)
+    }
+
+    /// Saves the password of a successful sign-in, or deletes the saved one
+    /// when the user turned Save password off.
+    private func storePassword(from model: SignInModel) {
+        do {
+            if model.savePassword {
+                try PasswordStore.save(model.password, for: computer)
+            } else {
+                try PasswordStore.deletePassword(for: computer.id)
+            }
+        } catch {
+            showMessage("The keychain could not be updated. \(error.localizedDescription)")
+        }
+    }
+
+    private var hasSavedPassword: Bool {
+        do {
+            return try PasswordStore.containsPassword(for: computer.id)
+        } catch {
+            Self.logger.error("Keychain could not be searched: \(error)")
+            return false
         }
     }
 
@@ -215,11 +328,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func presentSignIn(message: String?) {
         guard signInSheet == nil, let window else { return }
         showStatus("Signing in…")
-        let model = SignInModel(userName: computer.userName)
+        let model = SignInModel(userName: computer.userName, savePassword: menuState.isSaved && hasSavedPassword)
         model.message = message
         let view = SignInView(
             model: model,
             computerName: computer.name,
+            canSavePassword: menuState.isSaved,
             onSignIn: { [weak self] in self?.signIn() },
             onCancel: { [weak self] in self?.close() }
         )
@@ -248,10 +362,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     /// Lists the host's monitors and streams the primary one.
     private func showMonitors(_ monitors: [HostMonitorInfo]) {
+        menuState.monitors = monitors
         displayPopUp.removeAllItems()
         for monitor in monitors {
-            let name = monitor.name.isEmpty ? "Display \(monitor.index + 1)" : monitor.name
-            displayPopUp.addItem(withTitle: "\(name) (\(monitor.width) × \(monitor.height))")
+            displayPopUp.addItem(withTitle: monitor.title)
             displayPopUp.lastItem?.tag = Int(monitor.index)
         }
         displayPopUp.isEnabled = monitors.count > 1
@@ -259,17 +373,65 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showStatus("\(computer.name) has no active display.")
             return
         }
-        displayPopUp.selectItem(withTag: Int(monitor.index))
         showStatus("Starting the stream…")
-        session?.requestHostDisplay(monitorIndex: monitor.index)
+        selectDisplay(monitor.index)
     }
 
-    @objc private func selectDisplay(_ sender: NSPopUpButton) {
-        session?.requestHostDisplay(monitorIndex: UInt32(sender.selectedTag()))
+    func selectDisplay(_ monitorIndex: UInt32) {
+        menuState.monitorIndex = monitorIndex
+        displayPopUp.selectItem(withTag: Int(monitorIndex))
+        session?.requestHostDisplay(monitorIndex: monitorIndex)
     }
 
-    @objc private func sendSecureAttention(_ sender: Any?) {
-        session?.secureAttention()
+    @objc private func displayPopUpChanged(_ sender: NSPopUpButton) {
+        selectDisplay(UInt32(sender.selectedTag()))
+    }
+
+    /// Sends a Send keys entry, which bypasses the keyboard profile.
+    func send(_ action: SendKeysAction) {
+        switch action {
+        case .keys(let usages):
+            session?.sendKeyCombination(usages: usages)
+        case .secureAttention:
+            session?.secureAttention()
+        }
+    }
+
+    private func fillSendKeysMenu() {
+        sendKeysToolbarMenu.removeAllItems()
+        for group in menuState.sendKeys {
+            sendKeysToolbarMenu.addItem(.sectionHeader(title: group.title))
+            for entry in group.entries {
+                let item = NSMenuItem(title: entry.title, action: #selector(sendKeysItemChosen), keyEquivalent: "")
+                item.target = self
+                item.representedObject = entry.action
+                sendKeysToolbarMenu.addItem(item)
+            }
+        }
+    }
+
+    @objc private func sendKeysItemChosen(_ sender: NSMenuItem) {
+        send(sender.representedObject as! SendKeysAction)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        menuItem.action == #selector(sendKeysItemChosen) ? menuState.isStreaming : true
+    }
+
+    /// Applies the settings to the session and keeps them for the computer.
+    func setKeyboard(_ settings: KeyboardSettings) {
+        menuState.keyboard = settings
+        computer.keyboard = settings
+        session?.setKeyboardProfile(profile: settings.profile)
+        if menuState.isSaved {
+            save(computer)
+        }
+    }
+
+    /// Adds a computer from Quick Connect to the computer list.
+    func addToComputers() {
+        menuState.isSaved = true
+        save(computer)
     }
 
     private func showStatus(_ text: String) {
@@ -295,6 +457,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             arc_client_set_video_sink(session.id(), nil, nil)
             session.disconnect()
         }
+        endDisplaySleepActivity()
         onClose?()
     }
 
@@ -302,7 +465,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     private func configureToolbar(of window: NSWindow) {
         displayPopUp.target = self
-        displayPopUp.action = #selector(selectDisplay)
+        displayPopUp.action = #selector(displayPopUpChanged)
         displayPopUp.isEnabled = false
         let toolbar = NSToolbar(identifier: "session")
         toolbar.delegate = self
@@ -312,7 +475,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, .display, .secureAttention, .disconnect]
+        [.flexibleSpace, .display, .scaling, .sendKeys, .disconnect]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -324,32 +487,66 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
-        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
         switch itemIdentifier {
         case .display:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = "Display"
             item.view = displayPopUp
-        case .secureAttention:
-            item.label = "Ctrl+Alt+Del"
-            item.toolTip = "Send Ctrl+Alt+Del"
-            item.image = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: "Send Ctrl+Alt+Del")
-            item.target = self
-            item.action = #selector(sendSecureAttention)
+            return item
+        case .scaling:
+            let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "Scale"
+            item.toolTip = "Show the host display at its actual size or fit it in the window"
+            item.image = NSImage(systemSymbolName: "plus.magnifyingglass", accessibilityDescription: "Scale")
+            item.menu = makeScalingMenu()
+            item.showsIndicator = true
+            return item
+        case .sendKeys:
+            let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "Send Keys"
+            item.toolTip = "Send keys and shortcuts that the Mac keyboard lacks or keeps for itself"
+            item.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: "Send Keys")
+            item.menu = sendKeysToolbarMenu
+            item.showsIndicator = true
+            return item
         case .disconnect:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = "Disconnect"
             item.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: "Disconnect")
             item.target = self
             item.action = #selector(NSWindowController.close)
+            return item
         default:
             return nil
         }
-        return item
     }
+
+    private func makeScalingMenu() -> NSMenu {
+        let menu = NSMenu(title: "Scale")
+        let items: [(String, Selector)] = [
+            ("Actual Size", #selector(showActualSize)),
+            ("Fit in Window", #selector(fitInWindow)),
+            ("Zoom In", #selector(zoomIn)),
+            ("Zoom Out", #selector(zoomOut)),
+        ]
+        for (title, action) in items {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func showActualSize(_ sender: Any?) { videoView.scaling = .zoom(1) }
+    @objc private func fitInWindow(_ sender: Any?) { videoView.scaling = .fit }
+    @objc private func zoomIn(_ sender: Any?) { videoView.zoomIn() }
+    @objc private func zoomOut(_ sender: Any?) { videoView.zoomOut() }
 }
 
 private extension NSToolbarItem.Identifier {
     static let display = NSToolbarItem.Identifier("display")
-    static let secureAttention = NSToolbarItem.Identifier("secureAttention")
+    static let scaling = NSToolbarItem.Identifier("scaling")
+    static let sendKeys = NSToolbarItem.Identifier("sendKeys")
     static let disconnect = NSToolbarItem.Identifier("disconnect")
 }
 

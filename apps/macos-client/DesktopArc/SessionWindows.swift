@@ -1,16 +1,48 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import AppKit
+import Observation
 
-/// Keeps the open session and stream capture windows alive until they close.
+/// A window that shows video, which the View menu scales.
 @MainActor
-final class SessionWindows {
-    private var controllers: [NSWindowController] = []
+protocol VideoWindowController: NSWindowController {
+    var videoView: VideoView { get }
+}
 
-    func connect(to computer: Computer, onSignedIn: @escaping (Computer) -> Void) {
-        let controller = SessionWindowController(computer: computer, onSignedIn: onSignedIn)
+/// Keeps the open session and stream capture windows alive until they
+/// close, and tracks the key one for the Session and View menus.
+@MainActor
+@Observable
+final class SessionWindows: NSObject {
+    @ObservationIgnored private var controllers: [NSWindowController] = []
+    /// The video window the user works in.
+    private(set) var keyVideoWindow: VideoWindowController?
+
+    var keySession: SessionWindowController? {
+        keyVideoWindow as? SessionWindowController
+    }
+
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(windowDidBecomeKey),
+            name: NSWindow.didBecomeKeyNotification,
+            object: nil
+        )
+    }
+
+    @objc private func windowDidBecomeKey(_ notification: Notification) {
+        let window = notification.object as! NSWindow
+        keyVideoWindow = window.windowController as? VideoWindowController
+    }
+
+    /// Opens a session. Sessions of saved computers save the computer after
+    /// each sign-in and change, and Quick Connect sessions once the user adds them.
+    func connect(to computer: Computer, isSaved: Bool, save: @escaping (Computer) -> Void) {
+        let controller = SessionWindowController(computer: computer, isSaved: isSaved, save: save)
         controller.onClose = { [weak self, weak controller] in
-            self?.controllers.removeAll { $0 === controller }
+            self?.windowClosed(controller)
         }
         controllers.append(controller)
         controller.showWindow(nil)
@@ -23,12 +55,19 @@ final class SessionWindows {
         do {
             let controller = try StreamCaptureWindowController(url: url)
             controller.onClose = { [weak self, weak controller] in
-                self?.controllers.removeAll { $0 === controller }
+                self?.windowClosed(controller)
             }
             controllers.append(controller)
             controller.showWindow(nil)
         } catch {
             NSAlert(error: error).runModal()
+        }
+    }
+
+    private func windowClosed(_ controller: NSWindowController?) {
+        controllers.removeAll { $0 === controller }
+        if keyVideoWindow === controller {
+            keyVideoWindow = nil
         }
     }
 }

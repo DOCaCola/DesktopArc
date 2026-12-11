@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import SwiftUI
+
+extension HostMonitorInfo {
+    var title: String {
+        let name = name.isEmpty ? "Display \(index + 1)" : name
+        return "\(name) (\(width) × \(height))"
+    }
+}
+
+/// View and Session menu items for the key video window.
+struct SessionCommands: Commands {
+    let windows: SessionWindows
+
+    var body: some Commands {
+        CommandGroup(after: .toolbar) {
+            let videoView = windows.keyVideoWindow?.videoView
+            Group {
+                Button("Actual Size") { videoView?.scaling = .zoom(1) }
+                Button("Fit in Window") { videoView?.scaling = .fit }
+                Button("Zoom In") { videoView?.zoomIn() }
+                Button("Zoom Out") { videoView?.zoomOut() }
+            }
+            .disabled(videoView == nil)
+            Divider()
+        }
+        CommandMenu("Session") {
+            SessionMenu(session: windows.keySession)
+        }
+    }
+}
+
+private struct SessionMenu: View {
+    let session: SessionWindowController?
+
+    private var state: SessionMenuState? { session?.menuState }
+    private var isStreaming: Bool { state?.isStreaming == true }
+
+    var body: some View {
+        Picker("Display", selection: monitorIndex) {
+            ForEach(state?.monitors ?? [], id: \.index) { monitor in
+                Text(monitor.title).tag(monitor.index)
+            }
+        }
+        .disabled(!isStreaming || (state?.monitors.count ?? 0) < 2)
+        Menu("Send Keys") {
+            ForEach(Array((state?.sendKeys ?? []).enumerated()), id: \.offset) { _, group in
+                Section(group.title) {
+                    ForEach(Array(group.entries.enumerated()), id: \.offset) { _, entry in
+                        Button(entry.title) { session?.send(entry.action) }
+                    }
+                }
+            }
+        }
+        .disabled(!isStreaming)
+        Divider()
+        Picker("Key Layout", selection: keyLayout) {
+            Text("Mac (Control, Option, Command)").tag(KeyboardSettings.Layout.mac)
+            Text("Windows (Ctrl, Win, Alt)").tag(KeyboardSettings.Layout.windows)
+        }
+        .disabled(state?.keyboard == nil)
+        Toggle("Convert Mac Shortcuts", isOn: convertsShortcuts)
+            .disabled(state?.keyboard?.layout != .mac || state?.hostPlatform != .windows)
+        Divider()
+        Button("Add to Computers") { session?.addToComputers() }
+            .disabled(!isStreaming || state?.isSaved != false)
+        Button("Disconnect") { session?.close() }
+            .disabled(session == nil)
+    }
+
+    private var monitorIndex: Binding<UInt32> {
+        Binding(
+            get: { state?.monitorIndex ?? 0 },
+            set: { session?.selectDisplay($0) }
+        )
+    }
+
+    private var keyLayout: Binding<KeyboardSettings.Layout> {
+        Binding(
+            get: { state?.keyboard?.layout ?? .mac },
+            set: { layout in
+                guard let session, var keyboard = session.menuState.keyboard else { return }
+                keyboard.layout = layout
+                session.setKeyboard(keyboard)
+            }
+        )
+    }
+
+    private var convertsShortcuts: Binding<Bool> {
+        Binding(
+            get: { state?.keyboard?.convertsShortcuts ?? false },
+            set: { converts in
+                guard let session, var keyboard = session.menuState.keyboard else { return }
+                keyboard.convertsShortcuts = converts
+                session.setKeyboard(keyboard)
+            }
+        )
+    }
+}
