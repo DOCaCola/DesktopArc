@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
-    ClientConfig, ClientSession, CursorImage, CursorPlacement, SessionDelegate, SessionState, StreamedDisplayInfo,
-    device_fingerprint,
+    ClientConfig, ClientSession, CursorImage, CursorPlacement, LockKeyState, SessionDelegate, SessionState,
+    StreamedDisplayInfo, device_fingerprint,
 };
 use clap::Parser;
 use crossbeam_channel::{RecvTimeoutError, Sender};
@@ -92,6 +92,10 @@ impl SessionDelegate for Printer {
     }
 
     fn on_cursor_position(&self, _position: CursorPlacement) {}
+
+    fn on_lock_keys(&self, state: LockKeyState) {
+        println!("lock keys: caps {}, num {}, scroll {}", state.caps_lock, state.num_lock, state.scroll_lock);
+    }
 
     fn on_error(&self, message: String) {
         println!("host error: {message}");

@@ -17,6 +17,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] Local network advertising on Private and Domain networks, following network changes
 - [x] Install and uninstall steps for the service, firewall rules, SAS policy, and VDD
 - [x] Audit log without content
+- [x] Last lock key report and capture hint for clients that sign in after the agent reported them
 - [x] Access rules on `%ProgramData%\DesktopArc` for SYSTEM and Administrators, and SYSTEM only on the DPAPI key file
 
 ## Decisions made while writing

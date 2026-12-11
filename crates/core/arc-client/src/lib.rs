@@ -323,6 +323,14 @@ pub struct CursorPlacement {
     pub visible: bool,
 }
 
+/// Lock key states of the host, for the Send keys menu, design document 11.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LockKeyState {
+    pub caps_lock: bool,
+    pub num_lock: bool,
+    pub scroll_lock: bool,
+}
+
 /// Receives the session's progress on the session's thread.
 #[uniffi::export(with_foreign)]
 pub trait SessionDelegate: Send + Sync {
@@ -331,6 +339,8 @@ pub trait SessionDelegate: Send + Sync {
     /// The host switched to a shape the client received before.
     fn on_cursor_cached(&self, hash: u64);
     fn on_cursor_position(&self, position: CursorPlacement);
+    /// The host's lock keys, sent after sign-in and whenever one changes.
+    fn on_lock_keys(&self, state: LockKeyState);
     /// The host reported an error that leaves the session running.
     fn on_error(&self, message: String);
 }
@@ -421,6 +431,12 @@ impl ClientSession {
     /// Sends Ctrl+Alt+Del.
     pub fn secure_attention(&self) {
         self.request(Request::SecureAttention);
+    }
+
+    /// Sets the host's Caps Lock to the client's state. Clients call it when
+    /// the session window gains focus, design document 11.
+    pub fn send_focus_caps_lock(&self, caps_lock: bool) {
+        self.request(Request::FocusCapsLock(caps_lock));
     }
 
     /// Asks for a keyframe after the decoder failed. Frames of the display
