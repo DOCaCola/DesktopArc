@@ -79,6 +79,8 @@ final class VideoView: NSView {
     var capturesSystemShortcuts = false {
         didSet { updateSystemShortcutTap() }
     }
+    /// Clicks with one of these modifiers held reach the host as another button.
+    var clickMappings: [ClickMapping] = []
     /// Display index of the shown host display in input records.
     var display: UInt32 = 0
     /// Size of the video in host pixels.
@@ -96,6 +98,9 @@ final class VideoView: NSView {
     private var panAnchor = CGPoint(x: 0.5, y: 0.5)
     private var keyMonitor: Any?
     private var systemShortcutTap: SystemShortcutTap?
+    /// The button that the current press of the left button sends, and the
+    /// modifier that the host does not see while it is down.
+    private var leftPress: (button: UInt16, hiddenModifier: NSEvent.ModifierFlags) = (1, [])
     /// Key codes of the modifier keys the host holds down.
     private var hostModifierKeys: Set<UInt16> = []
     private var trackingArea: NSTrackingArea?
@@ -459,10 +464,10 @@ final class VideoView: NSView {
     }
 
     /// Buttons as numbered in button records: 1 left, 2 right, 3 middle, 4 back, 5 forward.
-    private func sendButton(_ button: UInt16, down: Bool, _ event: NSEvent) {
+    private func sendButton(_ button: UInt16, down: Bool, _ event: NSEvent, hiding hiddenModifier: NSEvent.ModifierFlags = []) {
         guard let session else { return }
         // Clicks such as Ctrl+click and Shift+click depend on the modifiers.
-        syncModifiers(event.modifierFlags, to: session)
+        syncModifiers(event.modifierFlags.subtracting(hiddenModifier), to: session)
         let position = hostPosition(of: event)
         session.sendButton(display: display, button: button, down: down, x: position.x, y: position.y)
     }
@@ -483,10 +488,25 @@ final class VideoView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        sendButton(1, down: true, event)
+        let modifiers = event.modifierFlags.intersection([.control, .option, .command, .shift])
+        let mapping = clickMappings.first { Self.flag(of: $0.modifier) == modifiers }
+        leftPress = mapping.map { ($0.button, Self.flag(of: $0.modifier)) } ?? (1, [])
+        sendButton(leftPress.button, down: true, event, hiding: leftPress.hiddenModifier)
     }
 
-    override func mouseUp(with event: NSEvent) { sendButton(1, down: false, event) }
+    override func mouseUp(with event: NSEvent) {
+        sendButton(leftPress.button, down: false, event, hiding: leftPress.hiddenModifier)
+        leftPress = (1, [])
+    }
+
+    private static func flag(of modifier: ClickModifier) -> NSEvent.ModifierFlags {
+        switch modifier {
+        case .control: .control
+        case .option: .option
+        case .command: .command
+        }
+    }
+
     override func rightMouseDown(with event: NSEvent) { sendButton(2, down: true, event) }
     override func rightMouseUp(with event: NSEvent) { sendButton(2, down: false, event) }
 

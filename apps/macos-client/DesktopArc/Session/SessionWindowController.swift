@@ -344,6 +344,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menuState.keyboard = keyboard
         // The profile depends on the host's platform, and keys reach the host only once video runs.
         session?.setKeyboardProfile(profile: keyboard.profile(host: host.platform))
+        videoView.clickMappings = keyboard.clickMappings ?? []
         menuState.sendKeys = sendKeysMenu(host: host.platform)
         fillSendKeysMenu()
         if computer.isPaired, options.contains(.pairedDevice) {
@@ -519,6 +520,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menuState.keyboard = settings
         computer.keyboard = settings
         session?.setKeyboardProfile(profile: settings.profile(host: hostPlatform))
+        videoView.clickMappings = settings.clickMappings ?? []
         if menuState.isSaved {
             computers.update(computer.id) { $0.keyboard = settings }
         }
