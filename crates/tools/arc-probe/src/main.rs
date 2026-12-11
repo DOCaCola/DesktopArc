@@ -59,7 +59,8 @@ struct Args {
     /// Seconds to stream.
     #[arg(long, default_value_t = 10)]
     seconds: u64,
-    /// File for the received video in Annex B.
+    /// File for the received video, in Annex B for H.264 and HEVC and as an
+    /// OBU stream with temporal delimiters for AV1.
     #[arg(long)]
     output: Option<PathBuf>,
     /// File with the probe's device key, created on first use.
@@ -339,6 +340,11 @@ struct VideoStats {
 
 static VIDEO: OnceLock<Mutex<VideoStats>> = OnceLock::new();
 
+/// The video sink's number for AV1.
+const AV1_SINK_CODEC: u32 = 3;
+/// An OBU of type 2 with its size field set and an empty payload.
+const AV1_TEMPORAL_DELIMITER: [u8; 2] = [0x12, 0x00];
+
 unsafe extern "C" fn on_video(
     _context: *mut c_void,
     _display: u32,
@@ -357,7 +363,10 @@ unsafe extern "C" fn on_video(
     stats.bytes += len as u64;
     stats.codec = codec;
     if let Some(file) = stats.file.as_mut() {
-        if let Err(error) = file.write_all(data) {
+        // The transport drops AV1's temporal delimiters, which mark where each
+        // temporal unit starts in an OBU stream.
+        let delimiter: &[u8] = if codec == AV1_SINK_CODEC { &AV1_TEMPORAL_DELIMITER } else { &[] };
+        if let Err(error) = file.write_all(delimiter).and_then(|()| file.write_all(data)) {
             eprintln!("video file write failed: {error}");
             stats.file = None;
         }
