@@ -64,12 +64,18 @@ final class VideoView: NSView {
     private static let cursorCacheSize = 64
     /// Zoom levels that Zoom In and Zoom Out step through.
     private static let zoomLevels: [CGFloat] = [0.25, 0.33, 0.5, 0.67, 0.75, 1, 1.25, 1.5, 2, 3, 4]
+    /// Pointer motion from events counts only while no mouse reported raw
+    /// counts for this long, so a trackpad works next to a mouse.
+    private static let rawMotionQuietTime = Duration.milliseconds(100)
 
     let presenter = VideoPresenter()
 
     /// Receives input while it is set.
     var session: ClientSession? {
         didSet {
+            if session == nil {
+                setCapturesMouse(false)
+            }
             hostModifierKeys = []
             updateKeyMonitor()
             updateSystemShortcutTap()
@@ -81,6 +87,12 @@ final class VideoView: NSView {
     }
     /// Clicks with one of these modifiers held reach the host as another button.
     var clickMappings: [ClickMapping] = []
+    /// The pointer stays in place and hidden on the Mac, and its motion
+    /// reaches the host as relative counts, for games that turn the view
+    /// with the mouse.
+    private(set) var capturesMouse = false
+    /// Called after the mouse was captured or released.
+    var onMouseCaptureChange: ((Bool) -> Void)?
     /// Display index of the shown host display in input records.
     var display: UInt32 = 0
     /// Size of the video in host pixels.
@@ -118,6 +130,25 @@ final class VideoView: NSView {
     private var cursorShape: CursorShape?
     private var cursorVisible = true
     private var hostCursor = NSCursor.arrow
+    private let rawMouseMotion = RawMouseMotion()
+    /// When a mouse last reported raw counts.
+    private var lastRawMotion: ContinuousClock.Instant?
+    /// Relative motion below one count, kept for the next motion.
+    private var motionRemainder = CGVector.zero
+    /// Turns keys into text while the Mac's input source is an input method,
+    /// as for Japanese or Chinese. Other input sources send keys.
+    private lazy var textInputContext = NSTextInputContext(client: self)
+    private var usesInputMethod = VideoView.inputSourceIsInputMethod
+    /// Text the input method is composing, shown over the video until the
+    /// input method commits it.
+    private var markedText = ""
+    private let markedTextLabel = NSTextField(labelWithString: "")
+    private let markedTextOverlay = OverlayView()
+    /// Keys that went to the input method, whose key-up events stay on the Mac.
+    private var inputMethodKeys: Set<UInt16> = []
+    /// The key event the input method handles at the moment. It reaches the
+    /// host as a key when the input method leaves it alone.
+    private var keyEventForInputMethod: NSEvent?
 
     override init(frame frameRect: NSRect) {
         videoLayerView = VideoLayerView(videoLayer: presenter.layer)
@@ -127,6 +158,18 @@ final class VideoView: NSView {
         layer?.backgroundColor = NSColor.black.cgColor
         addSubview(videoLayerView)
         addSubview(inputTrail)
+        configureMarkedTextOverlay()
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(inputSourceChanged),
+            name: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            object: nil
+        )
+        rawMouseMotion.onMotion = { [weak self] dx, dy in
+            guard let self, capturesMouse else { return }
+            lastRawMotion = .now
+            sendRelativeMotion(dx: dx, dy: dy)
+        }
     }
 
     @available(*, unavailable)
@@ -310,6 +353,9 @@ final class VideoView: NSView {
         }
         switch event.type {
         case .keyDown, .keyUp:
+            if handOverToInputMethod(event) {
+                return true
+            }
             syncModifiers(event.modifierFlags, to: session)
             sendKey(event.keyCode, down: event.type == .keyDown, to: session)
         case .flagsChanged where event.keyCode == Self.capsLockKeyCode:
@@ -328,11 +374,16 @@ final class VideoView: NSView {
 
     /// Runs the menu item for an app shortcut, which uses Control, Option,
     /// and Command together so that the usual shortcuts still reach the host.
+    /// Control-Option-Command-G always releases a captured mouse, also with
+    /// app shortcuts off, so a capture never traps the pointer.
     private func performAppShortcut(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.control, .option, .command, .shift])
-        guard UserDefaults.standard.bool(forKey: AppSettings.appShortcutsInSessions),
-              modifiers == [.control, .option, .command]
-        else {
+        guard modifiers == [.control, .option, .command] else { return false }
+        if capturesMouse, event.charactersIgnoringModifiers == "g" {
+            setCapturesMouse(false)
+            return true
+        }
+        guard UserDefaults.standard.bool(forKey: AppSettings.appShortcutsInSessions) else {
             return false
         }
         return NSApp.mainMenu?.performKeyEquivalent(with: event) == true
@@ -376,6 +427,99 @@ final class VideoView: NSView {
         }
     }
 
+    // MARK: - Text input
+
+    /// The input context exists only while an input method is selected. A
+    /// view with an input context counts as a text field for macOS, which
+    /// then shows its Caps Lock indicator over the video.
+    override var inputContext: NSTextInputContext? {
+        usesInputMethod ? textInputContext : nil
+    }
+
+    private static var inputSourceIsInputMethod: Bool {
+        let source = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+        guard let type = TISGetInputSourceProperty(source, kTISPropertyInputSourceType) else { return false }
+        return Unmanaged<CFString>.fromOpaque(type).takeUnretainedValue() == kTISTypeKeyboardInputMode
+    }
+
+    @objc private func inputSourceChanged(_ notification: Notification) {
+        let usesInputMethod = Self.inputSourceIsInputMethod
+        guard usesInputMethod != self.usesInputMethod else { return }
+        if !usesInputMethod {
+            textInputContext.discardMarkedText()
+            unmarkText()
+            textInputContext.deactivate()
+        }
+        self.usesInputMethod = usesInputMethod
+        if usesInputMethod, window?.isKeyWindow == true, window?.firstResponder === self {
+            textInputContext.activate()
+        }
+    }
+
+    /// Gives a key to the input method while one is selected and returns
+    /// whether it took the key. Shortcuts with Control or Command reach the
+    /// host as keys unless the input method is composing.
+    private func handOverToInputMethod(_ event: NSEvent) -> Bool {
+        if event.type == .keyUp {
+            return inputMethodKeys.remove(event.keyCode) != nil
+        }
+        guard usesInputMethod, !markedText.isEmpty || event.modifierFlags.isDisjoint(with: [.control, .command]) else {
+            return false
+        }
+        inputMethodKeys.insert(event.keyCode)
+        keyEventForInputMethod = event
+        if !textInputContext.handleEvent(event) {
+            sendInputMethodKeyAsKey()
+        }
+        keyEventForInputMethod = nil
+        return true
+    }
+
+    /// Sends the key the input method left alone, such as an arrow key or
+    /// Return with nothing composed. Its key-up follows as usual.
+    private func sendInputMethodKeyAsKey() {
+        guard let event = keyEventForInputMethod, let session else { return }
+        keyEventForInputMethod = nil
+        inputMethodKeys.remove(event.keyCode)
+        syncModifiers(event.modifierFlags, to: session)
+        sendKey(event.keyCode, down: true, to: session)
+    }
+
+    private func configureMarkedTextOverlay() {
+        markedTextLabel.font = .systemFont(ofSize: 18)
+        markedTextLabel.translatesAutoresizingMaskIntoConstraints = false
+        markedTextOverlay.material = .hudWindow
+        markedTextOverlay.state = .active
+        markedTextOverlay.wantsLayer = true
+        markedTextOverlay.layer?.cornerRadius = 8
+        markedTextOverlay.translatesAutoresizingMaskIntoConstraints = false
+        markedTextOverlay.isHidden = true
+        markedTextOverlay.addSubview(markedTextLabel)
+        addSubview(markedTextOverlay)
+        NSLayoutConstraint.activate([
+            markedTextLabel.leadingAnchor.constraint(equalTo: markedTextOverlay.leadingAnchor, constant: 12),
+            markedTextLabel.trailingAnchor.constraint(equalTo: markedTextOverlay.trailingAnchor, constant: -12),
+            markedTextLabel.topAnchor.constraint(equalTo: markedTextOverlay.topAnchor, constant: 6),
+            markedTextLabel.bottomAnchor.constraint(equalTo: markedTextOverlay.bottomAnchor, constant: -6),
+            markedTextOverlay.centerXAnchor.constraint(equalTo: centerXAnchor),
+            markedTextOverlay.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -40),
+        ])
+    }
+
+    private func showMarkedText(_ text: String) {
+        markedText = text
+        markedTextLabel.attributedStringValue = NSAttributedString(
+            string: text,
+            attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue, .font: markedTextLabel.font as Any]
+        )
+        markedTextOverlay.isHidden = text.isEmpty
+    }
+
+    /// Input methods hand over a String or an NSAttributedString.
+    private static func plainText(_ string: Any) -> String {
+        (string as? NSAttributedString)?.string ?? string as! String
+    }
+
     // MARK: - Mouse and trackpad
 
     override func updateTrackingAreas() {
@@ -408,6 +552,10 @@ final class VideoView: NSView {
 
     /// Pans a zoomed video, then sends the pointer's position.
     private func movePointer(_ event: NSEvent) {
+        if capturesMouse {
+            moveCapturedPointer(event)
+            return
+        }
         let point = convert(event.locationInWindow, from: nil)
         if session != nil {
             inputTrail.add(point)
@@ -468,6 +616,50 @@ final class VideoView: NSView {
             CGFloat(0)
         }
         return min(max(anchor + depth * panEdgeSpeed / (videoLength - viewLength), 0), 1)
+    }
+
+    // MARK: - Mouse capture
+
+    /// Captures the mouse while a session runs in the key window, or releases it.
+    func setCapturesMouse(_ captures: Bool) {
+        guard captures != capturesMouse else { return }
+        if captures {
+            guard session != nil, let window, window.isKeyWindow else { return }
+            // The pointer rests over the video, so clicks reach this view.
+            let center = window.convertPoint(toScreen: convert(CGPoint(x: videoRect.midX, y: videoRect.midY), to: nil))
+            let screenHeight = NSScreen.screens[0].frame.maxY
+            CGWarpMouseCursorPosition(CGPoint(x: center.x, y: screenHeight - center.y))
+            CGAssociateMouseAndMouseCursorPosition(0)
+            NSCursor.hide()
+        } else {
+            CGAssociateMouseAndMouseCursorPosition(1)
+            NSCursor.unhide()
+            motionRemainder = .zero
+            lastRawMotion = nil
+        }
+        capturesMouse = captures
+        onMouseCaptureChange?(captures)
+    }
+
+    /// Sends the motion of an event, which macOS has accelerated, only when
+    /// no mouse reports raw counts, as for a trackpad.
+    private func moveCapturedPointer(_ event: NSEvent) {
+        if let lastRawMotion, ContinuousClock.now - lastRawMotion < Self.rawMotionQuietTime {
+            return
+        }
+        sendRelativeMotion(dx: event.deltaX, dy: event.deltaY)
+    }
+
+    private func sendRelativeMotion(dx: CGFloat, dy: CGFloat) {
+        motionRemainder.dx += dx
+        motionRemainder.dy += dy
+        let countsX = motionRemainder.dx.rounded(.towardZero)
+        let countsY = motionRemainder.dy.rounded(.towardZero)
+        motionRemainder.dx -= countsX
+        motionRemainder.dy -= countsY
+        if countsX != 0 || countsY != 0 {
+            session?.sendRelativeMotion(display: display, dx: Int32(countsX), dy: Int32(countsY))
+        }
     }
 
     /// Buttons as numbered in button records: 1 left, 2 right, 3 middle, 4 back, 5 forward.
@@ -570,5 +762,66 @@ final class VideoView: NSView {
         if delta != 0 {
             session.sendWheel(display: display, axis: 0, delta: Int32(delta))
         }
+    }
+}
+
+extension VideoView: @MainActor NSTextInputClient {
+    /// Committed text from the input method, dictation, or the character
+    /// viewer reaches the host as typed characters.
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        keyEventForInputMethod = nil
+        showMarkedText("")
+        let text = Self.plainText(string)
+        if !text.isEmpty {
+            session?.sendText(text: text)
+        }
+    }
+
+    override func doCommand(by selector: Selector) {
+        sendInputMethodKeyAsKey()
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        keyEventForInputMethod = nil
+        showMarkedText(Self.plainText(string))
+    }
+
+    func unmarkText() {
+        showMarkedText("")
+    }
+
+    func selectedRange() -> NSRange {
+        NSRange(location: markedText.utf16.count, length: 0)
+    }
+
+    func markedRange() -> NSRange {
+        markedText.isEmpty ? NSRange(location: NSNotFound, length: 0) : NSRange(location: 0, length: markedText.utf16.count)
+    }
+
+    func hasMarkedText() -> Bool {
+        !markedText.isEmpty
+    }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        let whole = NSRange(location: 0, length: markedText.utf16.count)
+        let clamped = NSIntersectionRange(range, whole)
+        actualRange?.pointee = clamped
+        return NSAttributedString(string: (markedText as NSString).substring(with: clamped))
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        []
+    }
+
+    /// The candidate window opens below the composed text.
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        let rect = markedTextOverlay.isHidden
+            ? CGRect(x: bounds.midX, y: bounds.maxY - 40, width: 0, height: 0)
+            : markedTextOverlay.frame
+        return window?.convertToScreen(convert(rect, to: nil)) ?? .zero
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        NSNotFound
     }
 }

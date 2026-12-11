@@ -627,6 +627,9 @@ private struct ComputerEditor: View {
                 }
                 Section("Sound") {
                     SoundSettingsPickers(settings: $sound)
+                    TextField("Custom sound delay in ms", value: soundDelay, format: .number)
+                        .help("From 0 to 500 ms, for a picture that trails the sound")
+                        .disabled(!sound.playsOnMac)
                 }
                 Section("Keyboard") {
                     Picker("Settings", selection: profileSelection) {
@@ -678,6 +681,8 @@ private struct ComputerEditor: View {
                             Text("Middle click").tag(UInt16?.some(3))
                         }
                     }
+                    Toggle("Capture the mouse when a game asks for it", isOn: capturesMouseAutomatically)
+                        .help("Games that turn the view with the mouse then get its motion. Control-Option-Command-G releases the mouse.")
                     Button("Restore Keyboard and Mouse Defaults") { keyboard = KeyboardSettings() }
                         .disabled(keyboard == KeyboardSettings())
                 }
@@ -735,6 +740,20 @@ private struct ComputerEditor: View {
         Binding(
             get: { keyboard.delaysModifiers ?? true },
             set: { keyboard.delaysModifiers = $0 }
+        )
+    }
+
+    private var capturesMouseAutomatically: Binding<Bool> {
+        Binding(
+            get: { keyboard.capturesMouseAutomatically ?? false },
+            set: { keyboard.capturesMouseAutomatically = $0 }
+        )
+    }
+
+    private var soundDelay: Binding<Int> {
+        Binding(
+            get: { sound.syncDelayMs ?? 0 },
+            set: { sound.syncDelayMs = min(max($0, 0), 500) }
         )
     }
 

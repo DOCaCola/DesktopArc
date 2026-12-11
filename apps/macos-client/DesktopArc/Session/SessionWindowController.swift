@@ -35,6 +35,11 @@ final class SessionMenuState {
     var isObserving = UserDefaults.standard.bool(forKey: AppSettings.startsObserving)
     /// The host takes this session's input, reported after sign-in and on every change.
     var ownsInput = false
+    /// What the host's foreground app does with the cursor, reported after
+    /// sign-in and on every change.
+    var captureHint: CaptureHint?
+    /// The video view sends relative mouse motion.
+    var capturesMouse = false
     /// The host knows this Mac as a paired device, so it can remove that access.
     var isPaired = false
     /// The computer is in the computer list, so sessions save changes to it.
@@ -61,7 +66,7 @@ private enum AutomaticSignIn {
 }
 
 /// A message over the video that leaves all mouse events to the video.
-private final class OverlayView: NSVisualEffectView {
+final class OverlayView: NSVisualEffectView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
@@ -168,6 +173,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         super.init(window: window)
         window.session = self
         videoView.capturesSystemShortcuts = menuState.capturesSystemShortcuts
+        videoView.onMouseCaptureChange = { [weak self] captures in
+            self?.mouseCaptureChanged(captures)
+        }
         window.delegate = self
         configureContent(of: window)
         configureToolbar(of: window)
@@ -265,7 +273,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             keyPath: keyPath,
             deviceName: Host.current().localizedName ?? "Mac",
             pinnedFingerprint: computer.pinnedFingerprint,
-            hevc: menuState.stream.codec != .h264,
+            codec: (menuState.stream.codec ?? .automatic).preference,
             clipboard: menuState.clipboard.options,
             startObserving: menuState.isObserving
         )
@@ -469,6 +477,41 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     fileprivate func showInputOwnership(_ ownsInput: Bool) {
         menuState.ownsInput = ownsInput
         window?.subtitle = ownsInput ? "" : "View only"
+        if ownsInput {
+            captureMouseIfGameAsks()
+        } else {
+            videoView.setCapturesMouse(false)
+        }
+    }
+
+    fileprivate func applyCaptureHint(_ hint: CaptureHint) {
+        Self.logger.notice("Capture hint: capture \(hint.capture), confined \(hint.cursorConfined), hidden \(hint.cursorHidden), full screen \(hint.fullscreenWindow)")
+        let wasAsking = menuState.captureHint?.capture == true
+        menuState.captureHint = hint
+        if hint.capture {
+            captureMouseIfGameAsks()
+        } else if wasAsking, menuState.keyboard?.capturesMouseAutomatically == true {
+            videoView.setCapturesMouse(false)
+        }
+    }
+
+    /// Captures the mouse when the computer's settings let the host's
+    /// foreground app ask for it and the app does.
+    private func captureMouseIfGameAsks() {
+        guard menuState.keyboard?.capturesMouseAutomatically == true,
+              menuState.captureHint?.capture == true,
+              menuState.ownsInput
+        else {
+            return
+        }
+        videoView.setCapturesMouse(true)
+    }
+
+    private func mouseCaptureChanged(_ captures: Bool) {
+        menuState.capturesMouse = captures
+        if captures {
+            showOverlay("Press Control-Option-Command-G to release the mouse", fontSize: 15)
+        }
     }
 
     /// Asks for confirmation and then deletes this Mac's pairing on the host,
@@ -881,7 +924,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     func selectDisplay(_ monitorIndex: UInt32) {
         menuState.monitorIndex = monitorIndex
         displayPopUp.selectItem(withTag: Int(monitorIndex))
-        session?.requestHostDisplay(monitorIndex: monitorIndex)
+        session?.requestHostDisplays(monitorIndexes: [monitorIndex])
     }
 
     @objc private func displayPopUpChanged(_ sender: NSPopUpButton) {
@@ -895,6 +938,33 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             session?.sendKeyCombination(usages: usages)
         case .secureAttention:
             session?.secureAttention()
+        }
+    }
+
+    /// Asks for text and types it on the host as characters, whatever the
+    /// host's keyboard layout. The text field also takes dictation and the
+    /// characters of the Emoji & Symbols viewer.
+    func typeText() {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Type Text on \(computer.name)"
+        alert.informativeText = "The text reaches the remote computer as typed characters."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Type")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return }
+            self?.session?.sendText(text: field.stringValue)
+        }
+    }
+
+    /// Types the Mac's clipboard text on the host, for fields that do not
+    /// take pasted text.
+    func typeClipboardText() {
+        if let text = NSPasteboard.general.string(forType: .string) {
+            session?.sendText(text: text)
         }
     }
 
@@ -985,6 +1055,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             sendFocusCapsLock()
         }
         videoView.updateSystemShortcutTap()
+        captureMouseIfGameAsks()
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -996,6 +1067,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         // while another window had focus.
         videoView.releaseAll()
         videoView.updateSystemShortcutTap()
+        videoView.setCapturesMouse(false)
     }
 
     /// Enters or leaves full screen in the way the settings choose. A window
@@ -1063,9 +1135,14 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Shows the computer's name for a moment at the top of the screen, so
     /// the user sees which computer fills it.
     private func showNameOverlay() {
+        showOverlay(computer.name, fontSize: 24)
+    }
+
+    /// Shows a line of text for a moment at the top of the window.
+    private func showOverlay(_ text: String, fontSize: CGFloat) {
         guard let content = window?.contentView else { return }
-        let label = NSTextField(labelWithString: computer.name)
-        label.font = .systemFont(ofSize: 24, weight: .semibold)
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: fontSize, weight: .semibold)
         label.translatesAutoresizingMaskIntoConstraints = false
         let overlay = OverlayView()
         overlay.material = .hudWindow
@@ -1260,6 +1337,10 @@ private final class SessionEvents: SessionDelegate {
 
     func onInputOwnership(ownsInput: Bool) {
         deliver { $0.showInputOwnership(ownsInput) }
+    }
+
+    func onCaptureHint(hint: CaptureHint) {
+        deliver { $0.applyCaptureHint(hint) }
     }
 
     func onHostLog(name: String, size: UInt64, text: String) {

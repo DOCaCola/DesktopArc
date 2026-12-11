@@ -81,6 +81,9 @@ struct KeyboardSettings: Codable, Hashable {
     /// Option and Command reach the host only with the next key or click, or
     /// as a tap when released on their own. Nil means true.
     var delaysModifiers: Bool?
+    /// Captures the mouse while the host's foreground app asks for relative
+    /// motion, as games do. Nil means false.
+    var capturesMouseAutomatically: Bool?
 
     func layout(host: HostPlatform) -> Platform {
         layout ?? Platform(defaultKeyboardProfile(host: host).layout)
