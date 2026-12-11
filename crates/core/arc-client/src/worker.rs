@@ -1284,6 +1284,7 @@ fn open_link(
         ice_servers: Vec::new(),
         candidate_policy: CandidatePolicy::All,
         proxy: None,
+        port_mapping: false,
     })?;
     signaling.send(Signal::Hello {
         device_key: encode_device_key(key.verifying_key()),

@@ -50,13 +50,16 @@ pub(crate) struct Engine {
     remote_mids: HashMap<String, Mid>,
     pending_offer: Option<SdpPendingOffer>,
     budget: SendBudget,
+    /// Dropping it deletes the router port mapping.
+    _port_mapping: Option<Sender<()>>,
 }
 
 impl Engine {
     pub fn new(
         config: &TransportConfig,
         sockets: HostSockets,
-        servers: usize,
+        gatherers: usize,
+        port_mapping: Option<Sender<()>>,
         events: Sender<TransportEvent>,
     ) -> Result<Engine, TransportError> {
         let now = Instant::now();
@@ -81,7 +84,7 @@ impl Engine {
         Ok(Engine {
             rtc,
             sockets,
-            relays: Relays::new(servers, stream_tx),
+            relays: Relays::new(gatherers, stream_tx),
             streams,
             events,
             channels: HashMap::new(),
@@ -92,6 +95,7 @@ impl Engine {
             remote_mids: HashMap::new(),
             pending_offer: None,
             budget: SendBudget::new(config.initial_bitrate_kbps, now),
+            _port_mapping: port_mapping,
         })
     }
 

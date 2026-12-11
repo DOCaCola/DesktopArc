@@ -502,6 +502,7 @@ impl HostLoop {
             ice_servers: Vec::new(),
             candidate_policy: CandidatePolicy::All,
             proxy: None,
+            port_mapping: false,
         })?;
         let answer = transport.accept_offer(connection.offer_sdp.clone())?;
         let signature = sign_description(&*self.key, PeerRole::Host, &answer)?;

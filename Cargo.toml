@@ -58,7 +58,9 @@ crossbeam-channel = "0.5"
 data-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 if-addrs = "0.13"
+igd-next = "0.18"
 mdns-sd = "0.22"
+netdev = { version = "0.48", default-features = false, features = ["gateway"] }
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 openh264-sys2 = { version = "0.9", default-features = false }
 opus = "0.4"

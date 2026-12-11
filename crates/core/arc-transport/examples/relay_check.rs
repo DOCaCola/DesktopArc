@@ -5,6 +5,9 @@
 //!
 //! cargo run -p arc-transport --example relay_check -- relay \
 //!     'turn:192.0.2.10:3478?transport=udp' user password
+//!
+//! `ARC_PROXY` sets the HTTP proxy, `ARC_PORT_MAPPING` asks the router for
+//! port mappings, and `RUST_LOG` filters the log.
 
 use std::time::{Duration, Instant};
 
@@ -12,6 +15,9 @@ use arc_proto::channel::Channel;
 use arc_transport::{CandidatePolicy, IceServer, Transport, TransportConfig, TransportEvent};
 
 fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
     let mut args = std::env::args().skip(1);
     let policy = match args.next().as_deref() {
         Some("all") => CandidatePolicy::All,
@@ -33,6 +39,7 @@ fn main() {
         initial_bitrate_kbps: 2_000,
         ice_servers,
         candidate_policy: policy,
+        port_mapping: std::env::var_os("ARC_PORT_MAPPING").is_some(),
         proxy: std::env::var("ARC_PROXY").ok(),
     };
     let offerer = Transport::start(config.clone()).expect("first transport");
