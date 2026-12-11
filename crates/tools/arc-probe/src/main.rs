@@ -8,6 +8,7 @@
 //! The password comes from the `ARC_PASSWORD` environment variable, so it
 //! stays out of the command line and the shell history.
 
+use std::f32::consts::TAU;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
@@ -17,12 +18,13 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use arc_client::audio::arc_client_read_audio;
+use arc_client::audio::{arc_client_read_audio, arc_client_write_microphone};
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
     AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientSession, ClipboardData, ClipboardOptions,
-    CodecPreference, CursorImage, CursorPlacement, HostAudioEndpoint, LockKeyState, QualityPreference, SessionDelegate,
-    SessionState, StreamStatistics, StreamedDisplayInfo, VideoSettings, VirtualDisplaySize, device_fingerprint,
+    CodecPreference, CursorImage, CursorPlacement, HostAudioEndpoint, HostMicrophoneCable, LockKeyState,
+    QualityPreference, SessionDelegate, SessionState, StreamStatistics, StreamedDisplayInfo, VideoSettings,
+    VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_TEXT};
 use clap::Parser;
@@ -101,6 +103,11 @@ struct Args {
     /// Prints the end of the host's logs once video runs.
     #[arg(long)]
     host_log: bool,
+    /// Turns the microphone on and sends a quiet 440 Hz tone, mono at 48 kHz
+    /// in 10 ms blocks, while the session takes it. Needs a session that
+    /// owns input and a host with a microphone cable.
+    #[arg(long, conflicts_with = "observe")]
+    microphone: bool,
 }
 
 /// Forwards states to the main thread, prints cursor and clipboard updates,
@@ -200,11 +207,27 @@ impl SessionDelegate for Printer {
         }
     }
 
-    fn on_host_audio_endpoints(&self, endpoints: Vec<HostAudioEndpoint>) {
+    fn on_host_audio_endpoints(
+        &self,
+        endpoints: Vec<HostAudioEndpoint>,
+        microphone_cable: Option<HostMicrophoneCable>,
+    ) {
         for endpoint in endpoints {
             let marker = if endpoint.is_default { " (default)" } else { "" };
             println!("host sound output: {}{marker}, ID {}", endpoint.name, endpoint.id);
         }
+        match microphone_cable {
+            Some(cable) => println!("host microphone cable: {} to {}", cable.render_name, cable.capture_name),
+            None => println!("host microphone cable: none"),
+        }
+    }
+
+    fn on_microphone_sending(&self, sending: bool) {
+        println!("microphone sending: {sending}");
+    }
+
+    fn on_microphone_unavailable(&self, message: String) {
+        println!("microphone unavailable: {message}");
     }
 
     fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>) {
@@ -312,6 +335,10 @@ fn main() -> anyhow::Result<()> {
         })
         .transpose()?
         .map(|file| pull_sound(session.id(), file));
+    let tone = args.microphone.then(|| {
+        session.set_microphone(true);
+        send_tone(session.id())
+    });
     // The session offers the text once it signs in.
     match (&args.clipboard, args.clipboard_on_demand) {
         (Some(_), true) => session.clipboard_types_changed(vec![MIME_TEXT.into()], false),
@@ -457,6 +484,11 @@ fn main() -> anyhow::Result<()> {
         let (blocks, blocks_with_sound, peak) = puller.join().expect("the sound thread does not panic")?;
         println!("sound: {blocks} blocks of 10 ms, {blocks_with_sound} with sound, peak {peak:.3}");
     }
+    if let Some((stop, sender)) = tone {
+        stop.store(true, Ordering::Relaxed);
+        let taken = sender.join().expect("the tone thread does not panic");
+        println!("microphone: the session took {} ms of the tone", taken / 48);
+    }
     if stats.frames == 0 {
         bail!("no video arrived");
     }
@@ -491,6 +523,34 @@ fn pull_sound(session_id: u64, mut file: File) -> (Arc<AtomicBool>, std::thread:
         Ok((blocks, blocks_with_sound, peak))
     });
     (stop, puller)
+}
+
+/// Writes 10 ms of a 440 Hz tone every 10 ms, as an audio input's callback
+/// would, until told to stop. Reports the frames the session took.
+fn send_tone(session_id: u64) -> (Arc<AtomicBool>, std::thread::JoinHandle<usize>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let sender = std::thread::spawn(move || {
+        const FRAMES: usize = 480;
+        let mut block = [0f32; FRAMES];
+        let mut blocks = 0;
+        let mut taken = 0;
+        let start = Instant::now();
+        while !stopped.load(Ordering::Relaxed) {
+            for (index, sample) in block.iter_mut().enumerate() {
+                let frame = (blocks * FRAMES + index) % 48_000;
+                *sample = 0.1 * (TAU * 440.0 * frame as f32 / 48_000.0).sin();
+            }
+            // The block holds FRAMES mono frames.
+            taken += unsafe { arc_client_write_microphone(session_id, block.as_ptr(), FRAMES) };
+            blocks += 1;
+            std::thread::sleep(
+                (start + Duration::from_millis(10 * blocks as u64)).saturating_duration_since(Instant::now()),
+            );
+        }
+        taken
+    });
+    (stop, sender)
 }
 
 /// Moves the pointer from a quarter to three quarters of the width along the middle.
