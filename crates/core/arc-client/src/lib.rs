@@ -461,6 +461,9 @@ pub struct ClientScreenInfo {
     /// strip beside a notch. The same as the screen size without a notch.
     pub fullscreen_width: u32,
     pub fullscreen_height: u32,
+    /// The brightest value the screen shows relative to SDR white, times
+    /// 100, so 100 for an SDR screen.
+    pub hdr_headroom_percent: u32,
 }
 
 /// What the host can do with virtual displays, in the signed-in state.

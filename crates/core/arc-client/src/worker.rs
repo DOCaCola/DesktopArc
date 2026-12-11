@@ -1342,6 +1342,7 @@ fn client_screen(screen: &ClientScreenInfo) -> ClientScreen {
         y: screen.y,
         fullscreen_width_px: screen.fullscreen_width,
         fullscreen_height_px: screen.fullscreen_height,
+        hdr_headroom_percent: screen.hdr_headroom_percent,
     }
 }
 
