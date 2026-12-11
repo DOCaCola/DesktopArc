@@ -3,6 +3,16 @@
 //! Keyboard page (0x07) usages that DesktopArc names in code.
 
 pub const A: u16 = 0x04;
+pub const C: u16 = 0x06;
+pub const F: u16 = 0x09;
+pub const L: u16 = 0x0F;
+pub const P: u16 = 0x13;
+pub const Q: u16 = 0x14;
+pub const S: u16 = 0x16;
+pub const T: u16 = 0x17;
+pub const V: u16 = 0x19;
+pub const X: u16 = 0x1B;
+pub const Y: u16 = 0x1C;
 pub const Z: u16 = 0x1D;
 pub const DIGIT_1: u16 = 0x1E;
 pub const DIGIT_0: u16 = 0x27;
@@ -13,6 +23,7 @@ pub const TAB: u16 = 0x2B;
 pub const SPACE: u16 = 0x2C;
 pub const CAPS_LOCK: u16 = 0x39;
 pub const F1: u16 = 0x3A;
+pub const F4: u16 = 0x3D;
 pub const F12: u16 = 0x45;
 pub const PRINT_SCREEN: u16 = 0x46;
 pub const SCROLL_LOCK: u16 = 0x47;

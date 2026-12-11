@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_identity::DeviceKey;
+use arc_keymap::profile as keymap;
 use crossbeam_channel::Sender;
 
 use crate::input::InputEvent;
@@ -51,6 +52,92 @@ pub fn device_fingerprint(key_path: String) -> Result<String, ClientError> {
 #[uniffi::export]
 pub fn mac_key_usage(key_code: u16, iso_keyboard: bool) -> Option<u16> {
     arc_keymap::macos::usage_for_key_code(key_code, iso_keyboard)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum HostPlatform {
+    Mac,
+    Windows,
+}
+
+impl From<HostPlatform> for keymap::Platform {
+    fn from(platform: HostPlatform) -> keymap::Platform {
+        match platform {
+            HostPlatform::Mac => keymap::Platform::Mac,
+            HostPlatform::Windows => keymap::Platform::Windows,
+        }
+    }
+}
+
+/// Which arrangement of the keys beside the space bar the host sees, design document 11.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum KeyLayout {
+    /// Control, Option, Command from the outside in.
+    Mac,
+    /// Ctrl, Win, Alt from the outside in.
+    Windows,
+}
+
+/// Sends the physical key `from` as the keys `to`, pressed in order. All are HID keyboard usages.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct KeyRemap {
+    pub from: u16,
+    pub to: Vec<u16>,
+}
+
+/// How the session turns the keys from `send_key` into host keys, design document 11.
+/// Remaps apply first, then the layout, then the shortcut conversions.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct KeyboardProfile {
+    pub layout: KeyLayout,
+    /// Converts Mac shortcuts for a Windows host, for example Command+C to
+    /// Ctrl+C. Applies while `layout` is the client's own layout.
+    pub shortcut_conversions: bool,
+    pub remaps: Vec<KeyRemap>,
+}
+
+impl From<KeyboardProfile> for keymap::KeyboardProfile {
+    fn from(profile: KeyboardProfile) -> keymap::KeyboardProfile {
+        keymap::KeyboardProfile {
+            remaps: profile
+                .remaps
+                .into_iter()
+                .map(|remap| keymap::KeyRemap { from: remap.from, to: remap.to })
+                .collect(),
+            layout: profile.layout.into(),
+            shortcut_conversions: profile.shortcut_conversions,
+        }
+    }
+}
+
+impl From<KeyLayout> for keymap::KeyLayout {
+    fn from(layout: KeyLayout) -> keymap::KeyLayout {
+        match layout {
+            KeyLayout::Mac => keymap::KeyLayout::Mac,
+            KeyLayout::Windows => keymap::KeyLayout::Windows,
+        }
+    }
+}
+
+impl From<keymap::KeyLayout> for KeyLayout {
+    fn from(layout: keymap::KeyLayout) -> KeyLayout {
+        match layout {
+            keymap::KeyLayout::Mac => KeyLayout::Mac,
+            keymap::KeyLayout::Windows => KeyLayout::Windows,
+        }
+    }
+}
+
+/// The profile a session uses until the client sets one. It keeps the
+/// client's own layout and converts shortcuts when the host runs the other platform.
+#[uniffi::export]
+pub fn default_keyboard_profile(host: HostPlatform) -> KeyboardProfile {
+    let profile = keymap::KeyboardProfile::default_for(worker::client_platform(), host.into());
+    KeyboardProfile {
+        layout: profile.layout.into(),
+        shortcut_conversions: profile.shortcut_conversions,
+        remaps: Vec::new(),
+    }
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -87,6 +174,7 @@ pub enum AccessRole {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct HostIdentity {
     pub name: String,
+    pub platform: HostPlatform,
     /// Hex form, which the client stores as the pin.
     pub fingerprint: String,
     /// Ten groups of four hex digits, the form the host shows for comparison.
@@ -242,9 +330,16 @@ impl ClientSession {
         self.request(Request::HostDisplay(monitor_index));
     }
 
-    /// A key of the HID keyboard page (0x07) went down or up.
+    /// A key of the HID keyboard page (0x07) went down or up. The session's
+    /// keyboard profile decides which keys the host receives.
     pub fn send_key(&self, usage: u16, down: bool) {
         self.request(Request::Input(InputEvent::Key { usage, down }));
+    }
+
+    /// Replaces the keyboard profile. Keys held down at the time come up as
+    /// the host keys they went down as.
+    pub fn set_keyboard_profile(&self, profile: KeyboardProfile) {
+        self.request(Request::KeyboardProfile(profile.into()));
     }
 
     /// Moves the host pointer to a position from 0 to 65535 across and down the display.
