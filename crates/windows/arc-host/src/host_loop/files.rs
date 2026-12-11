@@ -25,7 +25,7 @@ use crate::user_helper::UserNotice;
 impl HostLoop {
     /// A message from the client's files channel.
     pub(super) fn files_from_client(&mut self, data: Vec<u8>) {
-        if self.user_ready {
+        if self.user_session.is_some() {
             self.user.send(UserCommand::Files(data));
             return;
         }
@@ -93,12 +93,13 @@ impl HostLoop {
         match notice {
             UserNotice::Started(ready) => {
                 tracing::info!(session = ready.session_id, pid = ready.process_id, "user helper ready");
-                self.user_ready = true;
+                self.user_session = Some(ready.session_id);
                 self.send_file_policy();
             }
             UserNotice::Stopped => {
-                self.user_ready = false;
+                self.user_session = None;
                 self.cancel_helper_transfers();
+                self.approval_helper_stopped();
             }
             UserNotice::Event(UserEvent::Files(data)) => {
                 if let Some(session) = &self.session {
@@ -108,6 +109,7 @@ impl HostLoop {
             UserNotice::Event(UserEvent::Report(report)) => self.transfer_report(report),
             UserNotice::Event(UserEvent::SharedFiles(list)) => self.agent.send(AgentCommand::ClipboardFileList(list)),
             UserNotice::Event(UserEvent::CopiedFiles(files)) => self.copied_files(files),
+            UserNotice::Event(UserEvent::ApprovalReply(reply)) => self.approval_reply(reply),
             UserNotice::Event(UserEvent::Ready(_)) => {}
         }
     }

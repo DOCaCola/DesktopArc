@@ -13,9 +13,13 @@
 //!
 //! The helper also watches the clipboard for copied files, which it lists
 //! for the agent's clipboard offer and serves to the client on request.
+//!
+//! Attended requests from clients appear in a dialog of the helper, since
+//! it runs on the desktop of the person the request asks.
 
 #![windows_subsystem = "windows"]
 
+mod approval;
 mod clipboard;
 mod send_to;
 
@@ -32,8 +36,8 @@ use arc_proto::framing::{read_message, write_message};
 use arc_proto::v1::user_command::Body as Command;
 use arc_proto::v1::user_event::Body as Event;
 use arc_proto::v1::{
-    ClipboardFileList, ClipboardFiles, FileRefusal, FileTransferReport, FileTransferStage, SendFilesReply,
-    SendFilesRequest, UserCommand, UserEvent, UserFilePolicy, UserReady,
+    ApprovalReply, ClipboardFileList, ClipboardFiles, FileRefusal, FileTransferReport, FileTransferStage,
+    SendFilesReply, SendFilesRequest, UserCommand, UserEvent, UserFilePolicy, UserReady,
 };
 use clap::{Parser, Subcommand};
 use crossbeam_channel::{Receiver, Sender, select};
@@ -46,6 +50,7 @@ use windows::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_LocalAppData, KF_FL
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
 use windows::core::{GUID, HSTRING};
 
+use crate::approval::ApprovalDialog;
 use crate::send_to::SendTo;
 
 #[derive(Parser, Debug)]
@@ -118,8 +123,15 @@ fn serve(command_pipe: &str, event_pipe: &str, service_pid: u32) -> anyhow::Resu
     let commands = read_commands(commands);
     let requests = serve_send_requests(send_pipe);
     let copies = clipboard::watch().context("the clipboard watcher")?;
-    let mut helper =
-        Helper { folder, transfers: FileTransfers::new(not_allowed_yet()), events, send_to: SendTo::new()? };
+    let (approval_replies, replies) = crossbeam_channel::unbounded();
+    let mut helper = Helper {
+        folder,
+        transfers: FileTransfers::new(not_allowed_yet()),
+        events,
+        send_to: SendTo::new()?,
+        approval: None,
+        approval_replies,
+    };
     helper.send(Event::Ready(UserReady { session_id, process_id: std::process::id() }))?;
     loop {
         select! {
@@ -140,6 +152,11 @@ fn serve(command_pipe: &str, event_pipe: &str, service_pid: u32) -> anyhow::Resu
             recv(copies) -> files => {
                 if let Ok(files) = files {
                     helper.send(Event::CopiedFiles(files))?;
+                }
+            },
+            recv(replies) -> reply => {
+                if let Ok(reply) = reply {
+                    helper.approval_replied(reply)?;
                 }
             }
         }
@@ -258,6 +275,9 @@ struct Helper {
     transfers: FileTransfers,
     events: File,
     send_to: SendTo,
+    /// The open dialog of an attended request.
+    approval: Option<ApprovalDialog>,
+    approval_replies: Sender<ApprovalReply>,
 }
 
 impl Helper {
@@ -272,6 +292,18 @@ impl Helper {
                 self.transfers.set_policy(receive_policy(policy, &self.folder));
             }
             Command::ShareFiles(files) => self.share_files(files)?,
+            Command::AskApproval(prompt) => {
+                tracing::info!(request = prompt.request, control = prompt.control, "attended request shown");
+                if let Some(previous) = self.approval.take() {
+                    previous.close();
+                }
+                self.approval = Some(approval::show(prompt, self.approval_replies.clone())?);
+            }
+            Command::CloseApproval(request) => {
+                if let Some(dialog) = self.approval.take_if(|dialog| dialog.request == request) {
+                    dialog.close();
+                }
+            }
             Command::Files(data) => match self.transfers.peer_message(&data) {
                 Ok(events) => self.forward(events)?,
                 Err(error) => tracing::warn!(%error, "a files channel message does not decode"),
@@ -304,6 +336,15 @@ impl Helper {
             }
             Err(error) => Ok(error.to_string()),
         }
+    }
+
+    /// The person at the console chose in the dialog of the open request.
+    fn approval_replied(&mut self, reply: ApprovalReply) -> anyhow::Result<()> {
+        if self.approval.take_if(|dialog| dialog.request == reply.request).is_none() {
+            return Ok(());
+        }
+        tracing::info!(request = reply.request, choice = ?reply.choice(), "attended request answered");
+        self.send(Event::ApprovalReply(reply))
     }
 
     /// Lists the files the host user copied for the agent's clipboard offer.
