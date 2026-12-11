@@ -88,11 +88,21 @@ pub struct ClipboardSync {
     incoming: Option<IncomingTransfer>,
     /// The latest remote offer while receiving is off, for [`ClipboardSync::accept_held_remote`].
     held: Option<ClipboardOffer>,
+    /// Formats the remote clipboard holds as far as this side knows, from
+    /// this side's last offer or from the data of the remote side's last offer.
+    remote_holds: Vec<(String, Vec<u8>)>,
 }
 
 impl ClipboardSync {
     pub fn new(settings: ClipboardSettings) -> ClipboardSync {
-        ClipboardSync { settings, next_sequence: 1, outgoing: None, incoming: None, held: None }
+        ClipboardSync {
+            settings,
+            next_sequence: 1,
+            outgoing: None,
+            incoming: None,
+            held: None,
+            remote_holds: Vec::new(),
+        }
     }
 
     pub fn set_settings(&mut self, settings: ClipboardSettings) {
@@ -101,9 +111,15 @@ impl ClipboardSync {
 
     /// The local clipboard changed. The platform layer skips changes it made
     /// itself when it placed remote formats, so they never echo back.
+    /// Content the remote clipboard already holds is skipped too. Another
+    /// clipboard tool that copies between the same two computers puts it
+    /// there, and offering it again would start a loop between both tools.
     pub fn local_changed(&mut self, content: LocalContent) -> Vec<SyncAction> {
         if !self.settings.send {
             self.outgoing = None;
+            return Vec::new();
+        }
+        if !content.formats.is_empty() && content.formats.iter().all(|format| self.remote_holds.contains(format)) {
             return Vec::new();
         }
         self.send_local(content)
@@ -128,6 +144,7 @@ impl ClipboardSync {
         let offered =
             formats.iter().map(|(mime, data)| ClipboardFormat { mime: mime.clone(), size: data.len() as u64 });
         let offer = self.next_offer(offered.collect(), content.sensitive, false);
+        self.remote_holds = formats.clone();
         self.outgoing =
             Some((offer.sequence, Outgoing::Content(LocalContent { formats, sensitive: content.sensitive })));
         vec![send(Body::Offer(offer))]
@@ -142,6 +159,7 @@ impl ClipboardSync {
         }
         let offered = mimes.iter().map(|mime| ClipboardFormat { mime: mime.clone(), size: 0 }).collect();
         let offer = self.next_offer(offered, sensitive, true);
+        self.remote_holds.clear();
         self.outgoing = Some((offer.sequence, Outgoing::OnDemand(mimes)));
         vec![send(Body::Offer(offer))]
     }
@@ -197,6 +215,7 @@ impl ClipboardSync {
     pub fn reset(&mut self) -> Vec<SyncAction> {
         self.outgoing = None;
         self.held = None;
+        self.remote_holds.clear();
         self.cancel_incoming()
     }
 
@@ -219,6 +238,7 @@ impl ClipboardSync {
 
     fn remote_offer(&mut self, offer: ClipboardOffer) -> Vec<SyncAction> {
         let mut actions = self.cancel_incoming();
+        self.remote_holds.clear();
         if self.settings.receive {
             self.held = None;
             actions.extend(self.place(offer));
@@ -310,6 +330,7 @@ impl ClipboardSync {
             return self.cancel_incoming_with_notice();
         }
         format.complete = true;
+        self.remote_holds.push((chunk.mime.clone(), format.data.clone()));
         vec![SyncAction::FormatReady { sequence: chunk.sequence, mime: chunk.mime, data: format.data.clone() }]
     }
 
@@ -454,5 +475,22 @@ mod tests {
             vec![SyncAction::FormatReady { sequence: 1, mime: MIME_TEXT.into(), data: b"host".to_vec() }]
         );
         assert!(client.accept_held_remote().is_empty());
+    }
+
+    #[test]
+    fn content_the_remote_side_holds_is_not_offered_again() {
+        let mut mac = ClipboardSync::new(settings());
+        let mut windows = ClipboardSync::new(settings());
+        let (request, _) = deliver(mac.local_changed(text(b"copied")), &mut windows);
+        let (chunks, _) = deliver(request, &mut mac);
+        deliver(chunks, &mut windows);
+
+        // Another clipboard tool copies the same text back on either side.
+        assert!(mac.local_changed(text(b"copied")).is_empty());
+        assert!(windows.local_changed(text(b"copied")).is_empty());
+
+        // Once the remote side offered something else, the text goes out again.
+        deliver(windows.local_changed(text(b"other")), &mut mac);
+        assert!(!mac.local_changed(text(b"copied")).is_empty());
     }
 }
