@@ -485,6 +485,17 @@ pub struct VirtualDisplayOffer {
     pub default_scale_percent: u32,
 }
 
+/// Why a host offers no virtual displays, design document 03.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum VirtualDisplayAbsence {
+    /// The virtual display driver is not installed on the host.
+    NotInstalled,
+    /// The host settings turn virtual displays off.
+    TurnedOff,
+    /// The host could not query its virtual display driver.
+    DriverFailed,
+}
+
 /// A virtual display of a chosen size, design document 03.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct VirtualDisplaySize {
@@ -609,6 +620,8 @@ pub enum SessionState {
         mac_addresses: Vec<String>,
         /// None when the host has no virtual display driver or has it turned off.
         virtual_display: Option<VirtualDisplayOffer>,
+        /// Why `virtual_display` is None, when the host says.
+        virtual_display_absence: Option<VirtualDisplayAbsence>,
         /// The host injects pen input from `ClientSession::send_pen`. Clients
         /// send pens to other hosts as a mouse.
         pen_input: bool,

@@ -6,7 +6,7 @@ DesktopArc uses the Virtual Display Driver (VDD) from the VirtualDrivers project
 
 DesktopArc installs the upstream signed package unmodified. Any change to the driver binary or its INF would break the signature.
 
-Virtual displays are an optional host component. The installer selects VDD by default, the user can deselect it, and the host settings add or remove it later. A Windows host without VDD offers host displays mode only ([01 Scope and requirements](01-scope-and-requirements.md)).
+Virtual displays are an optional host component. The installer selects VDD by default, the user can deselect it, and the host settings add or remove it later. A Windows host without VDD offers host displays mode only ([01 Scope and requirements](01-scope-and-requirements.md)). Its display offer names the reason, which is a driver that is not installed, the host setting `virtual_displays` turned off, or a driver that did not answer, and a client that asked for a virtual display tells its user why the session shows the host's monitors.
 
 This document covers Windows hosts. Mac hosts create virtual displays without a driver, as described in [08 macOS host](08-macos-host.md).
 

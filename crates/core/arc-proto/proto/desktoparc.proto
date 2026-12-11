@@ -48,6 +48,18 @@ enum DisplayMode {
   DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY = 3;
 }
 
+// Why a host offers no virtual displays, design document 03.
+enum VirtualDisplayAbsence {
+  // The host offers virtual displays.
+  VIRTUAL_DISPLAY_ABSENCE_UNSPECIFIED = 0;
+  // The virtual display driver is not installed.
+  VIRTUAL_DISPLAY_ABSENCE_NOT_INSTALLED = 1;
+  // The host settings turn virtual displays off.
+  VIRTUAL_DISPLAY_ABSENCE_TURNED_OFF = 2;
+  // The host could not query the driver.
+  VIRTUAL_DISPLAY_ABSENCE_DRIVER_FAILED = 3;
+}
+
 enum VirtualDisplaySizing {
   VIRTUAL_DISPLAY_SIZING_UNSPECIFIED = 0;
   VIRTUAL_DISPLAY_SIZING_MATCHED = 1;
@@ -235,6 +247,7 @@ message DisplayOffer {
   uint32 max_virtual_width = 4;
   uint32 max_virtual_height = 5;
   uint32 default_scale_percent = 6;
+  VirtualDisplayAbsence virtual_display_absence = 7;
 }
 
 message VirtualDisplaySpec {

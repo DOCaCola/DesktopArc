@@ -619,14 +619,15 @@ fn main() -> anyhow::Result<()> {
                 monitors,
                 mac_addresses,
                 virtual_display,
+                virtual_display_absence,
                 pen_input,
                 gamepad_input,
                 host_chooses_codec,
             } => {
                 println!("signed in as {account} ({role:?}), Wake-on-LAN addresses {mac_addresses:?}");
                 println!(
-                    "virtual displays: {virtual_display:?}, pen input: {pen_input}, controllers: {gamepad_input}, \
-                     host chooses codec: {host_chooses_codec}"
+                    "virtual displays: {virtual_display:?} {virtual_display_absence:?}, pen input: {pen_input}, \
+                     controllers: {gamepad_input}, host chooses codec: {host_chooses_codec}"
                 );
                 for monitor in &monitors {
                     println!(

@@ -544,7 +544,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             Self.logger.notice("The host asks the person signed in there")
             signInModel?.isAwaitingAnswer = true
         case .signedIn(
-            _, _, let monitors, let macAddresses, let virtualDisplay, let penInput, let gamepadInput, let hostChoosesCodec
+            _, _, let monitors, let macAddresses, let virtualDisplay, let virtualDisplayAbsence, let penInput,
+            let gamepadInput, let hostChoosesCodec
         ):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
             if let signInModel, menuState.isSaved, !signInModel.isAsking {
@@ -563,6 +564,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             menuState.hostTakesGameControllers = gamepadInput
             menuState.hostChoosesCodec = hostChoosesCodec
             showMonitors(monitors)
+            if menuState.display.mode == .virtualDisplay, let virtualDisplayAbsence {
+                showMessage(Self.explanation(of: virtualDisplayAbsence))
+            }
         case .streaming(let displays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
             guard !displays.isEmpty else { return }
@@ -1575,6 +1579,18 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             requestVirtualDisplay()
         } else if menuState.showsVirtualDisplay {
             showMonitors(menuState.monitors)
+        }
+    }
+
+    /// Why a session that asked for a virtual display shows the host's monitors.
+    private static func explanation(of absence: VirtualDisplayAbsence) -> String {
+        switch absence {
+        case .notInstalled:
+            "The remote computer has no virtual display driver, so the session shows its monitors."
+        case .turnedOff:
+            "The remote computer's settings turn virtual displays off, so the session shows its monitors."
+        case .driverFailed:
+            "The virtual display driver of the remote computer did not answer, so the session shows its monitors."
         }
     }
 

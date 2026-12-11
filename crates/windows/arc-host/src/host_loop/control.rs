@@ -20,7 +20,7 @@ use arc_proto::v1::{
     AgentError, AgentReady, ClipboardMessage, ControlMessage, DisplayMode, DisplayOffer, EncoderStatistics, ErrorCode,
     ErrorReport, HostLogTail, HostStatistics, InputRecords, LocalRestoreShortcut, ParticipantPointer, PauseCapture,
     PresencePointer, RequestKeyframe, Role, SessionEndReason, SessionEndWarning, StartAudio, StartMicrophone,
-    StreamSettings, VideoPause, clipboard_message,
+    StreamSettings, VideoPause, VirtualDisplayAbsence, clipboard_message,
 };
 use arc_session::bandwidth::{desired_kbps, per_display_kbps, session_target_kbps};
 use arc_session::signaling::{ByeReason, Signal};
@@ -444,9 +444,9 @@ impl HostLoop {
         self.agent.send(Command::LocalRestoreShortcut(LocalRestoreShortcut {
             virtual_keys: self.config.restore_shortcut.clone(),
         }));
-        let virtual_available = self.vdd_device().is_some();
+        let absence = self.vdd_device().err();
         let mut modes = vec![DisplayMode::HostDisplays as i32];
-        if virtual_available {
+        if absence.is_none() {
             modes.push(DisplayMode::VirtualDisplaysOnly as i32);
         }
         self.send_to(
@@ -454,10 +454,11 @@ impl HostLoop {
             Body::DisplayOffer(DisplayOffer {
                 modes,
                 monitors: self.monitors.clone(),
-                max_virtual_displays: u32::from(virtual_available),
+                max_virtual_displays: u32::from(absence.is_none()),
                 max_virtual_width: MAX_VIRTUAL_WIDTH,
                 max_virtual_height: MAX_VIRTUAL_HEIGHT,
                 default_scale_percent: 100,
+                virtual_display_absence: absence.unwrap_or(VirtualDisplayAbsence::Unspecified) as i32,
             }),
         );
         if let Some(keys) = &self.lock_keys {
