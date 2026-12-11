@@ -40,9 +40,20 @@ Every session signs in on the host after the encrypted channel opens and before 
 | --- | --- |
 | Host account credentials | Default. Windows hosts verify them with `LogonUser` and Mac hosts through Open Directory, both over the encrypted control channel, and both refuse accounts with empty passwords |
 | Paired device | A client device the host owner approved earlier, proven by a signature over a host challenge, optionally with a PIN |
-| Attended approval | Support links. The person at the host approves, and the session starts view-only |
+| Attended approval | The person signed in at the host approves the request in a dialog. Support links start view-only, and a direct request gets the access the person allows |
 
 Failed attempts are rate limited per client key and per source address, and repeated failures lock the method for a cool-down period.
+
+### Asking the person at the host
+
+A client without an account on the host can ask the person signed in there to allow the session, for example to help a family member. The client's sign-in sheet offers it as Ask to Share Screen when the host's hello lists attended approval.
+
+- The request names the asking person, as their client account names them, and asks either to control the host or only to watch it. The host shows a dialog on the console session's desktop with that name, the client's device name from its hello, the short form of the client's key fingerprint, and what the request asks for.
+- The person allows or declines. A request for control can also be allowed for watching only. The session gets the controller role or the viewer role, never the owner role, and the method never pairs the device.
+- The dialog closes after 60 seconds without an answer, which the client gets as a decline. The host shows one request at a time and declines others while one is open.
+- No one signed in at the console, or a locked console, ends the request with its own failure, no one present, since there is no one to ask.
+- A decline counts toward the rate limit, so a client cannot keep bringing up the dialog. The audit log records each request with the asking name, the device, and the answer.
+- The method is a host setting, on by default, because the person at the host decides each request. A resumed session needs no new approval, since the resume token carries the role.
 
 A failed sign-in tells the client why it failed, without revealing anything about the host's accounts. Wrong passwords, unknown user names, and locked, disabled, or restricted accounts all get the same answer, wrong credentials, because the operating system reports these account states whatever the password. An expired password or one that has to be changed first gets its own answer, because Windows reports it only after the password checked out. The other answers are an empty password, too many attempts with the time until the method unlocks, a disabled sign-in method, a device without a pairing or with a failed proof, an expired resume token, and an error on the host. The host log keeps the operating system's detail.
 

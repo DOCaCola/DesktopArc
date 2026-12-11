@@ -136,6 +136,7 @@ message SignIn {
     HostAccountCredentials host_account = 1;
     PairedDeviceProof paired_device = 2;
     string resume_token = 3;
+    AttendedRequest attended = 4;
   }
 }
 
@@ -150,6 +151,16 @@ message HostAccountCredentials {
 message PairedDeviceProof {
   // ECDSA P-256 signature in DER over the challenge from SignInChallenge.
   bytes signature = 1;
+}
+
+// Asks the person signed in at the host to allow the session, design
+// document 06. The host shows the request with the client's device name
+// from its hello, and answers once the person decides or after 60 seconds.
+message AttendedRequest {
+  // The name of the person asking, as their client account names them.
+  string requester_name = 1;
+  // Asks to control the host. Otherwise the session may only watch.
+  bool control = 2;
 }
 
 // Sent by the host right after its hello, for paired-device sign-in.
@@ -178,6 +189,10 @@ enum SignInFailure {
   // Someone used the host's own keyboard or mouse within the time the host
   // settings name, and the host refuses new sessions meanwhile.
   SIGN_IN_FAILURE_COMPUTER_IN_USE = 9;
+  // The person at the host declined the request, or did not answer in time.
+  SIGN_IN_FAILURE_DECLINED = 10;
+  // No one is signed in at the host to ask, or the host's screen is locked.
+  SIGN_IN_FAILURE_NO_ONE_PRESENT = 11;
 }
 
 message SignInResult {

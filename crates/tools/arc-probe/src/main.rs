@@ -42,8 +42,15 @@ struct Args {
     port: u16,
     /// Account on the host, whose password comes from ARC_PASSWORD. Without
     /// it the probe signs in as a paired device.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "ask")]
     user: Option<String>,
+    /// Asks the person signed in at the host to allow the session, naming
+    /// the asker with this name, and waits up to 70 seconds for the answer.
+    #[arg(long)]
+    ask: Option<String>,
+    /// Asks only to watch the host with --ask.
+    #[arg(long, requires = "ask")]
+    ask_view_only: bool,
     /// Indexes of the host monitors to stream, repeated for several.
     #[arg(long = "monitor", default_values_t = [0])]
     monitors: Vec<u32>,
@@ -432,9 +439,11 @@ fn main() -> anyhow::Result<()> {
     let mut resume_at: Option<Instant> = None;
     let mut first_display = 0;
     let mut leaving = false;
+    // Grows while the person at the host decides on an attended request.
+    let mut step_timeout = STEP_TIMEOUT;
     let outcome = loop {
         let next = [stop_at, drop_at, pause_at, resume_at].into_iter().flatten().min();
-        let wait = next.map_or(STEP_TIMEOUT, |at| at.saturating_duration_since(Instant::now()));
+        let wait = next.map_or(step_timeout, |at| at.saturating_duration_since(Instant::now()));
         let state = match states.recv_timeout(wait) {
             Ok(state) => state,
             Err(RecvTimeoutError::Timeout) if drop_at.is_some_and(|at| at <= Instant::now()) => {
@@ -472,10 +481,15 @@ fn main() -> anyhow::Result<()> {
                     println!("first use, fingerprint {}", host.fingerprint_display);
                     println!("pin with --pin {}", host.fingerprint);
                 }
-                match &args.user {
-                    Some(user) => session.sign_in(user.clone(), password.clone(), false),
-                    None => session.sign_in_paired_device(),
+                match (&args.user, &args.ask) {
+                    (Some(user), _) => session.sign_in(user.clone(), password.clone(), false),
+                    (None, Some(name)) => session.sign_in_attended(name.clone(), !args.ask_view_only),
+                    (None, None) => session.sign_in_paired_device(),
                 }
+            }
+            SessionState::AwaitingApproval => {
+                println!("waiting for the person at the host to answer");
+                step_timeout = Duration::from_secs(70);
             }
             SessionState::SignInFailed { failure, message, retry_after_seconds } => {
                 session.disconnect();

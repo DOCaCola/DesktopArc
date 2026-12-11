@@ -39,6 +39,8 @@ pub struct HostInfo {
 pub enum SessionState {
     AwaitingHello,
     AwaitingSignIn,
+    /// The person at the host decides on an attended request, design document 06.
+    AwaitingApproval,
     SignedIn,
     Ended,
 }
@@ -49,6 +51,7 @@ pub enum SignInKind {
     HostAccount,
     PairedDevice,
     ResumeToken,
+    AttendedApproval,
 }
 
 /// Host-wide sign-in state that every session shares.
@@ -63,6 +66,30 @@ pub struct SignInServices<'a> {
     /// Someone uses the host's own keyboard or mouse, and the host refuses
     /// new sessions meanwhile. A resuming session continues.
     pub computer_in_use: bool,
+}
+
+/// A client asks the person signed in at the host to allow its session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApprovalRequest {
+    /// The asking person's name, as their client account names them.
+    pub requester_name: String,
+    /// The client's device name from its hello.
+    pub device_name: String,
+    pub fingerprint: Fingerprint,
+    /// The client asks to control the host, otherwise only to watch.
+    pub control: bool,
+}
+
+/// How the person at the host answered an attended request.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ApprovalAnswer {
+    /// The person allowed the session. `control` grants control when the
+    /// client asked for it, and `account` names the console session's user.
+    Allowed { control: bool, account: String },
+    /// The person declined, or did not answer in time.
+    Declined(String),
+    /// No one is signed in at the console, or it is locked.
+    NoOnePresent,
 }
 
 /// What the host has to do after a control message.
@@ -81,6 +108,10 @@ pub enum HostAction {
         kind: SignInKind,
         reason: String,
     },
+    /// Show the request to the person at the host and pass their answer to
+    /// `HostSession::approval_answered`. The host closes the request after 60
+    /// seconds as declined, and when the session ends.
+    AskApproval(ApprovalRequest),
     DisplayRequest(DisplayRequest),
     StreamSettings(StreamSettings),
     /// The client gave up input, so held keys and buttons must be released.
@@ -116,6 +147,8 @@ pub struct HostSession {
     resume_token: Option<String>,
     /// When the first sign-in of this session happened, carried across resumes.
     signed_in_at: Option<Instant>,
+    /// The client of an attended request asked for control.
+    approval_control: bool,
 }
 
 impl HostSession {
@@ -141,6 +174,7 @@ impl HostSession {
             owns_input: false,
             resume_token: None,
             signed_in_at: None,
+            approval_control: false,
         }
     }
 
@@ -250,6 +284,9 @@ impl HostSession {
             }
             // A resume token continues a session that already signed in with an enabled method.
             Method::ResumeToken(_) => (SignInKind::ResumeToken, true),
+            Method::Attended(_) => {
+                (SignInKind::AttendedApproval, self.info.sign_in_methods.contains(&SignInMethod::AttendedApproval))
+            }
         };
         if !enabled {
             let reason = "this sign-in method is turned off on the host";
@@ -268,12 +305,14 @@ impl HostSession {
                 HostAction::SignInFailed { kind, reason: "locked".into() },
             ];
         }
-        if services.computer_in_use && kind != SignInKind::ResumeToken {
+        // The person using the host computer is the one an attended request asks.
+        if services.computer_in_use && !matches!(kind, SignInKind::ResumeToken | SignInKind::AttendedApproval) {
             let reason = "someone is using the host computer";
             return self.reject(kind, (SignInFailure::ComputerInUse, reason.into()), false, services);
         }
         let now = services.now;
         let outcome = match method {
+            Method::Attended(request) => return self.ask_approval(request.requester_name, request.control),
             Method::HostAccount(credentials) => self
                 .host_account(&credentials.user_name, &credentials.password, credentials.pair_device, services)
                 .map(|account| (account, now)),
@@ -328,6 +367,41 @@ impl HostSession {
         arc_identity::verify_challenge(&self.client_key, &self.host_fingerprint, &self.challenge, signature)
             .map_err(|_| (SignInFailure::NotPaired, "the device proof is invalid".to_string()))?;
         Ok(VerifiedAccount { name: device.account.clone(), role })
+    }
+
+    fn ask_approval(&mut self, requester_name: String, control: bool) -> Vec<HostAction> {
+        self.state = SessionState::AwaitingApproval;
+        self.approval_control = control;
+        let device_name = self.client_hello.as_ref().map(|hello| hello.device_name.clone()).unwrap_or_default();
+        vec![HostAction::AskApproval(ApprovalRequest {
+            requester_name,
+            device_name,
+            fingerprint: self.client_fingerprint,
+            control,
+        })]
+    }
+
+    /// The person at the host answered the request of `HostAction::AskApproval`.
+    /// An allowed session gets the controller role when the client asked for
+    /// control and the person granted it, and the viewer role otherwise.
+    /// A decline counts toward the rate limit.
+    pub fn approval_answered(&mut self, answer: ApprovalAnswer, services: &mut SignInServices<'_>) -> Vec<HostAction> {
+        if self.state != SessionState::AwaitingApproval {
+            return Vec::new();
+        }
+        self.state = SessionState::AwaitingSignIn;
+        let kind = SignInKind::AttendedApproval;
+        match answer {
+            ApprovalAnswer::Allowed { control, account } => {
+                let role = if control && self.approval_control { Role::Controller } else { Role::Viewer };
+                self.accept(VerifiedAccount { name: account, role }, services.now, kind, services)
+            }
+            ApprovalAnswer::Declined(reason) => self.reject(kind, (SignInFailure::Declined, reason), true, services),
+            ApprovalAnswer::NoOnePresent => {
+                let reason = "no one is signed in at the host to ask".to_string();
+                self.reject(kind, (SignInFailure::NoOnePresent, reason), false, services)
+            }
+        }
     }
 
     fn accept(

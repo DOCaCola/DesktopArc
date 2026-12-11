@@ -249,6 +249,13 @@ impl HostLoop {
             HostAction::RemoveAccess => self.remove_access(),
             HostAction::SendLogs => self.send_logs(),
             HostAction::Microphone(on) => self.microphone(on),
+            // The host does not list attended approval in its hello yet, so sessions refuse the method before asking.
+            HostAction::AskApproval(request) => {
+                tracing::warn!(
+                    requester = request.requester_name,
+                    "attended approval requested on a host without the dialog"
+                );
+            }
             HostAction::End(report) => {
                 let message = report.message.clone();
                 let reason = ByeReason::for_report(&report);
