@@ -32,7 +32,7 @@ use windows::core::{GUID, Interface, s, w};
 
 use crate::convert::YuvConverter;
 use crate::nvenc_sys::*;
-use crate::planar::PlanarConverter;
+use crate::planar::{Layout, PlanarConverter};
 use crate::{
     EncodeError, EncodedFrame, EncoderSettings, FrameKind, GOP_SECONDS, REFINEMENT_BITRATE_FACTOR, VideoEncoder,
 };
@@ -359,7 +359,7 @@ impl NvencEncoder {
         buffer.version = CREATE_BITSTREAM_BUFFER_VER;
         nvenc!(api, nvEncCreateBitstreamBuffer(session.encoder, &mut buffer), "creating the bitstream buffer")?;
         let converter = if settings.bit_depth > 8 {
-            PlanarConverter::new(device, context, settings).map(Converter::Planar)
+            PlanarConverter::new(device, context, settings, Layout::Planes).map(Converter::Planar)
         } else {
             YuvConverter::new(device, context, settings).map(Converter::Ayuv)
         }
