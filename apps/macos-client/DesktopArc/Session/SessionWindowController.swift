@@ -2,6 +2,7 @@
 
 import AppKit
 import arc_clientFFI
+import AVFoundation
 import os
 import SwiftUI
 
@@ -50,6 +51,9 @@ final class SessionMenuState {
     var capturesMouse = false
     /// The host's sound outputs, reported after sign-in and on every change.
     var hostAudioEndpoints: [HostAudioEndpoint]?
+    /// The session takes the microphone, which it does while the settings
+    /// turn it on and this Mac controls the host.
+    var isMicrophoneSending = false
     /// The host knows this Mac as a paired device, so it can remove that access.
     var isPaired = false
     /// The computer is in the computer list, so sessions save changes to it.
@@ -139,8 +143,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private let sendKeysToolbarMenu = NSMenu(title: "Send Keys")
     private var session: ClientSession?
     private var clipboard: ClipboardSharing?
-    /// Plays the host's sound while video runs.
-    private var soundOutput: SoundOutput?
+    /// Plays the host's sound while video runs, and records the microphone while the session takes it.
+    private var sessionAudio: SessionAudio?
     private var signInSheet: NSWindow?
     private var signInModel: SignInModel?
     private var automaticSignIn: AutomaticSignIn?
@@ -330,6 +334,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         // The core sends the settings after sign-in and after every resume.
         applyVideoSettings()
         session.setAudioSettings(settings: menuState.sound.audioSettings)
+        applyMicrophone()
     }
 
     /// A saved computer that also advertises on the local network keeps its
@@ -429,7 +434,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             }
             streamedDisplays = displays.map(\.display)
             placeDisplays(count: displays.count)
-            updateSoundOutput()
+            updateSessionAudio()
             // Input reaches the host only while video runs.
             for (position, view) in arrangementView.videoViews.enumerated() {
                 if position < displays.count {
@@ -480,7 +485,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             isVideoPaused = false
             endDisplaySleepActivity()
             stopClipboard()
-            stopSoundOutput()
+            menuState.isMicrophoneSending = false
+            stopSessionAudio()
             closeDisplayWindows()
             for view in arrangementView.videoViews {
                 view.session = nil
@@ -564,6 +570,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         let names = endpoints.map { "\($0.name) \($0.id)\($0.isDefault ? " default" : "")" }.joined(separator: ", ")
         Self.logger.notice("Host sound outputs: \(names, privacy: .public)")
         menuState.hostAudioEndpoints = endpoints
+    }
+
+    fileprivate func showMicrophoneSending(_ sending: Bool) {
+        Self.logger.notice("Microphone sending: \(sending)")
+        menuState.isMicrophoneSending = sending
+        updateSessionAudio()
     }
 
     private func mouseCaptureChanged(_ captures: Bool) {
@@ -683,30 +695,67 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         clipboard = nil
     }
 
-    /// Plays sound while the session streams and the settings ask for it.
-    private func updateSoundOutput() {
-        guard let session, menuState.isStreaming, menuState.sound.playsOnMac else {
-            stopSoundOutput()
+    /// Plays sound while the session streams and the settings ask for it,
+    /// and records the microphone while the session takes it.
+    private func updateSessionAudio() {
+        let role = SessionAudioRole(
+            plays: menuState.isStreaming && menuState.sound.playsOnMac,
+            records: menuState.isMicrophoneSending,
+            cancelsEcho: menuState.sound.cancelsEcho ?? true
+        )
+        guard let session, role.plays || role.records else {
+            stopSessionAudio()
             return
         }
-        let output = soundOutput ?? SoundOutput(sessionID: session.id())
-        output.setVolume(menuState.sound.volume, muted: menuState.sound.isMuted)
-        soundOutput = output
+        let audio = sessionAudio ?? SessionAudio(sessionID: session.id(), role: role)
+        audio.setRole(role)
+        audio.setVolume(menuState.sound.volume, muted: menuState.sound.isMuted)
+        sessionAudio = audio
     }
 
-    private func stopSoundOutput() {
-        soundOutput?.stop()
-        soundOutput = nil
+    private func stopSessionAudio() {
+        sessionAudio?.stop()
+        sessionAudio = nil
+    }
+
+    /// Turns the session's microphone on or off as the settings ask. The
+    /// first time, macOS asks the user for the Microphone permission. When
+    /// the user denied it, the setting goes back off.
+    private func applyMicrophone() {
+        guard let session else { return }
+        guard menuState.sound.usesMicrophone == true else {
+            session.setMicrophone(on: false)
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            session.setMicrophone(on: true)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { _ in
+                Task { @MainActor [weak self] in
+                    self?.applyMicrophone()
+                }
+            }
+        default:
+            var sound = menuState.sound
+            sound.usesMicrophone = false
+            setSound(sound)
+            showMessage("DesktopArc may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.")
+        }
     }
 
     /// Applies the settings to the session and keeps them for the computer.
     func setSound(_ settings: SoundSettings) {
+        let microphoneChanged = settings.usesMicrophone != menuState.sound.usesMicrophone
         menuState.sound = settings
         computer.sound = settings
         session?.setAudioSettings(settings: settings.audioSettings)
-        updateSoundOutput()
+        updateSessionAudio()
         if menuState.isSaved {
             computers.update(computer.id) { $0.sound = settings }
+        }
+        if microphoneChanged {
+            applyMicrophone()
         }
     }
 
@@ -1444,7 +1493,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         // The session's last state change finds no session to retry.
         session = nil
         stopClipboard()
-        stopSoundOutput()
+        stopSessionAudio()
         endDisplaySleepActivity()
         onClose?()
     }
@@ -1621,6 +1670,10 @@ private final class SessionEvents: SessionDelegate {
 
     func onHostAudioEndpoints(endpoints: [HostAudioEndpoint]) {
         deliver { $0.showHostAudioEndpoints(endpoints) }
+    }
+
+    func onMicrophoneSending(sending: Bool) {
+        deliver { $0.showMicrophoneSending(sending) }
     }
 
     func onHostLog(name: String, size: UInt64, text: String) {

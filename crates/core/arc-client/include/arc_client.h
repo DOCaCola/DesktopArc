@@ -36,6 +36,14 @@ void arc_client_set_video_sink(uint64_t session_id, ArcVideoCallback callback, v
 // adapts to underruns. Unknown or ended sessions give silence.
 size_t arc_client_read_audio(uint64_t session_id, float *out, size_t frames);
 
+// Passes frames mono samples at 48 kHz from the client's microphone to the
+// session with this ID and returns the number it took. Call it from the
+// audio input's callback while on_microphone_sending reports true. It takes
+// no locks the session thread holds while encoding and allocates nothing.
+// The session buffers up to 200 ms and takes only what fits. Sessions that
+// do not send the microphone take nothing.
+size_t arc_client_write_microphone(uint64_t session_id, const float *samples, size_t frames);
+
 #ifdef __cplusplus
 }
 #endif

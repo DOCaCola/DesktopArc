@@ -659,6 +659,10 @@ pub trait SessionDelegate: Send + Sync {
     /// The end of one host log file, after `ClientSession::request_host_log`.
     /// `size` is the whole file's size in bytes, `text` at most its last 64 KiB.
     fn on_host_log(&self, name: String, size: u64, text: String);
+    /// The session started or stopped taking the microphone through
+    /// `arc_client_write_microphone`, after `ClientSession::set_microphone`
+    /// or a change of input ownership. Clients record only while it runs.
+    fn on_microphone_sending(&self, sending: bool);
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -879,6 +883,13 @@ impl ClientSession {
     /// 02. `on_input_ownership` reports the host's answer.
     pub fn set_observing(&self, observing: bool) {
         self.request(Request::Observe(observing));
+    }
+
+    /// Turns the client's microphone on or off for the rest of the session,
+    /// design document 13. The session sends it while this client owns
+    /// input, and `on_microphone_sending` tells the client when to record.
+    pub fn set_microphone(&self, on: bool) {
+        self.request(Request::Microphone(on));
     }
 
     /// Deletes this device's pairing on the host. The host ends the session

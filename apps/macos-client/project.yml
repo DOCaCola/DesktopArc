@@ -43,6 +43,7 @@ targets:
         PRODUCT_NAME: DesktopArc
         PRODUCT_BUNDLE_IDENTIFIER: org.desktoparc.client
         INFOPLIST_FILE: DesktopArc/Info.plist
+        CODE_SIGN_ENTITLEMENTS: DesktopArc/DesktopArc.entitlements
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_IDENTITY: "-"
         CODE_SIGN_STYLE: Manual

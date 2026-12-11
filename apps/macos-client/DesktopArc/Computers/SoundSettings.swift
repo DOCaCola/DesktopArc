@@ -21,6 +21,12 @@ struct SoundSettings: Codable, Hashable {
     var hostOutputID: String?
     /// The name of that output, shown while the host does not list it.
     var hostOutputName: String?
+    /// The Mac's microphone goes to the host while this Mac controls it. Nil means off.
+    var usesMicrophone: Bool?
+    /// The microphone records through the voice processing unit, which
+    /// keeps the host's sound from the Mac's speakers out of it. Users with
+    /// headsets can turn it off. Nil means on.
+    var cancelsEcho: Bool?
 
     var audioSettings: AudioSettings {
         AudioSettings(
@@ -116,5 +122,24 @@ struct SoundSettingsPickers: View {
                 }
             }
         )
+    }
+}
+
+/// Controls for the microphone settings, design document 13.
+struct MicrophoneSettingsPickers: View {
+    @Binding var settings: SoundSettings
+
+    var body: some View {
+        Toggle("Use Microphone", isOn: usesMicrophone)
+        Toggle("Echo Cancellation", isOn: cancelsEcho)
+            .help("Keeps the remote computer's sound from this Mac's speakers out of the microphone. Turn it off with a headset.")
+    }
+
+    private var usesMicrophone: Binding<Bool> {
+        Binding(get: { settings.usesMicrophone ?? false }, set: { settings.usesMicrophone = $0 })
+    }
+
+    private var cancelsEcho: Binding<Bool> {
+        Binding(get: { settings.cancelsEcho ?? true }, set: { settings.cancelsEcho = $0 })
     }
 }
