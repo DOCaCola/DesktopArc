@@ -14,6 +14,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
 anyhow.workspace = true
+arc-clipboard.workspace = true
 arc-discovery.workspace = true
 arc-audio.workspace = true
 arc-identity.workspace = true
@@ -30,5 +31,9 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 uniffi.workspace = true
 x509-cert.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tracing-oslog.workspace = true

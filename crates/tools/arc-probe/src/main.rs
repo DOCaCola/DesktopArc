@@ -2,7 +2,8 @@
 
 //! Connects to a host through arc-client, signs in with a host account or
 //! as a paired device, streams one monitor for a while, and writes the
-//! received video to a file.
+//! received video to a file. It prints the host's clipboard text and can
+//! put text on the host's clipboard.
 //!
 //! The password comes from the `ARC_PASSWORD` environment variable, so it
 //! stays out of the command line and the shell history.
@@ -12,17 +13,18 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use arc_client::audio::arc_client_read_audio;
 use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
-    AudioSettings, Bandwidth, ClientConfig, ClientSession, CursorImage, CursorPlacement, LockKeyState,
-    QualityPreference, SessionDelegate, SessionState, StreamStatistics, StreamedDisplayInfo, VideoSettings,
-    device_fingerprint,
+    AudioSettings, Bandwidth, ClientConfig, ClientSession, ClipboardData, ClipboardOptions, CursorImage,
+    CursorPlacement, LockKeyState, QualityPreference, SessionDelegate, SessionState, StreamStatistics,
+    StreamedDisplayInfo, VideoSettings, device_fingerprint,
 };
+use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_TEXT};
 use clap::Parser;
 use crossbeam_channel::{RecvTimeoutError, Sender};
 
@@ -73,11 +75,20 @@ struct Args {
     /// 32-bit float, pulled in 10 ms blocks like an audio output.
     #[arg(long)]
     sound: Option<PathBuf>,
+    /// Puts this text on the host's clipboard after the sign-in.
+    #[arg(long)]
+    clipboard: Option<String>,
+    /// Offers the --clipboard text by type only and sends it when the host pastes.
+    #[arg(long, requires = "clipboard")]
+    clipboard_on_demand: bool,
 }
 
-/// Forwards states to the main thread and prints cursor updates.
+/// Forwards states to the main thread, prints cursor and clipboard updates,
+/// and answers the host's pastes of an on-demand offer.
 struct Printer {
     states: Sender<SessionState>,
+    session: OnceLock<Weak<ClientSession>>,
+    clipboard: Option<String>,
 }
 
 impl SessionDelegate for Printer {
@@ -130,6 +141,35 @@ impl SessionDelegate for Printer {
             statistics.encode_p50_us,
             statistics.keyframe_requests
         );
+    }
+
+    fn on_clipboard_offer(&self, sequence: u64, mimes: Vec<String>, sensitive: bool) {
+        println!("host clipboard offer {sequence}: {mimes:?}, sensitive {sensitive}");
+    }
+
+    fn on_clipboard_data(&self, sequence: u64, mime: String, data: Vec<u8>) {
+        match mime.as_str() {
+            MIME_TEXT => println!("host clipboard {sequence} text: {:?}", String::from_utf8_lossy(&data)),
+            _ => println!("host clipboard {sequence} {mime}: {} bytes", data.len()),
+        }
+    }
+
+    fn on_clipboard_cancelled(&self, sequence: u64) {
+        println!("host clipboard {sequence} cancelled");
+    }
+
+    fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>) {
+        println!("host pastes {mimes:?} of offer {sequence}");
+        let Some(session) = self.session.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let formats = self
+            .clipboard
+            .iter()
+            .filter(|_| mimes.iter().any(|mime| mime == MIME_TEXT))
+            .map(|text| ClipboardData { mime: MIME_TEXT.into(), data: text.clone().into_bytes() })
+            .collect();
+        session.provide_clipboard(sequence, formats);
     }
 }
 
@@ -190,8 +230,16 @@ fn main() -> anyhow::Result<()> {
         device_name: "arc-probe".into(),
         pinned_fingerprint: args.pin.clone(),
         hevc: !args.h264_only,
+        clipboard: ClipboardOptions {
+            send_to_host: args.clipboard.is_some(),
+            receive_from_host: true,
+            max_format_bytes: DEFAULT_MAX_FORMAT_BYTES,
+            sync_sensitive: false,
+        },
     };
-    let session = ClientSession::connect(config, Arc::new(Printer { states: states_tx }));
+    let printer = Arc::new(Printer { states: states_tx, session: OnceLock::new(), clipboard: args.clipboard.clone() });
+    let session = ClientSession::connect(config, printer.clone());
+    let _ = printer.session.set(Arc::downgrade(&session));
     arc_client_set_video_sink(session.id(), Some(on_video), std::ptr::null_mut());
     session.set_video_settings(VideoSettings {
         bandwidth: args.fixed_kbps.map_or(Bandwidth::Automatic, |kbps| Bandwidth::Fixed { kbps }),
@@ -207,6 +255,13 @@ fn main() -> anyhow::Result<()> {
         })
         .transpose()?
         .map(|file| pull_sound(session.id(), file));
+    // The session offers the text once it signs in.
+    match (&args.clipboard, args.clipboard_on_demand) {
+        (Some(_), true) => session.clipboard_types_changed(vec![MIME_TEXT.into()], false),
+        (Some(text), false) => session
+            .clipboard_changed(vec![ClipboardData { mime: MIME_TEXT.into(), data: text.clone().into_bytes() }], false),
+        (None, _) => {}
+    }
 
     let mut stop_at: Option<Instant> = None;
     let mut drop_at: Option<Instant> = None;

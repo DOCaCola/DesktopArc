@@ -398,6 +398,10 @@ message ClipboardOffer {
   uint64 sequence = 1;
   repeated ClipboardFormat formats = 2;
   bool sensitive = 3;
+  // The source reads its content only when a request arrives, for example a
+  // Mac whose pasteboard access asks the user. Sizes are 0, and the target
+  // requests a format only when a paste needs it.
+  bool on_demand = 4;
 }
 
 message ClipboardRequest {
