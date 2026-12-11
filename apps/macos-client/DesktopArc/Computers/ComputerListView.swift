@@ -532,6 +532,7 @@ private struct ComputerEditor: View {
     @State private var stream: StreamSettings
     @State private var clipboard: ClipboardSettings
     @State private var sound: SoundSettings
+    @State private var display: DisplaySettings
     /// Tags separated by commas, as the user types them. With several
     /// computers, the tags that saving adds to each.
     @State private var tagsText: String
@@ -561,6 +562,7 @@ private struct ComputerEditor: View {
         _stream = State(initialValue: computer.stream ?? StreamSettings())
         _clipboard = State(initialValue: computer.clipboard ?? ClipboardSettings())
         _sound = State(initialValue: computer.sound ?? SoundSettings())
+        _display = State(initialValue: computer.display ?? DisplaySettings())
         _tagsText = State(initialValue: edited.count > 1 ? "" : (computer.tags ?? []).joined(separator: ", "))
     }
 
@@ -621,6 +623,12 @@ private struct ComputerEditor: View {
                         }
                     }
                     .help("Applies when a session connects")
+                }
+                Section("Display") {
+                    DisplaySettingsPickers(settings: $display)
+                    Text("A virtual display needs a host that offers one. Sessions with other hosts show the host's monitors.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
                 Section("Clipboard") {
                     ClipboardSettingsPickers(settings: $clipboard)
@@ -801,6 +809,7 @@ private struct ComputerEditor: View {
         stream = template?.stream ?? StreamSettings()
         clipboard = template?.clipboard ?? ClipboardSettings()
         sound = template?.sound ?? SoundSettings()
+        display = template?.display ?? DisplaySettings()
         tagsText = (template?.tags ?? []).joined(separator: ", ")
     }
 
@@ -813,6 +822,7 @@ private struct ComputerEditor: View {
         computer.stream = stream
         computer.clipboard = clipboard
         computer.sound = sound
+        computer.display = display
     }
 
     private func save() {

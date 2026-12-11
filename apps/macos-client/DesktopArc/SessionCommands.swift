@@ -61,10 +61,12 @@ private struct SessionMenu: View {
                 Text("All Displays").tag(state.allMonitorIndexes)
             }
         }
-        .disabled(!isStreaming || (state?.monitors.count ?? 0) < 2)
+        .disabled(!isStreaming || (state?.monitors.count ?? 0) < 2 && state?.showsVirtualDisplay != true)
         Button("Next Display") { session?.showNextDisplay() }
             .keyboardShortcut("]", modifiers: appShortcutModifiers)
             .disabled(!isStreaming || (state?.monitors.count ?? 0) < 2)
+        DisplaySettingsPickers(settings: display)
+            .disabled(state?.virtualDisplayOffer == nil)
         Menu("Send Keys") {
             ForEach(Array((state?.sendKeys ?? []).enumerated()), id: \.offset) { _, group in
                 Section(group.title) {
@@ -163,7 +165,14 @@ private struct SessionMenu: View {
     private var shownMonitors: Binding<[UInt32]> {
         Binding(
             get: { state?.shownMonitors ?? [] },
-            set: { session?.selectDisplays($0) }
+            set: { session?.useHostDisplays($0) }
+        )
+    }
+
+    private var display: Binding<DisplaySettings> {
+        Binding(
+            get: { state?.display ?? DisplaySettings() },
+            set: { session?.setDisplay($0) }
         )
     }
 
