@@ -6,29 +6,27 @@
 //! its first use. NVENC codes with the HEVC Range Extensions profile. For
 //! 4:4:4 in 8 and 10 bits, a compute shader converts BGRA in BT.709, or
 //! frames from a display in HDR mode to PQ with BT.2020 primaries, into
-//! planes. Media Foundation encoders take 4:2:0 input only, so they keep
-//! the 4:2:0 formats.
+//! planes, which CUDA copies into device memory, since NVENC's Direct3D 11
+//! input registers no texture that holds them. The session runs on a CUDA
+//! context on the capture adapter. Media Foundation encoders take 4:2:0
+//! input only, so they keep the 4:2:0 formats.
 //!
 //! The encoder runs synchronously with one frame in flight, constant
 //! bitrate, no B-frames, the ultra low latency tuning, and a long GOP. IDR
 //! frames repeat the parameter sets. Keyframes come on request, and a
 //! refinement frame raises the bitrate for one frame.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use arc_proto::v1::Codec;
-use windows::Win32::Foundation::{HMODULE, LUID};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+use windows::Win32::Foundation::LUID;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{GUID, Interface, s, w};
 
+use crate::cuda::{self, Planes};
 use crate::nvenc_sys::*;
 use crate::planar::{Layout, PlanarConverter};
 use crate::{
@@ -144,14 +142,14 @@ fn instance(create_instance: CreateInstance) -> Result<NV_ENCODE_API_FUNCTION_LI
     Ok(functions)
 }
 
-/// An encode session on a D3D11 device.
+/// An encode session on a CUDA context.
 struct Session {
     api: &'static NV_ENCODE_API_FUNCTION_LIST,
     encoder: *mut c_void,
 }
 
 impl Session {
-    fn open(device: &ID3D11Device) -> Result<Session, EncodeError> {
+    fn open(context: &cuda::Context) -> Result<Session, EncodeError> {
         let api = api()?;
         // NVIDIA's Media Foundation encoders set the driver library's API
         // version to their own when they activate in this process, after
@@ -161,8 +159,8 @@ impl Session {
         let api = &api.functions;
         let mut params: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS = zeroed();
         params.version = OPEN_ENCODE_SESSION_EX_PARAMS_VER;
-        params.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
-        params.device = device.as_raw();
+        params.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
+        params.device = context.raw();
         params.apiVersion = NVENCAPI_VERSION;
         let mut encoder = std::ptr::null_mut();
         nvenc!(api, nvEncOpenEncodeSessionEx(&mut params, &mut encoder), "opening a session")?;
@@ -203,8 +201,8 @@ impl Drop for Session {
 
 /// The bit depths in which the adapter's NVENC encoder codes HEVC 4:4:4,
 /// with the encoder's name. The planes' R8 and R16 textures take shader
-/// writes on every Direct3D 11.0 device, and 10-bit needs NVENC's 10-bit
-/// support.
+/// writes on every Direct3D 11.0 device, the probe's session runs on CUDA
+/// as the encoder's does, and 10-bit needs NVENC's 10-bit support.
 pub fn hevc_444_encoders(adapter: LUID) -> Result<Vec<(u32, String)>, EncodeError> {
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1()? };
     let adapter: IDXGIAdapter1 = unsafe { factory.EnumAdapterByLuid(adapter)? };
@@ -212,22 +210,8 @@ pub fn hevc_444_encoders(adapter: LUID) -> Result<Vec<(u32, String)>, EncodeErro
     if description.VendorId != NVIDIA_VENDOR_ID {
         return Ok(Vec::new());
     }
-    let mut device = None;
-    unsafe {
-        D3D11CreateDevice(
-            &adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )?
-    };
-    let device = device.expect("D3D11CreateDevice succeeded without a device");
-    let session = Session::open(&device)?;
+    let context = cuda::Context::new(&adapter)?;
+    let session = Session::open(&context)?;
     if !session.codecs()?.contains(&CODEC_HEVC)
         || session.capability(CODEC_HEVC, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE)? == 0
     {
@@ -248,18 +232,19 @@ pub struct NvencEncoder {
     frame_rate: u32,
     bitrate_kbps: u32,
     converter: PlanarConverter,
-    /// The planes' format, `NV_ENC_BUFFER_FORMAT_YUV444` or `NV_ENC_BUFFER_FORMAT_YUV444_10BIT`.
-    buffer_format: NV_ENC_BUFFER_FORMAT,
     /// The configuration that `reconfigure` points to, boxed so the pointer stays valid.
     config: Box<NV_ENC_CONFIG>,
     /// The parameters the encoder initialized with, inside the parameters
     /// that later change its bitrate.
     reconfigure: Box<NV_ENC_RECONFIGURE_PARAMS>,
     bitstream: NV_ENC_OUTPUT_PTR,
-    /// The converter's output textures, registered with NVENC at their first use.
-    registered: HashMap<usize, NV_ENC_REGISTERED_PTR>,
-    /// Declared last, so the session closes after `Drop` released what belongs to it.
+    /// The buffer of `planes`, registered with NVENC.
+    registered: NV_ENC_REGISTERED_PTR,
+    /// Declared after the fields above, so the session closes after `Drop` released what belongs to it.
     session: Session,
+    /// The converter's planes in device memory, which NVENC reads. Declared
+    /// last, so the buffer and the CUDA context outlive the session.
+    planes: Planes,
 }
 
 impl NvencEncoder {
@@ -269,7 +254,11 @@ impl NvencEncoder {
         context: &ID3D11DeviceContext,
         settings: &EncoderSettings,
     ) -> Result<NvencEncoder, EncodeError> {
-        let session = Session::open(device)?;
+        let (width, height) = settings.coded_size();
+        let adapter = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()? };
+        let sample_bytes = if settings.bit_depth > 8 { 2 } else { 1 };
+        let planes = Planes::new(cuda::Context::new(&adapter)?, width, height * 3, sample_bytes)?;
+        let session = Session::open(planes.context())?;
         let api = session.api;
         let frame_rate = settings.frame_rate.max(1);
         let mut preset: NV_ENC_PRESET_CONFIG = zeroed();
@@ -313,7 +302,6 @@ impl NvencEncoder {
             vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
         }
 
-        let (width, height) = settings.coded_size();
         let mut reconfigure: Box<NV_ENC_RECONFIGURE_PARAMS> = Box::new(zeroed());
         reconfigure.version = RECONFIGURE_PARAMS_VER;
         let initialize = &mut reconfigure.reInitEncodeParams;
@@ -338,20 +326,29 @@ impl NvencEncoder {
         nvenc!(api, nvEncCreateBitstreamBuffer(session.encoder, &mut buffer), "creating the bitstream buffer")?;
         let converter = PlanarConverter::new(device, context, settings, Layout::Planes)
             .map_err(|source| EncodeError::Step { step: "creating the color converter", source })?;
-        let buffer_format =
+        let mut resource: NV_ENC_REGISTER_RESOURCE = zeroed();
+        resource.version = REGISTER_RESOURCE_VER;
+        resource.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+        resource.width = width;
+        resource.height = height;
+        resource.pitch = planes.pitch() as u32;
+        resource.resourceToRegister = planes.buffer() as *mut c_void;
+        resource.bufferFormat =
             if settings.bit_depth > 8 { NV_ENC_BUFFER_FORMAT_YUV444_10BIT } else { NV_ENC_BUFFER_FORMAT_YUV444 };
+        resource.bufferUsage = NV_ENC_INPUT_IMAGE;
+        nvenc!(api, nvEncRegisterResource(session.encoder, &mut resource), "registering the planes")?;
         Ok(NvencEncoder {
             name: name.to_string(),
             size: (width, height),
             frame_rate,
             bitrate_kbps: settings.bitrate_kbps,
             converter,
-            buffer_format,
             config,
             reconfigure,
             bitstream: buffer.bitstreamBuffer,
-            registered: HashMap::new(),
+            registered: resource.registeredResource,
             session,
+            planes,
         })
     }
 
@@ -363,28 +360,6 @@ impl NvencEncoder {
             nvEncReconfigureEncoder(self.session.encoder, &mut *self.reconfigure),
             "changing the bitrate"
         )
-    }
-
-    fn registration(&mut self, texture: &ID3D11Texture2D) -> Result<NV_ENC_REGISTERED_PTR, EncodeError> {
-        let key = texture.as_raw() as usize;
-        if let Some(&registered) = self.registered.get(&key) {
-            return Ok(registered);
-        }
-        let mut resource: NV_ENC_REGISTER_RESOURCE = zeroed();
-        resource.version = REGISTER_RESOURCE_VER;
-        resource.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
-        resource.width = self.size.0;
-        resource.height = self.size.1;
-        resource.resourceToRegister = texture.as_raw();
-        resource.bufferFormat = self.buffer_format;
-        resource.bufferUsage = NV_ENC_INPUT_IMAGE;
-        nvenc!(
-            self.session.api,
-            nvEncRegisterResource(self.session.encoder, &mut resource),
-            "registering an input texture"
-        )?;
-        self.registered.insert(key, resource.registeredResource);
-        Ok(resource.registeredResource)
     }
 
     /// Encodes a mapped input and copies the access unit out of the bitstream buffer.
@@ -458,11 +433,11 @@ impl VideoEncoder for NvencEncoder {
             }
         };
         let converted = self.converter.convert(frame)?;
-        let registered = self.registration(&converted)?;
+        self.planes.copy(&converted)?;
         let api = self.session.api;
         let mut input: NV_ENC_MAP_INPUT_RESOURCE = zeroed();
         input.version = MAP_INPUT_RESOURCE_VER;
-        input.registeredResource = registered;
+        input.registeredResource = self.registered;
         nvenc!(api, nvEncMapInputResource(self.session.encoder, &mut input), "mapping the input")?;
         let encoded = self.encode_mapped(&input, flags, capture_us);
         nvenc!(api, nvEncUnmapInputResource(self.session.encoder, input.mappedResource), "unmapping the input")?;
@@ -487,15 +462,13 @@ impl VideoEncoder for NvencEncoder {
 }
 
 impl Drop for NvencEncoder {
-    /// Releases the textures and the bitstream buffer before the session closes.
+    /// Releases the planes' registration and the bitstream buffer before the session closes.
     fn drop(&mut self) {
         let api = self.session.api;
-        for registered in self.registered.values() {
-            if let Err(error) =
-                nvenc!(api, nvEncUnregisterResource(self.session.encoder, *registered), "unregistering a texture")
-            {
-                tracing::warn!(%error, "NVENC texture stayed registered");
-            }
+        if let Err(error) =
+            nvenc!(api, nvEncUnregisterResource(self.session.encoder, self.registered), "unregistering the planes")
+        {
+            tracing::warn!(%error, "NVENC planes stayed registered");
         }
         if let Err(error) =
             nvenc!(api, nvEncDestroyBitstreamBuffer(self.session.encoder, self.bitstream), "freeing the bitstream")
