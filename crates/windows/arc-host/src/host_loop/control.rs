@@ -459,6 +459,7 @@ impl HostLoop {
                 max_virtual_height: MAX_VIRTUAL_HEIGHT,
                 default_scale_percent: 100,
                 virtual_display_absence: absence.unwrap_or(VirtualDisplayAbsence::Unspecified) as i32,
+                keeps_virtual_displays: self.config.keep_virtual_displays,
             }),
         );
         if let Some(keys) = &self.lock_keys {

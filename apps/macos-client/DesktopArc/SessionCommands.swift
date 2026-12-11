@@ -79,7 +79,7 @@ private struct SessionMenu: View {
         Button("Next Display") { session?.showNextDisplay() }
             .keyboardShortcut("]", modifiers: appShortcutModifiers)
             .disabled(!isStreaming || (state?.monitors.count ?? 0) < 2)
-        DisplaySettingsPickers(settings: display)
+        DisplaySettingsPickers(settings: display, hostKeepsDisplays: state?.virtualDisplayOffer?.keepsAfterDisconnect == true)
             .disabled(state?.virtualDisplayOffer == nil)
         Menu("Send Keys") {
             ForEach(Array((state?.sendKeys ?? []).enumerated()), id: \.offset) { _, group in

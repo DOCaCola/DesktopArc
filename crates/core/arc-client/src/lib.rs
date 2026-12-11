@@ -483,6 +483,9 @@ pub struct VirtualDisplayOffer {
     pub max_height: u32,
     /// The Windows scale factor the host suggests, 100 to 300.
     pub default_scale_percent: u32,
+    /// The host keeps the virtual display after the session when
+    /// `ClientSession::request_virtual_display` asks for it.
+    pub keeps_after_disconnect: bool,
 }
 
 /// Why a host offers no virtual displays, design document 03.
@@ -1070,8 +1073,10 @@ impl ClientSession {
     /// off, in the signed-in state or during a session. None sizes the
     /// display like the first screen in `ClientConfig.screens`. The host
     /// turns its monitors back on when the session ends or when the client
-    /// requests host displays. The display number is 0.
-    pub fn request_virtual_display(&self, size: Option<VirtualDisplaySize>) {
+    /// requests host displays, and `keep_after_disconnect` asks hosts that
+    /// keep virtual displays to leave it running after the session ends.
+    /// The display number is 0.
+    pub fn request_virtual_display(&self, size: Option<VirtualDisplaySize>, keep_after_disconnect: bool) {
         let (sizing, virtual_displays) = match size {
             None => (VirtualDisplaySizing::Matched, Vec::new()),
             Some(size) => (
@@ -1090,6 +1095,7 @@ impl ClientSession {
             mode: DisplayMode::VirtualDisplaysOnly as i32,
             sizing: sizing as i32,
             virtual_displays,
+            keep_after_disconnect,
             ..Default::default()
         }));
     }
