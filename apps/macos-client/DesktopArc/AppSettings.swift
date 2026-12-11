@@ -23,6 +23,27 @@ enum PanningMode: String, CaseIterable {
     }
 }
 
+/// The size of the host cursor in sessions.
+enum CursorSize: String, CaseIterable {
+    /// The cursor scales with the video, so it keeps its size relative to
+    /// the host's screen content.
+    case scalesWithVideo
+    /// The cursor has the size the host draws it at its own display scale,
+    /// in points, whatever the video's scale in the window.
+    case normal
+
+    static var current: CursorSize {
+        CursorSize(rawValue: UserDefaults.standard.string(forKey: AppSettings.cursorSize)!)!
+    }
+
+    var title: String {
+        switch self {
+        case .scalesWithVideo: "Scale with the video"
+        case .normal: "Normal size"
+        }
+    }
+}
+
 /// Keys of the app's settings in the user defaults.
 enum AppSettings {
     /// Shortcuts with Control, Option, and Command run the app's menu items during sessions.
@@ -35,6 +56,8 @@ enum AppSettings {
     static let showsNearbyComputers = "showsNearbyComputers"
     /// Factor for the wheel motion a pinch sends, from 0.5 to 2.
     static let pinchSensitivity = "pinchSensitivity"
+    /// Raw value of a `CursorSize`.
+    static let cursorSize = "cursorSize"
     /// New sessions show the statistics overlay, as the user left it last.
     static let showsStatistics = "showsStatistics"
     /// Items that arrived from another device through Universal Clipboard go to remote computers too.
@@ -98,6 +121,7 @@ enum AppSettings {
             panning: PanningMode.continuous.rawValue,
             showsNearbyComputers: true,
             pinchSensitivity: 1.0,
+            cursorSize: CursorSize.scalesWithVideo.rawValue,
             sharesUniversalClipboard: false,
             soundOutputDevice: "",
             microphoneInputDevice: "",
@@ -328,6 +352,7 @@ private struct KeyboardAndMouseSettings: View {
     @AppStorage(AppSettings.appShortcutsInSessions) private var appShortcutsInSessions = true
     @AppStorage(AppSettings.systemShortcutsInSessions) private var systemShortcutsInSessions = false
     @AppStorage(AppSettings.pinchSensitivity) private var pinchSensitivity = 1.0
+    @AppStorage(AppSettings.cursorSize) private var cursorSize = CursorSize.scalesWithVideo
     @AppStorage(AppSettings.showsInputTrail) private var showsInputTrail = false
     @AppStorage(AppSettings.inputTrailColor) private var inputTrailColor = "FF9500"
     @AppStorage(AppSettings.inputTrailWidth) private var inputTrailWidth = 3.0
@@ -359,6 +384,16 @@ private struct KeyboardAndMouseSettings: View {
                     Text("High")
                 }
                 Text("A pinch on the trackpad zooms apps on the remote computer as Ctrl with the mouse wheel does.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Section {
+                Picker("Remote cursor size", selection: $cursorSize) {
+                    ForEach(CursorSize.allCases, id: \.self) { size in
+                        Text(size.title).tag(size)
+                    }
+                }
+                Text("Normal size shows the remote computer's cursor as large as on its own screen, also when the session window shows its screen smaller or larger.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }

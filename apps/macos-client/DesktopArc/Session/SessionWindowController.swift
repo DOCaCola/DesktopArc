@@ -167,6 +167,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "session")
     /// The host streams up to four displays to a session.
     static let maxDisplays = 4
+    /// The host sends a shape's pixels once on a connection, so the session keeps the last 64 shapes.
+    private static let cursorCacheSize = 64
 
     var onClose: (() -> Void)?
     var onShowFileTransfers: (() -> Void)?
@@ -241,6 +243,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var displayWindows: [DisplayWindowController] = []
     /// The banner that counts down to the end the host announced, and its countdown.
     private var endWarning: (banner: OverlayView, countdown: Task<Void, Never>)?
+    /// Host cursor shapes by hash.
+    private var cursorShapes: [UInt64: CursorShape] = [:]
+    /// Hashes of the cached shapes, oldest first, in the order the host sent their pixels.
+    private var cursorHashes: [UInt64] = []
 
     init(
         computer: Computer,
@@ -308,6 +314,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             self,
             selector: #selector(screensDidChange),
             name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(followCursorSize),
+            name: UserDefaults.didChangeNotification,
             object: nil
         )
         connectToComputer()
@@ -1066,21 +1078,35 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         gameControllers.apply(feedback, from: session)
     }
 
+    /// Keeps a shape whose pixels the host sent. Pixels sent again for a
+    /// shape in the cache make it the newest, as the host counts it.
     fileprivate func addCursorShape(_ shape: CursorShape) {
-        for view in arrangementView.videoViews {
-            view.addCursorShape(shape)
+        cursorHashes.removeAll { $0 == shape.hash }
+        cursorHashes.append(shape.hash)
+        cursorShapes[shape.hash] = shape
+        if cursorHashes.count > Self.cursorCacheSize {
+            cursorShapes[cursorHashes.removeFirst()] = nil
         }
+        showCursorShape(shape)
     }
 
     fileprivate func showCachedCursorShape(hash: UInt64) {
+        if cursorShapes[hash] == nil {
+            Self.logger.error("Host cursor shape \(hash, format: .hex) is not cached")
+        }
+        showCursorShape(cursorShapes[hash])
+    }
+
+    private func showCursorShape(_ shape: CursorShape?) {
         for view in arrangementView.videoViews {
-            view.showCachedCursorShape(hash: hash)
+            view.cursorShape = shape
         }
     }
 
-    fileprivate func setCursorVisible(_ visible: Bool) {
-        for view in arrangementView.videoViews {
-            view.setCursorVisible(visible)
+    @objc private func followCursorSize() {
+        let size = CursorSize.current
+        for view in arrangementView.videoViews where view.cursorSize != size {
+            view.cursorSize = size
         }
     }
 
@@ -2411,6 +2437,7 @@ private final class SessionEvents: SessionDelegate {
             width: Int(image.width),
             height: Int(image.height),
             hotspot: CGPoint(x: Int(image.hotspotX), y: Int(image.hotspotY)),
+            scalePercent: Int(image.scalePercent),
             argb: Array(image.argb),
             inversionMask: Array(image.inversionMask)
         )
@@ -2422,10 +2449,7 @@ private final class SessionEvents: SessionDelegate {
     }
 
     func onCursorPosition(position: CursorPlacement) {
-        deliver {
-            $0.setCursorVisible(position.visible)
-            $0.setCursorPosition(position)
-        }
+        deliver { $0.setCursorPosition(position) }
     }
 
     func onLockKeys(state: LockKeyState) {

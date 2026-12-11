@@ -94,6 +94,8 @@ Windows hosts read shapes from Desktop Duplication, which reports three shape ty
 
 The client scales each shape by the same factor as the video of its display. In matched virtual display sessions that factor is 1, so the cursor has the size the host draws. In host displays mode the client scales the host display into its window, and the cursor scales with it. The Mac client builds the `NSCursor` image in points, the shape's pixel size times the video scale divided by the window's `backingScaleFactor`, and scales the hotspot the same way.
 
+A client setting shows the cursor at its normal size instead. The client then divides the shape's pixel size by the scale the shape was drawn for, so a cursor that Windows draws 48 pixels wide at 150 % is 32 points wide on the Mac, whatever the video's scale in the window.
+
 ### Visibility
 
 - The agent sends visibility changes with the position updates. A hidden host cursor hides the client cursor inside the session window, and the client cursor returns as soon as the pointer leaves the window.
