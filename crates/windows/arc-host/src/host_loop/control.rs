@@ -175,6 +175,8 @@ impl HostLoop {
             Channel::Files => self.files_from_client(data),
             // The hello does not offer game controllers yet, so clients send no states.
             Channel::Gamepad => tracing::debug!("controller state on a host without virtual controllers"),
+            // A shared session relays these to the other clients, design document 18.
+            Channel::Presence => tracing::debug!("pointer presence on a host that serves one client"),
             Channel::Cursor | Channel::CursorPos => {
                 tracing::debug!(channel = channel.label(), "the client sent on a host channel")
             }

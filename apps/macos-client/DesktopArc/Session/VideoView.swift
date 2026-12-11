@@ -103,6 +103,16 @@ final class VideoView: NSView {
     var onMouseCaptureChange: ((Bool) -> Void)?
     /// Display index of the shown host display in input records.
     var display: UInt32 = 0
+    /// This Mac has the host's input. Otherwise the Mac's pointer stays a Mac
+    /// pointer and the host cursor shows as a drawing over the video.
+    var ownsInput = false {
+        didSet { updateHostCursor() }
+    }
+    /// The other person in a shared session who has control, whose name the
+    /// host cursor carries. Nil while this Mac or nobody in the session has it.
+    var controller: SessionParticipant? {
+        didSet { showHostCursorPosition() }
+    }
     /// Pens and tablets reach the host as pen samples while this is set, and
     /// as a mouse otherwise, design document 17.
     var sendsPen = false {
@@ -125,6 +135,7 @@ final class VideoView: NSView {
     private let videoLayerView: VideoLayerView
     /// Draws the local pointer trail over the video.
     let inputTrail = InputTrailView()
+    private let sharedPointers = SharedPointersView()
     /// Where the pointer is in the view, from 0 to 1 on each axis. A zoomed
     /// video larger than the view shows the same fraction of itself there,
     /// so moving the pointer pans across the whole video.
@@ -149,6 +160,9 @@ final class VideoView: NSView {
     private var cursorShape: CursorShape?
     private var cursorVisible = true
     private var hostCursor = NSCursor.arrow
+    /// Where the host cursor is on this display, from 0 to 1 across and down
+    /// the video. Nil while it is on another display.
+    private var hostCursorPosition: CGPoint?
     /// When a mouse last reported raw counts.
     private var lastRawMotion: ContinuousClock.Instant?
     /// Relative motion below one count, kept for the next motion.
@@ -176,6 +190,7 @@ final class VideoView: NSView {
         layer?.backgroundColor = NSColor.black.cgColor
         addSubview(videoLayerView)
         addSubview(inputTrail)
+        addSubview(sharedPointers)
         configureMarkedTextOverlay()
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -222,6 +237,7 @@ final class VideoView: NSView {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         inputTrail.frame = bounds
+        sharedPointers.frame = bounds
         layoutVideo()
     }
 
@@ -241,6 +257,7 @@ final class VideoView: NSView {
         CATransaction.setDisableActions(true)
         videoLayerView.frame = videoRect
         CATransaction.commit()
+        sharedPointers.videoRect = videoRect
     }
 
     /// Host pixels per Mac screen pixel at the current size of the video.
@@ -292,16 +309,51 @@ final class VideoView: NSView {
         updateHostCursor()
     }
 
+    /// Moves the host cursor while this Mac does not have control.
+    func setCursorPosition(_ position: CursorPlacement) {
+        hostCursorPosition = position.display == display ? Self.fraction(x: position.x, y: position.y) : nil
+        showHostCursorPosition()
+    }
+
+    private func showHostCursorPosition() {
+        sharedPointers.hostCursor = hostCursorPosition.map { position in
+            SharedPointersView.Pointer(position: position, name: controller?.name ?? "", participant: controller?.id ?? 0)
+        }
+    }
+
+    /// Shows or moves the pointer of another person without control, or
+    /// hides it when it left this display.
+    func showPartnerPointer(_ pointer: ParticipantPlacement, name: String) {
+        sharedPointers.partners[pointer.participant] = if pointer.visible, pointer.display == display {
+            SharedPointersView.Pointer(position: Self.fraction(x: pointer.x, y: pointer.y), name: name, participant: pointer.participant)
+        } else {
+            nil
+        }
+    }
+
+    /// Hides the pointers of people who left the session or took control.
+    func keepPartnerPointers(of participants: Set<UInt32>) {
+        sharedPointers.partners = sharedPointers.partners.filter { participants.contains($0.key) }
+    }
+
+    /// A position from 0 to 65535 as a fraction of the video.
+    private static func fraction(x: UInt32, y: UInt32) -> CGPoint {
+        CGPoint(x: CGFloat(x) / 65535, y: CGFloat(y) / 65535)
+    }
+
     /// Builds the cursor at the scale of the video, so it keeps its size
-    /// relative to the host's screen content.
+    /// relative to the host's screen content. Without control the Mac keeps
+    /// its arrow and the host cursor shows over the video.
     private func updateHostCursor() {
-        hostCursor = if !cursorVisible {
-            Self.hiddenCursor
+        let shape: NSCursor? = if !cursorVisible {
+            nil
         } else if let cursorShape, videoSize.width > 0 {
             cursorShape.makeCursor(pointsPerPixel: videoRect.width / videoSize.width)
         } else {
             NSCursor.arrow
         }
+        hostCursor = ownsInput ? shape ?? Self.hiddenCursor : NSCursor.arrow
+        sharedPointers.hostCursorShape = ownsInput ? nil : shape
         window?.invalidateCursorRects(for: self)
         if let window, window.isKeyWindow, videoRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) {
             hostCursor.set()
@@ -540,7 +592,11 @@ final class VideoView: NSView {
         if let trackingArea {
             removeTrackingArea(trackingArea)
         }
-        let trackingArea = NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self)
+        let trackingArea = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self
+        )
         addTrackingArea(trackingArea)
         self.trackingArea = trackingArea
     }
@@ -755,6 +811,11 @@ final class VideoView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         if !sendPen(event) { movePointer(event) }
+    }
+
+    /// The other people in a shared session stop seeing this Mac's pointer.
+    override func mouseExited(with event: NSEvent) {
+        session?.pointerLeft(display: display)
     }
 
     override func mouseDragged(with event: NSEvent) {

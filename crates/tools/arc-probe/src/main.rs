@@ -26,9 +26,9 @@ use arc_client::{
     AudioSettings, Bandwidth, CaptureHint, ClientConfig, ClientSession, ClipboardData, ClipboardOptions,
     CodecPreference, ColorFormat, CursorImage, CursorPlacement, DecoderFormat, FileOptions, FileTransferId,
     FileTransferUpdate, GamepadFeedback, GamepadInfo, GamepadInput, GamepadKind, HostAudioEndpoint, HostFileList,
-    HostMicrophoneCable, LockKeyState, QualityPreference, SessionDelegate, SessionEndWarningReason, SessionState,
-    SpeakerLayout, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings, VirtualDisplaySize,
-    device_fingerprint,
+    HostMicrophoneCable, LockKeyState, ParticipantPlacement, QualityPreference, SessionDelegate,
+    SessionEndWarningReason, SessionParticipant, SessionState, SpeakerLayout, StreamStatistics, StreamedDisplayInfo,
+    VideoCodecKind, VideoSettings, VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_FILE_LIST, MIME_TEXT};
 use clap::Parser;
@@ -78,7 +78,9 @@ struct Args {
     /// The probe also offers 4:2:0 8-bit.
     #[arg(long, value_parser = parse_color_format, default_value = "420-8")]
     color_format: ColorFormat,
-    /// Moves the host pointer across the middle of the display once video runs.
+    /// Moves the host pointer across the middle of the display once video
+    /// runs. With --observe in a shared session, the other clients see the
+    /// probe's pointer move instead.
     #[arg(long)]
     move_pointer: bool,
     /// Drops the connection this many seconds after video starts, as a network failure would, to test reconnecting.
@@ -308,6 +310,24 @@ impl SessionDelegate for Printer {
 
     fn on_gamepad_feedback(&self, feedback: GamepadFeedback) {
         println!("controller feedback {feedback:?}");
+    }
+
+    fn on_participants(&self, participants: Vec<SessionParticipant>) {
+        for participant in participants {
+            println!(
+                "participant {} {} on {} ({:?}){}{}",
+                participant.id,
+                participant.name,
+                participant.device_name,
+                participant.role,
+                if participant.owns_input { ", has control" } else { "" },
+                if participant.is_you { ", this client" } else { "" },
+            );
+        }
+    }
+
+    fn on_participant_pointer(&self, pointer: ParticipantPlacement) {
+        println!("participant {} pointer {pointer:?}", pointer.participant);
     }
 
     fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>) {

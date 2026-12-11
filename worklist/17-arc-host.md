@@ -49,6 +49,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 
 ## Later
 
+- [ ] Shared sessions, design document 18. Up to four clients in one session with `busy` beyond that and a setting that turns joining off, input ownership moving with `InputOwnership` requests, `Participants` to every client on each change, and `PresencePointer` relayed to the other clients as `ParticipantPointer`. The `presence` channel is accepted and logged until then
 - [ ] Broker connection, Phase 2
 - [ ] Tray app with the session indicator and host settings
 - [ ] Transport in a restricted process, Phase 5

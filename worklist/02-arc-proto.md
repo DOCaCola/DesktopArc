@@ -8,6 +8,7 @@ Control messages, clipboard and cursor messages, agent IPC messages, and the 20-
 - [x] Build script that compiles the schema with protox and prost-build, so no `protoc` install is needed
 - [x] Control channel messages for hello, sign-in, display offer and request, stream settings, input ownership, secure attention, capture hints, lock keys, frame times, clock probes, video pause, errors
 - [x] Cursor shape and cursor position messages
+- [x] `Participants` as control message body 30, and the `presence` channel with `PresencePointer` and `ParticipantPointer` for shared sessions, design document 18
 - [x] Clipboard offer, request, chunk, and cancel messages
 - [x] Agent commands and agent events for the service and agent pipe
 - [x] Input record encoding and decoding in big-endian with all nine record types
