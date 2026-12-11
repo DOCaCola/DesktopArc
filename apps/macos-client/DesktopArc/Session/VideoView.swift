@@ -77,6 +77,7 @@ final class VideoView: NSView {
             hostModifierKeys = []
             updateKeyMonitor()
             updateSystemShortcutTap()
+            updateHostCursor()
         }
     }
     /// System shortcuts such as Command-Tab go to the host while the window is key.
@@ -357,7 +358,8 @@ final class VideoView: NSView {
         } else {
             NSCursor.arrow
         }
-        hostCursor = ownsInput ? shape ?? Self.hiddenCursor : NSCursor.arrow
+        // The Mac's arrow shows while the view sends no input to the host.
+        hostCursor = ownsInput && session != nil ? shape ?? Self.hiddenCursor : NSCursor.arrow
         sharedPointers.hostCursorShape = !ownsInput || capturesMouse ? shape : nil
     }
 
