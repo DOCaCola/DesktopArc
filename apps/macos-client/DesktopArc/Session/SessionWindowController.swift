@@ -69,9 +69,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     let menuState: SessionMenuState
     let videoView: VideoView
 
-    /// The computer as it will be saved after a successful sign-in and after changes in the session.
+    /// The session's copy of the computer. A saved computer takes what the
+    /// session learns at sign-in and the keyboard settings the session changes.
     private var computer: Computer
-    private let save: (Computer) -> Void
+    private let computers: ComputerStore
     private let nearby: NearbyComputers
     /// The address of the current connection attempt.
     private var address = ""
@@ -90,7 +91,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     init(computer: Computer, isSaved: Bool, computers: ComputerStore, nearby: NearbyComputers) {
         self.computer = computer
-        save = { computers.save($0) }
+        self.computers = computers
         self.nearby = nearby
         menuState = SessionMenuState(isSaved: isSaved)
         let videoView = VideoView()
@@ -234,9 +235,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             automaticSignIn = nil
             dismissSignIn()
             computer.lastConnected = .now
-            if menuState.isSaved {
-                save(computer)
-            }
+            saveSignIn()
             showMonitors(monitors)
         case .streaming(let displays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
@@ -514,14 +513,29 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         computer.keyboard = settings
         session?.setKeyboardProfile(profile: settings.profile(host: hostPlatform))
         if menuState.isSaved {
-            save(computer)
+            computers.update(computer.id) { $0.keyboard = settings }
+        }
+    }
+
+    /// Keeps what the session learned about the host and the sign-in. The
+    /// user may have edited the computer's other fields during the session.
+    private func saveSignIn() {
+        guard menuState.isSaved else { return }
+        let computer = computer
+        computers.update(computer.id) { saved in
+            saved.userName = computer.userName
+            saved.isPaired = computer.isPaired
+            saved.pinnedFingerprint = computer.pinnedFingerprint
+            saved.hostID = computer.hostID
+            saved.platform = computer.platform
+            saved.lastConnected = computer.lastConnected
         }
     }
 
     /// Adds a computer from Quick Connect to the computer list.
     func addToComputers() {
         menuState.isSaved = true
-        save(computer)
+        computers.save(computer)
         restoreFrame()
     }
 
