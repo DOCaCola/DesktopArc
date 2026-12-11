@@ -9,6 +9,9 @@ extension HostMonitorInfo {
     }
 }
 
+/// Modifiers of the app's shortcuts, which reach the app during sessions.
+private let appShortcutModifiers: EventModifiers = [.control, .option, .command]
+
 /// View and Session menu items for the key video window.
 struct SessionCommands: Commands {
     let windows: SessionWindows
@@ -18,9 +21,13 @@ struct SessionCommands: Commands {
             let videoView = windows.keyVideoWindow?.videoView
             Group {
                 Button("Actual Size") { videoView?.scaling = .zoom(1) }
+                    .keyboardShortcut("0", modifiers: appShortcutModifiers)
                 Button("Fit in Window") { videoView?.scaling = .fit }
+                    .keyboardShortcut("9", modifiers: appShortcutModifiers)
                 Button("Zoom In") { videoView?.zoomIn() }
+                    .keyboardShortcut("=", modifiers: appShortcutModifiers)
                 Button("Zoom Out") { videoView?.zoomOut() }
+                    .keyboardShortcut("-", modifiers: appShortcutModifiers)
             }
             .disabled(videoView == nil)
             Divider()
@@ -66,6 +73,7 @@ private struct SessionMenu: View {
         Button("Add to Computers") { session?.addToComputers() }
             .disabled(!isStreaming || state?.isSaved != false)
         Button("Disconnect") { session?.close() }
+            .keyboardShortcut("w", modifiers: appShortcutModifiers)
             .disabled(session == nil)
     }
 
