@@ -61,7 +61,7 @@ pub fn watch_endpoints(shared: Arc<Shared>) -> std::io::Result<()> {
         };
         let mut reported: Option<AudioEndpoints> = None;
         loop {
-            match audio_endpoints(&enumerator) {
+            match audio_endpoints(&enumerator, shared.microphone_endpoint.as_deref()) {
                 Ok(endpoints) if reported.as_ref() != Some(&endpoints) => {
                     shared.events.send(Event::AudioEndpoints(endpoints.clone()));
                     reported = Some(endpoints);
@@ -83,32 +83,43 @@ struct NamedEndpoint {
     interface: String,
 }
 
-/// The active render endpoints with their friendly names, and the first
-/// known cable whose render and capture sides are both active. The cable's
-/// render side is left out of the endpoints, so clients never hear their
-/// own microphone. A host without any endpoint has no default either.
-fn audio_endpoints(enumerator: &IMMDeviceEnumerator) -> windows::core::Result<AudioEndpoints> {
+/// The active render endpoints with their friendly names, and the cable for
+/// the microphone. That is the endpoint from the host settings when they
+/// name one, or else the first known cable whose render and capture sides
+/// are both active. The cable's render side is left out of the endpoints, so
+/// clients never hear their own microphone. A host without any endpoint has
+/// no default either.
+fn audio_endpoints(
+    enumerator: &IMMDeviceEnumerator,
+    configured: Option<&str>,
+) -> windows::core::Result<AudioEndpoints> {
     let default_id =
         unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.and_then(|device| id_of(&device)).ok();
     let captures = named_endpoints(enumerator, eCapture)?;
     let mut endpoints = Vec::new();
     let mut microphone_cable = None;
     for render in named_endpoints(enumerator, eRender)? {
-        let is_cable = CABLE_INTERFACE_PREFIXES.iter().any(|prefix| render.interface.starts_with(prefix));
-        let capture = captures.iter().find(|capture| capture.interface == render.interface);
-        match capture {
-            Some(capture) if is_cable && microphone_cable.is_none() => {
-                microphone_cable = Some(MicrophoneCable {
-                    render_id: render.id,
-                    render_name: render.name,
-                    capture_name: capture.name.clone(),
-                });
+        let capture_name =
+            captures.iter().find(|capture| capture.interface == render.interface).map(|capture| capture.name.clone());
+        let is_cable = match configured {
+            Some(id) => render.id == id,
+            None => {
+                capture_name.is_some()
+                    && CABLE_INTERFACE_PREFIXES.iter().any(|prefix| render.interface.starts_with(prefix))
             }
-            _ => endpoints.push(AudioEndpoint {
+        };
+        if is_cable && microphone_cable.is_none() {
+            microphone_cable = Some(MicrophoneCable {
+                render_id: render.id,
+                render_name: render.name,
+                capture_name: capture_name.unwrap_or_default(),
+            });
+        } else {
+            endpoints.push(AudioEndpoint {
                 is_default: default_id.as_deref() == Some(render.id.as_str()),
                 id: render.id,
                 name: render.name,
-            }),
+            });
         }
     }
     Ok(AudioEndpoints { endpoints, microphone_cable })

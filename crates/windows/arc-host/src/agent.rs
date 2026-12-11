@@ -127,6 +127,8 @@ impl MediaSink {
 pub struct AgentSettings {
     pub log_dir: PathBuf,
     pub openh264: Option<PathBuf>,
+    /// Render endpoint ID from the host settings that carries the microphone.
+    pub microphone_endpoint: Option<String>,
 }
 
 pub struct Supervisor {
@@ -393,6 +395,9 @@ fn spawn_agent(
     }
     if let Some(openh264) = &settings.openh264 {
         arguments.extend(["--openh264".into(), openh264.to_string_lossy().into_owned()]);
+    }
+    if let Some(endpoint) = &settings.microphone_endpoint {
+        arguments.extend(["--microphone-endpoint".into(), endpoint.clone()]);
     }
     let command_line = arguments.iter().map(|argument| quote(argument)).collect::<Vec<_>>().join(" ");
     let mut command_line: Vec<u16> = command_line.encode_utf16().chain([0]).collect();

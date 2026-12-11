@@ -58,7 +58,7 @@ The setting Play sound on offers This computer, the remote computer, or both, pe
 - The client turns the microphone on and off with a control message. The host refuses it with an error when it has no cable, when the client is view-only, or when the client does not own input. On success the host has the agent open the cable's render side.
 - The host passes each microphone packet to the agent, which decodes it and plays it into the cable with a buffer of at most 60 ms. When packets arrive faster than the cable plays them, the agent drops packets to keep that limit.
 - The microphone stops when the client turns it off, gives up input, switches to view-only, or the session ends.
-- The host settings can name a render endpoint by its ID in place of the cable found by name, for cables that the host does not recognize.
+- The host settings can name a render endpoint by its ID in place of the cable found by name, for cables that the host does not recognize. The host then reports that endpoint as the cable, with the capture side that shares its device interface when there is one.
 
 ### Windows hosts
 

@@ -56,6 +56,10 @@ struct Args {
     /// Cisco's OpenH264 binary, when it is installed.
     #[arg(long)]
     openh264: Option<PathBuf>,
+    /// Render endpoint ID that carries the client microphone, in place of a
+    /// VB-CABLE the agent finds.
+    #[arg(long)]
+    microphone_endpoint: Option<String>,
     /// Directory for the agent's log files.
     #[arg(long)]
     log_dir: PathBuf,
@@ -92,6 +96,8 @@ pub struct Shared {
     /// VDD's adapter path fragment, which marks virtual monitors.
     pub vdd_fragment: Mutex<Option<String>>,
     pub openh264: Option<PathBuf>,
+    /// Render endpoint ID from the host settings that carries the microphone.
+    pub microphone_endpoint: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -131,6 +137,7 @@ fn main() -> anyhow::Result<()> {
         restore_shortcut: Mutex::new(Vec::new()),
         vdd_fragment: Mutex::new(vdd_fragment),
         openh264: args.openh264,
+        microphone_endpoint: args.microphone_endpoint,
     });
 
     let mut agent = agent::Agent::start(shared)?;

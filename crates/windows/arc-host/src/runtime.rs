@@ -67,7 +67,11 @@ pub fn run(stop: Stop, session_changes: Receiver<()>) -> anyhow::Result<()> {
     };
 
     let (notice_tx, notice_rx) = crossbeam_channel::unbounded();
-    let settings = AgentSettings { log_dir: paths.logs.clone(), openh264: config.openh264() };
+    let settings = AgentSettings {
+        log_dir: paths.logs.clone(),
+        openh264: config.openh264(),
+        microphone_endpoint: config.microphone_endpoint(),
+    };
     let supervisor = Supervisor::start(settings, notice_tx, session_changes)?;
 
     let host = HostLoop::new(paths, config, key, device_name, supervisor.commands(), supervisor.media())?;

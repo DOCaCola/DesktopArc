@@ -19,7 +19,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - [x] Audit log without content
 - [x] Last lock key report and capture hint for clients that sign in after the agent reported them
 - [x] Forwarding of the agent's render endpoint list, and the last list for clients that sign in later
-- [x] Microphone on and off for sessions that own input, into the configured endpoint or the cable the agent found, stopped on losing input and at session end, audited as `microphone_on`. Not tested yet
+- [x] Microphone on and off for sessions that own input, into the cable the agent reports, which is the endpoint from the host settings or a VB-CABLE it found, stopped on losing input and at session end, audited as `microphone_on`. The refusal without a cable is tested from the Mac and with arc-probe, playback is not
 - [x] Access rules on `%ProgramData%\DesktopArc` for SYSTEM and Administrators, and SYSTEM only on the DPAPI key file
 - [x] A bye reason at every session end, design document 05
 - [x] Video pause from the client, combined with the pause for a standing network queue, and a keyframe on resume
