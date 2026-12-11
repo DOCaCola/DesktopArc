@@ -23,6 +23,7 @@ members = [
     "crates/windows/arc-user",
     "crates/tools/uniffi-bindgen",
     "crates/tools/arc-probe",
+    "services/broker",
 ]
 
 [workspace.package]
