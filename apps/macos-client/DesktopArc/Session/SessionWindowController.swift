@@ -576,10 +576,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             if menuState.display.mode == .virtualDisplay, let virtualDisplayAbsence {
                 showMessage(Self.explanation(of: virtualDisplayAbsence))
             }
-        case .streaming(let displays, let notice):
+        case .streaming(let displays, let virtualDisplays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
             guard !displays.isEmpty else { return }
             hideStatus()
+            if !virtualDisplays, menuState.showsVirtualDisplay {
+                showHostPrimaryMonitor()
+            }
             menuState.isStreaming = true
             updateStatisticsOverlay()
             if displaySleepActivity == nil {
@@ -1539,6 +1542,21 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         virtualDisplays = []
         displayPopUp.selectItem(withTag: monitorIndexes.count > 1 ? Self.allDisplaysTag : Int(monitorIndexes[0]))
         session?.requestHostDisplays(monitorIndexes: monitorIndexes)
+    }
+
+    /// Follows the host to its primary monitor, where it moved the session
+    /// after the local restore shortcut or after another program removed
+    /// the virtual displays. Window and screen changes then request no
+    /// virtual display, and the computer keeps its setting for later sessions.
+    private func showHostPrimaryMonitor() {
+        menuState.display.mode = .hostDisplays
+        menuState.showsVirtualDisplay = false
+        virtualDisplays = []
+        let primary = menuState.monitors.first(where: \.primary) ?? menuState.monitors.first
+        menuState.shownMonitors = primary.map { [$0.index] } ?? []
+        if let primary {
+            displayPopUp.selectItem(withTag: Int(primary.index))
+        }
     }
 
     /// Streams the virtual displays the settings choose, while the host's
