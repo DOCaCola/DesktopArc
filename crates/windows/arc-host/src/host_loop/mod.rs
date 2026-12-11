@@ -17,7 +17,7 @@ mod display;
 mod files;
 mod gamepad;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,9 +31,9 @@ use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::user_command::Body as UserCommand;
 use arc_proto::v1::{
-    AgentReady, AudioEndpoints, CaptureHint, ControlMessage, DisplayMode, DisplayRequest, ErrorCode, ErrorReport,
-    FileRefusal, HostMonitor, LockKeys, Participant, Participants, SessionEndReason, SessionEndWarning, StartAudio,
-    StreamSettings, StreamStarted, StreamTarget, StreamedDisplay, VirtualDisplaySpec,
+    AgentReady, AudioEndpoints, CaptureHint, ControlMessage, CursorShape, DisplayMode, DisplayRequest, ErrorCode,
+    ErrorReport, FileRefusal, HostMonitor, LockKeys, Participant, Participants, SessionEndReason, SessionEndWarning,
+    StartAudio, StreamSettings, StreamStarted, StreamTarget, StreamedDisplay, VirtualDisplaySpec,
 };
 use arc_session::paired::PairedDeviceStore;
 use arc_session::resume::{RESUME_WINDOW, ResumeTokens};
@@ -154,6 +154,9 @@ struct Client {
     end_warning: Option<SessionEndReason>,
     /// Answers file offers the user helper does not get.
     file_refusals: FileTransfers,
+    /// Hashes of the cursor shapes whose pixels went to the client, oldest
+    /// first, as the client keeps them.
+    cursor_shapes: VecDeque<u64>,
     /// The attended request the person at the console decides on.
     approval: Option<PendingApproval>,
 }
@@ -325,6 +328,8 @@ pub struct HostLoop {
     capture_hint: Option<CaptureHint>,
     /// The agent's last list of render endpoints, for clients that sign in later.
     audio_endpoints: Option<AudioEndpoints>,
+    /// The host's current cursor shape, for clients that sign in later.
+    cursor_shape: Option<CursorShape>,
     /// The last input from this computer's own keyboard or mouse that the agent reported.
     last_local_input: Option<Instant>,
     authenticator: WindowsAuthenticator,
@@ -395,6 +400,7 @@ impl HostLoop {
             lock_keys: None,
             capture_hint: None,
             audio_endpoints: None,
+            cursor_shape: None,
             last_local_input: None,
             authenticator: WindowsAuthenticator,
             limiter: RateLimiter::default(),
@@ -632,6 +638,7 @@ impl HostLoop {
                 reason: FileRefusal::NoDestination,
                 message: "nobody is signed in on the host".into(),
             }),
+            cursor_shapes: VecDeque::new(),
             approval: None,
         })
     }

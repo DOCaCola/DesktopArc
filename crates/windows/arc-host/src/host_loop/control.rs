@@ -17,10 +17,10 @@ use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::user_command::Body as UserCommand;
 use arc_proto::v1::{
-    AgentError, AgentReady, ClipboardMessage, ControlMessage, DisplayMode, DisplayOffer, EncoderStatistics, ErrorCode,
-    ErrorReport, HostLogTail, HostStatistics, InputRecords, LocalRestoreShortcut, ParticipantPointer, PauseCapture,
-    PresencePointer, RequestKeyframe, Role, StartAudio, StartMicrophone, StreamSettings, VideoPause,
-    VirtualDisplayAbsence, clipboard_message,
+    AgentError, AgentReady, ClipboardMessage, ControlMessage, CursorMessage, CursorShape, DisplayMode, DisplayOffer,
+    EncoderStatistics, ErrorCode, ErrorReport, HostLogTail, HostStatistics, InputRecords, LocalRestoreShortcut,
+    ParticipantPointer, PauseCapture, PresencePointer, RequestKeyframe, Role, StartAudio, StartMicrophone,
+    StreamSettings, VideoPause, VirtualDisplayAbsence, clipboard_message, cursor_message,
 };
 use arc_session::bandwidth::{desired_kbps, per_display_kbps, session_target_kbps};
 use arc_session::signaling::{ByeReason, Signal};
@@ -476,6 +476,11 @@ impl HostLoop {
         if let Some(endpoints) = &self.audio_endpoints {
             self.send_to(id, Body::AudioEndpoints(endpoints.clone()));
         }
+        if let (Some(shape), Some(client)) =
+            (&self.cursor_shape, self.session.as_mut().and_then(|session| session.client_mut(id)))
+        {
+            send_cursor_shape(client, shape);
+        }
     }
 
     fn stream_settings(&mut self, id: ClientId, settings: StreamSettings) {
@@ -623,6 +628,17 @@ impl HostLoop {
         }
     }
 
+    /// Sends a new host cursor shape to every signed-in client and keeps it
+    /// for clients that sign in later.
+    fn cursor_shape(&mut self, shape: CursorShape) {
+        if let Some(session) = self.session.as_mut() {
+            for client in session.clients.iter_mut().filter(|client| client.signed_in()) {
+                send_cursor_shape(client, &shape);
+            }
+        }
+        self.cursor_shape = Some(shape);
+    }
+
     fn forward_control(&self, body: Body) {
         if let Some(session) = &self.session {
             session.broadcast(body);
@@ -703,7 +719,7 @@ impl HostLoop {
             Event::TopologyRestored(restored) => self.topology_restored(restored),
             Event::MonitorsChanged(changed) => self.monitors_changed(changed),
             Event::StreamStarted(started) => self.stream_started(started),
-            Event::Cursor(message) => self.forward(Channel::Cursor, message.encode_to_vec()),
+            Event::Cursor(shape) => self.cursor_shape(shape),
             Event::CursorPosition(position) => self.forward(Channel::CursorPos, position.encode_to_vec()),
             Event::Clipboard(message) => self.clipboard_to_client(message),
             Event::CaptureHint(hint) => {
@@ -872,4 +888,26 @@ fn log_tail(directory: &Path, prefix: &str) -> std::io::Result<HostLogTail> {
         text.drain(..first_line);
     }
     Ok(HostLogTail { name, size, text })
+}
+
+/// Cursor shapes each client keeps, design document 11.
+const CLIENT_CURSOR_SHAPES: usize = 64;
+
+/// Sends a cursor shape's pixels the first time and its hash while the
+/// client still keeps the shape. The client keeps the last 64 shapes in the
+/// order their pixels arrived.
+fn send_cursor_shape(client: &mut Client, shape: &CursorShape) {
+    let body = if client.cursor_shapes.contains(&shape.hash) {
+        cursor_message::Body::ShapeHash(shape.hash)
+    } else {
+        if client.cursor_shapes.len() == CLIENT_CURSOR_SHAPES {
+            client.cursor_shapes.pop_front();
+        }
+        client.cursor_shapes.push_back(shape.hash);
+        cursor_message::Body::Shape(shape.clone())
+    };
+    let message = CursorMessage { body: Some(body) };
+    if let Err(error) = client.transport.send(Channel::Cursor, message.encode_to_vec()) {
+        tracing::debug!(%error, client = client.id, "cursor shape not sent");
+    }
 }

@@ -644,9 +644,11 @@ message CursorShape {
 // Sent on the reliable cursor channel.
 message CursorMessage {
   oneof body {
-    // A new shape, sent the first time its hash appears.
+    // A shape whose pixels the client has not received on this connection
+    // yet, or no longer keeps. The client keeps the last 64 shapes in the
+    // order their pixels arrived.
     CursorShape shape = 1;
-    // A shape the client already has.
+    // A shape among the last 64 whose pixels the client received on this connection.
     uint64 shape_hash = 2;
   }
 }
@@ -1111,7 +1113,8 @@ message AgentEvent {
     TopologyApplied topology_applied = 2;
     bool topology_restored = 3;
     StreamStarted stream_started = 4;
-    CursorMessage cursor = 5;
+    // Every shape change, which the host turns into each client's cursor messages.
+    CursorShape cursor = 5;
     CursorPosition cursor_position = 6;
     ClipboardMessage clipboard = 7;
     CaptureHint capture_hint = 8;

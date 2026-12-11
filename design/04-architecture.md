@@ -192,7 +192,7 @@ Retina Macs report a backing scale of 2. The panel of a 14-inch MacBook Pro has 
 
 ### Cursor
 
-Desktop Duplication reports the pointer position and shape separately from the frame, for physical outputs and for VDD with its hardware cursor enabled. The agent converts each shape to ARGB with an optional inversion mask, sends it once keyed by a hash, and sends position and visibility updates on an unreliable channel. The client draws the cursor with its own operating system cursor, scaled like the video, so pointer movement shows no network delay. Each position update names the last pointer record the host applied, so the client can tell when something on the host moved the cursor and follow it. [11](11-keyboard-cursor-and-game-mode.md) covers shape types, inverting cursors, and the cursor in game mode.
+Desktop Duplication reports the pointer position and shape separately from the frame, for physical outputs and for VDD with its hardware cursor enabled. The agent converts each shape to ARGB with an optional inversion mask, keyed by a hash. The host sends each client a shape's pixels once and its hash afterwards, and sends position and visibility updates on an unreliable channel. The client draws the cursor with its own operating system cursor, scaled like the video, so pointer movement shows no network delay. Each position update names the last pointer record the host applied, so the client can tell when something on the host moved the cursor and follow it. [11](11-keyboard-cursor-and-game-mode.md) covers shape types, inverting cursors, and the cursor in game mode.
 
 ### Audio
 
