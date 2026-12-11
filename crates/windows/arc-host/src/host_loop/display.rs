@@ -204,6 +204,10 @@ impl HostLoop {
             );
             return;
         };
+        let specs = match &self.vdd {
+            Some(running) if request.fit_running_modes => running.fit(&specs).unwrap_or(specs),
+            _ => specs,
+        };
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -219,14 +223,27 @@ impl HostLoop {
         }
     }
 
-    /// Writes the mode catalog, turns VDD on, and has the agent apply the topology.
+    /// Has the agent apply the topology. When VDD lacks a monitor or a mode
+    /// for the displays, the service first writes a new mode catalog and
+    /// restarts VDD, which turns the physical monitors on until the agent
+    /// applies the topology.
     fn apply_virtual(&mut self, specs: Vec<VirtualDisplaySpec>, device: VddDevice) {
-        let modes = catalog::build(&self.lead_screens(), &specs, &[]);
-        if let Err(error) = displays::turn_on(&device, specs.len() as u32, &modes) {
-            tracing::error!(%error, "VDD did not turn on");
-            self.send_lead_error(ErrorCode::DisplayUnavailable, format!("virtual displays failed to start: {error}"));
-            self.begin_restore(AfterRestore::Nothing);
-            return;
+        if !self.vdd.as_ref().is_some_and(|running| running.serves(&specs)) {
+            let modes = catalog::build(&self.lead_screens(), &specs, &[]);
+            tracing::info!(monitors = specs.len(), modes = modes.len(), "VDD restarts with a new mode catalog");
+            match displays::turn_on(&device, specs.len() as u32, modes) {
+                Ok(running) => self.vdd = Some(running),
+                Err(error) => {
+                    self.vdd = None;
+                    tracing::error!(%error, "VDD did not turn on");
+                    self.send_lead_error(
+                        ErrorCode::DisplayUnavailable,
+                        format!("virtual displays failed to start: {error}"),
+                    );
+                    self.begin_restore(AfterRestore::Nothing);
+                    return;
+                }
+            }
         }
         self.set_flow(Flow::ApplyingTopology);
         self.agent.send(Command::ApplyTopology(ApplyTopology {
@@ -275,7 +292,14 @@ impl HostLoop {
         if self.paths.display_restore.exists() {
             tracing::info!("an earlier run left a saved topology");
             self.begin_restore(AfterRestore::Nothing);
-        } else if let Err(error) = displays::turn_off_vdd() {
+        } else {
+            self.turn_off_vdd();
+        }
+    }
+
+    pub(super) fn turn_off_vdd(&mut self) {
+        self.vdd = None;
+        if let Err(error) = displays::turn_off_vdd() {
             tracing::warn!(%error, "VDD stays on");
         }
     }
@@ -289,9 +313,7 @@ impl HostLoop {
                 tracing::warn!(%error, "the restore file stays");
             }
         }
-        if let Err(error) = displays::turn_off_vdd() {
-            tracing::warn!(%error, "VDD stays on");
-        }
+        self.turn_off_vdd();
         if let Some(AfterRestore::HostDisplays(request)) = self.restoring.take() {
             if self.session.is_some() {
                 self.set_flow(Flow::ListingMonitors(request));
@@ -304,8 +326,28 @@ impl HostLoop {
         self.monitors = changed.monitors;
         match self.take_flow() {
             Some(Flow::ListingMonitors(request)) => self.start_host_displays(&request),
+            Some(Flow::Streaming) => {
+                self.set_flow(Flow::Streaming);
+                self.send_display_status();
+            }
             Some(flow) => self.set_flow(flow),
             None => {}
+        }
+    }
+
+    /// Tells every client that receives the displays about the host's current monitors.
+    fn send_display_status(&self) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        for client in session.clients.iter().filter(|client| client.receiving) {
+            client.send(Body::DisplayStatus(display_status(
+                session.mode,
+                &session.streamed,
+                &self.monitors,
+                &client.mids,
+                String::new(),
+            )));
         }
     }
 
@@ -357,14 +399,7 @@ impl HostLoop {
         session.flow = Flow::Streaming;
         session.targets.retain(|target| target.display != display_id);
         session.streamed.retain(|streamed| streamed.display != display_id);
-        for client in session.clients.iter().filter(|client| client.receiving) {
-            client.send(Body::DisplayStatus(display_status(
-                session.mode,
-                &session.streamed,
-                &client.mids,
-                String::new(),
-            )));
-        }
+        self.send_display_status();
     }
 
     /// Starts capture and encoding of the targets with the best codec that
@@ -422,7 +457,8 @@ impl HostLoop {
                     streamed.hdr = started.hdr;
                 }
                 for client in session.clients.iter().filter(|client| client.receiving) {
-                    let status = display_status(session.mode, &session.streamed, &client.mids, String::new());
+                    let status =
+                        display_status(session.mode, &session.streamed, &self.monitors, &client.mids, String::new());
                     client.send(Body::DisplayStatus(status));
                 }
                 self.apply_pauses();
@@ -470,6 +506,12 @@ impl HostLoop {
                 height_px: started.height_px,
                 refresh_mhz: started.refresh_mhz,
                 is_virtual: session.targets.iter().any(|target| target.display == started.display && target.is_virtual),
+                monitor_index: session
+                    .targets
+                    .iter()
+                    .find(|target| target.display == started.display)
+                    .and_then(|target| self.monitors.iter().find(|monitor| monitor.device_name == target.device_name))
+                    .map_or(0, |monitor| monitor.index),
                 encoder_name: started.encoder_name,
                 chroma: started.chroma,
                 bit_depth: started.bit_depth,
@@ -577,7 +619,13 @@ impl HostLoop {
             self.agent.send(Command::RequestKeyframe(RequestKeyframe { display: streamed.display }));
         }
         let notice = std::mem::take(&mut client.notice);
-        client.send(Body::DisplayStatus(display_status(session.mode, &session.streamed, &client.mids, notice)));
+        client.send(Body::DisplayStatus(display_status(
+            session.mode,
+            &session.streamed,
+            &self.monitors,
+            &client.mids,
+            notice,
+        )));
         tracing::info!(client = id, displays = session.streamed.len(), "the client gets the stream");
         self.apply_pauses();
     }
@@ -611,10 +659,11 @@ fn decodes_stream(client: &Client, streamed: &[StreamedDisplay]) -> bool {
     })
 }
 
-/// The streamed displays with the client's own track mids.
+/// The streamed displays with the client's own track mids, and the host's monitors.
 fn display_status(
     mode: DisplayMode,
     streamed: &[StreamedDisplay],
+    monitors: &[HostMonitor],
     mids: &HashMap<u32, String>,
     notice: String,
 ) -> DisplayStatus {
@@ -625,7 +674,7 @@ fn display_status(
             ..display.clone()
         })
         .collect();
-    DisplayStatus { mode: mode as i32, displays, notice }
+    DisplayStatus { mode: mode as i32, displays, notice, monitors: monitors.to_vec() }
 }
 
 /// The agent's start command for the session's targets. The codec suits

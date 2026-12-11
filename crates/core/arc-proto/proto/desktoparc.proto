@@ -276,6 +276,14 @@ message DisplayRequest {
   // session ends, until a later session asks for another layout or someone
   // at the host presses the restore shortcut, design document 03.
   bool keep_after_disconnect = 5;
+  // A resize of a running virtual display, such as a client window that
+  // changed size. A request with one virtual display then takes the largest
+  // mode of the running mode catalog that fits within the requested size at
+  // its refresh rate, so the host changes the mode without restarting the
+  // virtual display adapter, and the client scales the remaining difference.
+  // Without it, or when no running mode fits, the host restarts the adapter
+  // with the exact sizes, which moves windows on the host, design document 03.
+  bool fit_running_modes = 6;
 }
 
 message StreamedDisplay {
@@ -294,6 +302,9 @@ message StreamedDisplay {
   // The stream carries HDR video with the PQ transfer function and BT.2020
   // primaries, from a host display that runs in HDR mode.
   bool hdr = 11;
+  // The HostMonitor.index of the monitor this display shows, in
+  // DisplayStatus.monitors.
+  uint32 monitor_index = 12;
 }
 
 message DisplayStatus {
@@ -301,6 +312,10 @@ message DisplayStatus {
   repeated StreamedDisplay displays = 2;
   // Set when the session moved to host displays mode, for example after the local restore shortcut.
   string notice = 3;
+  // The host's monitors as DisplayOffer lists them, current when the status
+  // was sent. A restore, a replaced virtual display, or a monitor that was
+  // plugged in or removed changes them, and the host sends a status then.
+  repeated HostMonitor monitors = 4;
 }
 
 enum BandwidthMode {

@@ -91,9 +91,9 @@ The mode list is fixed per adapter initialization and capped at 100 entries, so 
 | Each client screen's full-screen window size, which on MacBooks with a notch leaves out the menu bar strip beside the notch | The client's refresh rate | Matched displays in full screen |
 | Each client screen at 75 % and 50 % size | The client's refresh rate | Windowed sessions and lower bandwidth |
 | Fixed layouts the user saved | The saved refresh rate | Fixed displays |
-| Common sizes from 1280 × 720 to 3840 × 2160 | 60 Hz | Resizing during the session |
+| Common sizes from 1280 × 720 to 3840 × 2160 | 60 Hz and each client screen's refresh rate | Resizing during the session |
 
-When the client window is resized, the agent switches to the largest catalog mode that fits the window. `SetDisplayConfig` applies that mode without reinitializing the adapter, and the client scales the remaining difference. Writing the exact size and reinitializing the adapter stays an explicit user action, because it moves windows on the host. Spike S0 measures how disruptive that is.
+When the client window is resized, the client asks for the fitting mode, and the host switches to the largest catalog mode that fits the window at the same refresh rate. `SetDisplayConfig` applies that mode without reinitializing the adapter, and the client scales the remaining difference. Writing the exact size and reinitializing the adapter stays an explicit user action, because it moves windows on the host. Spike S0 measures how disruptive that is.
 
 ## Render GPU and hybrid systems
 

@@ -25,6 +25,26 @@ pub struct VddMode {
     pub refresh_hz: u32,
 }
 
+impl VddMode {
+    /// The mode a virtual display asks for.
+    pub fn of(spec: &VirtualDisplaySpec) -> VddMode {
+        VddMode { width: spec.width_px, height: spec.height_px, refresh_hz: hz(spec.refresh_mhz) }
+    }
+}
+
+/// The largest mode of the catalog that fits within the display's size at
+/// its refresh rate.
+pub fn largest_fitting(modes: &[VddMode], spec: &VirtualDisplaySpec) -> Option<VddMode> {
+    let wanted = VddMode::of(spec);
+    modes
+        .iter()
+        .filter(|mode| {
+            mode.refresh_hz == wanted.refresh_hz && mode.width <= wanted.width && mode.height <= wanted.height
+        })
+        .max_by_key(|mode| mode.width * mode.height)
+        .copied()
+}
+
 /// Builds the catalog in the order of the design's table, so the modes the
 /// session needs survive the cap. VDD adds the global refresh rate to every
 /// resolution, so each new resolution costs that mode as well.
@@ -51,6 +71,9 @@ pub fn build(screens: &[ClientScreen], requested: &[VirtualDisplaySpec], saved: 
     }
     for (width, height) in COMMON_SIZES {
         catalog.add(width, height, GLOBAL_REFRESH_HZ);
+        for screen in screens {
+            catalog.add(width, height, hz(screen.refresh_mhz));
+        }
     }
     catalog.modes
 }
