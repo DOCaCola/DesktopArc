@@ -36,7 +36,7 @@ New libraries need a permissive license or MPL 2.0. Platform frameworks and runt
 | Windows App SDK with WinUI 3 | MIT for the source, Microsoft Software License Terms for the NuGet package and the runtime | Windows client interface |
 | `nvEncodeAPI.h` | MIT | NVENC interface. The encoder ships with the NVIDIA driver |
 | AMF headers | MIT | AMF interface. The encoder ships with the AMD driver |
-| Intel VPL | MIT | Dispatcher for Intel's GPU encoders |
+| Intel VPL headers | MIT | Intel VPL interface. The runtime ships with the Intel driver |
 | OpenH264 | BSD-2-Clause | Software encoder, used as the binary downloaded from Cisco, which carries Cisco's patent coverage |
 | Inno Setup | Inno Setup License, a permissive license that allows commercial use | Builds the Windows setup programs and ships inside them as Setup's runtime ([14](14-windows-installers.md)) |
 | libopus | BSD-3-Clause | Audio encoding and decoding |

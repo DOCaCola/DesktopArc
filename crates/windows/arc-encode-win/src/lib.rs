@@ -4,10 +4,11 @@
 //!
 //! The design's order of preference is NVENC, AMF, Intel VPL, a hardware
 //! encoder through Media Foundation, and OpenH264. This crate implements
-//! NVENC for HEVC 4:4:4, which the Media Foundation encoders do not take,
-//! and the last two for 4:2:0. Hardware encoders run on the capture device,
-//! so frames stay in GPU memory from capture to bitstream. All encoders
-//! produce Annex B access units.
+//! NVENC and Intel VPL for HEVC 4:4:4, which the Media Foundation encoders
+//! do not take, and the last two for 4:2:0. AMD GPUs encode 4:2:0 only,
+//! which Media Foundation covers. Hardware encoders run on the capture
+//! device, so frames stay in GPU memory from capture to bitstream. All
+//! encoders produce Annex B access units.
 
 mod convert;
 mod media_foundation;
@@ -17,6 +18,10 @@ mod nvenc;
 mod nvenc_sys;
 mod planar;
 mod software;
+mod vpl;
+#[rustfmt::skip]
+#[allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code, unused_imports, clippy::all)]
+mod vpl_sys;
 
 use std::path::{Path, PathBuf};
 
@@ -38,6 +43,10 @@ pub enum EncodeError {
     NvencUnavailable(String),
     #[error("NVENC failed while {step} with status {status}")]
     Nvenc { step: &'static str, status: i32 },
+    #[error("Intel VPL is unavailable: {0}")]
+    VplUnavailable(String),
+    #[error("Intel VPL failed while {step} with status {status}")]
+    Vpl { step: &'static str, status: i32 },
     #[error("no encoder named {0}")]
     Missing(String),
 }
@@ -124,6 +133,7 @@ pub trait VideoEncoder {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Backend {
     Nvenc,
+    Vpl,
     MediaFoundation,
     OpenH264(PathBuf),
 }
@@ -158,10 +168,11 @@ pub fn startup() -> Result<(), EncodeError> {
     media_foundation::startup()
 }
 
-/// Lists the encoders on an adapter: NVENC for HEVC 4:4:4 in 8 and 10 bits
-/// on NVIDIA GPUs that code it, hardware AV1, HEVC, and H.264 encoders through Media
-/// Foundation, then OpenH264 when Cisco's binary is installed. AV1 and HEVC
-/// encoders that take P010 input also count as 10-bit encoders.
+/// Lists the encoders on an adapter: NVENC on NVIDIA GPUs and Intel VPL on
+/// Intel GPUs for HEVC 4:4:4 in 8 and 10 bits where they code it, hardware
+/// AV1, HEVC, and H.264 encoders through Media Foundation, then OpenH264
+/// when Cisco's binary is installed. AV1 and HEVC encoders that take P010
+/// input also count as 10-bit encoders.
 pub fn probe(adapter: LUID, openh264: Option<&Path>) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     match nvenc::hevc_444_encoders(adapter) {
@@ -173,6 +184,16 @@ pub fn probe(adapter: LUID, openh264: Option<&Path>) -> Vec<Candidate> {
             backend: Backend::Nvenc,
         })),
         Err(error) => tracing::info!(%error, "NVENC offers no HEVC 4:4:4"),
+    }
+    match vpl::hevc_444_encoders(adapter) {
+        Ok(encoders) => candidates.extend(encoders.into_iter().map(|(bit_depth, name)| Candidate {
+            codec: Codec::Hevc,
+            bit_depth,
+            chroma: ChromaFormat::ChromaFormat444,
+            name,
+            backend: Backend::Vpl,
+        })),
+        Err(error) => tracing::info!(%error, "Intel VPL offers no HEVC 4:4:4"),
     }
     for (codec, bit_depth) in [(Codec::Av1, 8), (Codec::Av1, 10), (Codec::Hevc, 8), (Codec::Hevc, 10), (Codec::H264, 8)]
     {
@@ -209,6 +230,7 @@ pub fn open(
 ) -> Result<Box<dyn VideoEncoder>, EncodeError> {
     match &candidate.backend {
         Backend::Nvenc => Ok(Box::new(nvenc::NvencEncoder::open(&candidate.name, device, context, settings)?)),
+        Backend::Vpl => Ok(Box::new(vpl::VplEncoder::open(&candidate.name, adapter, device, context, settings)?)),
         Backend::MediaFoundation => Ok(Box::new(media_foundation::MediaFoundationEncoder::open(
             adapter,
             candidate.codec,
