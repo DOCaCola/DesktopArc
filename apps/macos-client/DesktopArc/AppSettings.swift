@@ -71,6 +71,14 @@ enum AppSettings {
     /// A session that streams several host displays shows each after the
     /// first in a window of its own.
     static let displaysInSeparateWindows = "displaysInSeparateWindows"
+    /// Path of the folder that receives files from remote computers, empty for the Downloads folder.
+    static let fileReceiveFolder = "fileReceiveFolder"
+
+    /// The folder that receives files from remote computers.
+    static var fileReceiveFolderURL: URL {
+        let path = UserDefaults.standard.string(forKey: fileReceiveFolder)!
+        return path.isEmpty ? URL.downloadsDirectory : URL(fileURLWithPath: path, isDirectory: true)
+    }
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -95,6 +103,7 @@ enum AppSettings {
             syncFolder: "",
             keepsCrashReports: false,
             displaysInSeparateWindows: false,
+            fileReceiveFolder: "",
         ])
     }
 }
@@ -163,6 +172,7 @@ private struct GeneralSettings: View {
     @AppStorage(AppSettings.presentsWithoutVerticalSync) private var presentsWithoutVerticalSync = false
     @AppStorage(AppSettings.keepsCrashReports) private var keepsCrashReports = false
     @AppStorage(AppSettings.displaysInSeparateWindows) private var displaysInSeparateWindows = false
+    @AppStorage(AppSettings.fileReceiveFolder) private var fileReceiveFolder = ""
 
     var body: some View {
         Form {
@@ -193,6 +203,21 @@ private struct GeneralSettings: View {
                     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension")!)
                 }
             }
+            Section("File Transfer") {
+                LabeledContent("Save files from remote computers in") {
+                    HStack {
+                        Text(fileReceiveFolder.isEmpty ? "Downloads" : (fileReceiveFolder as NSString).abbreviatingWithTildeInPath)
+                            .truncationMode(.middle)
+                        Button("Choose…", action: chooseFileReceiveFolder)
+                        if !fileReceiveFolder.isEmpty {
+                            Button("Use Downloads") { fileReceiveFolder = "" }
+                        }
+                    }
+                }
+                Text("Applies to new sessions. Names that already exist in the folder get a number, so a transfer never replaces a file. Each computer's settings choose the directions files may cross.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             Section("Crash Reports") {
                 Toggle("Keep crash reports for diagnostic logs", isOn: $keepsCrashReports)
                 Text("After a crash, macOS hands DesktopArc a report when it starts again. Help > Save Diagnostic Log adds the latest reports, and they leave this Mac only when you attach that log to a bug report.")
@@ -200,6 +225,17 @@ private struct GeneralSettings: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func chooseFileReceiveFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Choose"
+        panel.message = "Choose the folder for files from remote computers."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        fileReceiveFolder = url.path(percentEncoded: false)
     }
 
     private var pasteAccessTitle: String {

@@ -54,3 +54,6 @@ The client core that the native clients call through UniFFI, plus the command-li
 - [x] `wake_host`, which the Mac client offers when a saved computer does not answer and from the computer list
 - [x] `start_logging` reads the level from `DESKTOPARC_LOG`, because a `RUST_LOG` in the login session's environment is meant for other tools and silenced the core's info messages
 - [ ] ICE restart when the network changes during a session, so a reconnect is needed only when the host is unreachable
+- [x] File transfer with the `arc-files` crate on a thread of its own. `send_files`, `cancel_file_transfer`, `set_file_options`, and `on_file_transfer`, with per-computer directions and a receive folder in `FileOptions`. Transfers run only while the client owns input, and losing input or the connection ends them. Tested in `arc-files` between two instances, untested against a host until the host implements the files channel
+- [ ] Test file transfer against the Windows host in both directions, with arc-probe `--send` and `--receive-folder`
+- [ ] Files on the clipboard as offers that wait for requests, design document 16

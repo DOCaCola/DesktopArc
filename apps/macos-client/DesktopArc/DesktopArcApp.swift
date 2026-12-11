@@ -34,6 +34,11 @@ struct DesktopArcApp: App {
                     .disabled(appDelegate.computers.computers.isEmpty)
             }
             SessionCommands(windows: appDelegate.windows)
+            CommandGroup(before: .windowList) {
+                Button("File Transfers") { appDelegate.windows.showFileTransfers(makingKey: true) }
+                    .keyboardShortcut("l", modifiers: [.control, .option, .command])
+                Divider()
+            }
             CommandGroup(after: .help) {
                 Button("Save Diagnostic Log…") { Diagnostics.saveLog() }
             }
@@ -53,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let computers: ComputerStore
     let sync: ComputerSync
     let nearby = NearbyComputers()
+    let fileTransfers = FileTransferList()
     let windows: SessionWindows
     let computerList = ComputerListState()
 
@@ -62,7 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CrashReports.shared.start()
         computers = ComputerStore()
         sync = ComputerSync(store: computers)
-        windows = SessionWindows(computers: computers, nearby: nearby)
+        windows = SessionWindows(computers: computers, nearby: nearby, fileTransfers: fileTransfers)
         super.init()
     }
 
