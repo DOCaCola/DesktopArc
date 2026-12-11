@@ -244,7 +244,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             keyPath: keyPath,
             deviceName: Host.current().localizedName ?? "Mac",
             pinnedFingerprint: computer.pinnedFingerprint,
-            hevc: true,
+            hevc: menuState.stream.codec != .h264,
             clipboard: menuState.clipboard.options,
             startObserving: menuState.isObserving
         )

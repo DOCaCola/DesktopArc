@@ -128,6 +128,8 @@ struct Computer: Identifiable, Codable, Hashable {
     var clipboard: ClipboardSettings?
     /// Computers without settings use the defaults of `SoundSettings`.
     var sound: SoundSettings?
+    /// SF Symbol of the computer in the computer list, nil for the symbol of its platform.
+    var icon: String?
 
     init(name: String, address: String, port: UInt16) {
         self.name = name
@@ -159,6 +161,7 @@ final class ComputerStore {
         } catch {
             Self.logger.error("Saved computers could not be read: \(error)")
         }
+        ComputerSpotlight.index(computers)
     }
 
     func save(_ computer: Computer) {
@@ -214,5 +217,6 @@ final class ComputerStore {
     private func persist() {
         // Encoding plain strings and numbers cannot fail.
         UserDefaults.standard.set(try! JSONEncoder().encode(computers), forKey: Self.defaultsKey)
+        ComputerSpotlight.index(computers)
     }
 }
