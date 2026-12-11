@@ -55,12 +55,14 @@ impl SendBudget {
         None
     }
 
-    /// When a paused budget is due to recover.
+    /// When a paused budget is due to recover. A new estimate or a sent frame
+    /// refills the budget too, so it can be due already before `poll` resumes it.
     pub fn resume_at(&self) -> Option<Instant> {
         if !self.paused || self.bytes_per_second <= 0.0 {
             return None;
         }
-        let wait = Duration::from_secs_f64(-self.level / self.bytes_per_second);
+        let debt = (-self.level).max(0.0);
+        let wait = Duration::from_secs_f64(debt / self.bytes_per_second);
         Some(self.last_refill + wait)
     }
 
@@ -74,4 +76,22 @@ impl SendBudget {
 
 fn kbps_to_bytes(kbps: u32) -> f64 {
     kbps as f64 * 1000.0 / 8.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new estimate can refill a paused budget before the timeout polls it,
+    /// as after a keyframe when video resumes.
+    #[test]
+    fn a_budget_refilled_by_a_new_rate_is_due_at_once() {
+        let start = Instant::now();
+        let mut budget = SendBudget::new(8_000, start);
+        assert_eq!(budget.spend(200_000, start), Some(true));
+        let later = start + Duration::from_secs(1);
+        budget.set_rate(8_000, later);
+        assert_eq!(budget.resume_at(), Some(later));
+        assert_eq!(budget.poll(later), Some(false));
+    }
 }
