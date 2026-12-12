@@ -24,7 +24,7 @@ Session state, signaling messages, capability negotiation, the sign-in protocol,
 
 ## Later
 
-- [x] Attended approval, design document 06. A sign-in with `SignIn.attended` waits in `AwaitingApproval` while `HostAction::AskApproval` asks the person at the host, and `approval_answered` signs in as a Controller when control was allowed, as a Viewer otherwise, or fails with `Declined`, `NotAnswered`, `Busy`, or `NoOnePresent`. Declined, unanswered, and busy requests count toward the rate limit
+- [x] Attended approval, design document 06. A sign-in with `SignIn.attended` waits in `AwaitingApproval` while `HostAction::AskApproval` asks the person at the host, and `approval_answered` signs in as a Controller when control was allowed, as a Viewer otherwise, or fails with `Declined`, `NotAnswered`, `Busy`, or `NoOnePresent`. Declined and unanswered requests count toward the rate limit, busy answers do not
 - [x] Game controller arrivals and removals from the input owner as `HostAction::GamepadArrived` and `GamepadRemoved`, both refused as invalid for indexes above 3, a `GamepadStatus` refusal from hosts without virtual controllers, and `gamepad_input` in the hello, design document 11
 - [x] `ConsoleSignIn` from the input owner as `HostAction::ConsoleSignIn`, refused for other sessions and on hosts whose hello does not offer `console_sign_in`, design document 06
 - [ ] Support links that use attended approval, Phase 4
