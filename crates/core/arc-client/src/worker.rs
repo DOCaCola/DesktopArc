@@ -1064,11 +1064,14 @@ impl Worker {
                 let message = format!("the host did not resume the session: {}", result.message);
                 return Err(SessionEnded { end: SessionEnd::ConnectionLost, message }.into());
             }
-            Body::SignInResult(result) => self.delegate.on_state(SessionState::SignInFailed {
-                failure: sign_in_failure(result.failure),
-                message: result.message,
-                retry_after_seconds: result.retry_after_seconds,
-            }),
+            Body::SignInResult(result) => {
+                tracing::info!(failure = result.failure, message = %result.message, "the host refused the sign-in");
+                self.delegate.on_state(SessionState::SignInFailed {
+                    failure: sign_in_failure(result.failure),
+                    message: result.message,
+                    retry_after_seconds: result.retry_after_seconds,
+                })
+            }
             Body::DisplayOffer(offer) => match self.requested_display.clone().filter(|_| self.resuming) {
                 Some(request) => self.request(Request::Display(request))?,
                 None => {
