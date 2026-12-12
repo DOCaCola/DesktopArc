@@ -458,7 +458,8 @@ impl HostSession {
             }
             ApprovalAnswer::Busy => {
                 let reason = "the person at the host is answering another request, try again shortly".to_string();
-                self.reject(kind, (SignInFailure::Busy, reason), true, services)
+                // The client did nothing wrong, it only asked while another request was open.
+                self.reject(kind, (SignInFailure::Busy, reason), false, services)
             }
             ApprovalAnswer::NoOnePresent => {
                 let reason = "no one is signed in at the host to ask".to_string();
