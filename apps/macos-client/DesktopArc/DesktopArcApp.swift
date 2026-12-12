@@ -17,6 +17,7 @@ struct DesktopArcApp: App {
             )
         }
         .commands {
+            ToolbarCommands()
             CommandGroup(after: .appInfo) {
                 if appDelegate.updates.updater != nil {
                     Button("Check for Updates…") { appDelegate.updates.checkForUpdates() }

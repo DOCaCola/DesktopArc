@@ -3,27 +3,51 @@
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-/// Settings > Account, where this Mac signs in to a broker account.
+/// Settings > Account, where this Mac signs in to a broker account and
+/// chooses how sessions through the account travel.
 struct AccountSettings: View {
     let account: AccountModel
     @AppStorage(AppSettings.brokerURL) private var brokerURL = ""
+    @AppStorage(AppSettings.accountConnectionMode) private var connectionMode = AccountConnectionMode.automatic
+    @AppStorage(AppSettings.accountProxy) private var proxy = ""
 
     var body: some View {
         Form {
             Section {
-                TextField("Broker", text: $brokerURL, prompt: Text(verbatim: "https://broker.example.com"))
-                    .disabled(account.status != .signedOut)
-                Text(verbatim: "The DesktopArc broker of your account. A broker with a self-signed certificate needs the certificate's fingerprint after its address, as in https://broker.example.com/#sha256=…")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Section {
                 status
                 if let problem = account.problem {
-                    Label(problem, systemImage: "exclamationmark.triangle")
+                    Label(problem, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.secondary)
                 }
             }
+            Section {
+                TextField("Server", text: $brokerURL, prompt: Text(verbatim: "https://broker.example.com"))
+                    .disabled(account.status != .signedOut)
+            } footer: {
+                Text(verbatim: "A server with a self-signed certificate needs the certificate's fingerprint after its address, as in https://broker.example.com/#sha256=…")
+                    .formFooter()
+            }
+            Section {
+                Picker("Connection", selection: $connectionMode) {
+                    ForEach(AccountConnectionMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                TextField("HTTP proxy", text: $proxy, prompt: Text(verbatim: account.systemProxy ?? "None"))
+                    .onSubmit { account.applyNetworkSettings() }
+            } header: {
+                Text("Network")
+            } footer: {
+                Text(networkExplanation)
+                    .formFooter()
+            }
+        }
+        .settingsPane()
+        .onChange(of: connectionMode) {
+            account.applyNetworkSettings()
+        }
+        .onDisappear {
+            account.applyNetworkSettings()
         }
     }
 
@@ -31,25 +55,68 @@ struct AccountSettings: View {
     private var status: some View {
         switch account.status {
         case .signedOut:
-            Text("Sign in to reach the computers of your account from other networks.")
-            Button("Sign In…") { account.signIn() }
-                .disabled(brokerURL.trimmingCharacters(in: .whitespaces).isEmpty)
+            AccountHeader(title: "Not Signed In", detail: "Sign in to reach your computers from any network.") {
+                Button("Sign In…") { account.signIn() }
+                    .disabled(brokerURL.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
         case .enrolling(nil):
-            ProgressView("Asking the broker for a code…")
-            Button("Cancel") { account.cancelSignIn() }
+            AccountHeader(title: "Signing In", detail: "Asking the server for a code…") {
+                Button("Cancel") { account.cancelSignIn() }
+            }
         case .enrolling(let code?):
             EnrollmentCodeView(code: code) { account.cancelSignIn() }
         case .connecting:
-            ProgressView("Connecting to the broker…")
-            Button("Sign Out") { account.signOut() }
+            AccountHeader(title: "Connecting", detail: "Connecting to the server…") {
+                Button("Sign Out") { account.signOut() }
+            }
         case .connected(let info):
-            LabeledContent("Name", value: info.displayName)
-            LabeledContent("Email", value: info.email)
+            AccountHeader(title: info.displayName, detail: info.email) {
+                Button("Sign Out") { account.signOut() }
+            }
             LabeledContent("Computers", value: "\(account.hosts.filter(\.online).count) of \(account.hosts.count) online")
-            Button("Sign Out") { account.signOut() }
         case .signingOut:
-            ProgressView("Signing out…")
+            AccountHeader(title: "Signing Out", detail: "") {
+                ProgressView()
+                    .controlSize(.small)
+            }
         }
+    }
+
+    private var networkExplanation: String {
+        let connection = switch connectionMode {
+        case .automatic: "Sessions connect directly where the networks allow it, and through the server's relay otherwise."
+        case .direct: "Sessions connect only directly, and fail where a firewall allows no direct path."
+        case .relay: "Sessions always go through the server's relay, which hides this Mac's addresses and adds latency."
+        }
+        return "\(connection) Without a proxy, DesktopArc uses the proxy from this Mac's network settings."
+    }
+}
+
+/// The account's picture, name, and detail, with a button at the end.
+private struct AccountHeader<Action: View>: View {
+    let title: String
+    let detail: String
+    @ViewBuilder let action: Action
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "person.crop.circle.fill")
+                .font(.system(size: 40))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.headline)
+                if !detail.isEmpty {
+                    Text(detail)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            action
+        }
+        .padding(.vertical, 4)
     }
 }
 
@@ -95,53 +162,5 @@ private struct EnrollmentCodeView: View {
         let image = NSImage(size: representation.size)
         image.addRepresentation(representation)
         return image
-    }
-}
-
-/// Settings > Network, how sessions through the account travel.
-struct NetworkSettings: View {
-    let account: AccountModel
-    @AppStorage(AppSettings.accountConnectionMode) private var connectionMode = AccountConnectionMode.automatic
-    @AppStorage(AppSettings.accountProxy) private var proxy = ""
-
-    var body: some View {
-        Form {
-            Section("Sessions Through the Account") {
-                Picker("Connection", selection: $connectionMode) {
-                    ForEach(AccountConnectionMode.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                Text(explanation)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Section("Proxy") {
-                TextField("HTTP proxy", text: $proxy, prompt: Text(verbatim: account.systemProxy ?? "http://proxy.example.com:8080"))
-                    .onSubmit { account.applyNetworkSettings() }
-                Text(proxyExplanation)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .onChange(of: connectionMode) {
-            account.applyNetworkSettings()
-        }
-        .onDisappear {
-            account.applyNetworkSettings()
-        }
-    }
-
-    private var explanation: String {
-        switch connectionMode {
-        case .automatic: "Sessions take a direct path between this Mac and the computer where the networks allow one, and the broker's relay otherwise."
-        case .direct: "Sessions take only direct paths. They fail where a firewall or NAT allows no direct path."
-        case .relay: "Sessions always go through the broker's relay, so the computer never learns this Mac's addresses. This adds latency."
-        }
-    }
-
-    private var proxyExplanation: String {
-        let system = account.systemProxy.map { "now \($0)" } ?? "and they choose none now"
-        return "Carries the connection to the broker and relayed sessions over TCP. Without an entry, DesktopArc uses the proxy that this Mac's network settings choose for the broker, including automatic proxy configuration, \(system). Applies when you press Return or close Settings."
     }
 }

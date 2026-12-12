@@ -17,6 +17,20 @@ enum ComputerFilter: Hashable {
     /// A tag together with the tags nested in it, so Work includes Work/Servers.
     case tag(String)
 
+    /// The name of the filter in the sidebar and in the window's title.
+    var title: String {
+        switch self {
+        case .all: "All Computers"
+        case .favorites: "Favorites"
+        case .recent: "Recent"
+        case .connected: "Connected"
+        case .nearby: "Nearby"
+        case .offline: "Offline"
+        case .account: "Account"
+        case .tag(let path): (path as NSString).lastPathComponent
+        }
+    }
+
     @MainActor
     func includes(_ computer: Computer, nearby: NearbyComputers, account: AccountModel, sessions: SessionWindows) -> Bool {
         switch self {
