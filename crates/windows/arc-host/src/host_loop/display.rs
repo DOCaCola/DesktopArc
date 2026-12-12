@@ -187,6 +187,7 @@ impl HostLoop {
     fn begin_virtual(&mut self, request: &DisplayRequest) {
         // A restore that runs, for example after the previous session, finishes first.
         if self.restoring.is_some() {
+            tracing::info!("the virtual displays wait for the running restore");
             self.restoring = Some(AfterRestore::VirtualDisplays(request.clone()));
             return;
         }
@@ -312,7 +313,9 @@ impl HostLoop {
     }
 
     pub(super) fn topology_restored(&mut self, restored: bool) {
-        if !restored {
+        if restored {
+            tracing::info!("the agent restored the saved topology");
+        } else {
             // Turning VDD off below hands the physical monitors back to
             // Windows' own configuration, so the stale file goes.
             tracing::warn!("the agent could not restore the saved topology");
