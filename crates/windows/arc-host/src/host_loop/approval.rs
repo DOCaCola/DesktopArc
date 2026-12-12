@@ -62,8 +62,7 @@ impl HostLoop {
             }),
         );
         if another_waits {
-            let reason = "the person at the host is answering another request, try again shortly";
-            self.answer_approval(id, ApprovalAnswer::Declined(reason.into()), "another request waits");
+            self.answer_approval(id, ApprovalAnswer::Busy, "another request waits");
             return;
         }
         let account = match self.user_session.map(unlocked_console_user).transpose() {
@@ -107,9 +106,7 @@ impl HostLoop {
             ApprovalChoice::AllowViewOnly => {
                 (ApprovalAnswer::Allowed { control: false, account: pending.account }, "allowed view only")
             }
-            ApprovalChoice::Decline | ApprovalChoice::Unspecified => {
-                (ApprovalAnswer::Declined("the person at the host declined the request".into()), "declined")
-            }
+            ApprovalChoice::Decline | ApprovalChoice::Unspecified => (ApprovalAnswer::Declined, "declined"),
         };
         self.answer_approval(id, answer, outcome);
     }
@@ -126,8 +123,7 @@ impl HostLoop {
             .collect();
         for (id, pending) in expired {
             self.user.send(UserCommand::CloseApproval(pending.request));
-            let reason = "the person at the host did not answer in time";
-            self.answer_approval(id, ApprovalAnswer::Declined(reason.into()), "not answered");
+            self.answer_approval(id, ApprovalAnswer::NotAnswered, "not answered");
         }
     }
 

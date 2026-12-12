@@ -224,10 +224,15 @@ enum SignInFailure {
   // Someone used the host's own keyboard or mouse within the time the host
   // settings name, and the host refuses new sessions meanwhile.
   SIGN_IN_FAILURE_COMPUTER_IN_USE = 9;
-  // The person at the host declined the request, or did not answer in time.
+  // The person at the host declined the request.
   SIGN_IN_FAILURE_DECLINED = 10;
   // No one is signed in at the host to ask, or the host's screen is locked.
   SIGN_IN_FAILURE_NO_ONE_PRESENT = 11;
+  // The person at the host did not answer the request in time.
+  SIGN_IN_FAILURE_NOT_ANSWERED = 12;
+  // The person at the host is answering another request, so the client can
+  // ask again shortly.
+  SIGN_IN_FAILURE_BUSY = 13;
 }
 
 message SignInResult {

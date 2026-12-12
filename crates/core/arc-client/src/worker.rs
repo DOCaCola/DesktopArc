@@ -1394,6 +1394,8 @@ fn sign_in_failure(failure: i32) -> SignInFailure {
         Ok(ProtoSignInFailure::ComputerInUse) => SignInFailure::ComputerInUse,
         Ok(ProtoSignInFailure::Declined) => SignInFailure::Declined,
         Ok(ProtoSignInFailure::NoOnePresent) => SignInFailure::NoOnePresent,
+        Ok(ProtoSignInFailure::NotAnswered) => SignInFailure::NotAnswered,
+        Ok(ProtoSignInFailure::Busy) => SignInFailure::Busy,
         Ok(ProtoSignInFailure::Unspecified) | Err(_) => SignInFailure::Unspecified,
     }
 }
