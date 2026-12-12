@@ -1,10 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
 #
-# Builds the Rust client core, crates/core/arc-client, into
-# Build/Core/ArcClient.xcframework and generates its Swift bindings with
-# UniFFI. Xcode runs this script before it compiles the app, and it also runs
-# on its own from any directory.
+# Builds the Rust client core, crates/core/arc-client, into the static
+# library Build/Core/libarc_client.a with its headers and module map in
+# Build/Core/Headers, and generates its Swift bindings with UniFFI. Xcode runs
+# this script before it compiles the app, and it also runs on its own from
+# any directory.
 #
 # Architectures come from ARCHS when Xcode runs the script, and default to a
 # universal build. CONFIGURATION=Release builds the core with Cargo's release
@@ -62,7 +63,3 @@ module arc_clientFFI {
     export *
 }
 MODULEMAP
-
-xcodebuild -create-xcframework \
-    -library "$core_dir/libarc_client.a" -headers "$headers_dir" \
-    -output "$core_dir/ArcClient.xcframework" >/dev/null
