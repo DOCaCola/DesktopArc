@@ -117,11 +117,9 @@ struct DisplaySettings: Codable, Hashable {
     }
 }
 
-/// Controls for the display settings, in a menu and in a form.
+/// Controls for the display settings that a session changes on the fly, in a menu and in a form.
 struct DisplaySettingsPickers: View {
     @Binding var settings: DisplaySettings
-    /// The host keeps virtual displays after a session, as far as the app knows.
-    let hostKeepsDisplays: Bool
 
     var body: some View {
         Picker("Display Mode", selection: $settings.mode) {
@@ -156,24 +154,6 @@ struct DisplaySettingsPickers: View {
             }
         }
         .disabled(settings.mode != .virtualDisplay || settings.resolution.isPreset)
-        Picker("Refresh Rate", selection: $settings.refreshRate) {
-            Text("Match This Mac").tag(Int?.none)
-            Divider()
-            ForEach(refreshRateChoices, id: \.self) { rate in
-                Text("\(rate) Hz").tag(Int?.some(rate))
-            }
-        }
-        .disabled(settings.mode != .virtualDisplay || settings.resolution.isPreset)
-        Toggle("Keep Virtual Display After Disconnecting", isOn: keepsVirtualDisplay)
-            .disabled(settings.mode != .virtualDisplay || !hostKeepsDisplays)
-            .help("The remote computer's monitors stay dark until the next session asks for another display or someone there presses the restore shortcut. Applies when the session asks for the virtual display, at the next connection or the next size change.")
-    }
-
-    private var keepsVirtualDisplay: Binding<Bool> {
-        Binding(
-            get: { settings.keepsVirtualDisplay ?? false },
-            set: { settings.keepsVirtualDisplay = $0 }
-        )
     }
 
     private var usesRetinaResolution: Binding<Bool> {
@@ -191,6 +171,32 @@ struct DisplaySettingsPickers: View {
         default:
             VirtualResolution.fixedSizes
         }
+    }
+}
+
+/// Display settings that the computer's settings keep, in a form.
+struct VirtualDisplayOptions: View {
+    @Binding var settings: DisplaySettings
+
+    var body: some View {
+        Picker("Refresh Rate", selection: $settings.refreshRate) {
+            Text("Match This Mac").tag(Int?.none)
+            Divider()
+            ForEach(refreshRateChoices, id: \.self) { rate in
+                Text("\(rate) Hz").tag(Int?.some(rate))
+            }
+        }
+        .disabled(settings.mode != .virtualDisplay || settings.resolution.isPreset)
+        Toggle("Keep Virtual Display After Disconnecting", isOn: keepsVirtualDisplay)
+            .disabled(settings.mode != .virtualDisplay)
+            .help("The remote computer's monitors stay dark until the next session asks for another display or someone there presses the restore shortcut. Applies when the session asks for the virtual display, at the next connection or the next size change.")
+    }
+
+    private var keepsVirtualDisplay: Binding<Bool> {
+        Binding(
+            get: { settings.keepsVirtualDisplay ?? false },
+            set: { settings.keepsVirtualDisplay = $0 }
+        )
     }
 
     /// The usual rates, and the current one if it is another, for example from an imported file.

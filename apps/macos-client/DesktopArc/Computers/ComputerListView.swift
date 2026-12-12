@@ -883,8 +883,9 @@ private struct ComputerEditor: View {
     @ViewBuilder
     private var displayPane: some View {
         Section {
-            DisplaySettingsPickers(settings: $display, hostKeepsDisplays: true)
+            DisplaySettingsPickers(settings: $display)
             CustomVirtualSizeFields(settings: $display)
+            VirtualDisplayOptions(settings: $display)
         } footer: {
             Text("A virtual display needs a host that offers one. Sessions with other hosts show the host's monitors.")
                 .formFooter()
@@ -917,6 +918,8 @@ private struct ComputerEditor: View {
                         .disabled(!format.isAvailable)
                 }
             }
+            Toggle("Color Passthrough", isOn: colorPassthrough)
+                .help("Shows the remote computer's colors on this Mac's display without converting them. Use it when the remote computer manages color with this display's profile.")
         } footer: {
             Text("4:4:4 keeps colored text sharp and 10-bit removes banding, at a higher bitrate. A host that cannot encode the choice streams another codec or 4:2:0 8-bit. AV1 needs a Mac with an M3 chip or later.")
                 .formFooter()
@@ -942,6 +945,12 @@ private struct ComputerEditor: View {
             }
             .help("From 0 to 500 ms, for a picture that trails the sound")
             .disabled(!sound.playsOnMac)
+            Toggle("Mute", isOn: $sound.isMuted)
+                .disabled(!sound.playsOnMac)
+            Toggle("High Quality Sound", isOn: $sound.highQuality)
+                .disabled(!sound.playsOnMac)
+            Toggle("Low-Latency Sound", isOn: lowLatency)
+                .disabled(!sound.playsOnMac)
         }
         Section {
             MicrophoneSettingsPickers(settings: $sound)
@@ -1107,6 +1116,14 @@ private struct ComputerEditor: View {
             get: { sound.syncDelayMs ?? 0 },
             set: { sound.syncDelayMs = min(max($0, 0), 500) }
         )
+    }
+
+    private var lowLatency: Binding<Bool> {
+        Binding(get: { sound.lowLatency ?? false }, set: { sound.lowLatency = $0 })
+    }
+
+    private var colorPassthrough: Binding<Bool> {
+        Binding(get: { stream.colorPassthrough ?? false }, set: { stream.colorPassthrough = $0 })
     }
 
     private var codec: Binding<CodecSetting> {

@@ -162,15 +162,6 @@ struct StreamSettingsPickers: View {
                 Text("\(rate) fps").tag(Int?.some(rate))
             }
         }
-        Toggle("Color Passthrough", isOn: colorPassthrough)
-            .help("Shows the remote computer's colors on this Mac's display without converting them. Use it when the remote computer manages color with this display's profile.")
-    }
-
-    private var colorPassthrough: Binding<Bool> {
-        Binding(
-            get: { settings.colorPassthrough ?? false },
-            set: { settings.colorPassthrough = $0 }
-        )
     }
 
     /// The usual choices, and the current one if it is another, for example from an imported file.

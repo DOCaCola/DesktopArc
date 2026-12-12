@@ -326,19 +326,6 @@ final class ComputerStore {
         keyboardProfiles.first { $0.id == id }
     }
 
-    /// Keeps keyboard settings that a session changed, in the shared profile
-    /// the saved computer uses now or else in the computer.
-    func storeKeyboardSettings(_ settings: KeyboardSettings, of computerID: Computer.ID) {
-        let profileID = computers.first { $0.id == computerID }?.keyboardProfileID
-        if let index = keyboardProfiles.firstIndex(where: { $0.id == profileID }) {
-            keyboardProfiles[index].settings = settings
-            keyboardProfiles[index].modified = .now
-            persistKeyboardProfiles()
-        } else {
-            update(computerID) { $0.keyboard = settings }
-        }
-    }
-
     func saveKeyboardProfile(_ profile: SharedKeyboardProfile) {
         var profile = profile
         profile.modified = .now

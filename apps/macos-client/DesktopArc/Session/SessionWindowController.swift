@@ -66,10 +66,6 @@ final class SessionMenuState {
     var isPaired = false
     /// The host injects pen input, reported at sign-in.
     var hostTakesPen = false
-    /// The host creates virtual game controllers, reported at sign-in.
-    var hostTakesGameControllers = false
-    /// The host picks the codec and ignores the codec setting, reported at sign-in.
-    var hostChoosesCodec = false
     /// The host signs in accounts at its sign-in and lock screens, reported at sign-in.
     var hostSignsInAtConsole = false
     /// The computer is in the computer list, so sessions save changes to it.
@@ -91,12 +87,6 @@ final class SessionMenuState {
         self.fileTransfer = fileTransfer
         self.sound = sound
         self.display = display
-    }
-
-    /// The key layout the session applies, known once the host answered.
-    var keyLayout: Platform? {
-        guard let hostPlatform, let keyboard else { return nil }
-        return keyboard.layout(host: hostPlatform)
     }
 
     /// The monitors that All Displays streams, as many as a session can show.
@@ -323,7 +313,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         if isSaved {
             restoreFrame()
         }
-        followKeyboardSettings()
+        followSavedSettings()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(screensDidChange),
@@ -600,7 +590,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             signInModel?.isAwaitingAnswer = true
         case .signedIn(
             _, _, let monitors, let macAddresses, let virtualDisplay, let virtualDisplayAbsence, let penInput,
-            let gamepadInput, let hostChoosesCodec, let consoleSignIn
+            _, _, let consoleSignIn
         ):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
             if let signInModel, menuState.isSaved, !signInModel.isAsking {
@@ -616,8 +606,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             menuState.virtualDisplayOffer = virtualDisplay
             menuState.hostTakesPen = penInput
             updatePenInput()
-            menuState.hostTakesGameControllers = gamepadInput
-            menuState.hostChoosesCodec = hostChoosesCodec
             menuState.hostSignsInAtConsole = consoleSignIn
             showMonitors(monitors)
             if menuState.display.mode == .virtualDisplay, let virtualDisplayAbsence {
@@ -1041,14 +1029,18 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     /// Applies the settings to the session and keeps them for the computer.
     func setSound(_ settings: SoundSettings) {
+        applySound(settings)
+        if menuState.isSaved {
+            computers.update(computer.id) { $0.sound = settings }
+        }
+    }
+
+    private func applySound(_ settings: SoundSettings) {
         let microphoneChanged = settings.usesMicrophone != menuState.sound.usesMicrophone
         menuState.sound = settings
         computer.sound = settings
         session?.setAudioSettings(settings: settings.audioSettings)
         updateSessionAudio()
-        if menuState.isSaved {
-            computers.update(computer.id) { $0.sound = settings }
-        }
         if microphoneChanged {
             applyMicrophone()
         }
@@ -1298,13 +1290,17 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     /// Applies the settings to the session and keeps them for the computer.
     func setStream(_ settings: StreamSettings) {
+        applyStream(settings)
+        if menuState.isSaved {
+            computers.update(computer.id) { $0.stream = settings }
+        }
+    }
+
+    private func applyStream(_ settings: StreamSettings) {
         menuState.stream = settings
         computer.stream = settings
         applyVideoSettings()
         applyColorMatching()
-        if menuState.isSaved {
-            computers.update(computer.id) { $0.stream = settings }
-        }
     }
 
     /// Match Display follows the refresh rate of the screen the window is on.
@@ -1321,13 +1317,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     /// Applies the settings to the session and keeps them for the computer.
-    func setClipboard(_ settings: ClipboardSettings) {
+    private func applyClipboard(_ settings: ClipboardSettings) {
         menuState.clipboard = settings
         computer.clipboard = settings
         clipboard?.setSettings(settings)
-        if menuState.isSaved {
-            computers.update(computer.id) { $0.clipboard = settings }
-        }
     }
 
     func sendClipboard() {
@@ -1339,14 +1332,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     /// Applies the settings to the session and keeps them for the computer.
-    func setFileTransfer(_ settings: FileTransferSettings) {
+    private func applyFileTransfer(_ settings: FileTransferSettings) {
         menuState.fileTransfer = settings
         computer.fileTransfer = settings
         session?.setFileOptions(options: settings.options)
         clipboard?.setFileSettings(settings)
-        if menuState.isSaved {
-            computers.update(computer.id) { $0.fileTransfer = settings }
-        }
     }
 
     /// Asks for files and folders and sends them to the host.
@@ -1738,11 +1728,15 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     /// Applies display settings from the Session menu at once and keeps them for the computer.
     func setDisplay(_ settings: DisplaySettings) {
-        menuState.display = settings
-        computer.display = settings
+        applyDisplay(settings)
         if menuState.isSaved {
             computers.update(computer.id) { $0.display = settings }
         }
+    }
+
+    private func applyDisplay(_ settings: DisplaySettings) {
+        menuState.display = settings
+        computer.display = settings
         guard menuState.isStreaming || menuState.showsVirtualDisplay else { return }
         if settings.mode == .virtualDisplay {
             requestVirtualDisplay()
@@ -2045,18 +2039,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
-    /// Applies the settings to the session and keeps them for the computer.
-    /// The Session menu offers this once the host answered.
-    func setKeyboard(_ settings: KeyboardSettings) {
-        guard menuState.hostPlatform != nil else { return }
-        applyKeyboard(settings)
-        if menuState.isSaved {
-            computers.storeKeyboardSettings(settings, of: computer.id)
-        } else {
-            computer.keyboard = settings
-        }
-    }
-
     private func applyKeyboard(_ settings: KeyboardSettings) {
         guard let hostPlatform = menuState.hostPlatform else { return }
         menuState.keyboard = settings
@@ -2067,18 +2049,39 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         gameControllers.update()
     }
 
-    /// Applies keyboard settings that change outside the session while the
-    /// computer is saved, in its edit sheet, in the shared profile it uses,
+    /// Applies the settings of a saved computer that change outside the
+    /// session, in its edit sheet, in the shared keyboard profile it uses,
     /// or through sync. Follows them for the window's life.
-    private func followKeyboardSettings() {
+    private func followSavedSettings() {
         let id = computer.id
-        let settings = withObservationTracking {
-            computers.computers.first { $0.id == id }.map(computers.keyboardSettings(for:))
+        let saved = withObservationTracking {
+            computers.computers.first { $0.id == id }.map { (computer: $0, keyboard: computers.keyboardSettings(for: $0)) }
         } onChange: { [weak self] in
-            Task { @MainActor in self?.followKeyboardSettings() }
+            Task { @MainActor in self?.followSavedSettings() }
         }
-        if let settings, menuState.keyboard != nil, settings != menuState.keyboard {
-            applyKeyboard(settings)
+        guard let saved else { return }
+        if menuState.keyboard != nil, saved.keyboard != menuState.keyboard {
+            applyKeyboard(saved.keyboard)
+        }
+        let stream = saved.computer.stream ?? StreamSettings()
+        if stream != menuState.stream {
+            applyStream(stream)
+        }
+        let sound = saved.computer.sound ?? SoundSettings()
+        if sound != menuState.sound {
+            applySound(sound)
+        }
+        let display = saved.computer.display ?? DisplaySettings()
+        if display != menuState.display {
+            applyDisplay(display)
+        }
+        let clipboard = saved.computer.clipboard ?? ClipboardSettings()
+        if clipboard != menuState.clipboard {
+            applyClipboard(clipboard)
+        }
+        let fileTransfer = saved.computer.fileTransfer ?? FileTransferSettings()
+        if fileTransfer != menuState.fileTransfer {
+            applyFileTransfer(fileTransfer)
         }
     }
 
@@ -2348,14 +2351,14 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, .people, .display, .scaling, .sendKeys, .disconnect]
+        [.flexibleSpace, .people, .display, .scaling, .sendKeys, .mute, .disconnect]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.people, .display, .scaling, .sendKeys, .sendFiles, .observe, .fullScreen, .disconnect, .space, .flexibleSpace]
+        [.people, .display, .scaling, .sendKeys, .sendFiles, .observe, .mute, .fullScreen, .disconnect, .space, .flexibleSpace]
     }
 
-    /// Enables the toolbar items that need a session, and shows whether the session only observes.
+    /// Enables the toolbar items that need a session, and shows whether the session only observes or is muted.
     @objc func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
         switch item.itemIdentifier {
         case .sendFiles:
@@ -2364,6 +2367,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             item.image = NSImage(
                 systemSymbolName: menuState.isObserving ? "eye.fill" : "eye",
                 accessibilityDescription: "Observe Only"
+            )
+            return session != nil
+        case .mute:
+            item.label = menuState.sound.isMuted ? "Unmute" : "Mute"
+            item.image = NSImage(
+                systemSymbolName: menuState.sound.isMuted ? "speaker.slash.fill" : "speaker.wave.2",
+                accessibilityDescription: item.label
             )
             return session != nil
         case .fullScreen:
@@ -2431,6 +2441,15 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             item.target = self
             item.action = #selector(toggleObservingFromToolbar)
             return item
+        case .mute:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "Mute"
+            item.paletteLabel = "Mute"
+            item.toolTip = "Mute or unmute the sound of the remote computer"
+            item.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: "Mute")
+            item.target = self
+            item.action = #selector(toggleMuteFromToolbar)
+            return item
         case .fullScreen:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = "Full Screen"
@@ -2445,6 +2464,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     @objc private func sendFilesFromToolbar(_ sender: Any?) { chooseFilesToSend() }
     @objc private func toggleObservingFromToolbar(_ sender: Any?) { setObserving(!menuState.isObserving) }
+
+    @objc private func toggleMuteFromToolbar(_ sender: Any?) {
+        var sound = menuState.sound
+        sound.isMuted.toggle()
+        setSound(sound)
+    }
+
     @objc private func toggleFullScreenFromToolbar(_ sender: Any?) { toggleFullScreen() }
 
     private func makeScalingMenu() -> NSMenu {
@@ -2477,6 +2503,7 @@ private extension NSToolbarItem.Identifier {
     static let disconnect = NSToolbarItem.Identifier("disconnect")
     static let sendFiles = NSToolbarItem.Identifier("sendFiles")
     static let observe = NSToolbarItem.Identifier("observe")
+    static let mute = NSToolbarItem.Identifier("mute")
     static let fullScreen = NSToolbarItem.Identifier("fullScreen")
 }
 
