@@ -143,7 +143,7 @@ impl HostLoop {
                 if path.route != client.path.route
                     && let Some(route) = &path.route
                 {
-                    tracing::info!(client = id, local = %route.local, remote = %route.remote, protocol = %route.protocol, "media route");
+                    tracing::info!(client = id, local = %route.local, remote = %route.remote, protocol = %route.protocol, relay = ?route.relay, "media route");
                 }
                 client.path = path;
             }
