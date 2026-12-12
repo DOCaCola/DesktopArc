@@ -67,8 +67,8 @@ const MAX_DISPLAYS: u32 = 4;
 /// Clients that share one session at most, design document 18.
 const MAX_CLIENTS: usize = 4;
 
-/// Virtual displays outlive a dropped connection by the resume window, so a
-/// client that reconnects finds its displays as it left them.
+/// Virtual displays outlive a dropped or replaced connection by the resume
+/// window, so a client that reconnects finds its displays as it left them.
 const RESTORE_DELAY: Duration = RESUME_WINDOW;
 
 /// Time the agent gets to restore the topology when the service stops.
@@ -88,6 +88,9 @@ enum AfterRestore {
     Nothing,
     /// The session continues on host displays.
     HostDisplays(DisplayRequest),
+    /// The session continues on new virtual displays, built from the
+    /// physical topology that the restore brought back.
+    VirtualDisplays(DisplayRequest),
 }
 
 /// Where the session's display request stands.
@@ -704,8 +707,10 @@ impl HostLoop {
 
     /// Ends the running session and every client's connection. The agent
     /// stops streaming and sound, releases held input, and stops sharing
-    /// the clipboard. Virtual displays go back to the saved topology after
-    /// the resume window, unless the lead client asked to keep them.
+    /// the clipboard. Virtual displays go back to the saved topology, unless
+    /// the lead client asked to keep them. A session that ended on purpose
+    /// restores at once, and a lost or replaced connection after the resume
+    /// window, because its client may come back.
     fn end_session(&mut self, reason: ByeReason, message: &str) {
         let Some(session) = self.session.take() else {
             return;
@@ -730,7 +735,12 @@ impl HostLoop {
         self.broker.presence(Vec::new());
         tracing::info!(?reason, details = message, "session ended");
         if self.paths.display_restore.exists() && !keep {
-            self.restore_at = Some(Instant::now() + RESTORE_DELAY);
+            if matches!(reason, ByeReason::ConnectionLost | ByeReason::Replaced) {
+                self.restore_at = Some(Instant::now() + RESTORE_DELAY);
+            } else {
+                self.restore_at = None;
+                self.begin_restore(AfterRestore::Nothing);
+            }
         }
         if let Some(after) = &mut self.restoring {
             *after = AfterRestore::Nothing;
