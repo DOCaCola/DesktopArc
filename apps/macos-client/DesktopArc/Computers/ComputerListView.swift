@@ -104,11 +104,9 @@ struct ComputerListView: View {
             sidebarItem(.all, systemImage: "desktopcomputer")
             sidebarItem(.favorites, systemImage: "star")
             sidebarItem(.recent, systemImage: "clock")
-            sidebarItem(.connected, systemImage: "play.display")
-                .badge(windows.sessionComputerIDs.count)
+            sidebarItem(.connected, systemImage: "play.display", badge: windows.sessionComputerIDs.count)
             if showsNearbyComputers {
-                sidebarItem(.nearby, systemImage: "dot.radiowaves.left.and.right")
-                    .badge(nearby.hosts.count)
+                sidebarItem(.nearby, systemImage: "dot.radiowaves.left.and.right", badge: nearby.hosts.count)
                 sidebarItem(.offline, systemImage: "moon.zzz")
                     .help("Computers that do not answer on the local network")
             }
@@ -127,8 +125,12 @@ struct ComputerListView: View {
         .navigationSplitViewColumnWidth(min: 160, ideal: 180)
     }
 
-    private func sidebarItem(_ filter: ComputerFilter, systemImage: String) -> some View {
+    /// A row of the sidebar with an optional count, where zero shows none. The
+    /// count goes on before the tag, because a modifier after the tag hides it
+    /// from the list's selection.
+    private func sidebarItem(_ filter: ComputerFilter, systemImage: String, badge: Int = 0) -> some View {
         Label(filter.title, systemImage: systemImage)
+            .badge(badge)
             .tag(filter)
     }
 
