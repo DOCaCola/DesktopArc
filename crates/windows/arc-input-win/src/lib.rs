@@ -11,6 +11,11 @@
 //! Pen records go to a synthetic pen device, design document 17, which the
 //! injector creates with the first pen record of a session. Touch frames go
 //! to a synthetic touch screen, created with the first finger of a session.
+//!
+//! Keyboard events go in a short time apart. Apps such as the Windows 11
+//! Notepad take a key from their queue at once but read the modifier state
+//! and the character of a Unicode key later, so keys that follow too closely
+//! lose Shift or turn into the character of a later key.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -27,26 +32,43 @@ use windows::Win32::UI::Controls::{
     POINTER_TYPE_INFO_0,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, LASTINPUTINFO, MOUSE_EVENT_FLAGS,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK,
-    VK_SCROLL,
+    GetKeyState, GetKeyboardLayout, GetLastInputInfo, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
+    LASTINPUTINFO, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    MapVirtualKeyExW, SendInput, ToUnicodeEx, VIRTUAL_KEY, VK_CAPITAL, VK_LSHIFT, VK_NUMLOCK, VK_SCROLL, VK_SHIFT,
+    VkKeyScanExW,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_PRIMARY,
     POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
-    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, PEN_FLAG_BARREL, PEN_FLAG_ERASER,
+    PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 use windows::core::Owned;
 
 /// Scan code of Caps Lock.
 const CAPS_LOCK_SCAN: u16 = 0x3A;
+
+/// Scan code of Left Shift.
+const LEFT_SHIFT_SCAN: u16 = 0x2A;
+
+/// Least time from a key event to the next keyboard event. Key strokes
+/// 5 ms apart kept their characters and their Shift in Notepad.
+const KEY_SPACING: Duration = Duration::from_millis(8);
+
+/// Least time from a Unicode key event to the next keyboard event. Unicode
+/// keys 5 ms apart still turned into later characters in Notepad, 10 ms
+/// apart they did not.
+const UNICODE_SPACING: Duration = Duration::from_millis(16);
+
+/// `ToUnicodeEx` flag that leaves the keyboard state, including a pending
+/// dead key, as it is.
+const TO_UNICODE_KEEP_STATE: u32 = 0x4;
 
 /// `mouseData` values of the two extra buttons.
 const XBUTTON1: u32 = 1;
@@ -123,6 +145,8 @@ pub struct Injector {
     relative_mode: bool,
     pen: Option<Pen>,
     touch: Option<Touch>,
+    /// When the next keyboard event may go in.
+    keyboard_ready_at: Option<Instant>,
 }
 
 impl Injector {
@@ -246,7 +270,7 @@ impl Injector {
         if !down {
             self.held_keys.retain(|held| *held != key);
         }
-        send(&[key_input(key, down)])
+        self.send_keyboard(key_input(key, down), KEY_SPACING)
     }
 
     fn move_to(&mut self, display: u8, x: u16, y: u16) -> Result<(), InputError> {
@@ -304,20 +328,50 @@ impl Injector {
         send(&[mouse_input(0, 0, delta as u32, flags)])
     }
 
-    /// Types one Unicode scalar, as a surrogate pair outside the basic plane.
+    /// Types one Unicode scalar. A character that a key of the foreground
+    /// window's keyboard layout types, alone or with Shift, goes in as that
+    /// key stroke, which apps that ignore Unicode keys also take. Other
+    /// characters, and all while the client holds keys, go in as Unicode
+    /// keys, as a surrogate pair outside the basic plane.
     fn text(&mut self, scalar: u32) -> Result<(), InputError> {
         let Some(character) = char::from_u32(scalar) else {
             return Ok(());
         };
-        let mut units = [0u16; 2];
-        let mut inputs = Vec::with_capacity(4);
-        for &unit in character.encode_utf16(&mut units).iter() {
-            for up in [false, true] {
-                let flags = if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE };
-                inputs.push(keyboard(VIRTUAL_KEY(0), unit, flags));
-            }
+        if let Some(stroke) = self.held_keys.is_empty().then(|| layout_stroke(character)).flatten() {
+            return self.type_stroke(stroke);
         }
-        send(&inputs)
+        let mut units = [0u16; 2];
+        for &unit in character.encode_utf16(&mut units).iter() {
+            self.send_keyboard(keyboard(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE), UNICODE_SPACING)?;
+            self.send_keyboard(keyboard(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP), UNICODE_SPACING)?;
+        }
+        Ok(())
+    }
+
+    /// Presses and releases a key of the layout, inside Left Shift when the
+    /// character needs it.
+    fn type_stroke(&mut self, stroke: KeyStroke) -> Result<(), InputError> {
+        let shift = |flags| keyboard(VK_LSHIFT, LEFT_SHIFT_SCAN, flags);
+        if stroke.shift {
+            self.send_keyboard(shift(KEYBD_EVENT_FLAGS(0)), KEY_SPACING)?;
+        }
+        self.send_keyboard(keyboard(stroke.virtual_key, stroke.scan, KEYBD_EVENT_FLAGS(0)), KEY_SPACING)?;
+        self.send_keyboard(keyboard(stroke.virtual_key, stroke.scan, KEYEVENTF_KEYUP), KEY_SPACING)?;
+        if stroke.shift {
+            self.send_keyboard(shift(KEYEVENTF_KEYUP), KEY_SPACING)?;
+        }
+        Ok(())
+    }
+
+    /// Injects one keyboard event once the previous one is far enough back,
+    /// and keeps the next one `spacing` away.
+    fn send_keyboard(&mut self, input: INPUT, spacing: Duration) -> Result<(), InputError> {
+        if let Some(wait) = self.keyboard_ready_at.and_then(|ready| ready.checked_duration_since(Instant::now())) {
+            std::thread::sleep(wait);
+        }
+        send(&[input])?;
+        self.keyboard_ready_at = Some(Instant::now() + spacing);
+        Ok(())
     }
 
     /// Maps a position from 0 to 65535 across a display to the normalized
@@ -592,6 +646,58 @@ fn keyboard(virtual_key: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> IN
             ki: KEYBDINPUT { wVk: virtual_key, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
         },
     }
+}
+
+/// A key of the keyboard layout and whether Shift goes with it.
+struct KeyStroke {
+    virtual_key: VIRTUAL_KEY,
+    scan: u16,
+    shift: bool,
+}
+
+/// The key stroke that types `character` with the keyboard layout of the
+/// foreground window, alone or with Shift and under the current Caps Lock.
+/// Characters that need AltGr or Ctrl, dead keys, and characters outside the
+/// layout have none, and neither has anything while no window has the focus,
+/// for example on the secure desktop. A line break types as Enter.
+fn layout_stroke(character: char) -> Option<KeyStroke> {
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_invalid() {
+        return None;
+    }
+    let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(window, None)) };
+    let character = if character == '\n' { '\r' } else { character };
+    let mut unit = [0u16; 2];
+    let [unit] = character.encode_utf16(&mut unit) else {
+        return None;
+    };
+    let scanned = unsafe { VkKeyScanExW(*unit, layout) };
+    if scanned == -1 {
+        return None;
+    }
+    let virtual_key = VIRTUAL_KEY((scanned & 0xFF) as u16);
+    let scan = unsafe { MapVirtualKeyExW(virtual_key.0 as u32, MAPVK_VK_TO_VSC, Some(layout)) } as u16;
+    let caps_lock = lock_keys().caps_lock;
+    [false, true]
+        .into_iter()
+        .find(|&shift| types_unit(virtual_key, scan, shift, caps_lock, layout) == Some(*unit))
+        .map(|shift| KeyStroke { virtual_key, scan, shift })
+}
+
+/// The one UTF-16 unit that a key types with the given Shift and Caps Lock,
+/// without touching the keyboard state.
+fn types_unit(virtual_key: VIRTUAL_KEY, scan: u16, shift: bool, caps_lock: bool, layout: HKL) -> Option<u16> {
+    let mut state = [0u8; 256];
+    if shift {
+        state[VK_SHIFT.0 as usize] = 0x80;
+        state[VK_LSHIFT.0 as usize] = 0x80;
+    }
+    state[VK_CAPITAL.0 as usize] = u8::from(caps_lock);
+    let mut buffer = [0u16; 4];
+    let written = unsafe {
+        ToUnicodeEx(virtual_key.0 as u32, scan as u32, &state, &mut buffer, TO_UNICODE_KEEP_STATE, Some(layout))
+    };
+    (written == 1).then_some(buffer[0])
 }
 
 fn mouse_input(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
