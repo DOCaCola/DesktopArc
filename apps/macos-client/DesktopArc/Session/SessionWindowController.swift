@@ -756,7 +756,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .resumeExpired: "The session on \(name) can no longer resume. Sign in again."
         case .hostError: "\(name) could not check the sign-in (\(message))."
         case .computerInUse: "Someone is using the keyboard or mouse of \(name), which accepts new sessions only after they were idle for a while."
-        case .declined: "The person at \(name) declined the request or did not answer within a minute."
+        case .declined: "The person at \(name) declined the request."
+        case .notAnswered: "The person at \(name) did not answer the request within a minute."
+        case .busy: "The person at \(name) is answering another request. Ask again in a moment."
         case .noOnePresent: "No one is signed in at \(name), or its screen is locked, so there is no one to ask."
         case .unspecified: message
         }
