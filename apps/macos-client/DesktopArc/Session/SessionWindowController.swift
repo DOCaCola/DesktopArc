@@ -2353,30 +2353,23 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, .people, .display, .scaling, .sendKeys, .mute, .disconnect]
+        [.flexibleSpace, .people, .display, .scaling, .sendKeys, .mute]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.people, .display, .scaling, .sendKeys, .sendFiles, .observe, .mute, .fullScreen, .disconnect, .space, .flexibleSpace]
+        [.people, .display, .scaling, .sendKeys, .sendFiles, .observe, .mute, .fullScreen, .space, .flexibleSpace]
     }
 
-    /// Enables the toolbar items that need a session, and shows whether the session only observes or is muted.
+    /// Enables the toolbar items that need a session, and presses the buttons of the settings that are on.
     @objc func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
         switch item.itemIdentifier {
         case .sendFiles:
             return menuState.canSendFiles
         case .observe:
-            item.image = NSImage(
-                systemSymbolName: menuState.isObserving ? "eye.fill" : "eye",
-                accessibilityDescription: "Observe Only"
-            )
+            (item.view as! NSButton).state = menuState.isObserving ? .on : .off
             return session != nil
         case .mute:
-            item.label = menuState.sound.isMuted ? "Unmute" : "Mute"
-            item.image = NSImage(
-                systemSymbolName: menuState.sound.isMuted ? "speaker.slash.fill" : "speaker.wave.2",
-                accessibilityDescription: item.label
-            )
+            (item.view as! NSButton).state = menuState.sound.isMuted ? .on : .off
             return session != nil
         case .fullScreen:
             return session != nil
@@ -2420,13 +2413,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             item.showsIndicator = true
             item.isHidden = !menuState.isShared
             return item
-        case .disconnect:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "Disconnect"
-            item.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: "Disconnect")
-            item.target = self
-            item.action = #selector(NSWindowController.close)
-            return item
         case .sendFiles:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = "Send Files"
@@ -2436,22 +2422,21 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             item.action = #selector(sendFilesFromToolbar)
             return item
         case .observe:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "Observe Only"
-            item.toolTip = "Show the remote computer without sending keys, clicks, or the clipboard"
-            item.image = NSImage(systemSymbolName: "eye", accessibilityDescription: "Observe Only")
-            item.target = self
-            item.action = #selector(toggleObservingFromToolbar)
-            return item
+            return makeToggleItem(
+                itemIdentifier,
+                label: "Observe Only",
+                toolTip: "Show the remote computer without sending keys, clicks, or the clipboard",
+                symbol: "eye",
+                action: #selector(toggleObservingFromToolbar)
+            )
         case .mute:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "Mute"
-            item.paletteLabel = "Mute"
-            item.toolTip = "Mute or unmute the sound of the remote computer"
-            item.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: "Mute")
-            item.target = self
-            item.action = #selector(toggleMuteFromToolbar)
-            return item
+            return makeToggleItem(
+                itemIdentifier,
+                label: "Mute",
+                toolTip: "Mute the sound of the remote computer",
+                symbol: "speaker.slash",
+                action: #selector(toggleMuteFromToolbar)
+            )
         case .fullScreen:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = "Full Screen"
@@ -2462,6 +2447,29 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         default:
             return nil
         }
+    }
+
+    /// A button that stays pressed while its setting is on. It keeps its symbol and
+    /// label in both states, so the other toolbar items keep their places.
+    private func makeToggleItem(
+        _ identifier: NSToolbarItem.Identifier,
+        label: String,
+        toolTip: String,
+        symbol: String,
+        action: Selector
+    ) -> NSToolbarItem {
+        let button = NSButton(
+            image: NSImage(systemSymbolName: symbol, accessibilityDescription: label)!,
+            target: self,
+            action: action
+        )
+        button.setButtonType(.pushOnPushOff)
+        button.bezelStyle = .toolbar
+        let item = ButtonToolbarItem(itemIdentifier: identifier)
+        item.label = label
+        item.toolTip = toolTip
+        item.view = button
+        return item
     }
 
     @objc private func sendFilesFromToolbar(_ sender: Any?) { chooseFilesToSend() }
@@ -2502,11 +2510,19 @@ private extension NSToolbarItem.Identifier {
     static let scaling = NSToolbarItem.Identifier("scaling")
     static let sendKeys = NSToolbarItem.Identifier("sendKeys")
     static let people = NSToolbarItem.Identifier("people")
-    static let disconnect = NSToolbarItem.Identifier("disconnect")
     static let sendFiles = NSToolbarItem.Identifier("sendFiles")
     static let observe = NSToolbarItem.Identifier("observe")
     static let mute = NSToolbarItem.Identifier("mute")
     static let fullScreen = NSToolbarItem.Identifier("fullScreen")
+}
+
+/// A toolbar item with a button. AppKit validates only toolbar items without
+/// a view, so this one asks the session window and enables its button.
+private final class ButtonToolbarItem: NSToolbarItem {
+    override func validate() {
+        let session = toolbar!.delegate as! SessionWindowController
+        (view as! NSButton).isEnabled = session.validateToolbarItem(self)
+    }
 }
 
 /// Video sink of the core's media ABI, called on the session's thread with
