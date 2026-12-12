@@ -178,8 +178,17 @@ private struct FileTransfersView: View {
                     description: Text("Send files with Session > Send Files… or by dropping them on a session window.")
                 )
             } else {
-                List(list.items) { item in
-                    FileTransferRow(item: item)
+                // New transfers go first, and the list keeps its scroll
+                // position on the rows it showed, so it scrolls to a new one.
+                ScrollViewReader { proxy in
+                    List(list.items) { item in
+                        FileTransferRow(item: item)
+                    }
+                    .onChange(of: list.items.first?.id) { _, newest in
+                        if let newest {
+                            proxy.scrollTo(newest, anchor: .top)
+                        }
+                    }
                 }
             }
             Divider()

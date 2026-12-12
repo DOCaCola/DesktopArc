@@ -590,7 +590,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             signInModel?.isAwaitingAnswer = true
         case .signedIn(
             _, _, let monitors, let macAddresses, let virtualDisplay, let virtualDisplayAbsence, let penInput,
-            _, let hostChoosesCodec, let consoleSignIn
+            _, _, let hostChoosesCodec, let consoleSignIn
         ):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
             if let signInModel, menuState.isSaved, !signInModel.isAsking {
