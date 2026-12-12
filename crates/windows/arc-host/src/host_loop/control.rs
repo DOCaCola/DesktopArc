@@ -380,10 +380,11 @@ impl HostLoop {
         match action {
             HostAction::Send(body) => self.send_to(id, body),
             HostAction::SignedIn { role, account, kind } => self.signed_in(id, role, &account, kind),
-            HostAction::SignInFailed { kind, reason } => {
+            HostAction::SignInFailed { kind, failure, reason } => {
                 let Some(client) = self.session.as_ref().and_then(|session| session.client(id)) else {
                     return;
                 };
+                tracing::info!(client = id, method = ?kind, failure = failure.as_str_name(), reason, "sign-in failed");
                 self.audit.record(
                     "sign_in_failed",
                     json!({
@@ -391,6 +392,7 @@ impl HostLoop {
                         "device_name": client.client_name,
                         "origin": client.origin.to_string(),
                         "method": format!("{kind:?}"),
+                        "failure": failure.as_str_name(),
                         "reason": reason,
                     }),
                 );
