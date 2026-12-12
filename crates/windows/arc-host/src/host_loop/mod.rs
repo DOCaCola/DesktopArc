@@ -815,7 +815,8 @@ impl HostLoop {
     fn shutdown(&mut self, notices: &Receiver<AgentNotice>) {
         self.end_session(ByeReason::Shutdown, "the host is shutting down");
         if self.paths.display_restore.exists() && self.agent_ready.is_some() {
-            self.restoring = None;
+            // Ending the session started the restore, unless the lead client
+            // asked to keep its virtual displays.
             self.begin_restore(AfterRestore::Nothing);
             let deadline = Instant::now() + SHUTDOWN_RESTORE_TIMEOUT;
             loop {
