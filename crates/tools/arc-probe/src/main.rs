@@ -34,7 +34,7 @@ use arc_client::{
     EnrollmentDelegate, FileOptions, FileTransferId, FileTransferUpdate, GamepadFeedback, GamepadInfo, GamepadInput,
     GamepadKind, HostAudioEndpoint, HostFileList, HostMicrophoneCable, LockKeyState, ParticipantPlacement,
     PlacedVirtualDisplay, QualityPreference, SessionDelegate, SessionEndWarningReason, SessionParticipant,
-    SessionState, SpeakerLayout, StreamStatistics, StreamedDisplayInfo, VideoCodecKind, VideoSettings,
+    SessionState, SpeakerLayout, StreamStatistics, StreamedDisplayInfo, TouchContact, VideoCodecKind, VideoSettings,
     VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_FILE_LIST, MIME_TEXT};
@@ -46,6 +46,8 @@ use crossbeam_channel::{RecvTimeoutError, Sender};
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time between the controller inputs of --gamepad.
 const GAMEPAD_STEP: Duration = Duration::from_secs(1);
+/// Time between the touch frames of --touch, about one per video frame at 60 frames/s.
+const TOUCH_STEP: Duration = Duration::from_millis(16);
 
 #[derive(Parser)]
 struct Args {
@@ -180,6 +182,12 @@ struct Args {
     /// controllers.
     #[arg(long, conflicts_with = "observe")]
     gamepad: bool,
+    /// Once the video streams, pinches two fingers apart in the middle of
+    /// the first display, holds them still for a second, lifts them, and
+    /// swipes one finger up. Needs a session that owns input and a host
+    /// that takes touch input.
+    #[arg(long, conflicts_with = "observe")]
+    touch: bool,
     /// Signs in this account at the host's sign-in screen, or unlocks it at
     /// the lock screen, with the password from ARC_CONSOLE_PASSWORD, and
     /// prints the host's answer. Needs a host that offers it.
@@ -672,6 +680,7 @@ fn main() -> anyhow::Result<()> {
                 virtual_display,
                 virtual_display_absence,
                 pen_input,
+                touch_input,
                 gamepad_input,
                 host_chooses_codec,
                 console_sign_in,
@@ -679,8 +688,8 @@ fn main() -> anyhow::Result<()> {
                 println!("signed in as {account} ({role:?}), Wake-on-LAN addresses {mac_addresses:?}");
                 println!(
                     "virtual displays: {virtual_display:?} {virtual_display_absence:?}, pen input: {pen_input}, \
-                     controllers: {gamepad_input}, host chooses codec: {host_chooses_codec}, \
-                     console sign-in: {console_sign_in}"
+                     touch input: {touch_input}, controllers: {gamepad_input}, \
+                     host chooses codec: {host_chooses_codec}, console sign-in: {console_sign_in}"
                 );
                 for monitor in &monitors {
                     println!(
@@ -753,6 +762,9 @@ fn main() -> anyhow::Result<()> {
                     first_display = displays.first().map_or(0, |display| display.display);
                     if let (true, Some(display)) = (args.move_pointer, displays.first()) {
                         move_pointer(&session, display);
+                    }
+                    if let (true, Some(display)) = (args.touch, displays.first()) {
+                        touch_gestures(&session, display.display);
                     }
                     if args.gamepad {
                         gamepad_at = Some(Instant::now() + GAMEPAD_STEP);
@@ -917,6 +929,28 @@ fn move_pointer(session: &ClientSession, display: &StreamedDisplayInfo) {
         session.send_pointer(display.display, 16_384 + step * 1_638, 32_768);
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Pinches two fingers apart in the middle of the display, holds them still
+/// for a second, lifts them, and swipes one finger up.
+fn touch_gestures(session: &ClientSession, display: u32) {
+    let finger = |id, x, y| TouchContact { id, display, x, y };
+    println!("touch: pinching out");
+    for step in 0..=20u16 {
+        let spread = 2_000 + step * 600;
+        session.send_touch(vec![finger(0, 32_768 - spread, 32_768), finger(1, 32_768 + spread, 32_768)]);
+        std::thread::sleep(TOUCH_STEP);
+    }
+    println!("touch: holding still");
+    std::thread::sleep(Duration::from_secs(1));
+    session.send_touch(Vec::new());
+    std::thread::sleep(Duration::from_millis(500));
+    println!("touch: swiping up");
+    for step in 0..=20u16 {
+        session.send_touch(vec![finger(0, 32_768, 49_152 - step * 1_200)]);
+        std::thread::sleep(TOUCH_STEP);
+    }
+    session.send_touch(Vec::new());
 }
 
 /// Reads a size written as WIDTHxHEIGHT.

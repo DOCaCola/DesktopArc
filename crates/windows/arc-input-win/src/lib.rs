@@ -9,13 +9,15 @@
 //! client gives up input or disconnects.
 //!
 //! Pen records go to a synthetic pen device, design document 17, which the
-//! injector creates with the first pen record of a session.
+//! injector creates with the first pen record of a session. Touch frames go
+//! to a synthetic touch screen, created with the first finger of a session.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use arc_keymap::windows::{WindowsKey, key_for_usage};
-use arc_proto::input::{InputKind, InputRecord, button, pen, sequence_after, wheel_axis};
+use arc_proto::input::{InputKind, InputRecord, button, pen, sequence_after, touch, wheel_axis};
 use arc_proto::v1::LockKeys;
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::System::Shutdown::LockWorkStation;
@@ -33,12 +35,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SCROLL,
 };
 use windows::Win32::UI::Input::Pointer::{
-    InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP,
-    POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO,
+    InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_PRIMARY,
+    POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
-    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN,
 };
 use windows::core::Owned;
@@ -57,6 +59,10 @@ static LAST_INJECTION_TICK: AtomicU32 = AtomicU32::new(0);
 /// `SendInput` returns, so input this close after an injection counts as injected.
 const INJECTION_SLACK_MS: i32 = 250;
 
+/// Windows cancels touch contacts it hears nothing about for a while, so
+/// fingers that stay still go in again this often.
+const TOUCH_REPEAT: Duration = Duration::from_millis(100);
+
 #[derive(Debug, thiserror::Error)]
 pub enum InputError {
     /// Windows blocks injection into another desktop, such as the secure
@@ -64,9 +70,10 @@ pub enum InputError {
     /// and tries again.
     #[error("SendInput injected {sent} of {expected} events")]
     Blocked { sent: u32, expected: u32 },
-    /// Windows refused a pen sample, which also happens on another desktop.
-    #[error("pen injection failed: {0}")]
-    PenRefused(windows::core::Error),
+    /// Windows refused a pen sample or a touch frame, which also happens on
+    /// another desktop.
+    #[error("pointer injection failed: {0}")]
+    PointerRefused(windows::core::Error),
     #[error("Windows call failed: {0}")]
     Windows(#[from] windows::core::Error),
 }
@@ -90,6 +97,18 @@ struct Pen {
     location: POINT,
 }
 
+/// The session's synthetic touch screen and the fingers on it, by contact
+/// id, in virtual desktop pixels.
+#[derive(Debug)]
+struct Touch {
+    device: Owned<HSYNTHETICPOINTERDEVICE>,
+    /// Fingers of the frame whose records arrive.
+    pending: Vec<(u32, POINT)>,
+    /// Fingers the last injected frame left on the screen.
+    down: Vec<(u32, POINT)>,
+    injected_at: Instant,
+}
+
 /// Applies input records of one session.
 #[derive(Debug, Default)]
 pub struct Injector {
@@ -103,6 +122,7 @@ pub struct Injector {
     /// the mouse and button records leave the cursor where the game put it.
     relative_mode: bool,
     pen: Option<Pen>,
+    touch: Option<Touch>,
 }
 
 impl Injector {
@@ -147,14 +167,20 @@ impl Injector {
             InputKind::ReleaseAll => self.release_all(),
             InputKind::Pen => self.pen(record),
             InputKind::PenLeave => self.pen_leave(),
+            InputKind::Touch => self.touch_contact(record),
+            InputKind::TouchFrame => self.touch_frame(),
         }
     }
 
-    /// Lifts the pen and releases every key and button this injector holds
+    /// Lifts the pen and every finger and releases every key and button this injector holds
     /// down. The lists stay until the release went in, so a retry after a
     /// desktop switch releases the same keys.
     pub fn release_all(&mut self) -> Result<(), InputError> {
         self.pen_leave()?;
+        if let Some(touch) = &mut self.touch {
+            touch.pending.clear();
+            touch.inject(Vec::new())?;
+        }
         let mut inputs: Vec<INPUT> = self.held_keys.iter().rev().map(|&key| key_input(key, false)).collect();
         for &code in &self.held_buttons {
             if let Some((flags, data)) = button_flags(code, false) {
@@ -168,13 +194,14 @@ impl Injector {
     }
 
     /// Clears the state of a session that ended, after releasing held input,
-    /// and removes the session's pen device.
+    /// and removes the session's pen and touch devices.
     pub fn reset(&mut self) -> Result<(), InputError> {
         let released = self.release_all();
         self.last_pointer_sequence = None;
         self.relative = None;
         self.relative_mode = false;
         self.pen = None;
+        self.touch = None;
         released
     }
 
@@ -185,6 +212,20 @@ impl Injector {
         }
         let key = WindowsKey::Scan { code: CAPS_LOCK_SCAN, extended: false };
         send(&[key_input(key, true), key_input(key, false)])
+    }
+
+    /// When the fingers on the screen go in again, while fingers are down.
+    pub fn touch_repeat_due(&self) -> Option<Instant> {
+        let touch = self.touch.as_ref().filter(|touch| !touch.down.is_empty())?;
+        Some(touch.injected_at + TOUCH_REPEAT)
+    }
+
+    /// Injects the fingers on the screen again where they are.
+    pub fn repeat_touch(&mut self) -> Result<(), InputError> {
+        let Some(touch) = &mut self.touch else {
+            return Ok(());
+        };
+        touch.inject(touch.down.clone())
     }
 
     fn accept_pointer_sequence(&mut self, sequence: u32) -> bool {
@@ -342,6 +383,37 @@ impl Injector {
         pen.in_range = false;
         Ok(())
     }
+
+    /// Adds a finger to the frame whose records arrive.
+    fn touch_contact(&mut self, record: &InputRecord) -> Result<(), InputError> {
+        let Some(location) = self.desktop_pixel(record.display, record.x, record.y) else {
+            return Ok(());
+        };
+        if record.code >= touch::MAX_CONTACTS {
+            return Ok(());
+        }
+        let touch = match self.touch.take() {
+            Some(touch) => touch,
+            None => Touch::create()?,
+        };
+        let touch = self.touch.insert(touch);
+        let id = u32::from(record.code);
+        touch.pending.retain(|&(pending, _)| pending != id);
+        touch.pending.push((id, location));
+        Ok(())
+    }
+
+    /// Injects the frame whose finger records arrived. The fingers stay
+    /// pending until the frame went in, so a retry after a desktop switch
+    /// injects the same frame.
+    fn touch_frame(&mut self) -> Result<(), InputError> {
+        let Some(touch) = &mut self.touch else {
+            return Ok(());
+        };
+        touch.inject(touch.pending.clone())?;
+        touch.pending.clear();
+        Ok(())
+    }
 }
 
 impl Pen {
@@ -380,7 +452,67 @@ impl Pen {
         let sample = POINTER_TYPE_INFO { r#type: PT_PEN, Anonymous: POINTER_TYPE_INFO_0 { penInfo: info } };
         let result = unsafe { InjectSyntheticPointerInput(*self.device, &[sample]) };
         LAST_INJECTION_TICK.store(unsafe { GetTickCount() }, Ordering::Relaxed);
-        result.map_err(InputError::PenRefused)
+        result.map_err(InputError::PointerRefused)
+    }
+}
+
+impl Touch {
+    fn create() -> Result<Touch, InputError> {
+        let contacts = u32::from(touch::MAX_CONTACTS);
+        let device = unsafe { CreateSyntheticPointerDevice(PT_TOUCH, contacts, POINTER_FEEDBACK_DEFAULT)? };
+        Ok(Touch {
+            device: unsafe { Owned::new(device) },
+            pending: Vec::new(),
+            down: Vec::new(),
+            injected_at: Instant::now(),
+        })
+    }
+
+    /// Injects one frame with these fingers on the screen. Fingers that were
+    /// down move, new ones land, and fingers missing from the frame lift
+    /// where they were. The lowest id is the primary contact.
+    fn inject(&mut self, fingers: Vec<(u32, POINT)>) -> Result<(), InputError> {
+        let was_down = |id: u32| self.down.iter().any(|&(down, _)| down == id);
+        let mut contacts: Vec<(u32, POINT, POINTER_FLAGS)> = fingers
+            .iter()
+            .map(|&(id, location)| {
+                let flags = if was_down(id) { POINTER_FLAG_UPDATE } else { POINTER_FLAG_DOWN };
+                (id, location, flags | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)
+            })
+            .collect();
+        for &(id, location) in &self.down {
+            if !fingers.iter().any(|&(finger, _)| finger == id) {
+                contacts.push((id, location, POINTER_FLAG_UP));
+            }
+        }
+        let Some(primary) = contacts.iter().map(|&(id, _, _)| id).min() else {
+            return Ok(());
+        };
+        let frame: Vec<POINTER_TYPE_INFO> = contacts
+            .into_iter()
+            .map(|(id, location, flags)| {
+                let flags = if id == primary { flags | POINTER_FLAG_PRIMARY } else { flags };
+                let info = POINTER_TOUCH_INFO {
+                    pointerInfo: POINTER_INFO {
+                        pointerType: PT_TOUCH,
+                        pointerId: id,
+                        pointerFlags: flags,
+                        ptPixelLocation: location,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                POINTER_TYPE_INFO { r#type: PT_TOUCH, Anonymous: POINTER_TYPE_INFO_0 { touchInfo: info } }
+            })
+            .collect();
+        let result = unsafe { InjectSyntheticPointerInput(*self.device, &frame) };
+        LAST_INJECTION_TICK.store(unsafe { GetTickCount() }, Ordering::Relaxed);
+        // A refused frame waits for the next repeat, so a desktop that
+        // refuses touch does not keep the input thread busy.
+        self.injected_at = Instant::now();
+        result.map_err(InputError::PointerRefused)?;
+        self.down = fingers;
+        Ok(())
     }
 }
 

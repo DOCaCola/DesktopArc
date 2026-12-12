@@ -294,6 +294,18 @@ pub struct ClientConfig {
     pub screens: Vec<ClientScreenInfo>,
 }
 
+/// One finger on a touch screen, design document 17.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct TouchContact {
+    /// 0 to 9. A finger keeps its id while it stays on the screen.
+    pub id: u8,
+    pub display: u32,
+    /// 0 to 65535 across the display.
+    pub x: u16,
+    /// 0 to 65535 down the display.
+    pub y: u16,
+}
+
 /// One sample of a pen in range of the tablet, design document 17.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PenSample {
@@ -637,6 +649,8 @@ pub enum SessionState {
         /// The host injects pen input from `ClientSession::send_pen`. Clients
         /// send pens to other hosts as a mouse.
         pen_input: bool,
+        /// The host injects touch from `ClientSession::send_touch`.
+        touch_input: bool,
         /// The host creates virtual game controllers for the controllers of
         /// `ClientSession::gamepad_connected` while the session owns input.
         gamepad_input: bool,
@@ -1197,6 +1211,15 @@ impl ClientSession {
     /// The pen left the range of the tablet.
     pub fn send_pen_leave(&self, display: u32) {
         self.request(Request::Input(InputEvent::PenLeave { display }));
+    }
+
+    /// Every finger on a touch screen, design document 17. A finger keeps
+    /// its id while it stays on the screen, and an empty list lifts every
+    /// finger. Send a frame when a finger lands, moves, or lifts, at most
+    /// one per video frame. The host repeats fingers that stay still. Only
+    /// for hosts whose signed-in state sets `touch_input`.
+    pub fn send_touch(&self, contacts: Vec<TouchContact>) {
+        self.request(Request::Input(InputEvent::Touch(contacts)));
     }
 
     /// A game controller connected, design document 11. The session passes

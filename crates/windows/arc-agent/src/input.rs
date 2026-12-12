@@ -9,7 +9,7 @@ use std::time::Duration;
 use arc_capture_dxgi::desktop;
 use arc_input_win::{Injector, InputError};
 use arc_proto::input::{InputKind, InputRecord};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use windows::Win32::Foundation::RECT;
 
 use crate::Shared;
@@ -18,7 +18,7 @@ use crate::Shared;
 const RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub enum InputCommand {
-    /// One or more 20-byte input records from the input or pointer channel.
+    /// One or more 20-byte input records from the input, pointer, or pen channel.
     Records(Vec<u8>),
     /// Caps Lock state of the client's focused session window.
     CapsLock(bool),
@@ -49,7 +49,20 @@ fn run(shared: Arc<Shared>, commands: Receiver<InputCommand>) {
         tracing::warn!(%error, "input thread could not attach to the input desktop");
     }
     let mut injector = Injector::new();
-    for command in commands {
+    loop {
+        // Fingers that stay still go in again while no frame arrives.
+        let received = match injector.touch_repeat_due() {
+            Some(due) => commands.recv_deadline(due),
+            None => commands.recv().map_err(RecvTimeoutError::from),
+        };
+        let command = match received {
+            Ok(command) => command,
+            Err(RecvTimeoutError::Timeout) => {
+                with_retry(&mut injector, Injector::repeat_touch);
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         match command {
             InputCommand::Records(bytes) => {
                 let records = match InputRecord::decode_all(&bytes) {
@@ -94,14 +107,14 @@ fn is_pointer_input(kind: InputKind) -> bool {
 }
 
 /// Windows refuses injection into a desktop the thread is not attached to,
-/// for keys and the mouse as well as for the pen. After a desktop switch the
+/// for keys and the mouse as well as for pen and touch. After a desktop switch the
 /// thread follows the input desktop and tries once more.
 fn with_retry(injector: &mut Injector, mut apply: impl FnMut(&mut Injector) -> Result<(), InputError>) {
     let error = match apply(injector) {
         Ok(()) => return,
         Err(error) => error,
     };
-    if !matches!(error, InputError::Blocked { .. } | InputError::PenRefused(_)) {
+    if !matches!(error, InputError::Blocked { .. } | InputError::PointerRefused(_)) {
         tracing::warn!(%error, "input injection failed");
         return;
     }

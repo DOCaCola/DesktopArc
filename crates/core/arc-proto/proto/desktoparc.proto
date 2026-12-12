@@ -161,6 +161,9 @@ message Hello {
   // Host only. The host signs in an account at its own sign-in or lock
   // screen for the session that owns input, design document 06.
   bool console_sign_in = 16;
+  // Host only. The host injects the touch frames of the pen channel,
+  // design document 17.
+  bool touch_input = 17;
 }
 
 message SignIn {

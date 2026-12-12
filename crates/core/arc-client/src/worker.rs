@@ -272,6 +272,8 @@ struct Worker {
     host_instance: Option<u64>,
     /// The host's hello offered pen input.
     host_pen_input: bool,
+    /// The host's hello offered touch input.
+    host_touch_input: bool,
     /// The host's hello offered virtual game controllers.
     host_gamepad_input: bool,
     /// The host's hello said that it picks codecs itself.
@@ -376,6 +378,7 @@ impl Worker {
             connection: 0,
             host_instance: None,
             host_pen_input: false,
+            host_touch_input: false,
             host_gamepad_input: false,
             host_chooses_codec: false,
             host_console_sign_in: false,
@@ -654,8 +657,8 @@ impl Worker {
     }
 
     fn send_input(&mut self, event: InputEvent) -> anyhow::Result<()> {
-        let (channel, record) = self.input.encode(event);
-        self.transport.send(channel, record.to_vec()).map_err(|error| ConnectionLost(error.to_string()))?;
+        let (channel, records) = self.input.encode(event);
+        self.transport.send(channel, records).map_err(|error| ConnectionLost(error.to_string()))?;
         Ok(())
     }
 
@@ -1020,6 +1023,7 @@ impl Worker {
                 }
                 self.sign_in_options = hello.sign_in_methods.into_iter().filter_map(sign_in_option).collect();
                 self.host_pen_input = hello.pen_input;
+                self.host_touch_input = hello.touch_input;
                 self.host_gamepad_input = hello.gamepad_input;
                 self.host_chooses_codec = hello.host_chooses_codec;
                 self.host_console_sign_in = hello.console_sign_in;
@@ -1079,6 +1083,7 @@ impl Worker {
                         virtual_display,
                         virtual_display_absence,
                         pen_input: self.host_pen_input,
+                        touch_input: self.host_touch_input,
                         gamepad_input: self.host_gamepad_input,
                         host_chooses_codec: self.host_chooses_codec,
                         console_sign_in: self.host_console_sign_in,
