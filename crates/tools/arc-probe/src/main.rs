@@ -188,6 +188,16 @@ struct Args {
     /// that takes touch input.
     #[arg(long, conflicts_with = "observe")]
     touch: bool,
+    /// Types this text on the host once the video streams, as Unicode
+    /// characters past the host's keyboard layout. Needs a session that
+    /// owns input.
+    #[arg(long, conflicts_with = "observe")]
+    text: Option<String>,
+    /// Presses these keys together after --text, as HID usages of the
+    /// keyboard page in decimal or with 0x, repeated for a combination,
+    /// such as 0x3E for F5. Needs a session that owns input.
+    #[arg(long, value_parser = parse_usage, conflicts_with = "observe")]
+    press: Vec<u16>,
     /// Signs in this account at the host's sign-in screen, or unlocks it at
     /// the lock screen, with the password from ARC_CONSOLE_PASSWORD, and
     /// prints the host's answer. Needs a host that offers it.
@@ -766,6 +776,14 @@ fn main() -> anyhow::Result<()> {
                     if let (true, Some(display)) = (args.touch, displays.first()) {
                         touch_gestures(&session, display.display);
                     }
+                    if let Some(text) = &args.text {
+                        println!("typing {} characters", text.chars().count());
+                        session.send_text(text.clone());
+                    }
+                    if !args.press.is_empty() {
+                        println!("pressing keys {:?}", args.press);
+                        session.send_key_combination(args.press.clone());
+                    }
                     if args.gamepad {
                         gamepad_at = Some(Instant::now() + GAMEPAD_STEP);
                     }
@@ -986,6 +1004,14 @@ fn parse_codec(text: &str) -> Result<CodecPreference, String> {
         "av1" => Ok(CodecPreference::Av1),
         other => Err(format!("{other}: use automatic, h264, hevc or av1")),
     }
+}
+
+fn parse_usage(text: &str) -> Result<u16, String> {
+    let parsed = match text.strip_prefix("0x") {
+        Some(hex) => u16::from_str_radix(hex, 16),
+        None => text.parse(),
+    };
+    parsed.map_err(|error| format!("{text}: {error}"))
 }
 
 fn parse_connection_mode(text: &str) -> Result<BrokerConnectionMode, String> {
