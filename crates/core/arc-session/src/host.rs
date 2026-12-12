@@ -118,9 +118,11 @@ pub enum HostAction {
         account: String,
         kind: SignInKind,
     },
-    /// Sign-in failed, for the audit log.
+    /// Sign-in failed, for the log and the audit log. `failure` is the code
+    /// the client got.
     SignInFailed {
         kind: SignInKind,
+        failure: SignInFailure,
         reason: String,
     },
     /// Show the request to the person at the host and pass their answer to
@@ -354,7 +356,7 @@ impl HostSession {
             };
             return vec![
                 HostAction::Send(Body::SignInResult(result)),
-                HostAction::SignInFailed { kind, reason: "locked".into() },
+                HostAction::SignInFailed { kind, failure: SignInFailure::TooManyAttempts, reason: "locked".into() },
             ];
         }
         // The person using the host computer is the one an attended request asks.
@@ -526,7 +528,7 @@ impl HostSession {
             failure: failure as i32,
             ..Default::default()
         };
-        vec![HostAction::Send(Body::SignInResult(result)), HostAction::SignInFailed { kind, reason }]
+        vec![HostAction::Send(Body::SignInResult(result)), HostAction::SignInFailed { kind, failure, reason }]
     }
 
     fn signed_in(&mut self, body: Body) -> Vec<HostAction> {
