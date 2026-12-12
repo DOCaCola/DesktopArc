@@ -17,7 +17,7 @@ enum PanningMode: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .continuous: "Follow the pointer"
+        case .continuous: "With the pointer"
         case .edges: "At the window edges"
         }
     }
@@ -38,7 +38,7 @@ enum CursorSize: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .scalesWithVideo: "Scale with the video"
+        case .scalesWithVideo: "Scale with video"
         case .normal: "Normal size"
         }
     }
@@ -159,7 +159,7 @@ enum FullScreenMode: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .space: "In its own Space"
+        case .space: "In a separate Space"
         case .desktop: "On the current desktop"
         }
     }
@@ -181,98 +181,138 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             Tab("General", systemImage: "gearshape") {
-                GeneralSettings(updates: updates)
+                GeneralSettings(sync: sync)
             }
             Tab("Account", systemImage: "person.crop.circle") {
                 AccountSettings(account: account)
             }
-            Tab("Network", systemImage: "network") {
-                NetworkSettings(account: account)
+            Tab("Viewing", systemImage: "macwindow") {
+                ViewingSettings()
             }
-            Tab("Keyboard and Mouse", systemImage: "keyboard") {
+            Tab("Keyboard & Mouse", systemImage: "keyboard") {
                 KeyboardAndMouseSettings(computers: computers)
-            }
-            Tab("Zoom and Panning", systemImage: "plus.magnifyingglass") {
-                ZoomSettings()
-            }
-            Tab("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") {
-                FullScreenSettings()
             }
             Tab("Sound", systemImage: "speaker.wave.2") {
                 SoundDeviceSettings()
             }
-            Tab("Sync", systemImage: "arrow.triangle.2.circlepath") {
-                SyncSettings(sync: sync)
+            Tab("Advanced", systemImage: "gearshape.2") {
+                AdvancedSettings(updates: updates)
             }
         }
-        .formStyle(.grouped)
-        .frame(width: 640)
+    }
+}
+
+extension View {
+    /// A Settings pane as tall as its content, so the window takes each
+    /// tab's height as Settings windows on the Mac do.
+    func settingsPane() -> some View {
+        formStyle(.grouped)
+            .scrollDisabled(true)
+            .frame(width: 540)
+            .fixedSize()
+    }
+
+    /// The footer of a grouped form section, aligned with the section's
+    /// leading edge as on the Mac.
+    func formFooter() -> some View {
+        multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
 private struct GeneralSettings: View {
-    let updates: AppUpdates
+    let sync: ComputerSync
     @AppStorage(AppSettings.showsNearbyComputers) private var showsNearbyComputers = true
     @AppStorage(AppSettings.sharesUniversalClipboard) private var sharesUniversalClipboard = false
-    @AppStorage(AppSettings.presentsWithoutVerticalSync) private var presentsWithoutVerticalSync = false
-    @AppStorage(AppSettings.keepsCrashReports) private var keepsCrashReports = false
-    @AppStorage(AppSettings.displaysInSeparateWindows) private var displaysInSeparateWindows = false
     @AppStorage(AppSettings.fileReceiveFolder) private var fileReceiveFolder = ""
+    @AppStorage(AppSettings.syncLocation) private var syncLocation = SyncLocation.off.rawValue
+    @AppStorage(AppSettings.syncFolder) private var syncFolder = ""
 
     var body: some View {
         Form {
-            Toggle("Show computers on the local network", isOn: $showsNearbyComputers)
-            Section("Video") {
-                Toggle("Show frames without waiting for the display refresh", isOn: $presentsWithoutVerticalSync)
-                Text("Lowers latency by up to one refresh interval, mostly in full screen, and the picture may tear. Applies to new sessions.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Toggle("Show each remote display in its own window", isOn: $displaysInSeparateWindows)
-                Text("Applies when a session shows all displays of a remote computer. Session > Full Screen on All Mac Screens then puts each window in full screen on its own screen.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Section("Clipboard") {
-                Toggle("Share items from other devices that arrive through Universal Clipboard", isOn: $sharesUniversalClipboard)
-                LabeledContent("Paste from Other Apps", value: pasteAccessTitle)
-                Text(pasteAccessExplanation)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Button("Open Privacy & Security…") {
-                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension")!)
+            Section {
+                Toggle("Show computers on the local network", isOn: $showsNearbyComputers)
+                Picker("Save received files to", selection: receiveFolderChoice) {
+                    Label("Downloads", systemImage: "arrow.down.circle").tag(FolderChoice.downloads)
+                    if !fileReceiveFolder.isEmpty {
+                        Label((fileReceiveFolder as NSString).lastPathComponent, systemImage: "folder").tag(FolderChoice.chosen)
+                    }
+                    Divider()
+                    Text("Other…").tag(FolderChoice.other)
                 }
+            } footer: {
+                Text("A received file never replaces a file of the same name.")
+                    .formFooter()
             }
-            Section("File Transfer") {
-                LabeledContent("Save files from remote computers in") {
+            Section {
+                Toggle("Include items from Universal Clipboard", isOn: $sharesUniversalClipboard)
+                LabeledContent("Paste from other apps") {
                     HStack {
-                        Text(fileReceiveFolder.isEmpty ? "Downloads" : (fileReceiveFolder as NSString).abbreviatingWithTildeInPath)
-                            .truncationMode(.middle)
-                        Button("Choose…", action: chooseFileReceiveFolder)
-                        if !fileReceiveFolder.isEmpty {
-                            Button("Use Downloads") { fileReceiveFolder = "" }
+                        Text(pasteAccessTitle)
+                        Button("Privacy & Security…") {
+                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension")!)
                         }
                     }
                 }
-                Text("Applies to new sessions. Names that already exist in the folder get a number, so a transfer never replaces a file. Each computer's settings choose the directions files may cross.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+            } header: {
+                Text("Clipboard")
+            } footer: {
+                Text(pasteAccessExplanation)
+                    .formFooter()
             }
-            Section("Crash Reports") {
-                Toggle("Keep crash reports for diagnostic logs", isOn: $keepsCrashReports)
-                Text("After a crash, macOS hands DesktopArc a report when it starts again. Help > Save Diagnostic Log adds the latest reports, and they leave this Mac only when you attach that log to a bug report.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Section("Updates") {
-                if let updater = updates.updater {
-                    UpdateSettings(updates: updates, updater: updater)
-                } else {
-                    Text("This build of DesktopArc does not update itself, because it was built without the address and the key of a signed release feed.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+            Section {
+                Picker("Sync computers using", selection: $syncLocation) {
+                    ForEach(SyncLocation.allCases, id: \.self) { location in
+                        Text(location.title).tag(location.rawValue)
+                    }
                 }
+                if syncLocation == SyncLocation.folder.rawValue {
+                    LabeledContent("Folder") {
+                        HStack {
+                            Text(syncFolder.isEmpty ? "None" : (syncFolder as NSString).abbreviatingWithTildeInPath)
+                                .truncationMode(.middle)
+                            Button("Choose…", action: chooseSyncFolder)
+                        }
+                    }
+                }
+            } header: {
+                Text("Sync")
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Computers, their settings, and keyboard profiles sync to your other Macs. Passwords and pairings stay on this Mac.")
+                    if let problem = sync.problem {
+                        Text("The last sync failed: \(problem)")
+                            .foregroundStyle(.red)
+                    } else if let lastSync = sync.lastSync {
+                        Text("Last synced at \(lastSync.formatted(date: .omitted, time: .shortened)).")
+                    }
+                }
+                    .formFooter()
             }
         }
+        .settingsPane()
+        .onChange(of: syncLocation) { sync.restart() }
+        .onChange(of: syncFolder) { sync.restart() }
+    }
+
+    private enum FolderChoice: Hashable {
+        case downloads
+        case chosen
+        case other
+    }
+
+    /// Other… opens a folder panel, and the menu keeps showing the folder in use.
+    private var receiveFolderChoice: Binding<FolderChoice> {
+        Binding(
+            get: { fileReceiveFolder.isEmpty ? .downloads : .chosen },
+            set: { choice in
+                switch choice {
+                case .downloads: fileReceiveFolder = ""
+                case .chosen: break
+                case .other: Task { chooseFileReceiveFolder() }
+                }
+            }
+        )
     }
 
     private func chooseFileReceiveFolder() {
@@ -286,6 +326,17 @@ private struct GeneralSettings: View {
         fileReceiveFolder = url.path(percentEncoded: false)
     }
 
+    private func chooseSyncFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Sync Here"
+        if panel.runModal() == .OK, let url = panel.url {
+            syncFolder = url.path
+        }
+    }
+
     private var pasteAccessTitle: String {
         switch PasteboardAccess.current {
         case .allowed: "Allowed"
@@ -297,12 +348,243 @@ private struct GeneralSettings: View {
     private var pasteAccessExplanation: String {
         switch PasteboardAccess.current {
         case .allowed:
-            "Copies on the Mac reach remote computers right away."
+            "What you copy on this Mac reaches remote computers right away."
         case .onPaste:
-            "DesktopArc reads a copy from the Mac only when you paste it on the remote computer, and macOS may ask for permission then."
+            "DesktopArc reads what you copied on this Mac when you paste on a remote computer, and macOS may ask for permission."
         case .denied:
-            "Copies on the Mac stay on the Mac. Copies on remote computers still reach the Mac."
+            "What you copy on this Mac stays on this Mac. What you copy on remote computers still reaches it."
         }
+    }
+}
+
+private struct ViewingSettings: View {
+    @AppStorage(AppSettings.fullScreenMode) private var fullScreenMode = FullScreenMode.space
+    @AppStorage(AppSettings.fullScreenHidesMenuBar) private var hidesMenuBar = false
+    @AppStorage(AppSettings.fullScreenShowsName) private var showsName = true
+    @AppStorage(AppSettings.panning) private var panning = PanningMode.continuous
+    @AppStorage(AppSettings.displaysInSeparateWindows) private var displaysInSeparateWindows = false
+    @AppStorage(AppSettings.showsInputTrail) private var showsInputTrail = false
+    @AppStorage(AppSettings.inputTrailColor) private var inputTrailColor = "FF9500"
+    @AppStorage(AppSettings.inputTrailWidth) private var inputTrailWidth = 3.0
+    @AppStorage(AppSettings.inputTrailMilliseconds) private var inputTrailMilliseconds = 0
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Full screen", selection: $fullScreenMode) {
+                    ForEach(FullScreenMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                Picker("Menu bar and Dock", selection: $hidesMenuBar) {
+                    Text("Show when pointer reaches them").tag(false)
+                    Text("Always hide").tag(true)
+                }
+                Toggle("Show computer name when entering full screen", isOn: $showsName)
+            } footer: {
+                Text("Press Control-Option-Command-F to enter or leave full screen.")
+                    .formFooter()
+            }
+            Section("Windows") {
+                Picker("Pan zoomed sessions", selection: $panning) {
+                    ForEach(PanningMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                Toggle("Show each remote display in its own window", isOn: $displaysInSeparateWindows)
+            }
+            Section {
+                Toggle("Show a trail behind the pointer", isOn: $showsInputTrail)
+                ColorPicker("Color", selection: trailColor, supportsOpacity: false)
+                    .disabled(!showsInputTrail)
+                Slider(value: $inputTrailWidth, in: 1...8) {
+                    Text("Thickness")
+                }
+                .disabled(!showsInputTrail)
+                Picker("Fade after", selection: $inputTrailMilliseconds) {
+                    Text("Network delay").tag(0)
+                    ForEach([100, 250, 500, 1000], id: \.self) { milliseconds in
+                        Text("\(milliseconds) ms").tag(milliseconds)
+                    }
+                }
+                .disabled(!showsInputTrail)
+            } header: {
+                Text("Pointer Trail")
+            } footer: {
+                Text("The trail follows your movements at once, while the remote cursor follows after the network delay.")
+                    .formFooter()
+            }
+        }
+        .settingsPane()
+    }
+
+    private var trailColor: Binding<Color> {
+        Binding(
+            get: { Color(nsColor: NSColor(hex: inputTrailColor) ?? .systemOrange) },
+            set: { inputTrailColor = NSColor($0).hex }
+        )
+    }
+}
+
+private struct KeyboardAndMouseSettings: View {
+    let computers: ComputerStore
+    @AppStorage(AppSettings.appShortcutsInSessions) private var appShortcutsInSessions = true
+    @AppStorage(AppSettings.systemShortcutsInSessions) private var systemShortcutsInSessions = false
+    @AppStorage(AppSettings.pinchSensitivity) private var pinchSensitivity = 1.0
+    @AppStorage(AppSettings.cursorSize) private var cursorSize = CursorSize.scalesWithVideo
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Use DesktopArc shortcuts during sessions", isOn: $appShortcutsInSessions)
+                Toggle("Send system shortcuts to the remote computer", isOn: $systemShortcutsInSessions)
+                    .onChange(of: systemShortcutsInSessions) { _, sends in
+                        if sends {
+                            SystemShortcutTap.requestPermission()
+                        }
+                    }
+            } header: {
+                Text("Shortcuts")
+            } footer: {
+                Text("DesktopArc shortcuts use Control-Option-Command, and all other keys go to the remote computer. Sending system shortcuts such as Command-Tab needs Accessibility permission.")
+                    .formFooter()
+            }
+            Section("Pointer") {
+                Picker("Remote cursor size", selection: $cursorSize) {
+                    ForEach(CursorSize.allCases, id: \.self) { size in
+                        Text(size.title).tag(size)
+                    }
+                }
+                Slider(value: $pinchSensitivity, in: 0.5...2) {
+                    Text("Pinch to zoom")
+                } minimumValueLabel: {
+                    Text("Slow")
+                } maximumValueLabel: {
+                    Text("Fast")
+                }
+            }
+            Section {
+                if computers.keyboardProfiles.isEmpty {
+                    Text("No Keyboard Profiles")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(computers.keyboardProfiles) { profile in
+                    HStack {
+                        TextField("Name", text: name(of: profile))
+                            .labelsHidden()
+                        Text(usage(of: profile))
+                            .foregroundStyle(.secondary)
+                        Button("Delete", systemImage: "minus.circle") { computers.removeKeyboardProfile(profile) }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .help("Computers that use the profile keep its settings as their own")
+                    }
+                }
+            } header: {
+                Text("Keyboard Profiles")
+            } footer: {
+                Text("Share a computer's keyboard and mouse settings as a profile in its settings, so other computers can use them.")
+                    .formFooter()
+            }
+        }
+        .settingsPane()
+    }
+
+    private func name(of profile: SharedKeyboardProfile) -> Binding<String> {
+        Binding(
+            get: { profile.name },
+            set: { name in
+                var renamed = profile
+                renamed.name = name
+                computers.saveKeyboardProfile(renamed)
+            }
+        )
+    }
+
+    private func usage(of profile: SharedKeyboardProfile) -> String {
+        let count = computers.computers.count { $0.keyboardProfileID == profile.id }
+        return count == 1 ? "1 computer" : "\(count) computers"
+    }
+}
+
+private struct SoundDeviceSettings: View {
+    @AppStorage(AppSettings.soundOutputDevice) private var deviceUID = ""
+    @AppStorage(AppSettings.microphoneInputDevice) private var inputUID = ""
+    @State private var devices = AudioDevice.outputs()
+    @State private var inputs = AudioDevice.inputs()
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Play remote sound on", selection: $deviceUID) {
+                    Text("System Default").tag("")
+                    ForEach(devices, id: \.uid) { device in
+                        Text(device.name).tag(device.uid)
+                    }
+                    if !deviceUID.isEmpty, !devices.contains(where: { $0.uid == deviceUID }) {
+                        Text("Chosen device, not connected").tag(deviceUID)
+                    }
+                }
+                Picker("Microphone", selection: $inputUID) {
+                    Text("System Default").tag("")
+                    ForEach(inputs, id: \.uid) { device in
+                        Text(device.name).tag(device.uid)
+                    }
+                    if !inputUID.isEmpty, !inputs.contains(where: { $0.uid == inputUID }) {
+                        Text("Chosen device, not connected").tag(inputUID)
+                    }
+                }
+            } footer: {
+                Text("A chosen device that is not connected is replaced by the system default until it connects.")
+                    .formFooter()
+            }
+        }
+        .settingsPane()
+        .onAppear {
+            devices = AudioDevice.outputs()
+            inputs = AudioDevice.inputs()
+        }
+    }
+}
+
+private struct AdvancedSettings: View {
+    let updates: AppUpdates
+    @AppStorage(AppSettings.presentsWithoutVerticalSync) private var presentsWithoutVerticalSync = false
+    @AppStorage(AppSettings.keepsCrashReports) private var keepsCrashReports = false
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Show frames without waiting for the display", isOn: $presentsWithoutVerticalSync)
+            } header: {
+                Text("Video")
+            } footer: {
+                Text("Lowers latency by up to one refresh of the display, and the picture may tear. Applies to new sessions.")
+                    .formFooter()
+            }
+            Section {
+                if let updater = updates.updater {
+                    UpdateSettings(updates: updates, updater: updater)
+                } else {
+                    Text("This build of DesktopArc does not update itself.")
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Updates")
+            } footer: {
+                Text("DesktopArc installs only updates signed with the DesktopArc release key.")
+                    .formFooter()
+            }
+            Section {
+                Toggle("Keep crash reports for diagnostic logs", isOn: $keepsCrashReports)
+            } header: {
+                Text("Diagnostics")
+            } footer: {
+                Text("Help > Save Diagnostic Log adds the latest reports. They leave this Mac only in a log you send.")
+                    .formFooter()
+            }
+        }
+        .settingsPane()
     }
 }
 
@@ -329,247 +611,9 @@ private struct UpdateSettings: View {
             .onChange(of: installsAutomatically) { updater.automaticallyDownloadsUpdates = installsAutomatically }
             .disabled(!checksAutomatically)
         Toggle("Include beta versions", isOn: $includesBetaUpdates)
-        Button("Check Now") { updates.checkForUpdates() }
-            .disabled(!updates.canCheckForUpdates)
-        Text("Checks ask the DesktopArc release feed for a newer version and send the app's version with the request. DesktopArc installs only updates that carry the signature of the DesktopArc release key. A downloaded update installs when you quit DesktopArc, and an update you install from the update window waits until the last session ends. Beta versions come before each release, and turning them off keeps an installed beta until the next release.")
-            .font(.callout)
-            .foregroundStyle(.secondary)
-    }
-}
-
-private struct KeyboardAndMouseSettings: View {
-    let computers: ComputerStore
-    @AppStorage(AppSettings.appShortcutsInSessions) private var appShortcutsInSessions = true
-    @AppStorage(AppSettings.systemShortcutsInSessions) private var systemShortcutsInSessions = false
-    @AppStorage(AppSettings.pinchSensitivity) private var pinchSensitivity = 1.0
-    @AppStorage(AppSettings.cursorSize) private var cursorSize = CursorSize.scalesWithVideo
-    @AppStorage(AppSettings.showsInputTrail) private var showsInputTrail = false
-    @AppStorage(AppSettings.inputTrailColor) private var inputTrailColor = "FF9500"
-    @AppStorage(AppSettings.inputTrailWidth) private var inputTrailWidth = 3.0
-    @AppStorage(AppSettings.inputTrailMilliseconds) private var inputTrailMilliseconds = 0
-
-    var body: some View {
-        Form {
-            Section {
-                Toggle("Use DesktopArc shortcuts during sessions", isOn: $appShortcutsInSessions)
-                Text("Shortcuts with Control-Option-Command, such as Control-Option-Command-0 for Actual Size, control DesktopArc. All other keys go to the remote computer.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Toggle("Send system shortcuts such as Command-Tab to the remote computer", isOn: $systemShortcutsInSessions)
-                    .onChange(of: systemShortcutsInSessions) { _, sends in
-                        if sends {
-                            SystemShortcutTap.requestPermission()
-                        }
-                    }
-                Text("Applies to new sessions. The Session menu turns it on and off for each session, also with Control-Option-Command-S. DesktopArc needs the Accessibility permission for it.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Section {
-                Slider(value: $pinchSensitivity, in: 0.5...2) {
-                    Text("Pinch sensitivity")
-                } minimumValueLabel: {
-                    Text("Low")
-                } maximumValueLabel: {
-                    Text("High")
-                }
-                Text("A pinch on the trackpad zooms apps on the remote computer as Ctrl with the mouse wheel does.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Section {
-                Picker("Remote cursor size", selection: $cursorSize) {
-                    ForEach(CursorSize.allCases, id: \.self) { size in
-                        Text(size.title).tag(size)
-                    }
-                }
-                Text("Normal size shows the remote computer's cursor as large as on its own screen, also when the session window shows its screen smaller or larger.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Section("Input Trail") {
-                Toggle("Draw a trail behind the pointer", isOn: $showsInputTrail)
-                Text("The trail shows your movements at once, while the remote computer's cursor follows after the network delay.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                ColorPicker("Color", selection: trailColor, supportsOpacity: false)
-                    .disabled(!showsInputTrail)
-                Slider(value: $inputTrailWidth, in: 1...8) {
-                    Text("Thickness")
-                }
-                .disabled(!showsInputTrail)
-                Picker("Fade after", selection: $inputTrailMilliseconds) {
-                    Text("The network delay").tag(0)
-                    ForEach([100, 250, 500, 1000], id: \.self) { milliseconds in
-                        Text("\(milliseconds) ms").tag(milliseconds)
-                    }
-                }
-                .disabled(!showsInputTrail)
-            }
-            Section("Shared Keyboard Profiles") {
-                if computers.keyboardProfiles.isEmpty {
-                    Text("Share as Profile in a computer's settings lets other computers use its keyboard and mouse settings.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(computers.keyboardProfiles) { profile in
-                    HStack {
-                        TextField("Name", text: name(of: profile))
-                            .labelsHidden()
-                        Text(usage(of: profile))
-                            .foregroundStyle(.secondary)
-                        Button("Delete", systemImage: "minus.circle") { computers.removeKeyboardProfile(profile) }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
-                            .help("Computers that use the profile keep its settings as their own")
-                    }
-                }
-            }
-        }
-    }
-
-    private func name(of profile: SharedKeyboardProfile) -> Binding<String> {
-        Binding(
-            get: { profile.name },
-            set: { name in
-                var renamed = profile
-                renamed.name = name
-                computers.saveKeyboardProfile(renamed)
-            }
-        )
-    }
-
-    private var trailColor: Binding<Color> {
-        Binding(
-            get: { Color(nsColor: NSColor(hex: inputTrailColor) ?? .systemOrange) },
-            set: { inputTrailColor = NSColor($0).hex }
-        )
-    }
-
-    private func usage(of profile: SharedKeyboardProfile) -> String {
-        let count = computers.computers.count { $0.keyboardProfileID == profile.id }
-        return count == 1 ? "1 computer" : "\(count) computers"
-    }
-}
-
-private struct ZoomSettings: View {
-    @AppStorage(AppSettings.panning) private var panning = PanningMode.continuous
-
-    var body: some View {
-        Form {
-            Picker("Pan a zoomed session", selection: $panning) {
-                ForEach(PanningMode.allCases, id: \.self) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-        }
-    }
-}
-
-private struct FullScreenSettings: View {
-    @AppStorage(AppSettings.fullScreenMode) private var mode = FullScreenMode.space
-    @AppStorage(AppSettings.fullScreenHidesMenuBar) private var hidesMenuBar = false
-    @AppStorage(AppSettings.fullScreenShowsName) private var showsName = true
-
-    var body: some View {
-        Form {
-            Picker("Show sessions in full screen", selection: $mode) {
-                ForEach(FullScreenMode.allCases, id: \.self) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            Picker("Menu bar and Dock", selection: $hidesMenuBar) {
-                Text("Show when the pointer reaches them").tag(false)
-                Text("Keep hidden").tag(true)
-            }
-            Text("Control-Option-Command-F enters and leaves full screen, also while the menu bar is hidden.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            Toggle("Show the computer's name when entering full screen", isOn: $showsName)
-        }
-    }
-}
-
-private struct SoundDeviceSettings: View {
-    @AppStorage(AppSettings.soundOutputDevice) private var deviceUID = ""
-    @AppStorage(AppSettings.microphoneInputDevice) private var inputUID = ""
-    @State private var devices = AudioDevice.outputs()
-    @State private var inputs = AudioDevice.inputs()
-
-    var body: some View {
-        Form {
-            Picker("Play sound from remote computers on", selection: $deviceUID) {
-                Text("System Default").tag("")
-                ForEach(devices, id: \.uid) { device in
-                    Text(device.name).tag(device.uid)
-                }
-                if !deviceUID.isEmpty, !devices.contains(where: { $0.uid == deviceUID }) {
-                    Text("Chosen device, not connected").tag(deviceUID)
-                }
-            }
-            Picker("Record the microphone from", selection: $inputUID) {
-                Text("System Default").tag("")
-                ForEach(inputs, id: \.uid) { device in
-                    Text(device.name).tag(device.uid)
-                }
-                if !inputUID.isEmpty, !inputs.contains(where: { $0.uid == inputUID }) {
-                    Text("Chosen device, not connected").tag(inputUID)
-                }
-            }
-            Text("While a chosen device is not connected, the system default takes its place until it connects.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-        .onAppear {
-            devices = AudioDevice.outputs()
-            inputs = AudioDevice.inputs()
-        }
-    }
-}
-private struct SyncSettings: View {
-    let sync: ComputerSync
-    @AppStorage(AppSettings.syncLocation) private var location = SyncLocation.off.rawValue
-    @AppStorage(AppSettings.syncFolder) private var folder = ""
-
-    var body: some View {
-        Form {
-            Picker("Sync the computer list through", selection: $location) {
-                ForEach(SyncLocation.allCases, id: \.self) { location in
-                    Text(location.title).tag(location.rawValue)
-                }
-            }
-            if location == SyncLocation.folder.rawValue {
-                LabeledContent("Folder") {
-                    HStack {
-                        Text(folder.isEmpty ? "None" : (folder as NSString).abbreviatingWithTildeInPath)
-                            .truncationMode(.middle)
-                        Button("Choose…", action: chooseFolder)
-                    }
-                }
-            }
-            if let problem = sync.problem {
-                Text("The last sync failed: \(problem)")
-                    .foregroundStyle(.red)
-            } else if let lastSync = sync.lastSync {
-                Text("Synced \(lastSync.formatted(date: .omitted, time: .standard)).")
-                    .foregroundStyle(.secondary)
-            }
-            Text("Computers, their settings, tags, and shared keyboard profiles sync to the other Macs that use the same place. Pairings and passwords stay on each Mac, so each Mac signs in once.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-        .onChange(of: location) { sync.restart() }
-        .onChange(of: folder) { sync.restart() }
-    }
-
-    private func chooseFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.prompt = "Sync Here"
-        if panel.runModal() == .OK, let url = panel.url {
-            folder = url.path
+        LabeledContent("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")") {
+            Button("Check Now") { updates.checkForUpdates() }
+                .disabled(!updates.canCheckForUpdates)
         }
     }
 }

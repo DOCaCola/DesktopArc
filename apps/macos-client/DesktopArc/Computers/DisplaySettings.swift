@@ -208,11 +208,18 @@ struct CustomVirtualSizeFields: View {
 
     var body: some View {
         LabeledContent("Custom Size") {
-            HStack {
-                TextField("Width", value: width, format: .number.grouping(.never))
+            HStack(spacing: 4) {
+                TextField("Width", value: width, format: .number.grouping(.never), prompt: Text(verbatim: "1920"))
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 64)
                 Text("×")
-                TextField("Height", value: height, format: .number.grouping(.never))
+                TextField("Height", value: height, format: .number.grouping(.never), prompt: Text(verbatim: "1080"))
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 64)
+                Text("pixels")
+                    .foregroundStyle(.secondary)
             }
+            .textFieldStyle(.roundedBorder)
             .labelsHidden()
         }
         .help("From \(VirtualResolution.customRange.lowerBound) to \(VirtualResolution.customRange.upperBound) pixels on each side")
@@ -257,6 +264,10 @@ struct DisplayPresetList: View {
     @Binding var settings: DisplaySettings
 
     var body: some View {
+        if settings.presets?.isEmpty ?? true {
+            Text("No Presets")
+                .foregroundStyle(.secondary)
+        }
         ForEach(settings.presets ?? []) { preset in
             LabeledContent(preset.name) {
                 HStack {

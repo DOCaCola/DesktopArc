@@ -101,36 +101,35 @@ struct ComputerListView: View {
 
     private var sidebar: some View {
         List(selection: $filter) {
-            Label("All Computers", systemImage: "desktopcomputer")
-                .tag(ComputerFilter.all)
-            Label("Favorites", systemImage: "star")
-                .tag(ComputerFilter.favorites)
-            Label("Recent", systemImage: "clock")
-                .tag(ComputerFilter.recent)
-            Label("Connected", systemImage: "play.display")
-                .tag(ComputerFilter.connected)
+            sidebarItem(.all, systemImage: "desktopcomputer")
+            sidebarItem(.favorites, systemImage: "star")
+            sidebarItem(.recent, systemImage: "clock")
+            sidebarItem(.connected, systemImage: "play.display")
+                .badge(windows.sessionComputerIDs.count)
             if showsNearbyComputers {
-                Label("Nearby", systemImage: "dot.radiowaves.left.and.right")
-                    .tag(ComputerFilter.nearby)
-                Label("Offline", systemImage: "moon.zzz")
-                    .tag(ComputerFilter.offline)
+                sidebarItem(.nearby, systemImage: "dot.radiowaves.left.and.right")
+                    .badge(nearby.hosts.count)
+                sidebarItem(.offline, systemImage: "moon.zzz")
                     .help("Computers that do not answer on the local network")
             }
             if !account.hosts.isEmpty {
-                Label("Account", systemImage: "person.crop.circle")
-                    .tag(ComputerFilter.account)
+                sidebarItem(.account, systemImage: "person.crop.circle")
                     .help("Computers of your account")
             }
             if !tagTree.isEmpty {
                 Section("Tags") {
                     OutlineGroup(tagTree, children: \.children) { node in
-                        Label(node.name, systemImage: "tag")
-                            .tag(ComputerFilter.tag(node.path))
+                        sidebarItem(.tag(node.path), systemImage: "tag")
                     }
                 }
             }
         }
         .navigationSplitViewColumnWidth(min: 160, ideal: 180)
+    }
+
+    private func sidebarItem(_ filter: ComputerFilter, systemImage: String) -> some View {
+        Label(filter.title, systemImage: systemImage)
+            .tag(filter)
     }
 
     private var tagTree: [TagNode] {
@@ -148,6 +147,8 @@ struct ComputerListView: View {
             case .icons: icons
             }
         }
+        .navigationTitle((filter ?? .all).title)
+        .navigationSubtitle(shownItems.count == 1 ? "1 computer" : "\(shownItems.count) computers")
         .searchable(text: $searchText, placement: .toolbar, prompt: "Search or enter an address")
         .onSubmit(of: .search) {
             if shownItems.isEmpty, let address = typedAddress {
@@ -183,12 +184,9 @@ struct ComputerListView: View {
                 }
                 .pickerStyle(.inline)
             }
-            Button("Connect to Address", systemImage: "bolt.horizontal") { state.isConnectingToAddress = true }
+            .help("Sort the computers")
             Button("Add Computer", systemImage: "plus") { edited = EditedComputers(computers: [newComputer()]) }
-            Button("Connect", systemImage: "play.fill") {
-                connect(selection)
-            }
-            .disabled(selection.isEmpty)
+                .help("Add a computer")
         }
     }
 
@@ -208,26 +206,35 @@ struct ComputerListView: View {
         List(selection: $selection) {
             connectToTypedAddress
                 .selectionDisabled()
-            if !shownComputers.isEmpty {
-                Section("Computers") {
-                    ForEach(shownComputers, content: savedRow)
-                }
+            Section {
+                ForEach(shownComputers, content: savedRow)
+            } header: {
+                sectionTitle("Computers", isShown: !shownComputers.isEmpty)
             }
-            if !shownNearbyHosts.isEmpty {
-                Section("Nearby") {
-                    ForEach(shownNearbyHosts, id: \.name, content: nearbyRow)
-                }
+            Section {
+                ForEach(shownNearbyHosts, id: \.name, content: nearbyRow)
+            } header: {
+                sectionTitle("Nearby", isShown: !shownNearbyHosts.isEmpty)
             }
-            if !shownAccountHosts.isEmpty {
-                Section("Account") {
-                    ForEach(shownAccountHosts, id: \.deviceId, content: accountRow)
-                }
+            Section {
+                ForEach(shownAccountHosts, id: \.deviceId, content: accountRow)
+            } header: {
+                sectionTitle("Account", isShown: !shownAccountHosts.isEmpty)
             }
         }
         .contextMenu(forSelectionType: ListItem.self) { items in
             menu(for: items)
         } primaryAction: { items in
             connect(items)
+        }
+    }
+
+    /// A section's title, shown while the list has more than one kind of computer.
+    @ViewBuilder
+    private func sectionTitle(_ title: String, isShown: Bool) -> some View {
+        let shownKinds = [shownComputers.isEmpty, shownNearbyHosts.isEmpty, shownAccountHosts.isEmpty].count { !$0 }
+        if isShown, shownKinds > 1 {
+            Text(title)
         }
     }
 
@@ -240,8 +247,8 @@ struct ComputerListView: View {
                 if !shownComputers.isEmpty {
                     iconSection("Computers") {
                         ForEach(shownComputers) { computer in
-                            tile(.saved(computer.id), name: computer.name, iconName: computer.iconName) {
-                                presenceMarker(for: computer)
+                            tile(.saved(computer.id), name: computer.name, iconName: computer.iconName, status: status(of: computer)) {
+                                EmptyView()
                             }
                         }
                     }
@@ -249,7 +256,7 @@ struct ComputerListView: View {
                 if !shownNearbyHosts.isEmpty {
                     iconSection("Nearby") {
                         ForEach(shownNearbyHosts, id: \.name) { host in
-                            tile(.nearby(host.name), name: host.name, iconName: platformIconName(host.platform.map(Platform.init))) {
+                            tile(.nearby(host.name), name: host.name, iconName: platformIconName(host.platform.map(Platform.init)), status: status(of: host)) {
                                 newerClientMarker(for: host)
                             }
                         }
@@ -258,8 +265,8 @@ struct ComputerListView: View {
                 if !shownAccountHosts.isEmpty {
                     iconSection("Account") {
                         ForEach(shownAccountHosts, id: \.deviceId) { host in
-                            tile(.account(host.deviceId), name: host.name, iconName: platformIconName(host.platform.map(Platform.init))) {
-                                accountMarker(for: host)
+                            tile(.account(host.deviceId), name: host.name, iconName: platformIconName(host.platform.map(Platform.init)), status: status(of: host)) {
+                                EmptyView()
                             }
                         }
                     }
@@ -268,6 +275,7 @@ struct ComputerListView: View {
             .padding()
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .background(Color(nsColor: .controlBackgroundColor))
         .contentShape(Rectangle())
         .onTapGesture {
             selection = []
@@ -276,21 +284,29 @@ struct ComputerListView: View {
 
     private func iconSection(_ title: String, @ViewBuilder tiles: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title)
+            sectionTitle(title, isShown: true)
                 .font(.headline)
                 .foregroundStyle(.secondary)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120, maximum: 160), alignment: .top)], alignment: .leading, spacing: 12) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 110, maximum: 140), alignment: .top)], alignment: .leading, spacing: 16) {
                 tiles()
             }
         }
     }
 
-    private func tile(_ item: ListItem, name: String, iconName: String, @ViewBuilder marker: () -> some View) -> some View {
-        ComputerTile(name: name, iconName: iconName, isSelected: selection.contains(item), marker: marker)
+    private func tile(
+        _ item: ListItem, name: String, iconName: String, status: ComputerStatus?, @ViewBuilder marker: () -> some View
+    ) -> some View {
+        ComputerTile(name: name, iconName: iconName, status: status, isSelected: selection.contains(item), marker: marker)
             .onTapGesture(count: 2) {
                 connect([item])
             }
             .simultaneousGesture(TapGesture().onEnded { select(item) })
+            .accessibilityAction {
+                select(item)
+            }
+            .accessibilityAction(named: "Connect") {
+                connect([item])
+            }
             .contextMenu {
                 menu(for: selection.contains(item) ? selection : [item])
             }
@@ -364,9 +380,13 @@ struct ComputerListView: View {
         let detail = computer.address.isEmpty
             ? "Through your account"
             : HostAddress(host: computer.address, port: computer.port).text
-        return ComputerRow(name: computer.name, detail: detail, iconName: computer.iconName) {
-            presenceMarker(for: computer)
-            if let lastConnected = computer.lastConnected {
+        return ComputerRow(name: computer.name, detail: detail, iconName: computer.iconName, status: status(of: computer)) {
+            peopleLabel(for: account.host(matching: computer))
+            if windows.sessionComputerIDs.contains(computer.id) {
+                Text("Connected")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if let lastConnected = computer.lastConnected {
                 Text(lastConnected, format: .relative(presentation: .named))
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -378,63 +398,67 @@ struct ComputerListView: View {
 
     private func nearbyRow(_ host: NearbyHostInfo) -> some View {
         let address = HostAddress(host: host.connectAddress, port: host.port)
-        return ComputerRow(name: host.name, detail: address.text, iconName: platformIconName(host.platform.map(Platform.init))) {
+        return ComputerRow(
+            name: host.name, detail: address.text, iconName: platformIconName(host.platform.map(Platform.init)), status: status(of: host)
+        ) {
             newerClientMarker(for: host)
         }
         .tag(ListItem.nearby(host.name))
     }
 
     private func accountRow(_ host: AccountHost) -> some View {
-        ComputerRow(name: host.name, detail: "Through your account", iconName: platformIconName(host.platform.map(Platform.init))) {
-            accountMarker(for: host)
+        ComputerRow(
+            name: host.name, detail: "Through your account", iconName: platformIconName(host.platform.map(Platform.init)), status: status(of: host)
+        ) {
+            peopleLabel(for: host)
         }
         .tag(ListItem.account(host.deviceId))
     }
 
-    /// Whether the computer answers on the local network, or when it last
-    /// did, and whether it is online in the account.
-    @ViewBuilder
-    private func presenceMarker(for computer: Computer) -> some View {
+    /// Whether the computer answers on the local network or is online in the
+    /// account, or when it last was.
+    private func status(of computer: Computer) -> ComputerStatus? {
         if let host = nearby.host(matching: computer) {
-            Image(systemName: "dot.radiowaves.left.and.right")
-                .foregroundStyle(.green)
-                .help("On the local network at \(host.connectAddress)")
-                .accessibilityLabel("On the local network")
-        } else if showsNearbyComputers, let lastSeen = computer.lastSeen {
-            Image(systemName: "dot.radiowaves.left.and.right")
-                .foregroundStyle(.tertiary)
-                .help("Last seen on the local network \(lastSeen.formatted(.relative(presentation: .named)))")
-                .accessibilityLabel("Not on the local network")
+            return status(of: host)
         }
         if let host = account.host(matching: computer) {
-            accountMarker(for: host)
+            return status(of: host)
         }
+        if showsNearbyComputers, let lastSeen = computer.lastSeen {
+            return ComputerStatus(
+                isOnline: false,
+                description: "Last seen on the local network \(lastSeen.formatted(.relative(presentation: .named)))"
+            )
+        }
+        return nil
     }
 
-    /// Whether the host is online in the account, who is in its session,
-    /// or when it was last online.
-    @ViewBuilder
-    private func accountMarker(for host: AccountHost) -> some View {
-        if host.online {
-            if host.userCount > 0 {
-                Label("\(host.userCount)", systemImage: "person.2")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .help(host.users.isEmpty
-                        ? "\(host.userCount) in a session"
-                        : "In a session: \(host.users.formatted(.list(type: .and)))")
-            }
-            Image(systemName: "person.crop.circle.badge.checkmark")
-                .foregroundStyle(.green)
-                .help("Online in your account")
-                .accessibilityLabel("Online in your account")
-        } else {
-            Image(systemName: "person.crop.circle")
-                .foregroundStyle(.tertiary)
-                .help(host.lastSeen.map {
+    private func status(of host: NearbyHostInfo) -> ComputerStatus {
+        ComputerStatus(isOnline: true, description: "On the local network at \(host.connectAddress)")
+    }
+
+    private func status(of host: AccountHost) -> ComputerStatus {
+        guard host.online else {
+            return ComputerStatus(
+                isOnline: false,
+                description: host.lastSeen.map {
                     "Last online in your account \(Date(timeIntervalSince1970: TimeInterval($0)).formatted(.relative(presentation: .named)))"
-                } ?? "Offline in your account")
-                .accessibilityLabel("Offline in your account")
+                } ?? "Offline in your account"
+            )
+        }
+        return ComputerStatus(isOnline: true, description: "Online in your account")
+    }
+
+    /// How many people are in a session on the host.
+    @ViewBuilder
+    private func peopleLabel(for host: AccountHost?) -> some View {
+        if let host, host.online, host.userCount > 0 {
+            Label("\(host.userCount)", systemImage: "person.2.fill")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .help(host.users.isEmpty
+                    ? "\(host.userCount) in a session"
+                    : "In a session: \(host.users.formatted(.list(type: .and)))")
         }
     }
 
@@ -572,6 +596,7 @@ private struct ConnectToAddressView: View {
     let onConnect: (HostAddress) -> Void
 
     @State private var text = ""
+    @State private var selectedRecent: String?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -579,15 +604,26 @@ private struct ConnectToAddressView: View {
             Text("Connect to Address")
                 .font(.headline)
             TextField("Address", text: $text, prompt: Text("IP address or host name, with an optional port"))
-                .textFieldStyle(.roundedBorder)
+                .labelsHidden()
                 .onSubmit(connect)
             if !recentAddresses.isEmpty {
-                Text("Recent")
+                Text("Recent Addresses")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                ForEach(recentAddresses, id: \.self) { address in
-                    Button(address) { text = address }
-                        .buttonStyle(.link)
+                List(recentAddresses, id: \.self, selection: $selectedRecent) { address in
+                    Label(address, systemImage: "clock")
+                }
+                .listStyle(.bordered)
+                .alternatingRowBackgrounds()
+                .frame(height: 120)
+                .contextMenu(forSelectionType: String.self) { _ in
+                } primaryAction: { _ in
+                    connect()
+                }
+                .onChange(of: selectedRecent) { _, address in
+                    if let address {
+                        text = address
+                    }
                 }
             }
             HStack {
@@ -600,7 +636,7 @@ private struct ConnectToAddressView: View {
             }
         }
         .padding(20)
-        .frame(width: 400)
+        .frame(width: 420)
     }
 
     private func connect() {
@@ -644,6 +680,7 @@ private struct ComputerEditor: View {
     @State private var editedMapping: EditedMapping?
     /// The Send Keys entry in the editor sheet, a new one without an existing entry.
     @State private var editedSendKeys: EditedSendKeys?
+    @State private var pane = EditorPane.general
     @Environment(\.dismiss) private var dismiss
 
     init(
@@ -688,176 +725,33 @@ private struct ComputerEditor: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            header
+            Picker("Settings", selection: $pane) {
+                ForEach(EditorPane.allCases, id: \.self) { pane in
+                    Text(pane.title).tag(pane)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
             Form {
-                if editsSeveral {
-                    Section {
-                        TextField("Add tags", text: $tagsText, prompt: Text("Home, Work/Servers"))
-                    } header: {
-                        Text("\(edited.count) Computers")
-                    } footer: {
-                        Text("The settings below start from \(computer.name). Saving gives all \(edited.count) computers these settings.")
-                    }
-                } else {
-                    TextField("Address", text: $computer.address, prompt: Text("IP address or host name"))
-                    TextField("Port", value: $computer.port, format: .number.grouping(.never))
-                    TextField("Name", text: $computer.name, prompt: Text("Same as the address"))
-                    Toggle("Favorite", isOn: isFavorite)
-                    TextField("Tags", text: $tagsText, prompt: Text("Home, Work/Servers"))
-                    Picker("Icon", selection: $computer.icon) {
-                        Label("Automatic", systemImage: platformIconName(computer.platform)).tag(String?.none)
-                        ForEach(computerIcons, id: \.symbol) { icon in
-                            Label(icon.title, systemImage: icon.symbol).tag(String?.some(icon.symbol))
-                        }
-                    }
-                    if isNew, !templates.isEmpty {
-                        Picker("Copy settings from", selection: $templateID) {
-                            Text("None").tag(Computer.ID?.none)
-                            ForEach(templates) { template in
-                                Text(template.name).tag(Computer.ID?.some(template.id))
-                            }
-                        }
-                        .onChange(of: templateID) { _, id in
-                            copySettings(from: templates.first { $0.id == id })
-                        }
-                    }
-                }
-                Section("Connection") {
-                    Toggle("Start sessions in observe mode", isOn: $startsObserving)
-                    Text("In observe mode a session shows the remote computer without sending keys, clicks, or the clipboard. Session > Observe Only switches it during a session, also with Control-Option-Command-O.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                Section("Video") {
-                    StreamSettingsPickers(settings: $stream, screenRate: NSScreen.main?.maximumFramesPerSecond ?? 60)
-                    Picker("Codec", selection: codec) {
-                        ForEach(CodecSetting.allCases, id: \.self) { codec in
-                            Text(codec.title).tag(codec)
-                                .disabled(!codec.isAvailable)
-                        }
-                    }
-                    .help("Applies when a session connects. Hosts that cannot encode the codec, or that pick codecs themselves, stream another one. AV1 needs a Mac that decodes it in hardware, from the M3 on.")
-                    Picker("Color", selection: colorFormat) {
-                        ForEach(ColorFormatSetting.allCases, id: \.self) { format in
-                            Text(format.title).tag(format)
-                                .disabled(!format.isAvailable)
-                        }
-                    }
-                    .help("Applies when a session connects. 4:4:4 keeps colored text sharp and 10-bit removes banding, at a higher bitrate. Hosts that cannot encode the format stream 4:2:0 8-bit.")
-                }
-                Section("Display") {
-                    DisplaySettingsPickers(settings: $display, hostKeepsDisplays: true)
-                    CustomVirtualSizeFields(settings: $display)
-                    DisplayPresetList(settings: $display)
-                    Text("A virtual display needs a host that offers one. Sessions with other hosts show the host's monitors. Save presets with Session > Save Current Display Layout as Preset….")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                Section("Clipboard") {
-                    ClipboardSettingsPickers(settings: $clipboard)
-                }
-                Section("File Transfer") {
-                    FileTransferSettingsPickers(settings: $fileTransfer)
-                    Text("Files cross while this Mac controls the remote computer. Send them with Session > Send Files… or by dropping them on the session window.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                Section("Sound") {
-                    SoundSettingsPickers(settings: $sound)
-                    TextField("Custom sound delay in ms", value: soundDelay, format: .number)
-                        .help("From 0 to 500 ms, for a picture that trails the sound")
-                        .disabled(!sound.playsOnMac)
-                }
-                Section("Microphone") {
-                    MicrophoneSettingsPickers(settings: $sound)
-                    Text("The microphone goes to the remote computer while this Mac controls it. Windows computers need a virtual audio cable for it.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                Section("Keyboard") {
-                    Picker("Settings", selection: profileSelection) {
-                        Text("For this computer").tag(SharedKeyboardProfile.ID?.none)
-                        ForEach(allProfiles) { profile in
-                            Text(profile.name).tag(SharedKeyboardProfile.ID?.some(profile.id))
-                        }
-                    }
-                    if let profile = allProfiles.first(where: { $0.id == keyboardProfileID }) {
-                        Text("Changes to the keyboard and mouse settings apply to every computer that uses \(profile.name).")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button("Share as Profile…") {
-                            profileName = ""
-                            isNamingProfile = true
-                        }
-                    }
-                    Picker("Key layout", selection: $keyboard.layout) {
-                        Text("Automatic").tag(Platform?.none)
-                        Text("Mac (Control, Option, Command)").tag(Platform?.some(.mac))
-                        Text("Windows (Ctrl, Win, Alt)").tag(Platform?.some(.windows))
-                    }
-                    Toggle("Convert Mac shortcuts such as Command+C on Windows hosts", isOn: $keyboard.convertsShortcuts)
-                        .disabled(keyboard.layout == .windows)
-                    Toggle("Send Option and Command only with the next key or when released", isOn: delaysModifiers)
-                        .help("Shortcuts that macOS handles itself, such as Command-Tab, then leave no key down on the remote computer")
-                }
-                Section("Key Mappings") {
-                    ForEach(keyboard.mappings) { mapping in
-                        HStack {
-                            Text(mapping.title(host: host))
-                            Spacer()
-                            Button("Edit…") { editedMapping = EditedMapping(mapping: mapping) }
-                            Button("Remove", systemImage: "minus.circle") {
-                                keyboard.mappings.removeAll { $0.id == mapping.id }
-                            }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
-                        }
-                    }
-                    Button("Add Key Mapping…") { editedMapping = EditedMapping(mapping: nil) }
-                }
-                Section("Send Keys Menu") {
-                    ForEach(keyboard.customSendKeys ?? []) { entry in
-                        HStack {
-                            Text(entry.title)
-                            Spacer()
-                            if let shortcut = entry.shortcut {
-                                Text("⌃⌥⌘\(shortcut)")
-                                    .foregroundStyle(.secondary)
-                            }
-                            Button("Edit…") { editedSendKeys = EditedSendKeys(entry: entry) }
-                            Button("Remove", systemImage: "minus.circle") {
-                                keyboard.customSendKeys?.removeAll { $0.id == entry.id }
-                            }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
-                        }
-                    }
-                    Button("Add Send Keys Entry…") { editedSendKeys = EditedSendKeys(entry: nil) }
-                }
-                Section("Mouse") {
-                    ForEach(ClickModifier.allCases, id: \.self) { modifier in
-                        Picker("\(modifier.title)-click", selection: clickButton(for: modifier)) {
-                            Text("Click with \(modifier.title)").tag(UInt16?.none)
-                            Text("Right click").tag(UInt16?.some(2))
-                            Text("Middle click").tag(UInt16?.some(3))
-                        }
-                    }
-                    Toggle("Capture the mouse when a game asks for it", isOn: capturesMouseAutomatically)
-                        .help("Games that turn the view with the mouse then get its motion. Control-Option-Command-G releases the mouse.")
-                    Toggle("Send pens and tablets as a mouse", isOn: sendsPenAsMouse)
-                        .help("Remote computers that take pen input otherwise receive the pressure, tilt, and eraser of the pen.")
-                    Toggle("Send game controllers", isOn: sendsGameControllers)
-                        .help("Remote computers that create game controllers receive the controllers connected to this Mac while the session window is in front.")
-                    Button("Restore Keyboard and Mouse Defaults") { keyboard = KeyboardSettings() }
-                        .disabled(keyboard == KeyboardSettings())
+                switch pane {
+                case .general: generalPane
+                case .display: displayPane
+                case .video: videoPane
+                case .sound: soundPane
+                case .keyboard: keyboardPane
+                case .mouse: mousePane
+                case .sharing: sharingPane
                 }
             }
             .formStyle(.grouped)
+            Divider()
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Save") {
+                Button(isNew ? "Add" : "Save") {
                     save()
                     dismiss()
                 }
@@ -866,7 +760,7 @@ private struct ComputerEditor: View {
             }
             .padding()
         }
-        .frame(width: 460)
+        .frame(width: 580, height: 560)
         .alert("Share as Profile", isPresented: $isNamingProfile) {
             TextField("Name", text: $profileName)
             Button("Share") {
@@ -899,6 +793,273 @@ private struct ComputerEditor: View {
                 }
                 keyboard.customSendKeys = entries
             }
+        }
+    }
+
+    /// The computer's icon, name, and address, or the number of computers.
+    private var header: some View {
+        HStack(spacing: 12) {
+            ComputerIcon(symbol: computer.iconName, size: 48, status: nil)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(headerTitle)
+                    .font(.title3)
+                    .fontWeight(.semibold)
+                    .lineLimit(1)
+                Text(headerDetail)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+        }
+        .padding([.horizontal, .top], 20)
+        .padding(.bottom, 12)
+    }
+
+    private var headerTitle: String {
+        if editsSeveral {
+            return "\(edited.count) Computers"
+        }
+        let name = computer.name.trimmingCharacters(in: .whitespaces)
+        if !name.isEmpty {
+            return name
+        }
+        return address.isEmpty ? "New Computer" : address
+    }
+
+    private var headerDetail: String {
+        if editsSeveral {
+            return "Settings start from \(computer.name)"
+        }
+        return address.isEmpty ? "Enter the computer's address" : HostAddress(host: address, port: computer.port).text
+    }
+
+    @ViewBuilder
+    private var generalPane: some View {
+        if editsSeveral {
+            Section {
+                TextField("Add tags", text: $tagsText, prompt: Text("Home, Work/Servers"))
+            } footer: {
+                Text("Saving gives all \(edited.count) computers these settings and adds the tags to each.")
+                    .formFooter()
+            }
+        } else {
+            Section {
+                TextField("Address", text: $computer.address, prompt: Text("IP address or host name"))
+                TextField("Port", value: $computer.port, format: .number.grouping(.never))
+                TextField("Name", text: $computer.name, prompt: Text("Same as the address"))
+            }
+            Section {
+                Picker("Icon", selection: $computer.icon) {
+                    Label("Automatic", systemImage: platformIconName(computer.platform)).tag(String?.none)
+                    ForEach(computerIcons, id: \.symbol) { icon in
+                        Label(icon.title, systemImage: icon.symbol).tag(String?.some(icon.symbol))
+                    }
+                }
+                TextField("Tags", text: $tagsText, prompt: Text("Home, Work/Servers"))
+                Toggle("Favorite", isOn: isFavorite)
+            }
+            if isNew, !templates.isEmpty {
+                Section {
+                    Picker("Copy Settings From", selection: $templateID) {
+                        Text("None").tag(Computer.ID?.none)
+                        ForEach(templates) { template in
+                            Text(template.name).tag(Computer.ID?.some(template.id))
+                        }
+                    }
+                    .onChange(of: templateID) { _, id in
+                        copySettings(from: templates.first { $0.id == id })
+                    }
+                }
+            }
+        }
+        Section {
+            Toggle("Start sessions in observe mode", isOn: $startsObserving)
+        } footer: {
+            Text("Observe mode shows the remote computer without sending keys, clicks, or the clipboard. Switch it during a session with Session > Observe Only.")
+                .formFooter()
+        }
+    }
+
+    @ViewBuilder
+    private var displayPane: some View {
+        Section {
+            DisplaySettingsPickers(settings: $display, hostKeepsDisplays: true)
+            CustomVirtualSizeFields(settings: $display)
+        } footer: {
+            Text("A virtual display needs a host that offers one. Sessions with other hosts show the host's monitors.")
+                .formFooter()
+        }
+        Section {
+            DisplayPresetList(settings: $display)
+        } header: {
+            Text("Presets")
+        } footer: {
+            Text("Save presets with Session > Save Current Display Layout as Preset.")
+                .formFooter()
+        }
+    }
+
+    @ViewBuilder
+    private var videoPane: some View {
+        Section {
+            StreamSettingsPickers(settings: $stream, screenRate: NSScreen.main?.maximumFramesPerSecond ?? 60)
+        }
+        Section {
+            Picker("Codec", selection: codec) {
+                ForEach(CodecSetting.allCases, id: \.self) { codec in
+                    Text(codec.title).tag(codec)
+                        .disabled(!codec.isAvailable)
+                }
+            }
+            Picker("Color", selection: colorFormat) {
+                ForEach(ColorFormatSetting.allCases, id: \.self) { format in
+                    Text(format.title).tag(format)
+                        .disabled(!format.isAvailable)
+                }
+            }
+        } footer: {
+            Text("4:4:4 keeps colored text sharp and 10-bit removes banding, at a higher bitrate. A host that cannot encode the choice streams another codec or 4:2:0 8-bit. AV1 needs a Mac with an M3 chip or later.")
+                .formFooter()
+        }
+    }
+
+    @ViewBuilder
+    private var soundPane: some View {
+        Section {
+            SoundSettingsPickers(settings: $sound)
+            LabeledContent("Custom Delay") {
+                HStack(spacing: 4) {
+                    TextField("Custom Delay", value: soundDelay, format: .number)
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 56)
+                    Stepper("Custom Delay", value: soundDelay, in: 0...500, step: 5)
+                        .labelsHidden()
+                    Text("ms")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .help("From 0 to 500 ms, for a picture that trails the sound")
+            .disabled(!sound.playsOnMac)
+        }
+        Section {
+            MicrophoneSettingsPickers(settings: $sound)
+        } header: {
+            Text("Microphone")
+        } footer: {
+            Text("The microphone reaches the remote computer while this Mac controls it. Windows computers need a virtual audio cable for it.")
+                .formFooter()
+        }
+    }
+
+    @ViewBuilder
+    private var keyboardPane: some View {
+        Section {
+            Picker("Settings", selection: profileSelection) {
+                Text("For This Computer").tag(SharedKeyboardProfile.ID?.none)
+                ForEach(allProfiles) { profile in
+                    Text(profile.name).tag(SharedKeyboardProfile.ID?.some(profile.id))
+                }
+            }
+            if allProfiles.first(where: { $0.id == keyboardProfileID }) == nil {
+                Button("Share as Profile…") {
+                    profileName = ""
+                    isNamingProfile = true
+                }
+            }
+        } footer: {
+            if let profile = allProfiles.first(where: { $0.id == keyboardProfileID }) {
+                Text("Changes to the keyboard and mouse settings apply to every computer that uses \(profile.name).")
+                    .formFooter()
+            }
+        }
+        Section {
+            Picker("Key Layout", selection: $keyboard.layout) {
+                Text("Automatic").tag(Platform?.none)
+                Text("Mac (Control, Option, Command)").tag(Platform?.some(.mac))
+                Text("Windows (Ctrl, Win, Alt)").tag(Platform?.some(.windows))
+            }
+            Toggle("Convert Mac shortcuts such as Command-C", isOn: $keyboard.convertsShortcuts)
+                .disabled(keyboard.layout == .windows)
+            Toggle("Send Option and Command with the next key", isOn: delaysModifiers)
+                .help("Shortcuts that macOS handles itself, such as Command-Tab, then leave no key down on the remote computer")
+        }
+        Section("Key Mappings") {
+            ForEach(keyboard.mappings) { mapping in
+                HStack {
+                    Text(mapping.title(host: host))
+                    Spacer()
+                    Button("Edit…") { editedMapping = EditedMapping(mapping: mapping) }
+                    Button("Remove", systemImage: "minus.circle") {
+                        keyboard.mappings.removeAll { $0.id == mapping.id }
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                }
+            }
+            Button("Add Key Mapping…") { editedMapping = EditedMapping(mapping: nil) }
+        }
+        Section("Send Keys Menu") {
+            ForEach(keyboard.customSendKeys ?? []) { entry in
+                HStack {
+                    Text(entry.title)
+                    Spacer()
+                    if let shortcut = entry.shortcut {
+                        Text("⌃⌥⌘\(shortcut)")
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("Edit…") { editedSendKeys = EditedSendKeys(entry: entry) }
+                    Button("Remove", systemImage: "minus.circle") {
+                        keyboard.customSendKeys?.removeAll { $0.id == entry.id }
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                }
+            }
+            Button("Add Send Keys Entry…") { editedSendKeys = EditedSendKeys(entry: nil) }
+        }
+    }
+
+    @ViewBuilder
+    private var mousePane: some View {
+        Section {
+            ForEach(ClickModifier.allCases, id: \.self) { modifier in
+                Picker("\(modifier.title)-click", selection: clickButton(for: modifier)) {
+                    Text("Click with \(modifier.title)").tag(UInt16?.none)
+                    Text("Right click").tag(UInt16?.some(2))
+                    Text("Middle click").tag(UInt16?.some(3))
+                }
+            }
+        } header: {
+            Text("Clicks")
+        }
+        Section {
+            Toggle("Capture the mouse when a game asks for it", isOn: capturesMouseAutomatically)
+                .help("Games that turn the view with the mouse then get its motion. Control-Option-Command-G releases the mouse.")
+            Toggle("Send pens and tablets as a mouse", isOn: sendsPenAsMouse)
+                .help("Remote computers that take pen input otherwise receive the pressure, tilt, and eraser of the pen.")
+            Toggle("Send game controllers", isOn: sendsGameControllers)
+                .help("Remote computers that create game controllers receive the controllers connected to this Mac while the session window is in front.")
+        }
+        Section {
+            Button("Restore Keyboard and Mouse Defaults") { keyboard = KeyboardSettings() }
+                .disabled(keyboard == KeyboardSettings())
+        }
+    }
+
+    @ViewBuilder
+    private var sharingPane: some View {
+        Section("Clipboard") {
+            ClipboardSettingsPickers(settings: $clipboard)
+        }
+        Section {
+            FileTransferSettingsPickers(settings: $fileTransfer)
+        } header: {
+            Text("File Transfer")
+        } footer: {
+            Text("Files cross while this Mac controls the remote computer. Send them with Session > Send Files or by dropping them on the session window.")
+                .formFooter()
         }
     }
 
@@ -1048,6 +1209,29 @@ private struct ComputerEditor: View {
     }
 }
 
+/// The panes of the computer editor.
+private enum EditorPane: CaseIterable {
+    case general
+    case display
+    case video
+    case sound
+    case keyboard
+    case mouse
+    case sharing
+
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .display: "Display"
+        case .video: "Video"
+        case .sound: "Sound"
+        case .keyboard: "Keyboard"
+        case .mouse: "Mouse"
+        case .sharing: "Sharing"
+        }
+    }
+}
+
 /// The mapping in the key mapping sheet, nil for a new one.
 private struct EditedMapping: Identifiable {
     let id = UUID()
@@ -1068,22 +1252,22 @@ private func platformIconName(_ platform: Platform?) -> String {
     }
 }
 
-/// Symbols the user can choose for a computer.
-private let computerIcons: [(title: String, symbol: String)] = [
-    ("Desktop", "desktopcomputer"),
-    ("PC", "pc"),
-    ("Display", "display"),
-    ("Laptop", "laptopcomputer"),
-    ("Mac mini", "macmini"),
-    ("Mac Pro", "macpro.gen3"),
-    ("Server", "server.rack"),
-    ("TV", "tv"),
-    ("Game Console", "gamecontroller"),
-    ("Home", "house"),
-    ("Office", "building.2"),
-    ("Work", "briefcase"),
-    ("Studio", "paintpalette"),
-    ("Workshop", "hammer"),
+/// Symbols the user can choose for a computer, with the color of the icon's background.
+private let computerIcons: [(title: String, symbol: String, color: Color)] = [
+    ("Desktop", "desktopcomputer", .gray),
+    ("PC", "pc", .blue),
+    ("Display", "display", .teal),
+    ("Laptop", "laptopcomputer", .gray),
+    ("Mac mini", "macmini", .gray),
+    ("Mac Pro", "macpro.gen3", .gray),
+    ("Server", "server.rack", .indigo),
+    ("TV", "tv", .purple),
+    ("Game Console", "gamecontroller", .green),
+    ("Home", "house", .orange),
+    ("Office", "building.2", .brown),
+    ("Work", "briefcase", .brown),
+    ("Studio", "paintpalette", .pink),
+    ("Workshop", "hammer", .orange),
 ]
 
 private extension Computer {
@@ -1092,62 +1276,105 @@ private extension Computer {
     }
 }
 
-/// A computer in the icon view, with a large icon for its platform, its
-/// name, and a marker beside the name.
+/// Whether a computer answers now, with what the list knows about it.
+private struct ComputerStatus {
+    let isOnline: Bool
+    let description: String
+}
+
+/// A computer's symbol in white on a colored rounded square, with a green
+/// dot while the computer answers.
+private struct ComputerIcon: View {
+    let symbol: String
+    let size: CGFloat
+    let status: ComputerStatus?
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
+            .fill(color.gradient)
+            .overlay {
+                Image(systemName: symbol)
+                    .resizable()
+                    .scaledToFit()
+                    .fontWeight(.medium)
+                    .foregroundStyle(.white)
+                    .padding(size * 0.2)
+            }
+            .frame(width: size, height: size)
+            .overlay(alignment: .bottomTrailing) {
+                if status?.isOnline == true {
+                    Circle()
+                        .fill(.green)
+                        .overlay(Circle().strokeBorder(.background, lineWidth: max(1.5, size * 0.04)))
+                        .frame(width: size * 0.34, height: size * 0.34)
+                        .offset(x: size * 0.1, y: size * 0.1)
+                }
+            }
+            .help(status?.description ?? "")
+            .accessibilityElement()
+            .accessibilityLabel(status?.description ?? "")
+    }
+
+    private var color: Color {
+        computerIcons.first { $0.symbol == symbol }?.color ?? .gray
+    }
+}
+
+/// A computer in the icon view, with a large icon, its name, and a marker
+/// beside the name. A selected computer shows as in the Finder.
 private struct ComputerTile<Marker: View>: View {
     let name: String
     let iconName: String
+    let status: ComputerStatus?
     let isSelected: Bool
     @ViewBuilder let marker: Marker
 
     var body: some View {
-        VStack(spacing: 6) {
-            Image(systemName: iconName)
-                .font(.system(size: 44))
-                .foregroundStyle(.secondary)
-                .frame(height: 56)
-                .accessibilityHidden(true)
+        VStack(spacing: 4) {
+            ComputerIcon(symbol: iconName, size: 56, status: status)
+                .padding(8)
+                .background(isSelected ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             HStack(spacing: 4) {
                 Text(name)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+                    .background(isSelected ? AnyShapeStyle(.selection) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                 marker
                     .labelStyle(.iconOnly)
             }
         }
-        .padding(8)
         .frame(maxWidth: .infinity)
-        .background(isSelected ? Color.accentColor.opacity(0.25) : .clear, in: RoundedRectangle(cornerRadius: 8))
-        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }
 
-/// A computer with an icon for its platform, its name and address, and an accessory at the end.
+/// A computer with its icon, its name and address, and an accessory at the end.
 private struct ComputerRow<Accessory: View>: View {
     let name: String
     /// The address, or how the list reaches the computer.
     let detail: String
     let iconName: String
+    let status: ComputerStatus?
     @ViewBuilder let accessory: Accessory
 
     var body: some View {
-        HStack {
-            Image(systemName: iconName)
-                .font(.title2)
-                .foregroundStyle(.secondary)
-                .frame(width: 28)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 10) {
+            ComputerIcon(symbol: iconName, size: 32, status: status)
+            VStack(alignment: .leading, spacing: 1) {
                 Text(name)
                     .font(.headline)
                 Text(verbatim: detail)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
             Spacer()
             accessory
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 3)
     }
 }

@@ -137,6 +137,11 @@ final class OverlayView: NSVisualEffectView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// Banners over the top of the video that leave all mouse events to the video.
+final class BannerStackView: NSStackView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 extension LockKeyState {
     /// Whether the lock key that a Send keys entry toggles is on, nil for other entries.
     func isOn(_ action: SendKeysAction) -> Bool? {
@@ -202,6 +207,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private let wakeButton = NSButton(title: "Wake and Connect", target: nil, action: nil)
     private let statisticsLabel = NSTextField(labelWithString: "")
     private let statisticsOverlay = OverlayView()
+    /// Messages, the session end warning and short notes at the top of the window, oldest first.
+    private let banners = BannerStackView()
     /// Seconds in a row in which the network carried less than a fixed rate.
     private var congestedSeconds = 0
     private let displayPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -393,6 +400,16 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             statisticsLabel.bottomAnchor.constraint(equalTo: statisticsOverlay.bottomAnchor, constant: -8),
             statisticsOverlay.leadingAnchor.constraint(equalTo: content.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             statisticsOverlay.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor, constant: 12),
+        ])
+
+        banners.orientation = .vertical
+        banners.spacing = 8
+        banners.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(banners)
+        NSLayoutConstraint.activate([
+            banners.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            banners.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor, constant: 12),
+            banners.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, constant: -40),
         ])
         window.contentView = content
         window.initialFirstResponder = videoView
@@ -830,29 +847,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     fileprivate func showSessionEndWarning(_ reason: SessionEndWarningReason, secondsLeft: UInt32, withdrawn: Bool) {
         Self.logger.notice("Session end warning: \(String(describing: reason), privacy: .public), \(secondsLeft) s, withdrawn \(withdrawn)")
         hideSessionEndWarning()
-        guard !withdrawn, let content = window?.contentView else { return }
-        let label = NSTextField(labelWithString: "")
+        guard !withdrawn else { return }
+        let label = NSTextField(wrappingLabelWithString: "")
         label.font = .systemFont(ofSize: 15, weight: .semibold)
         label.alignment = .center
-        label.maximumNumberOfLines = 2
-        label.translatesAutoresizingMaskIntoConstraints = false
-        let banner = OverlayView()
-        banner.material = .hudWindow
-        banner.state = .active
-        banner.wantsLayer = true
-        banner.layer?.cornerRadius = 12
-        banner.translatesAutoresizingMaskIntoConstraints = false
-        banner.addSubview(label)
-        content.addSubview(banner)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: banner.leadingAnchor, constant: 24),
-            label.trailingAnchor.constraint(equalTo: banner.trailingAnchor, constant: -24),
-            label.topAnchor.constraint(equalTo: banner.topAnchor, constant: 12),
-            label.bottomAnchor.constraint(equalTo: banner.bottomAnchor, constant: -12),
-            banner.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            banner.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor, constant: 12),
-            banner.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, constant: -40),
-        ])
+        let banner = addBanner(with: label)
         let name = computer.name
         let end = ContinuousClock.now + .seconds(secondsLeft)
         let countdown = Task {
@@ -1063,11 +1062,17 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     fileprivate func showMessage(_ message: String) {
-        guard let window else { return }
-        let alert = NSAlert()
-        alert.messageText = computer.name
-        alert.informativeText = message
-        alert.beginSheetModal(for: window)
+        Self.logger.notice("Message: \(message, privacy: .public)")
+        let label = NSTextField(wrappingLabelWithString: message)
+        label.font = .systemFont(ofSize: NSFont.systemFontSize)
+        let banner = addBanner(with: label)
+        NSAccessibility.post(
+            element: window as Any,
+            notification: .announcementRequested,
+            userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue]
+        )
+        // Long enough to read the message, at about 15 characters a second.
+        removeBanner(banner, after: .seconds(4 + message.count / 15))
     }
 
     // MARK: - Game controllers
@@ -2255,31 +2260,39 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     /// Shows a line of text for a moment at the top of the window.
     private func showOverlay(_ text: String, fontSize: CGFloat) {
-        guard let content = window?.contentView else { return }
         let label = NSTextField(labelWithString: text)
         label.font = .systemFont(ofSize: fontSize, weight: .semibold)
+        removeBanner(addBanner(with: label), after: .seconds(2))
+    }
+
+    /// Adds a banner with the label below the banners the window shows.
+    private func addBanner(with label: NSTextField) -> OverlayView {
+        label.preferredMaxLayoutWidth = 480
         label.translatesAutoresizingMaskIntoConstraints = false
-        let overlay = OverlayView()
-        overlay.material = .hudWindow
-        overlay.state = .active
-        overlay.wantsLayer = true
-        overlay.layer?.cornerRadius = 12
-        overlay.translatesAutoresizingMaskIntoConstraints = false
-        overlay.addSubview(label)
-        content.addSubview(overlay)
+        let banner = OverlayView()
+        banner.material = .hudWindow
+        banner.state = .active
+        banner.wantsLayer = true
+        banner.layer?.cornerRadius = 12
+        banner.addSubview(label)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: overlay.leadingAnchor, constant: 24),
-            label.trailingAnchor.constraint(equalTo: overlay.trailingAnchor, constant: -24),
-            label.topAnchor.constraint(equalTo: overlay.topAnchor, constant: 12),
-            label.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -12),
-            overlay.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            overlay.topAnchor.constraint(equalTo: content.topAnchor, constant: 40),
+            label.leadingAnchor.constraint(equalTo: banner.leadingAnchor, constant: 20),
+            label.trailingAnchor.constraint(equalTo: banner.trailingAnchor, constant: -20),
+            label.topAnchor.constraint(equalTo: banner.topAnchor, constant: 12),
+            label.bottomAnchor.constraint(equalTo: banner.bottomAnchor, constant: -12),
         ])
+        banners.addArrangedSubview(banner)
+        return banner
+    }
+
+    /// Fades the banner out after the delay and removes it.
+    private func removeBanner(_ banner: OverlayView, after delay: Duration) {
         Task {
-            try await Task.sleep(for: .seconds(2))
-            overlay.animator().alphaValue = 0
-            try await Task.sleep(for: .seconds(0.5))
-            overlay.removeFromSuperview()
+            try await Task.sleep(for: delay)
+            await NSAnimationContext.runAnimationGroup { _ in
+                banner.animator().alphaValue = 0
+            }
+            banner.removeFromSuperview()
         }
     }
 
@@ -2328,6 +2341,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         let toolbar = NSToolbar(identifier: "session")
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = true
+        toolbar.autosavesConfiguration = true
         window.toolbar = toolbar
         window.toolbarStyle = .unifiedCompact
     }
@@ -2337,7 +2352,25 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
+        [.people, .display, .scaling, .sendKeys, .sendFiles, .observe, .fullScreen, .disconnect, .space, .flexibleSpace]
+    }
+
+    /// Enables the toolbar items that need a session, and shows whether the session only observes.
+    @objc func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        switch item.itemIdentifier {
+        case .sendFiles:
+            return menuState.canSendFiles
+        case .observe:
+            item.image = NSImage(
+                systemSymbolName: menuState.isObserving ? "eye.fill" : "eye",
+                accessibilityDescription: "Observe Only"
+            )
+            return session != nil
+        case .fullScreen:
+            return session != nil
+        default:
+            return true
+        }
     }
 
     func toolbar(
@@ -2382,10 +2415,37 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             item.target = self
             item.action = #selector(NSWindowController.close)
             return item
+        case .sendFiles:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "Send Files"
+            item.toolTip = "Send files and folders to the remote computer"
+            item.image = NSImage(systemSymbolName: "arrow.up.doc", accessibilityDescription: "Send Files")
+            item.target = self
+            item.action = #selector(sendFilesFromToolbar)
+            return item
+        case .observe:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "Observe Only"
+            item.toolTip = "Show the remote computer without sending keys, clicks, or the clipboard"
+            item.image = NSImage(systemSymbolName: "eye", accessibilityDescription: "Observe Only")
+            item.target = self
+            item.action = #selector(toggleObservingFromToolbar)
+            return item
+        case .fullScreen:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "Full Screen"
+            item.image = NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right", accessibilityDescription: "Full Screen")
+            item.target = self
+            item.action = #selector(toggleFullScreenFromToolbar)
+            return item
         default:
             return nil
         }
     }
+
+    @objc private func sendFilesFromToolbar(_ sender: Any?) { chooseFilesToSend() }
+    @objc private func toggleObservingFromToolbar(_ sender: Any?) { setObserving(!menuState.isObserving) }
+    @objc private func toggleFullScreenFromToolbar(_ sender: Any?) { toggleFullScreen() }
 
     private func makeScalingMenu() -> NSMenu {
         let menu = NSMenu(title: "Scale")
@@ -2415,6 +2475,9 @@ private extension NSToolbarItem.Identifier {
     static let sendKeys = NSToolbarItem.Identifier("sendKeys")
     static let people = NSToolbarItem.Identifier("people")
     static let disconnect = NSToolbarItem.Identifier("disconnect")
+    static let sendFiles = NSToolbarItem.Identifier("sendFiles")
+    static let observe = NSToolbarItem.Identifier("observe")
+    static let fullScreen = NSToolbarItem.Identifier("fullScreen")
 }
 
 /// Video sink of the core's media ABI, called on the session's thread with

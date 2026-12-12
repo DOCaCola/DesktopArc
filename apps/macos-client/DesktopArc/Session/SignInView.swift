@@ -38,64 +38,84 @@ struct SignInView: View {
     let onSignIn: () -> Void
     let onAsk: () -> Void
     let onCancel: () -> Void
+    /// The user chose to ask the person at the host while the host also offers its accounts.
+    @State private var choosesAsking = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Sign in to \(computerName)")
-                .font(.headline)
-            if model.offersAccount {
-                Text("Use an account on this computer. A domain account can be entered as DOMAIN\\user or user@domain.")
-                    .foregroundStyle(.secondary)
+        HStack(alignment: .top, spacing: 16) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 64, height: 64)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Sign in to “\(computerName)”")
+                    .font(.headline)
+                Text(explanation)
                     .fixedSize(horizontal: false, vertical: true)
                 Form {
-                    TextField("User name", text: $model.userName)
-                    SecureField("Password", text: $model.password)
-                    if canSavePassword {
-                        Toggle("Save password in the keychain", isOn: $model.savePassword)
+                    if model.offersAccount, model.offersAsking {
+                        Picker("Connect:", selection: $choosesAsking) {
+                            Text("As a user of this computer").tag(false)
+                            Text("By asking for permission").tag(true)
+                        }
+                        .pickerStyle(.radioGroup)
                     }
-                    Toggle("Remember this Mac", isOn: $model.pairDevice)
+                    if usesAccount {
+                        TextField("Name:", text: $model.userName)
+                        SecureField("Password:", text: $model.password)
+                        if canSavePassword {
+                            Toggle("Remember this password in my keychain", isOn: $model.savePassword)
+                        }
+                        Toggle("Remember this Mac", isOn: $model.pairDevice)
+                    } else {
+                        Toggle("Ask only to observe", isOn: $model.asksViewOnly)
+                    }
                 }
                 .disabled(model.isSigningIn)
-            }
-            if model.offersAsking {
-                if model.offersAccount {
-                    Divider()
+                if model.isAwaitingAnswer {
+                    Text("Waiting for the person at \(computerName) to answer…")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text("Without an account, ask the person using \(computerName) to allow this session.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let message = model.message {
+                    Text(message)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 HStack {
-                    Button("Ask to Share Screen", action: onAsk)
-                        .disabled(model.isSigningIn)
-                    Toggle("View only", isOn: $model.asksViewOnly)
-                        .disabled(model.isSigningIn)
-                }
-            }
-            if model.isAwaitingAnswer {
-                Text("Waiting for the person at \(computerName) to answer…")
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let message = model.message {
-                Text(message)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack {
-                if model.isSigningIn {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Spacer()
-                Button("Cancel", role: .cancel, action: onCancel)
-                    .keyboardShortcut(.cancelAction)
-                if model.offersAccount {
-                    Button("Sign In", action: onSignIn)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(model.userName.isEmpty || model.isSigningIn)
+                    if model.isSigningIn {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Spacer()
+                    Button("Cancel", role: .cancel, action: onCancel)
+                        .keyboardShortcut(.cancelAction)
+                    if usesAccount {
+                        Button("Sign In", action: onSignIn)
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(model.userName.isEmpty || model.isSigningIn)
+                    } else {
+                        Button("Ask", action: onAsk)
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(model.isSigningIn)
+                    }
                 }
             }
         }
         .padding(20)
-        .frame(width: 380)
+        .frame(width: 460)
+    }
+
+    /// Whether the sheet signs in with an account of the host, or asks the person at the host.
+    private var usesAccount: Bool {
+        model.offersAccount && !choosesAsking
+    }
+
+    private var explanation: String {
+        if usesAccount {
+            "Enter the name and password of an account on this computer. Enter a domain account as DOMAIN\\user or user@domain."
+        } else {
+            "The person using \(computerName) decides whether to allow this session."
+        }
     }
 }
