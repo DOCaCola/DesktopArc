@@ -52,7 +52,7 @@ The Windows service. Design references are [04](../design/04-architecture.md), [
 - One session runs at a time, and up to four clients share it, design document 18. A new connection from the device of a connected client replaces that client. With joining off, a second client gets a bye with the reason `busy`.
 - Clients of a shared session get one shared encoded stream, with the bitrate of the slowest client. The earlier plan of an encoder per client would cost an encoder session per client and per display.
 - A session ends when its signaling WebSocket closes, when ICE reports the path lost, or when the transport closes. The client reconnects with its resume token.
-- Virtual displays go back to the saved topology 60 seconds after a session ends, the length of the resume window, unless the client asked to keep them. Service stop restores right away.
+- Virtual displays go back to the saved topology right away when the client ends the session on purpose, and 60 seconds after a lost or replaced connection, the length of the resume window, unless the client asked to keep them. A client's goodbye keeps its own reason, so a client that gives up a lost connection counts as lost. A virtual display request during a restore waits for it and then builds the displays from the physical topology. Service stop restores right away.
 - The service streams one display in Phase 1 and offers a sound track in the first renegotiation, so turning sound on later needs no new offer.
 - The VDD package hash is SHA-256 over the package files in name order, each as its name, a zero byte, its length as a little-endian u64, and its content.
 - Restore shortcut default is Ctrl+Alt+Shift+F12.

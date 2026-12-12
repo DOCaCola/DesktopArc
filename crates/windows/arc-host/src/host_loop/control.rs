@@ -93,7 +93,9 @@ impl HostLoop {
                 }
             }
             Signal::Bye { reason, message } => {
-                self.end_client(id, ByeReason::Ended, &format!("the client ended the session ({reason:?}): {message}"))
+                // The client's reason tells a deliberate end from a lost
+                // connection that the client may resume.
+                self.end_client(id, reason, &format!("the client ended the session ({reason:?}): {message}"))
             }
             Signal::Hello { .. } | Signal::Offer { .. } => {
                 tracing::warn!(client = id, "unexpected signal during a session")

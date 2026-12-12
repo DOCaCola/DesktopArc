@@ -80,8 +80,7 @@ impl HostLoop {
             return;
         }
         let mode = DisplayMode::try_from(request.mode).unwrap_or(DisplayMode::Unspecified);
-        let restoring_blocks = self.restoring.is_some() && mode != DisplayMode::HostDisplays;
-        if session.flow.busy() || restoring_blocks {
+        if session.flow.busy() {
             self.send_error(id, ErrorCode::InvalidMessage, "a display change is in progress");
             return;
         }
@@ -186,6 +185,11 @@ impl HostLoop {
     }
 
     fn begin_virtual(&mut self, request: &DisplayRequest) {
+        // A restore that runs, for example after the previous session, finishes first.
+        if self.restoring.is_some() {
+            self.restoring = Some(AfterRestore::VirtualDisplays(request.clone()));
+            return;
+        }
         let device = match self.vdd_device() {
             Ok(device) => device,
             Err(absence) => {
@@ -317,11 +321,13 @@ impl HostLoop {
             }
         }
         self.turn_off_vdd();
-        if let Some(AfterRestore::HostDisplays(request)) = self.restoring.take() {
-            if self.session.is_some() {
+        match self.restoring.take() {
+            Some(AfterRestore::HostDisplays(request)) if self.session.is_some() => {
                 self.set_flow(Flow::ListingMonitors(request));
                 self.agent.send(Command::ListMonitors(true));
             }
+            Some(AfterRestore::VirtualDisplays(request)) if self.session.is_some() => self.begin_virtual(&request),
+            _ => {}
         }
     }
 
