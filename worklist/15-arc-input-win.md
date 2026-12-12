@@ -17,6 +17,6 @@ Input injection on Windows hosts. Design references are [04](../design/04-archit
 ## Later
 
 - [x] Pen through a synthetic pen device, design document 17, created with a session's first pen record and removed at session end. The pointer flags follow the contact between samples, with pressure, tilt, rotation, the barrel button, and the eraser. Releasing input lifts the pen and takes it out of range. Not tested with a tablet yet
-- [ ] Touch through a synthetic touch device, Phase 4
+- [x] Touch through a synthetic touch device, design document 17, created with a session's first touch record and removed at session end. Each frame is one injection with every finger, as update, down, or up at the last location, with the primary flag on the lowest contact id. The agent repeats fingers that stay still every 100 ms, and releasing input lifts every finger. Tested with arc-probe `--touch` against a test page in Edge, where the pinch zoomed the page and the swipe panned it. With `touch-action: none` the page saw both pinch fingers stay down through the one-second hold and end with pointerup
 - [x] Build with Rust 1.100.1, clippy and rustfmt clean
 - [ ] Test

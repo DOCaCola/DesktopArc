@@ -572,7 +572,7 @@ impl HostLoop {
         }
         client.input_arrived();
         let records = InputRecords { records: data };
-        // Pen samples go with the pointer records, and the agent tells them apart by their record type.
+        // Pen and touch records go with the pointer records, and the agent tells them apart by their record type.
         self.agent.send(if channel == Channel::Input { Command::Input(records) } else { Command::Pointer(records) });
     }
 

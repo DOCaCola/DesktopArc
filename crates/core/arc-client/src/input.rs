@@ -5,13 +5,13 @@
 use arc_proto::channel::Channel;
 use arc_proto::input::{InputKind, InputRecord, RECORD_LEN, pen};
 
-use crate::PenSample;
+use crate::{PenSample, TouchContact};
 
 /// HID usages of the eight modifier keys, Left Ctrl to Right GUI, whose
 /// order matches the bits of the Modifiers field.
 const MODIFIER_USAGES: std::ops::RangeInclusive<u16> = 0xE0..=0xE7;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InputEvent {
     Key {
         usage: u16,
@@ -49,6 +49,8 @@ pub(crate) enum InputEvent {
     PenLeave {
         display: u32,
     },
+    /// Every finger on a touch screen, design document 17.
+    Touch(Vec<TouchContact>),
     ReleaseAll,
 }
 
@@ -56,6 +58,8 @@ pub(crate) enum InputEvent {
 /// per channel. Pointer moves go on the unreliable pointer channel, every
 /// other record on the reliable input channel, and pens on the pen channel,
 /// whose records carry the pen's state in place of the mouse buttons.
+/// A touch frame is one message on the pen channel with a record for each
+/// finger and a frame record at the end.
 /// Relative moves carry running totals per capture epoch, so the host
 /// recovers the motion of lost records.
 #[derive(Default)]
@@ -73,18 +77,19 @@ pub(crate) struct InputEncoder {
 }
 
 impl InputEncoder {
-    pub fn encode(&mut self, event: InputEvent) -> (Channel, [u8; RECORD_LEN]) {
-        let (channel, mut record) = match event {
+    /// Encodes an event as one message of one or more records.
+    pub fn encode(&mut self, event: InputEvent) -> (Channel, Vec<u8>) {
+        let (channel, records) = match event {
             InputEvent::Key { usage, down } => {
                 if MODIFIER_USAGES.contains(&usage) {
                     self.modifiers = toggled(self.modifiers, 1 << (usage - MODIFIER_USAGES.start()), down);
                 }
                 let kind = if down { InputKind::KeyDown } else { InputKind::KeyUp };
-                (Channel::Input, InputRecord { code: usage, ..blank(kind) })
+                (Channel::Input, vec![InputRecord { code: usage, ..blank(kind) }])
             }
             InputEvent::Pointer { display, x, y } => {
                 self.relative_totals = None;
-                (Channel::Pointer, InputRecord { display: display as u8, x, y, ..blank(InputKind::PointerMove) })
+                (Channel::Pointer, vec![InputRecord { display: display as u8, x, y, ..blank(InputKind::PointerMove) }])
             }
             InputEvent::RelativeMove { display, dx, dy } => {
                 let (total_x, total_y) = match self.relative_totals {
@@ -103,21 +108,21 @@ impl InputEncoder {
                     y: totals.1,
                     ..blank(InputKind::RelativeMove)
                 };
-                (Channel::Pointer, record)
+                (Channel::Pointer, vec![record])
             }
             InputEvent::Button { display, button, down, x, y } => {
                 if let Some(bit) = button.checked_sub(1).and_then(|shift| 1u16.checked_shl(shift.into())) {
                     self.buttons = toggled(self.buttons, bit, down);
                 }
                 let kind = if down { InputKind::ButtonDown } else { InputKind::ButtonUp };
-                (Channel::Input, InputRecord { display: display as u8, code: button, x, y, ..blank(kind) })
+                (Channel::Input, vec![InputRecord { display: display as u8, code: button, x, y, ..blank(kind) }])
             }
             InputEvent::Wheel { display, axis, delta } => (
                 Channel::Input,
-                InputRecord { display: display as u8, code: axis, value: delta, ..blank(InputKind::Wheel) },
+                vec![InputRecord { display: display as u8, code: axis, value: delta, ..blank(InputKind::Wheel) }],
             ),
             InputEvent::Text { scalar } => {
-                (Channel::Input, InputRecord { value: scalar as i32, ..blank(InputKind::Text) })
+                (Channel::Input, vec![InputRecord { value: scalar as i32, ..blank(InputKind::Text) }])
             }
             InputEvent::Pen(sample) => {
                 let bits = [
@@ -135,29 +140,43 @@ impl InputEncoder {
                     ..blank(InputKind::Pen)
                 };
                 let state = bits.into_iter().filter(|(set, _)| *set).fold(0, |state, (_, bit)| state | bit);
-                (Channel::Pen, InputRecord { buttons: state, ..record })
+                (Channel::Pen, vec![InputRecord { buttons: state, ..record }])
             }
             InputEvent::PenLeave { display } => {
-                (Channel::Pen, InputRecord { display: display as u8, ..blank(InputKind::PenLeave) })
+                (Channel::Pen, vec![InputRecord { display: display as u8, ..blank(InputKind::PenLeave) }])
+            }
+            InputEvent::Touch(contacts) => {
+                let fingers = contacts.into_iter().map(|contact| InputRecord {
+                    display: contact.display as u8,
+                    code: contact.id.into(),
+                    x: contact.x,
+                    y: contact.y,
+                    ..blank(InputKind::Touch)
+                });
+                (Channel::Pen, fingers.chain([blank(InputKind::TouchFrame)]).collect())
             }
             InputEvent::ReleaseAll => {
                 self.modifiers = 0;
                 self.buttons = 0;
-                (Channel::Input, blank(InputKind::ReleaseAll))
+                (Channel::Input, vec![blank(InputKind::ReleaseAll)])
             }
         };
-        record.modifiers = self.modifiers;
-        if channel != Channel::Pen {
-            record.buttons = self.buttons;
+        let mut message = Vec::with_capacity(records.len() * RECORD_LEN);
+        for mut record in records {
+            record.modifiers = self.modifiers;
+            if channel != Channel::Pen {
+                record.buttons = self.buttons;
+            }
+            let sequence = match channel {
+                Channel::Pointer => &mut self.pointer_sequence,
+                Channel::Pen => &mut self.pen_sequence,
+                _ => &mut self.input_sequence,
+            };
+            *sequence = sequence.wrapping_add(1);
+            record.sequence = *sequence;
+            message.extend_from_slice(&record.encode());
         }
-        let sequence = match channel {
-            Channel::Pointer => &mut self.pointer_sequence,
-            Channel::Pen => &mut self.pen_sequence,
-            _ => &mut self.input_sequence,
-        };
-        *sequence = sequence.wrapping_add(1);
-        record.sequence = *sequence;
-        (channel, record.encode())
+        (channel, message)
     }
 }
 
@@ -173,8 +192,11 @@ fn blank(kind: InputKind) -> InputRecord {
 mod tests {
     use super::*;
 
-    fn decode(bytes: [u8; RECORD_LEN]) -> InputRecord {
-        InputRecord::decode(&bytes).unwrap()
+    /// The one record of a message.
+    fn decode(message: Vec<u8>) -> InputRecord {
+        let records = InputRecord::decode_all(&message).unwrap();
+        assert_eq!(records.len(), 1);
+        records[0]
     }
 
     #[test]
@@ -247,5 +269,32 @@ mod tests {
         let (channel, bytes) = encoder.encode(InputEvent::PenLeave { display: 1 });
         let record = decode(bytes);
         assert_eq!((channel, record.kind, record.buttons, record.sequence), (Channel::Pen, InputKind::PenLeave, 0, 2));
+    }
+
+    #[test]
+    fn touch_frames_list_every_finger_and_end_with_a_frame_record() {
+        let mut encoder = InputEncoder::default();
+        let contacts = vec![
+            TouchContact { id: 0, display: 1, x: 100, y: 200 },
+            TouchContact { id: 3, display: 1, x: 300, y: 400 },
+        ];
+        let (channel, message) = encoder.encode(InputEvent::Touch(contacts));
+        let records = InputRecord::decode_all(&message).unwrap();
+        let fields: Vec<_> =
+            records.iter().map(|record| (record.kind, record.display, record.code, record.x, record.y)).collect();
+        assert_eq!(channel, Channel::Pen);
+        assert_eq!(
+            fields,
+            [
+                (InputKind::Touch, 1, 0, 100, 200),
+                (InputKind::Touch, 1, 3, 300, 400),
+                (InputKind::TouchFrame, 0, 0, 0, 0)
+            ]
+        );
+        assert_eq!(records.iter().map(|record| record.sequence).collect::<Vec<_>>(), [1, 2, 3]);
+
+        let (_, message) = encoder.encode(InputEvent::Touch(Vec::new()));
+        let record = decode(message);
+        assert_eq!((record.kind, record.sequence), (InputKind::TouchFrame, 4));
     }
 }

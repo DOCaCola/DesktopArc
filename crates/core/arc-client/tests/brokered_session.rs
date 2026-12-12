@@ -157,6 +157,7 @@ impl TestHost {
             instance_id: 1,
             mac_addresses: Vec::new(),
             pen_input: false,
+            touch_input: false,
             gamepad_input: false,
             host_chooses_codec: false,
             console_sign_in: false,

@@ -36,6 +36,8 @@ pub struct HostInfo {
     pub mac_addresses: Vec<String>,
     /// The host injects pen records, design document 17.
     pub pen_input: bool,
+    /// The host injects touch frames, design document 17.
+    pub touch_input: bool,
     /// The host creates virtual game controllers, design document 11.
     pub gamepad_input: bool,
     /// The host ignores the codec its clients prefer.
@@ -304,6 +306,7 @@ impl HostSession {
             max_displays: self.info.max_displays,
             instance_id: self.info.instance_id,
             pen_input: self.info.pen_input,
+            touch_input: self.info.touch_input,
             gamepad_input: self.info.gamepad_input,
             audio_channels: 0,
             preferred_codec: Codec::Unspecified as i32,

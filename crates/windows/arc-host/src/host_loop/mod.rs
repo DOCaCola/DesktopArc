@@ -605,6 +605,7 @@ impl HostLoop {
             instance_id: self.instance_id,
             mac_addresses: crate::discovery::wake_mac_addresses(),
             pen_input: true,
+            touch_input: true,
             gamepad_input: self.gamepads_available(),
             host_chooses_codec: !self.config.clients_choose_codec,
             console_sign_in: crate::install::credential_provider_registered(),

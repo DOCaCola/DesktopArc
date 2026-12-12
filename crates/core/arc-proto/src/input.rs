@@ -33,6 +33,10 @@ pub enum InputKind {
     Pen = 10,
     /// The pen left the range of the tablet.
     PenLeave = 11,
+    /// One finger of a touch frame, design document 17.
+    Touch = 12,
+    /// Ends a touch frame, which lists every finger on the screen.
+    TouchFrame = 13,
 }
 
 impl TryFrom<u8> for InputKind {
@@ -51,6 +55,8 @@ impl TryFrom<u8> for InputKind {
             9 => InputKind::RelativeMove,
             10 => InputKind::Pen,
             11 => InputKind::PenLeave,
+            12 => InputKind::Touch,
+            13 => InputKind::TouchFrame,
             other => return Err(InputError::UnknownKind(other)),
         })
     }
@@ -101,6 +107,13 @@ pub mod pen {
     }
 }
 
+/// Touch records, design document 17. The Code field of a touch record
+/// holds the finger's contact id.
+pub mod touch {
+    /// Fingers a frame carries at most, with contact ids from 0 to 9.
+    pub const MAX_CONTACTS: u16 = 10;
+}
+
 /// Bits of the Modifiers field.
 pub mod modifier {
     pub const LEFT_CTRL: u16 = 1 << 0;
@@ -126,7 +139,8 @@ pub enum InputError {
 pub struct InputRecord {
     pub kind: InputKind,
     pub display: u8,
-    /// HID usage, button number, wheel axis, or capture epoch of relative motion.
+    /// HID usage, button number, wheel axis, capture epoch of relative
+    /// motion, pen pressure, or contact id of a finger.
     pub code: u16,
     /// Signed wheel delta or Unicode scalar.
     pub value: i32,
