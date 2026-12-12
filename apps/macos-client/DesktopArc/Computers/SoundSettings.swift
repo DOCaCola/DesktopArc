@@ -51,8 +51,6 @@ struct SoundSettingsPickers: View {
 
     var body: some View {
         Toggle("Play Sound on This Mac", isOn: $settings.playsOnMac)
-        Toggle("High Quality Sound", isOn: $settings.highQuality)
-            .disabled(!settings.playsOnMac)
         Picker("Remote Sound Output", selection: hostOutput) {
             Text(defaultOutputTitle).tag(String?.none)
             ForEach(hostOutputs ?? [], id: \.id) { output in
@@ -69,8 +67,6 @@ struct SoundSettingsPickers: View {
             }
         }
         .disabled(!settings.playsOnMac)
-        Toggle("Low-Latency Sound", isOn: lowLatency)
-            .disabled(!settings.playsOnMac)
         Picker("Sound Delay", selection: syncDelay) {
             ForEach(syncDelayChoices, id: \.self) { delay in
                 Text(delay == 0 ? "None" : "\(delay) ms").tag(delay)
@@ -88,10 +84,6 @@ struct SoundSettingsPickers: View {
     private var syncDelayChoices: [Int] {
         let delay = settings.syncDelayMs ?? 0
         return Self.syncDelays.contains(delay) ? Self.syncDelays : (Self.syncDelays + [delay]).sorted()
-    }
-
-    private var lowLatency: Binding<Bool> {
-        Binding(get: { settings.lowLatency ?? false }, set: { settings.lowLatency = $0 })
     }
 
     private var syncDelay: Binding<Int> {

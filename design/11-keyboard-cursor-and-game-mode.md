@@ -35,7 +35,7 @@ By HID usage, Option is Alt and Command is Win. A Mac client on a Windows host t
 | Mac layout | Default. Option sends Alt, Command sends Win, and the shortcut conversions turn Cmd shortcuts into their Ctrl equivalents | Alt and Win swap, so the key next to the space bar sends Command and the key beside it sends Option. Shortcut conversions are off |
 | Windows layout | Option and Command swap, so the key next to the space bar sends Alt and the key beside it sends Win. Shortcut conversions are off | Default. Alt sends Option, Win sends Command, and the shortcut conversions turn Ctrl shortcuts into their Cmd equivalents |
 
-Both sides of the keyboard swap together, and Control stays Ctrl in both settings. The switch sits in the computer's settings and in the session menu, takes effect at the next key press, and can carry a client shortcut. Clients connected to a host of their own platform keep the switch available, with no swap in their default setting.
+Both sides of the keyboard swap together, and Control stays Ctrl in both settings. The switch sits in the computer's settings, reaches a running session at the next key press, and can carry a client shortcut. Clients connected to a host of their own platform keep the switch available, with no swap in their default setting.
 
 ### Character layout
 
