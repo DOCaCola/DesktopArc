@@ -143,6 +143,9 @@ struct Computer: Identifiable, Codable, Hashable {
     var hostID: String?
     /// The host's platform, learned at the first sign-in.
     var platform: Platform?
+    /// The host picks the codec itself and ignores the one in `stream`,
+    /// learned at each sign-in. Nil means the client chooses.
+    var hostChoosesCodec: Bool?
     /// The host's adapter addresses for Wake-on-LAN, as six colon-separated
     /// hex bytes, newest first, from its sign-ins and its local network advertisement.
     var macAddresses: [String]?

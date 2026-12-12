@@ -590,7 +590,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             signInModel?.isAwaitingAnswer = true
         case .signedIn(
             _, _, let monitors, let macAddresses, let virtualDisplay, let virtualDisplayAbsence, let penInput,
-            _, _, let consoleSignIn
+            _, let hostChoosesCodec, let consoleSignIn
         ):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
             if let signInModel, menuState.isSaved, !signInModel.isAsking {
@@ -601,6 +601,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             dismissSignIn()
             computer.lastConnected = .now
             computer.addMACAddresses(macAddresses)
+            computer.hostChoosesCodec = hostChoosesCodec
             menuState.isPaired = computer.isPaired
             saveSignIn()
             menuState.virtualDisplayOffer = virtualDisplay
@@ -2113,6 +2114,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             saved.platform = computer.platform
             saved.macAddresses = computer.macAddresses
             saved.lastConnected = computer.lastConnected
+            saved.hostChoosesCodec = computer.hostChoosesCodec
         }
     }
 

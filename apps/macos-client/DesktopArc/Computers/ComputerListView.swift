@@ -906,12 +906,13 @@ private struct ComputerEditor: View {
             StreamSettingsPickers(settings: $stream, screenRate: NSScreen.main?.maximumFramesPerSecond ?? 60)
         }
         Section {
-            Picker("Codec", selection: codec) {
+            Picker(hostsChooseCodec ? "Codec Chosen by the Host" : "Codec", selection: codec) {
                 ForEach(CodecSetting.allCases, id: \.self) { codec in
                     Text(codec.title).tag(codec)
                         .disabled(!codec.isAvailable)
                 }
             }
+            .disabled(hostsChooseCodec)
             Picker("Color", selection: colorFormat) {
                 ForEach(ColorFormatSetting.allCases, id: \.self) { format in
                     Text(format.title).tag(format)
@@ -1124,6 +1125,11 @@ private struct ComputerEditor: View {
 
     private var colorPassthrough: Binding<Bool> {
         Binding(get: { stream.colorPassthrough ?? false }, set: { stream.colorPassthrough = $0 })
+    }
+
+    /// The hosts said at their last sign-in that they pick the codec themselves.
+    private var hostsChooseCodec: Bool {
+        edited.allSatisfy { $0.hostChoosesCodec == true }
     }
 
     private var codec: Binding<CodecSetting> {
