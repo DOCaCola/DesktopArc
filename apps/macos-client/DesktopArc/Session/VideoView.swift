@@ -196,6 +196,12 @@ final class VideoView: NSView {
     private let markedTextOverlay = OverlayView()
     /// Keys that went to the input method, whose key-up events stay on the Mac.
     private var inputMethodKeys: Set<UInt16> = []
+    /// Follows the keyboard layout from key to key, dead keys included, to
+    /// tell posted text from typed keys.
+    private var keyTranslator = MacKeyTranslator()
+    /// Keys whose key-down went to the host as text, whose key-up events
+    /// stay on the Mac.
+    private var postedTextKeys: Set<UInt16> = []
     /// The key event the input method handles at the moment. It reaches the
     /// host as a key when the input method leaves it alone.
     private var keyEventForInputMethod: NSEvent?
@@ -448,6 +454,9 @@ final class VideoView: NSView {
         }
         switch event.type {
         case .keyDown, .keyUp:
+            if sendPostedText(event, to: session) {
+                return true
+            }
             if handOverToInputMethod(event) {
                 return true
             }
@@ -482,6 +491,33 @@ final class VideoView: NSView {
             return false
         }
         return NSApp.mainMenu?.performKeyEquivalent(with: event) == true
+    }
+
+    /// Sends the characters of a key-down whose key does not type them with
+    /// the current layout as text, and returns whether it did. Text expanders
+    /// and password managers post text this way, often with one key code for
+    /// every character or several characters in one event, which as a key
+    /// would type the key's own character on the host.
+    private func sendPostedText(_ event: NSEvent, to session: ClientSession) -> Bool {
+        if event.type == .keyUp {
+            return postedTextKeys.remove(event.keyCode) != nil
+        }
+        guard markedText.isEmpty,
+              event.modifierFlags.isDisjoint(with: [.control, .command]),
+              let characters = event.characters
+        else {
+            return false
+        }
+        // The translator sees every key-down to follow dead keys.
+        let typedByKey = keyTranslator.keyTypes(characters, keyCode: event.keyCode, flags: event.modifierFlags)
+        guard !typedByKey, !characters.isEmpty,
+              !characters.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || (0xF700...0xF8FF).contains($0.value) })
+        else {
+            return false
+        }
+        session.sendText(text: characters)
+        postedTextKeys.insert(event.keyCode)
+        return true
     }
 
     /// Key codes of the modifier keys that the flags of an event hold down.
