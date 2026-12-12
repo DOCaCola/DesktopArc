@@ -611,10 +611,15 @@ pub enum SignInFailure {
     /// Someone uses the host computer's own keyboard or mouse, and the host
     /// refuses new sessions meanwhile.
     ComputerInUse,
-    /// The person at the host declined the request, or did not answer within 60 seconds.
+    /// The person at the host declined the request.
     Declined,
     /// No one is signed in at the host to ask, or the host's screen is locked.
     NoOnePresent,
+    /// The person at the host did not answer the request within 60 seconds.
+    NotAnswered,
+    /// The person at the host is answering another request. Asking again
+    /// shortly can succeed.
+    Busy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]

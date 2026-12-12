@@ -97,8 +97,12 @@ pub enum ApprovalAnswer {
     /// The person allowed the session. `control` grants control when the
     /// client asked for it, and `account` names the console session's user.
     Allowed { control: bool, account: String },
-    /// The person declined, or did not answer in time.
-    Declined(String),
+    /// The person declined.
+    Declined,
+    /// The person did not answer in time.
+    NotAnswered,
+    /// The person is answering another request.
+    Busy,
     /// No one is signed in at the console, or it is locked.
     NoOnePresent,
 }
@@ -121,7 +125,7 @@ pub enum HostAction {
     },
     /// Show the request to the person at the host and pass their answer to
     /// `HostSession::approval_answered`. The host closes the request after 60
-    /// seconds as declined, and when the session ends.
+    /// seconds as not answered, and when the session ends.
     AskApproval(ApprovalRequest),
     DisplayRequest(DisplayRequest),
     StreamSettings(StreamSettings),
@@ -444,7 +448,18 @@ impl HostSession {
                 let role = if control && self.approval_control { Role::Controller } else { Role::Viewer };
                 self.accept(VerifiedAccount { name: account, role }, services.now, kind, services)
             }
-            ApprovalAnswer::Declined(reason) => self.reject(kind, (SignInFailure::Declined, reason), true, services),
+            ApprovalAnswer::Declined => {
+                let reason = "the person at the host declined the request".to_string();
+                self.reject(kind, (SignInFailure::Declined, reason), true, services)
+            }
+            ApprovalAnswer::NotAnswered => {
+                let reason = "the person at the host did not answer in time".to_string();
+                self.reject(kind, (SignInFailure::NotAnswered, reason), true, services)
+            }
+            ApprovalAnswer::Busy => {
+                let reason = "the person at the host is answering another request, try again shortly".to_string();
+                self.reject(kind, (SignInFailure::Busy, reason), true, services)
+            }
             ApprovalAnswer::NoOnePresent => {
                 let reason = "no one is signed in at the host to ask".to_string();
                 self.reject(kind, (SignInFailure::NoOnePresent, reason), false, services)
