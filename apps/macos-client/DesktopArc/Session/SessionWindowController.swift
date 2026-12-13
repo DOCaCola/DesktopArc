@@ -1234,8 +1234,21 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             "Target \(Self.mbps(statistics.targetKbps)), estimate \(Self.mbps(statistics.estimateKbps))",
             String(format: "Encode %.1f ms median, %.1f ms at 95%%", Double(statistics.encodeP50Us) / 1000, Double(statistics.encodeP95Us) / 1000),
         ]
-        if let decode = decoders.decoders[0].decodeTimes() {
-            lines.append(String(format: "Decode %.1f ms median, %.1f ms at 95%%", Self.milliseconds(decode.median), Self.milliseconds(decode.p95)))
+        if statistics.arrivalMaxUs > 0 {
+            lines.append(
+                String(
+                    format: "Capture to arrival %.1f ms median, %.1f ms longest",
+                    Double(statistics.arrivalP50Us) / 1000,
+                    Double(statistics.arrivalMaxUs) / 1000
+                )
+            )
+        }
+        let frameTimes = decoders.decoders[Int(statistics.display)].frameTimes()
+        if let decode = frameTimes.decode {
+            lines.append(String(format: "Decode %.1f ms median, %.1f ms longest", decode.median * 1000, decode.longest * 1000))
+        }
+        if let present = frameTimes.present {
+            lines.append(String(format: "Decoded to screen %.1f ms median, %.1f ms longest", present.median * 1000, present.longest * 1000))
         }
         if statistics.roundTripUs > 0 {
             lines.append(String(format: "Round trip %.1f ms, %.1f%% lost", Double(statistics.roundTripUs) / 1000, statistics.lossFraction * 100))
@@ -1254,6 +1267,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             lines.append("The network carries less than the fixed rate")
         }
         statisticsLabel.stringValue = lines.joined(separator: "\n")
+        Self.logger.debug("Display \(statistics.display) statistics: \(lines.joined(separator: "; "), privacy: .public)")
     }
 
     private static func mbps(_ kbps: UInt32) -> String {
@@ -1274,10 +1288,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .yuv444Bit10: "4:4:4 10-bit"
         }
         return display.hdr ? "\(codec) \(color) HDR" : "\(codec) \(color)"
-    }
-
-    private static func milliseconds(_ duration: Duration) -> Double {
-        Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
     }
 
     func setShowsStatistics(_ shows: Bool) {
