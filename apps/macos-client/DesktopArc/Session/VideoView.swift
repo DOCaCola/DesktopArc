@@ -18,8 +18,8 @@ enum VideoScaling: Equatable {
     case zoom(CGFloat)
 }
 
-/// Hosts the video layer at the place of the video in a `VideoView`,
-/// which handles all mouse events itself.
+/// Hosts the video layer at the visible part of the video in a
+/// `VideoView`, which handles all mouse events itself.
 private final class VideoLayerView: NSView {
     init(videoLayer: CALayer) {
         super.init(frame: .zero)
@@ -286,13 +286,30 @@ final class VideoView: NSView {
         updateHostCursor()
     }
 
-    /// Moves the video without animation, because it follows the pointer while panning.
+    /// Moves the video without animation, because it follows the pointer
+    /// while panning. The layer covers only the visible part of the video,
+    /// in which the presenter draws at the screen's pixel size.
     private func placeVideo() {
+        let rect = videoRect
+        let visible = rect.intersection(bounds)
+        let scale = window?.backingScaleFactor ?? 1
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        videoLayerView.frame = videoRect
+        videoLayerView.frame = visible
+        presenter.layer.contentsScale = scale
         CATransaction.commit()
-        sharedPointers.videoRect = videoRect
+        if !visible.isEmpty {
+            presenter.place(VideoPlacement(
+                source: CGRect(
+                    x: (visible.minX - rect.minX) / rect.width,
+                    y: (visible.minY - rect.minY) / rect.height,
+                    width: visible.width / rect.width,
+                    height: visible.height / rect.height
+                ),
+                pixelSize: CGSize(width: (visible.width * scale).rounded(), height: (visible.height * scale).rounded())
+            ))
+        }
+        sharedPointers.videoRect = rect
         window?.invalidateCursorRects(for: self)
     }
 
