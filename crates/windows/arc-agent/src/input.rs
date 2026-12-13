@@ -76,6 +76,8 @@ fn run(shared: Arc<Shared>, commands: Receiver<InputCommand>) {
                     with_retry(&mut injector, |injector| injector.apply(record));
                     if is_pointer_input(record.kind) {
                         shared.last_pointer_input_us.store(arc_ipc_win::clock::now_micros(), Ordering::Relaxed);
+                    } else if is_key_input(record.kind) {
+                        shared.last_key_input_us.store(arc_ipc_win::clock::now_micros(), Ordering::Relaxed);
                     }
                 }
                 shared.last_pointer_sequence.store(injector.last_pointer_sequence(), Ordering::Relaxed);
@@ -104,6 +106,10 @@ fn is_pointer_input(kind: InputKind) -> bool {
             | InputKind::ButtonUp
             | InputKind::Wheel
     )
+}
+
+fn is_key_input(kind: InputKind) -> bool {
+    matches!(kind, InputKind::KeyDown | InputKind::KeyUp | InputKind::Text)
 }
 
 /// Windows refuses injection into a desktop the thread is not attached to,
