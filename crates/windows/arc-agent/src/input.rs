@@ -11,8 +11,9 @@ use arc_input_win::{Injector, InputError};
 use arc_proto::input::{InputKind, InputRecord};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use windows::Win32::Foundation::RECT;
+use windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
 
-use crate::Shared;
+use crate::{Shared, priority};
 
 /// How long the agent waits for held input to be released before it exits.
 const RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -45,6 +46,7 @@ pub fn release_and_wait(input: &Sender<InputCommand>) {
 }
 
 fn run(shared: Arc<Shared>, commands: Receiver<InputCommand>) {
+    priority::raise_thread(THREAD_PRIORITY_HIGHEST);
     if let Err(error) = desktop::attach_to_input_desktop() {
         tracing::warn!(%error, "input thread could not attach to the input desktop");
     }

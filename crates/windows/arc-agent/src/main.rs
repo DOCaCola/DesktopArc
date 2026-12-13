@@ -18,6 +18,7 @@ mod image;
 mod input;
 mod microphone;
 mod monitors;
+mod priority;
 mod stream;
 mod window;
 
@@ -119,6 +120,7 @@ fn main() -> anyhow::Result<()> {
     // work in physical pixels.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
     arc_encode_win::startup()?;
+    priority::raise_process();
 
     let commands = pipe::connect(&args.command_pipe, Direction::ToAgent, args.service_pid)?;
     let event_pipe = pipe::connect(&args.event_pipe, Direction::ToService, args.service_pid)?;

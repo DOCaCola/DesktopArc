@@ -30,8 +30,9 @@ use arc_proto::v1::{
 use arc_stats::RollingWindow;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
 
-use crate::Shared;
+use crate::{Shared, priority};
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const CAPTURE_WAIT_MS: u32 = 100;
@@ -153,6 +154,8 @@ struct Frames {
 
 impl Stream {
     fn run(mut self, commands: Receiver<StreamCommand>) {
+        priority::raise_thread(THREAD_PRIORITY_ABOVE_NORMAL);
+        let _timer_resolution = priority::TimerResolution::one_millisecond();
         if let Err(error) = desktop::attach_to_input_desktop() {
             tracing::warn!(%error, "capture thread could not attach to the input desktop");
         }
@@ -163,6 +166,7 @@ impl Stream {
             let duplicator = match Duplicator::open(&self.target.device_name, self.bit_depth > 8) {
                 Ok(duplicator) => {
                     output_missing_since = None;
+                    priority::raise_gpu_thread(duplicator.device());
                     duplicator
                 }
                 Err(error) => {
