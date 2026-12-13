@@ -124,6 +124,7 @@ When bandwidth runs short, the encoder lowers image quality, frame rate, or both
 - A session that starts with a limit adds the limit's refresh rate to its virtual display mode catalog, and matched virtual displays run at that rate, which also lowers the host's GPU load. A change during a session applies to pacing at once. The agent also switches the virtual display to the new rate with `SetDisplayConfig` when the catalog has it, and otherwise at the next session, because new modes need an adapter reinitialization ([03](03-virtual-display-driver.md)).
 - An optional battery limit applies a lower frame rate while the client runs on battery, read from IOKit power sources on the Mac and `GetSystemPowerStatus` on Windows.
 - When a session window is minimized, or fully covered as macOS reports through `NSWindow.occlusionState`, the client asks the host to pause that display's video. The host sends a keyframe when the window returns.
+- While a client has every display paused, only audio reaches it, and the bandwidth estimate of its connection falls toward the audio rate within seconds. The host keeps the estimate from before the pause and restarts the estimator from it when video resumes, so the stream comes back at full quality. A link that got worse during the pause shows as rising delay and lowers the estimate again.
 
 ## Spikes
 
