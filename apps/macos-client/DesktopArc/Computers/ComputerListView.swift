@@ -1095,7 +1095,7 @@ private struct ComputerEditor: View {
 
     private var capturesMouseAutomatically: Binding<Bool> {
         Binding(
-            get: { keyboard.capturesMouseAutomatically ?? false },
+            get: { keyboard.capturesMouseAutomatically ?? true },
             set: { keyboard.capturesMouseAutomatically = $0 }
         )
     }
