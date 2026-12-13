@@ -44,15 +44,16 @@ use arc_proto::channel::Channel;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::sign_in::Method;
 use arc_proto::v1::{
-    AttendedRequest, BandwidthMode, ChromaFormat, ClientScreen, Codec, CodecCapability, ConsoleSignIn, ControlMessage,
-    CursorMessage, CursorPosition, DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, ErrorCode, FocusLockKeys,
-    HostAccountCredentials, HostMonitor, HostStatistics, InputOwnership, LogRequest, MicrophoneState,
+    AttendedRequest, BandwidthMode, ChromaFormat, ClientScreen, ClockProbe, Codec, CodecCapability, ConsoleSignIn,
+    ControlMessage, CursorMessage, CursorPosition, DisplayMode, DisplayOffer, DisplayRequest, DisplayStatus, ErrorCode,
+    FocusLockKeys, HostAccountCredentials, HostMonitor, HostStatistics, InputOwnership, LogRequest, MicrophoneState,
     PairedDeviceProof, ParticipantPointer, Platform, PresencePointer, RemoveAccess, Role, SecureAttention,
     SessionEndReason, SignIn, SignInFailure as ProtoSignInFailure, SignInMethod, StreamSettings, StreamedDisplay,
     VideoPause, cursor_message,
 };
 use arc_session::resume::RESUME_WINDOW;
 use arc_session::signaling::{ByeReason, Signal, encode_device_key, sign_description, verify_description};
+use arc_stats::{ClockSample, ClockSync};
 use arc_transport::{CandidatePolicy, ReceivedVideo, Route, Transport, TransportConfig, TransportEvent, VideoCodec};
 use crossbeam_channel::{Receiver, RecvTimeoutError, at, never, select, tick};
 
@@ -91,6 +92,14 @@ const MICROPHONE_PERIOD: Duration = Duration::from_millis(10);
 
 /// Least time between two pointer positions for the other clients of a shared session.
 const PRESENCE_PERIOD: Duration = Duration::from_millis(33);
+
+/// How often the session measures the offset between its clock and the host's.
+const CLOCK_PROBE_PERIOD: Duration = Duration::from_secs(1);
+
+/// Clock probes the session keeps. The one with the shortest round trip
+/// gives the offset, and older probes drop out, so the offset follows the
+/// drift between the two clocks.
+const CLOCK_SAMPLES: usize = 16;
 
 /// Marks errors after which the session can resume on a new connection.
 #[derive(Debug, thiserror::Error)]
@@ -294,19 +303,28 @@ struct Worker {
     pending_presence: Option<PresencePointer>,
     /// Fires when the pending position may go.
     presence_due: Receiver<Instant>,
+    /// Start of this client's clock, which counts microseconds from here for the clock sync.
+    clock_start: Instant,
+    /// Offset between this client's clock and the host's, which stamps frames with their capture time.
+    clock: ClockSync,
+    /// Ticks every `CLOCK_PROBE_PERIOD` while the control channel is open.
+    clock_ticks: Receiver<Instant>,
 }
 
-/// Frames, bytes, and keyframe requests of one display since a point in time.
+/// Frames, bytes, keyframe requests, and frame delays of one display since a point in time.
 struct Received {
     since: Instant,
     frames: u32,
     bytes: u64,
     keyframe_requests: u32,
+    /// Microseconds from capture on the host to arrival here, of the frames
+    /// that arrived once the clock sync had an offset.
+    arrival_delays_us: Vec<u32>,
 }
 
 impl Received {
     fn new() -> Received {
-        Received { since: Instant::now(), frames: 0, bytes: 0, keyframe_requests: 0 }
+        Received { since: Instant::now(), frames: 0, bytes: 0, keyframe_requests: 0, arrival_delays_us: Vec::new() }
     }
 }
 
@@ -390,6 +408,9 @@ impl Worker {
             presence_sent_at: None,
             pending_presence: None,
             presence_due: never(),
+            clock_start: Instant::now(),
+            clock: ClockSync::new(CLOCK_SAMPLES),
+            clock_ticks: never(),
         })
     }
 
@@ -418,6 +439,7 @@ impl Worker {
             let microphone_ticks = self.microphone_ticks.clone();
             let gamepad_ticks = self.gamepad_ticks.clone();
             let presence_due = self.presence_due.clone();
+            let clock_ticks = self.clock_ticks.clone();
             let step = select! {
                 recv(requests) -> request => match request {
                     Ok(request) => self.request(request),
@@ -434,6 +456,7 @@ impl Worker {
                 recv(microphone_ticks) -> _ => self.send_microphone(),
                 recv(gamepad_ticks) -> now => self.gamepad_tick(now.expect("tick channels stay open")),
                 recv(presence_due) -> now => self.send_pending_presence(now.expect("timer channels stay open")),
+                recv(clock_ticks) -> _ => self.send_clock_probe(),
                 recv(file_messages) -> output => self.files_output(output.expect("the file transfer thread runs while the session does")),
             };
             match step {
@@ -452,6 +475,8 @@ impl Worker {
         self.clipboard_actions(ended)?;
         // Input, the microphone, and file transfers wait for the resumed session's ownership answer.
         self.owns_input = false;
+        // Clock probes wait for the new connection's control channel.
+        self.clock_ticks = never();
         self.update_microphone()?;
         self.update_gamepads()?;
         self.connection += 1;
@@ -860,7 +885,11 @@ impl Worker {
             TransportEvent::Disconnected => {
                 return Err(ConnectionLost("the connection to the host was lost".into()).into());
             }
-            TransportEvent::ChannelOpen(Channel::Control) => self.send_hello()?,
+            TransportEvent::ChannelOpen(Channel::Control) => {
+                self.send_hello()?;
+                self.send_clock_probe()?;
+                self.clock_ticks = tick(CLOCK_PROBE_PERIOD);
+            }
             TransportEvent::ChannelOpen(channel) => tracing::debug!(channel = channel.label(), "data channel open"),
             TransportEvent::ChannelClosed(channel) => tracing::debug!(channel = channel.label(), "data channel closed"),
             TransportEvent::ChannelData(channel, data) => self.channel_data(channel, &data)?,
@@ -904,6 +933,16 @@ impl Worker {
             .send(Channel::Control, message.encode_to_vec())
             .map_err(|error| ConnectionLost(error.to_string()))?;
         Ok(())
+    }
+
+    /// Asks for the host's clock, which turns frame capture times into delays, design document 04.
+    fn send_clock_probe(&self) -> anyhow::Result<()> {
+        self.send_control(Body::ClockProbe(ClockProbe { client_send_us: self.client_us() }))
+    }
+
+    /// Microseconds on this client's clock.
+    fn client_us(&self) -> u64 {
+        self.clock_start.elapsed().as_micros() as u64
     }
 
     /// Carries out what the clipboard sync asks for, on the clipboard channel or at the delegate.
@@ -1120,6 +1159,12 @@ impl Worker {
                 self.delegate.on_input_ownership(ownership.owns_input);
             }
             Body::Statistics(statistics) => self.statistics(statistics),
+            Body::ClockReply(reply) => self.clock.add(ClockSample {
+                client_send_us: reply.client_send_us,
+                host_receive_us: reply.host_receive_us,
+                host_send_us: reply.host_send_us,
+                client_receive_us: self.client_us(),
+            }),
             Body::Participants(list) => {
                 self.shared = list.participants.len() > 1;
                 let you = list.your_id;
@@ -1220,9 +1265,13 @@ impl Worker {
         else {
             return;
         };
+        let host_now_us = self.clock.to_host_us(self.client_us());
         let received = self.received.entry(display).or_insert_with(Received::new);
         received.frames += 1;
         received.bytes += video.data.len() as u64;
+        if let Some(host_now_us) = host_now_us {
+            received.arrival_delays_us.push(arrival_delay_us(host_now_us, video.capture_us));
+        }
         if video.keyframe {
             self.awaiting_keyframe.remove(&display);
         } else if !video.contiguous || self.awaiting_keyframe.contains(&display) {
@@ -1266,10 +1315,12 @@ impl Worker {
 
     /// Adds what reached the client since the previous report to the host's statistics.
     fn statistics(&mut self, host: HostStatistics) {
-        let received = self.received.insert(host.display, Received::new()).unwrap_or_else(Received::new);
+        let mut received = self.received.insert(host.display, Received::new()).unwrap_or_else(Received::new);
         let seconds = received.since.elapsed().as_secs_f32();
         let received_fps = if seconds > 0.0 { received.frames as f32 / seconds } else { 0.0 };
         let received_kbps = if seconds > 0.0 { (received.bytes as f32 * 8.0 / 1000.0 / seconds) as u32 } else { 0 };
+        received.arrival_delays_us.sort_unstable();
+        let delays = &received.arrival_delays_us;
         self.delegate.on_statistics(StreamStatistics {
             display: host.display,
             encoder: host.encoder_name,
@@ -1282,6 +1333,8 @@ impl Worker {
             received_fps,
             received_kbps,
             keyframe_requests: received.keyframe_requests,
+            arrival_p50_us: delays.get(delays.len() / 2).copied().unwrap_or(0),
+            arrival_max_us: delays.last().copied().unwrap_or(0),
             round_trip_us: host.round_trip_us,
             loss_fraction: host.loss_fraction,
             route: self.route.as_ref().map(|route| MediaRoute {
@@ -1295,6 +1348,18 @@ impl Worker {
             }),
         });
     }
+}
+
+/// Microseconds from a frame's capture to `host_now_us`, both on the host's
+/// clock. The capture time crossed the network as a 32-bit RTP timestamp at
+/// 90 kHz, which wraps about every 13 hours, so the difference is taken in
+/// that clock. The clock offset is off by up to half a round trip, which can
+/// put a frame that arrived quickly slightly before its capture.
+fn arrival_delay_us(host_now_us: u64, capture_us: u64) -> u32 {
+    let now_ticks = (host_now_us * 9 / 100) as u32;
+    let capture_ticks = (capture_us * 9 / 100) as u32;
+    let ticks = now_ticks.wrapping_sub(capture_ticks) as i32;
+    (i64::from(ticks.max(0)) * 100 / 9) as u32
 }
 
 /// Puts the client's video settings into the stream settings for the host.

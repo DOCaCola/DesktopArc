@@ -24,6 +24,7 @@ arc-identity.workspace = true
 arc-keymap.workspace = true
 arc-proto.workspace = true
 arc-session.workspace = true
+arc-stats.workspace = true
 arc-transport.workspace = true
 crossbeam-channel.workspace = true
 data-encoding.workspace = true

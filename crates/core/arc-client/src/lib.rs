@@ -921,6 +921,13 @@ pub struct StreamStatistics {
     /// Keyframes this client asked for since the previous report, after lost
     /// frames, on a new track, or after `request_keyframe`.
     pub keyframe_requests: u32,
+    /// Median time in microseconds from capture on the host to arrival at
+    /// this client since the previous report, through the clock sync with
+    /// the host. It covers encoding, pacing, and the network. 0 before the
+    /// clock sync has a measurement or without frames.
+    pub arrival_p50_us: u32,
+    /// Longest of those times.
+    pub arrival_max_us: u32,
     /// Round trip between host and client in microseconds, as the host measured it, 0 before the first measurement.
     pub round_trip_us: u32,
     /// Share of the host's packets that the client reported lost in the last second.

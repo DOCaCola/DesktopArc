@@ -97,7 +97,10 @@ final class VideoPresenter: Sendable {
     /// Shows a frame that the decoder made Metal compatible, in BGRA or in
     /// 10 bits per component. The layer takes the frame's pixel format, so
     /// the blit copies 10-bit frames without losing their extra steps.
-    func present(_ pixelBuffer: CVPixelBuffer) {
+    /// `onScreen` receives the time on the clock of `CACurrentMediaTime` when
+    /// the frame reached the screen. A frame that a newer one replaced before
+    /// the screen showed it never calls it.
+    func present(_ pixelBuffer: CVPixelBuffer, onScreen: @escaping @Sendable (CFTimeInterval) -> Void) {
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let size = CGSize(width: width, height: height)
@@ -135,6 +138,11 @@ final class VideoPresenter: Sendable {
             destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
         )
         blit.endEncoding()
+        drawable.addPresentedHandler { drawable in
+            if drawable.presentedTime > 0 {
+                onScreen(drawable.presentedTime)
+            }
+        }
         commandBuffer.present(drawable)
         // The frame's memory stays with the texture until the GPU copied it.
         nonisolated(unsafe) let frameTexture = cvTexture

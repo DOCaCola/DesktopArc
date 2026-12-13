@@ -3,13 +3,15 @@
 import AVFoundation
 import CoreMedia
 import os
+import QuartzCore
 import Synchronization
 import VideoToolbox
 
 /// Turns access units in Annex B format into sample buffers in AVCC format,
 /// and AV1 temporal units into samples of their OBUs, decodes them with
 /// VideoToolbox, and hands each frame to the presenter as soon as it is
-/// decoded. It measures how long each frame takes.
+/// decoded. It measures how long each frame takes from its arrival to the
+/// end of decoding, and from there until it is on the screen.
 ///
 /// The core calls `decode` on its own thread, so the decoder keeps its state
 /// behind a lock and reports to the main actor. VideoToolbox returns frames
@@ -24,9 +26,25 @@ final class VideoDecoder: Sendable {
         var waitingForKeyframe = true
     }
 
-    /// Decode times of the last second, for the statistics.
+    /// The median and the longest of the times of the last second, in seconds.
+    struct Spread {
+        let median: CFTimeInterval
+        let longest: CFTimeInterval
+    }
+
+    /// Frame times of the last second, for the statistics, on the clock of
+    /// `CACurrentMediaTime`, which also times when a frame reached the screen.
     private struct Timings {
-        var samples: [(finished: ContinuousClock.Instant, duration: Duration)] = []
+        var decodes: [(at: CFTimeInterval, duration: CFTimeInterval)] = []
+        var presents: [(at: CFTimeInterval, duration: CFTimeInterval)] = []
+
+        static func spread(of samples: inout [(at: CFTimeInterval, duration: CFTimeInterval)]) -> Spread? {
+            let oldest = CACurrentMediaTime() - 1
+            samples.removeAll { $0.at < oldest }
+            let durations = samples.map(\.duration).sorted()
+            guard let longest = durations.last else { return nil }
+            return Spread(median: durations[durations.count / 2], longest: longest)
+        }
     }
 
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "video")
@@ -57,14 +75,11 @@ final class VideoDecoder: Sendable {
         }
     }
 
-    /// The median and the 95th percentile of the decode times of the last second.
-    func decodeTimes() -> (median: Duration, p95: Duration)? {
+    /// Times of the frames of the last second from their arrival until they
+    /// were decoded, and from there until they were on the screen.
+    func frameTimes() -> (decode: Spread?, present: Spread?) {
         timings.withLock { timings in
-            let oldest = ContinuousClock.now - .seconds(1)
-            timings.samples.removeAll { $0.finished < oldest }
-            let durations = timings.samples.map(\.duration).sorted()
-            guard !durations.isEmpty else { return nil }
-            return (durations[durations.count / 2], durations[durations.count * 95 / 100])
+            (Timings.spread(of: &timings.decodes), Timings.spread(of: &timings.presents))
         }
     }
 
@@ -72,6 +87,7 @@ final class VideoDecoder: Sendable {
     /// stay valid for the duration of the call, because the NAL units are
     /// copied once into the sample buffer.
     func decode(_ accessUnit: UnsafeRawBufferPointer, codec: VideoCodecID, keyframe: Bool, captureMicroseconds: UInt64) {
+        let arrived = CACurrentMediaTime()
         state.withLock { state in
             if decodingFailed.exchange(false, ordering: .relaxed) {
                 state.waitingForKeyframe = true
@@ -90,13 +106,21 @@ final class VideoDecoder: Sendable {
             let sampleUnits = zip(units, types)
                 .filter { !codec.isParameterSet($0.1) && !codec.isAccessUnitDelimiter($0.1) }
                 .map { UnsafeRawBufferPointer(rebasing: accessUnit[$0.0]) }
-            submit(&state, parts: sampleUnits, lengthPrefixed: true, keyframe: keyframe, captureMicroseconds: captureMicroseconds)
+            submit(
+                &state,
+                parts: sampleUnits,
+                lengthPrefixed: true,
+                keyframe: keyframe,
+                captureMicroseconds: captureMicroseconds,
+                arrived: arrived
+            )
         }
     }
 
     /// Decodes one AV1 temporal unit of OBUs with their sizes. Keyframes
     /// carry the sequence header, which describes the stream.
     func decodeAV1(_ temporalUnit: UnsafeRawBufferPointer, keyframe: Bool, captureMicroseconds: UInt64) {
+        let arrived = CACurrentMediaTime()
         state.withLock { state in
             if decodingFailed.exchange(false, ordering: .relaxed) {
                 state.waitingForKeyframe = true
@@ -112,17 +136,26 @@ final class VideoDecoder: Sendable {
                 updateFormat(&state, formatDescription: AV1.formatDescription(sequenceHeader: header))
             }
             let sampleOBUs = obus.filter(\.belongsInSample).map { UnsafeRawBufferPointer(rebasing: temporalUnit[$0.range]) }
-            submit(&state, parts: sampleOBUs, lengthPrefixed: false, keyframe: keyframe, captureMicroseconds: captureMicroseconds)
+            submit(
+                &state,
+                parts: sampleOBUs,
+                lengthPrefixed: false,
+                keyframe: keyframe,
+                captureMicroseconds: captureMicroseconds,
+                arrived: arrived
+            )
         }
     }
 
-    /// Decodes a sample made of these parts once a keyframe described the stream.
+    /// Decodes a sample made of these parts once a keyframe described the
+    /// stream. `arrived` is when the frame reached the decoder.
     private func submit(
         _ state: inout State,
         parts: [UnsafeRawBufferPointer],
         lengthPrefixed: Bool,
         keyframe: Bool,
-        captureMicroseconds: UInt64
+        captureMicroseconds: UInt64,
+        arrived: CFTimeInterval
     ) {
         guard !state.waitingForKeyframe, let formatDescription = state.formatDescription,
               let session = state.session,
@@ -136,14 +169,13 @@ final class VideoDecoder: Sendable {
         else {
             return
         }
-        let started = ContinuousClock.now
         let status = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
             flags: ._EnableAsynchronousDecompression,
             infoFlagsOut: nil
         ) { [self] status, _, imageBuffer, _, _ in
-            frameDecoded(status: status, imageBuffer: imageBuffer, started: started)
+            frameDecoded(status: status, imageBuffer: imageBuffer, arrived: arrived)
         }
         if status != noErr {
             Self.logger.error("A frame was not decoded: \(status)")
@@ -153,16 +185,18 @@ final class VideoDecoder: Sendable {
     }
 
     /// Runs on a thread of VideoToolbox.
-    private func frameDecoded(status: OSStatus, imageBuffer: CVImageBuffer?, started: ContinuousClock.Instant) {
+    private func frameDecoded(status: OSStatus, imageBuffer: CVImageBuffer?, arrived: CFTimeInterval) {
         guard status == noErr, let imageBuffer else {
             Self.logger.error("Decoding failed: \(status)")
             decodingFailed.store(true, ordering: .relaxed)
             notifyMain { $0.onKeyframeNeeded() }
             return
         }
-        let finished = ContinuousClock.now
-        timings.withLock { $0.samples.append((finished, finished - started)) }
-        presenter.present(imageBuffer)
+        let decoded = CACurrentMediaTime()
+        timings.withLock { $0.decodes.append((decoded, decoded - arrived)) }
+        presenter.present(imageBuffer) { [self] onScreen in
+            timings.withLock { $0.presents.append((onScreen, onScreen - decoded)) }
+        }
     }
 
     private func updateFormat(_ state: inout State, formatDescription: CMVideoFormatDescription?) {
