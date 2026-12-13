@@ -153,6 +153,14 @@ final class VideoView: NSView {
     private var trackingArea: NSTrackingArea?
     /// Wheel motion below one unit, kept for the next scroll event.
     private var wheelRemainder = CGVector.zero
+    /// Whether the running trackpad or Magic Mouse scroll gesture scrolls
+    /// vertically. Its first motion decides, and its momentum keeps the
+    /// choice, as scroll views on the Mac do. Fingers that drift sideways
+    /// would otherwise send small horizontal deltas with every vertical one,
+    /// and Windows apps that reset their wheel count when the direction
+    /// changes, such as Blender, then never complete a notch. Nil until the
+    /// gesture moves.
+    private var gestureScrollsVertically: Bool?
     /// Pinch motion below one wheel unit, kept for the next magnify event.
     private var pinchRemainder: CGFloat = 0
     /// Runs while edge panning moves the video.
@@ -963,8 +971,29 @@ final class VideoView: NSView {
         // Ctrl+wheel zooms on Windows.
         syncModifiers(event.modifierFlags, to: session)
         let unitsPerDelta = event.hasPreciseScrollingDeltas ? Self.wheelUnitsPerPoint : Self.wheelNotch
-        wheelRemainder.dy += event.scrollingDeltaY * unitsPerDelta
-        wheelRemainder.dx -= event.scrollingDeltaX * unitsPerDelta
+        var deltaX = event.scrollingDeltaX
+        var deltaY = event.scrollingDeltaY
+        // Wheel mice report no phases and scroll both axes freely.
+        if !event.phase.isEmpty || !event.momentumPhase.isEmpty {
+            if !event.phase.isDisjoint(with: [.mayBegin, .began]) {
+                gestureScrollsVertically = nil
+            }
+            if gestureScrollsVertically == nil, deltaX != 0 || deltaY != 0 {
+                gestureScrollsVertically = abs(deltaY) >= abs(deltaX)
+            }
+            switch gestureScrollsVertically {
+            case true?:
+                deltaX = 0
+                wheelRemainder.dx = 0
+            case false?:
+                deltaY = 0
+                wheelRemainder.dy = 0
+            case nil:
+                break
+            }
+        }
+        wheelRemainder.dy += deltaY * unitsPerDelta
+        wheelRemainder.dx -= deltaX * unitsPerDelta
         let vertical = wheelRemainder.dy.rounded(.towardZero)
         let horizontal = wheelRemainder.dx.rounded(.towardZero)
         wheelRemainder.dy -= vertical
