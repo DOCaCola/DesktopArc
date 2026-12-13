@@ -182,7 +182,10 @@ impl HostLoop {
     /// again starts with a keyframe, because the client may have dropped
     /// its decoder while the window was hidden.
     fn video_pause(&mut self, id: ClientId, pause: VideoPause) {
-        let Some(client) = self.session.as_mut().and_then(|session| session.client_mut(id)) else {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(client) = session.clients.iter_mut().find(|client| client.id == id) else {
             return;
         };
         if pause.paused {
@@ -196,6 +199,11 @@ impl HostLoop {
             paused = pause.paused,
             "the client paused or resumed video"
         );
+        // Each client has its own connection and bandwidth estimate.
+        let all_paused = session.streamed.iter().all(|streamed| client.client_paused.contains(&streamed.display));
+        if let Err(error) = client.transport.set_video_paused(all_paused) {
+            tracing::debug!(%error, client = id, "video pause not passed to the transport");
+        }
         self.apply_pauses();
         if !pause.paused {
             self.agent.send(Command::RequestKeyframe(RequestKeyframe { display: pause.display }));
