@@ -89,6 +89,8 @@ pub struct Shared {
     pub last_pointer_sequence: AtomicU32,
     /// Time of the last pointer input from the client, for automatic game mode.
     pub last_pointer_input_us: AtomicU64,
+    /// Time of the last key or text input from the client, for automatic game mode.
+    pub last_key_input_us: AtomicU64,
     /// Windows stopped drawing the cursor because of touch or pen input.
     pub cursor_suppressed: AtomicBool,
     /// Virtual keys of the local restore shortcut.
@@ -134,6 +136,7 @@ fn main() -> anyhow::Result<()> {
         ring: Mutex::new(ring),
         last_pointer_sequence: AtomicU32::new(0),
         last_pointer_input_us: AtomicU64::new(0),
+        last_key_input_us: AtomicU64::new(0),
         cursor_suppressed: AtomicBool::new(false),
         restore_shortcut: Mutex::new(Vec::new()),
         vdd_fragment: Mutex::new(vdd_fragment),

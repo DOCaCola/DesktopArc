@@ -138,10 +138,12 @@ The host watches for the signs of a game that wants relative input and sends a c
 | Cursor hidden | Desktop Duplication or `GetCursorInfo` reports the cursor hidden and not suppressed | `CGCursorIsVisible`, checked in spike S11 |
 | Full-screen window | The foreground window covers its whole display | The frontmost app owns a full-screen window |
 
-- A confined cursor starts capture at once.
-- A hidden cursor starts capture only when it disappeared within one second of pointer input from the client, which is how games hide it on a click or on focus. Video players that hide an idle cursor after a few seconds do not start capture.
+- A confined cursor starts capture once it has stayed confined for 150 ms with no mouse button held. Windows clips the cursor while a window moves or resizes, and apps clip it for the length of a drag, and neither needs capture. Once capture runs, a confine keeps it going while buttons are held.
+- A hidden cursor starts capture only when it disappeared within one second of pointer input from the client with no key input in between, which is how games hide it on a click or on focus. Video players that hide an idle cursor after a few seconds and apps that hide the cursor while someone types do not start capture.
+- 3D modeling apps hide the cursor for the length of a drag, for example on a navigation gizmo, warp it back from the window edges, and put it back where the drag started. Absolute positions from the client push the cursor past those edges, so these drags need capture too, and the hidden-cursor rule covers them because the cursor disappears within the first pixels of the drag.
+- The host keeps the hint on until the cursor has been shown and free for 200 ms. A cursor that hides again within that time continues the capture without new pointer input.
 - A full-screen window supports the other signals and starts nothing by itself.
-- The client captures when the hint is on, its window has focus, and the pointer is inside the video. It releases when the host shows and frees the cursor again for 200 ms, when the window loses focus, or when the user presses the release shortcut. After a manual release, automatic capture waits for the next click into the video.
+- The client captures when the hint is on, its window has focus, and the pointer is inside the video. It releases when the hint turns off, when the window loses focus, or when the user presses the release shortcut. After a manual release, automatic capture waits for the next click into the video.
 - Users can mark the foreground app as always or never captured from the session menu. The host keeps that list by executable path, and it overrides the signals.
 - On release, the client places its own cursor at the host's cursor position, so the pointer continues where the host left it.
 - Spike S11 tunes the time limits against a set of games, browsers in pointer lock, 3D modeling apps, and video players.
