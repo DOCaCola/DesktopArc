@@ -792,7 +792,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menuState.captureHint = hint
         if hint.capture {
             captureMouseIfGameAsks()
-        } else if wasAsking, menuState.keyboard?.capturesMouseAutomatically == true {
+        } else if wasAsking, menuState.keyboard?.capturesMouseAutomatically != false {
             videoView.setCapturesMouse(false)
         }
     }
@@ -800,7 +800,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Captures the mouse when the computer's settings let the host's
     /// foreground app ask for it and the app does.
     private func captureMouseIfGameAsks() {
-        guard menuState.keyboard?.capturesMouseAutomatically == true,
+        guard menuState.keyboard?.capturesMouseAutomatically != false,
               menuState.captureHint?.capture == true,
               menuState.ownsInput
         else {

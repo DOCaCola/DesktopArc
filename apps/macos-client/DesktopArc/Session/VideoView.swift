@@ -193,6 +193,9 @@ final class VideoView: NSView {
     private var lastRawMotion: ContinuousClock.Instant?
     /// Relative motion below one count, kept for the next motion.
     private var motionRemainder = CGVector.zero
+    /// Set when capture moved the pointer onto the video, because the next
+    /// mouse event reports that move as its motion.
+    private var skipsNextEventMotion = false
     /// Turns keys into text while the Mac's input source is an input method,
     /// as for Japanese or Chinese. Other input sources send keys.
     private lazy var textInputContext = NSTextInputContext(client: self)
@@ -775,15 +778,21 @@ final class VideoView: NSView {
 
     // MARK: - Mouse capture
 
-    /// Captures the mouse while a session runs in the key window, or releases it.
+    /// Captures the mouse while a session runs in the key window, or releases
+    /// it where the host cursor is, so the pointer continues where the host
+    /// left it.
     func setCapturesMouse(_ captures: Bool) {
         guard captures != capturesMouse else { return }
         if captures {
             guard session != nil, let window, window.isKeyWindow else { return }
             // The pointer rests over the video, so clicks reach this view.
-            let center = window.convertPoint(toScreen: convert(CGPoint(x: videoRect.midX, y: videoRect.midY), to: nil))
-            let screenHeight = NSScreen.screens[0].frame.maxY
-            CGWarpMouseCursorPosition(CGPoint(x: center.x, y: screenHeight - center.y))
+            // A pointer already there stays, so a drag that gets captured
+            // continues from where it is.
+            let pointer = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+            if !videoRect.intersection(bounds).contains(pointer) {
+                moveCursor(to: CGPoint(x: videoRect.midX, y: videoRect.midY))
+                skipsNextEventMotion = true
+            }
             CGAssociateMouseAndMouseCursorPosition(0)
             NSCursor.hide()
             RawMouseMotion.shared.onMotion = { [weak self] dx, dy in
@@ -793,19 +802,37 @@ final class VideoView: NSView {
             }
         } else {
             RawMouseMotion.shared.onMotion = nil
+            // The host cursor is on another display when its position is nil.
+            if let hostCursorPosition {
+                let rect = videoRect
+                moveCursor(to: CGPoint(x: rect.minX + hostCursorPosition.x * rect.width, y: rect.minY + hostCursorPosition.y * rect.height))
+            }
             CGAssociateMouseAndMouseCursorPosition(1)
             NSCursor.unhide()
             motionRemainder = .zero
             lastRawMotion = nil
+            skipsNextEventMotion = false
         }
         capturesMouse = captures
         updateHostCursor()
         onMouseCaptureChange?(captures)
     }
 
+    /// Moves the Mac's pointer to a point in this view.
+    private func moveCursor(to point: CGPoint) {
+        guard let window else { return }
+        let screenPoint = window.convertPoint(toScreen: convert(point, to: nil))
+        let screenHeight = NSScreen.screens[0].frame.maxY
+        CGWarpMouseCursorPosition(CGPoint(x: screenPoint.x, y: screenHeight - screenPoint.y))
+    }
+
     /// Sends the motion of an event, which macOS has accelerated, only when
     /// no mouse reports raw counts, as for a trackpad.
     private func moveCapturedPointer(_ event: NSEvent) {
+        if skipsNextEventMotion {
+            skipsNextEventMotion = false
+            return
+        }
         if let lastRawMotion, ContinuousClock.now - lastRawMotion < Self.rawMotionQuietTime {
             return
         }

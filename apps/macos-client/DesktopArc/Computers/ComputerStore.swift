@@ -97,7 +97,7 @@ struct KeyboardSettings: Codable, Hashable {
     /// as a tap when released on their own. Nil means true.
     var delaysModifiers: Bool?
     /// Captures the mouse while the host's foreground app asks for relative
-    /// motion, as games do. Nil means false.
+    /// motion, as games do. Nil means true.
     var capturesMouseAutomatically: Bool?
     /// Pens and tablets reach the host as a mouse, also when the host takes
     /// pen input. Nil means false.
