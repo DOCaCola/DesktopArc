@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use arc_proto::v1::agent_event::Body as Event;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SetWindowsHookExW, WH_KEYBOARD_LL,
     WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 use windows::core::PCWSTR;
 
-use crate::Shared;
+use crate::{Shared, priority};
 
 const VK_SHIFT: u32 = 0x10;
 const VK_CONTROL: u32 = 0x11;
@@ -37,8 +38,11 @@ pub fn start(shared: Arc<Shared>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The hook runs on this thread's message loop.
+/// The hook runs on this thread's message loop. Every key the input thread
+/// injects waits until this thread has seen it, so it runs at the input
+/// thread's priority.
 fn run() {
+    priority::raise_thread(THREAD_PRIORITY_HIGHEST);
     let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok().map(|module| HINSTANCE(module.0));
     if let Err(error) = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0) } {
         tracing::warn!(%error, "keyboard hook not installed, the local restore shortcut is off");

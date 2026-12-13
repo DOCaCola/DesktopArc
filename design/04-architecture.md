@@ -151,6 +151,17 @@ Estimates for a LAN at 60 Hz and 2560 × 1440 with hardware encoding and decodin
 
 At 120 Hz on both ends, the two refresh-bound stages shrink to about 4 ms each on average.
 
+### Scheduling priority
+
+A game or a renderer that saturates the CPU or the GPU must not delay capture, encoding, or input injection. The agent raises its own priority at start.
+
+- The process runs in the above-normal CPU priority class. Capture and encode threads run above normal within it. The input injection thread and the thread of the agent's low-level keyboard hook run at the highest thread priority, because each injected key waits until every low-level keyboard hook has seen it.
+- `D3DKMTSetProcessSchedulingPriorityClass` puts the agent's GPU work in the realtime class. On adapters with hardware-accelerated GPU scheduling, which `D3DKMTQueryAdapterInfo` reports in the WDDM 2.7 capabilities, the agent uses the high class, because the realtime class has frozen the desktop with some drivers there.
+- `IDXGIDevice::SetGPUThreadPriority` gives each capture device the highest GPU thread priority.
+- Each streaming thread requests 1 ms timer resolution with `timeBeginPeriod`, so timed waits under a frame rate limit end on time. The agent opts out of power throttling of its timer resolution, which Windows applies to processes without a visible window.
+
+The agent's SYSTEM token holds the privilege to raise scheduling priority, so these calls succeed without further setup.
+
 ### Encoders
 
 The service probes encoders at start for each GPU. The order of preference is NVENC, AMF, Intel VPL, a hardware H.264 encoder exposed through Media Foundation, and OpenH264. The codec for each display comes from the intersection of host encoders and client decoders ([05](05-connectivity-and-protocol.md)). A failing encoder hands over to the next one within the session, and the statistics overlay names the active encoder.
