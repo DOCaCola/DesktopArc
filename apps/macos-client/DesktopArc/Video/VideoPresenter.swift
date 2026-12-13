@@ -9,9 +9,17 @@ import Synchronization
 /// drawable of the video's size, and Core Animation scales the layer to the
 /// place of the video in the view.
 ///
-/// The decoder presents from its own thread. With vertical sync off the
-/// frame reaches the screen without waiting for the next refresh, which
-/// saves up to one refresh interval and may tear.
+/// The decoder hands over frames from its own thread and returns at once,
+/// so neither the decoder nor the session that feeds it ever waits for the
+/// screen. The frame waits in a single slot, and a serial queue draws one
+/// frame at a time. It draws the next frame once the screen showed the
+/// previous one, taking whatever frame the slot holds then. A frame that a
+/// newer one replaces in the slot is never drawn. So at most one frame waits
+/// for the screen, and frames that the screen has no time for give way to
+/// newer ones instead of filling the layer's drawables and delaying every
+/// later frame. With vertical sync off the frame reaches the screen without
+/// waiting for the next refresh, which saves up to one refresh interval and
+/// may tear.
 ///
 /// Frames of an HDR stream carry the PQ or HLG transfer function, which
 /// turns on extended dynamic range for the layer with the matching BT.2100
@@ -35,18 +43,33 @@ final class VideoPresenter: Sendable {
     }
 
     /// What decides the layer's color space, changed from the main thread
-    /// and the decoder's thread.
+    /// and the drawing queue.
     private struct ColorState {
         var matchesColors = true
         var range = DynamicRange.standard
     }
 
-    /// The view sets up the layer on the main thread, and the decoder's thread
+    /// A decoded frame waiting to be drawn.
+    private struct PendingFrame: @unchecked Sendable {
+        let pixelBuffer: CVPixelBuffer
+        let onScreen: @Sendable (CFTimeInterval) -> Void
+    }
+
+    /// The newest decoded frame that waits to be drawn, and whether a drawn
+    /// frame has yet to reach the screen.
+    private struct Slot {
+        var pending: PendingFrame?
+        var drawing = false
+    }
+
+    /// The view sets up the layer on the main thread, and the drawing queue
     /// takes drawables from it, which Core Animation allows from any thread.
     nonisolated(unsafe) let layer: CAMetalLayer
     private let queue: MTLCommandQueue
     nonisolated(unsafe) private let textureCache: CVMetalTextureCache
     private let colorState = Mutex(ColorState())
+    private let slot = Mutex(Slot())
+    private let drawing = DispatchQueue(label: "org.desktoparc.client.video-presenter", qos: .userInteractive)
 
     init() {
         let device = MTLCreateSystemDefaultDevice()!
@@ -101,6 +124,41 @@ final class VideoPresenter: Sendable {
     /// the frame reached the screen. A frame that a newer one replaced before
     /// the screen showed it never calls it.
     func present(_ pixelBuffer: CVPixelBuffer, onScreen: @escaping @Sendable (CFTimeInterval) -> Void) {
+        let startsDrawing = slot.withLock { slot in
+            slot.pending = PendingFrame(pixelBuffer: pixelBuffer, onScreen: onScreen)
+            // A frame on its way to the screen takes this one up once it is there.
+            let idle = !slot.drawing
+            slot.drawing = true
+            return idle
+        }
+        if startsDrawing {
+            drawNext()
+        }
+    }
+
+    /// Draws the frame in the slot on the drawing queue. Called while
+    /// `drawing` is set and the slot holds a frame.
+    private func drawNext() {
+        drawing.async { [self] in
+            draw(slot.withLock { $0.pending.take() }!)
+        }
+    }
+
+    /// The drawn frame reached the screen or will not. The newest frame that
+    /// arrived meanwhile goes next.
+    private func drawingFinished() {
+        let drawsAgain = slot.withLock { slot in
+            slot.drawing = slot.pending != nil
+            return slot.drawing
+        }
+        if drawsAgain {
+            drawNext()
+        }
+    }
+
+    /// Runs on the drawing queue.
+    private func draw(_ frame: PendingFrame) {
+        let pixelBuffer = frame.pixelBuffer
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let size = CGSize(width: width, height: height)
@@ -129,6 +187,7 @@ final class VideoPresenter: Sendable {
               let commandBuffer = queue.makeCommandBuffer(),
               let blit = commandBuffer.makeBlitCommandEncoder()
         else {
+            drawingFinished()
             return
         }
         blit.copy(
@@ -138,10 +197,12 @@ final class VideoPresenter: Sendable {
             destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
         )
         blit.endEncoding()
-        drawable.addPresentedHandler { drawable in
+        let onScreen = frame.onScreen
+        drawable.addPresentedHandler { [self] drawable in
             if drawable.presentedTime > 0 {
                 onScreen(drawable.presentedTime)
             }
+            drawingFinished()
         }
         commandBuffer.present(drawable)
         // The frame's memory stays with the texture until the GPU copied it.
