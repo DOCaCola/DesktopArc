@@ -6,6 +6,7 @@ The macOS client, written in Swift 6 with SwiftUI and AppKit. It links the Rust 
 
 - macOS 15 or later
 - Xcode 26
+- The Metal toolchain for Xcode, which the video scaling shader needs, `xcodebuild -downloadComponent MetalToolchain`
 - Rust through rustup, which installs the toolchain and targets pinned in `rust-toolchain.toml`
 - XcodeGen, `brew install xcodegen`
 
