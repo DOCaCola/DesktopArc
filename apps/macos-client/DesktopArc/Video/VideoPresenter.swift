@@ -40,6 +40,12 @@ struct VideoPlacement: Equatable {
 /// The reports of frames on the screen only feed the statistics, because
 /// they sometimes never come for a visible window.
 ///
+/// With even spacing, each new frame waits for a deadline that keeps the
+/// times between frames on the screen as they were between their captures
+/// on the host. Without it, a stream of 60 frames per second on a 120 Hz
+/// screen shows frames for one, two or three refreshes, depending on how
+/// the network and the decoder moved each frame against the refreshes.
+///
 /// Frames of an HDR stream carry the PQ or HLG transfer function, which
 /// turns on extended dynamic range for the layer with the matching BT.2100
 /// color space, so highlights use the headroom of the Mac's screen.
@@ -72,6 +78,9 @@ final class VideoPresenter: Sendable {
     private struct NewFrame: @unchecked Sendable {
         /// When the host captured it, in seconds on the host's clock.
         let capture: CFTimeInterval
+        /// With even spacing, when it should reach the screen, on the clock
+        /// of `CACurrentMediaTime`.
+        let deadline: CFTimeInterval?
         let onScreen: @Sendable (CFTimeInterval) -> Void
     }
 
@@ -143,6 +152,47 @@ final class VideoPresenter: Sendable {
     /// A frame stays on the screen this long or longer although the host had
     /// new content, the freeze threshold of common remote desktop benchmarks.
     private static let freeze: CFTimeInterval = 0.18
+    /// Drawing a frame into a drawable takes less than this, so the drawing
+    /// queue starts this long before a frame's deadline.
+    private static let drawingTime: CFTimeInterval = 0.002
+
+    /// Deadlines that space new frames on the screen as the host captured
+    /// them. A frame's deadline is its capture time plus a delay that most
+    /// recent frames met, measured from capture on the host to arrival here
+    /// and so including the difference between the two clocks. Frames that
+    /// arrive later go to the screen at once.
+    private struct Playout {
+        /// The delays of the latest frames, oldest first.
+        var delays: [CFTimeInterval] = []
+        /// The delay that sets the deadlines, nil before the first frame.
+        var delay: CFTimeInterval?
+        /// The number of latest frames whose delays count.
+        static let window = 64
+        /// The deadline holds a frame at most this long beyond the median
+        /// delay, so a burst of late frames on the network cannot add more
+        /// latency than one refresh of a 60 Hz screen.
+        static let maxHold: CFTimeInterval = 0.016
+        /// The delay drops only when the latest frames allow a delay shorter
+        /// by more than this. A delay that moved with every frame would show
+        /// frames near a refresh alternately one refresh earlier or later.
+        static let settle: CFTimeInterval = 0.002
+
+        /// Counts a frame captured at `capture` that arrived at `arrival` and
+        /// returns its deadline.
+        mutating func deadline(capture: CFTimeInterval, arrival: CFTimeInterval) -> CFTimeInterval {
+            delays.append(arrival - capture)
+            if delays.count > Self.window {
+                delays.removeFirst()
+            }
+            let sorted = delays.sorted()
+            let met = min(sorted[sorted.count * 9 / 10], sorted[sorted.count / 2] + Self.maxHold)
+            if let current = delay, met <= current, met > current - Self.settle {
+                return capture + current
+            }
+            delay = met
+            return capture + met
+        }
+    }
 
     /// The newest decoded frame that waits to be drawn, whether the queue
     /// draws frames, and where frames go.
@@ -158,6 +208,8 @@ final class VideoPresenter: Sendable {
         /// The newest decoded frame, drawn again when the placement changes.
         var newest: CVPixelBuffer?
         var placement = VideoPlacement(source: CGRect(x: 0, y: 0, width: 1, height: 1), pixelSize: .zero)
+        /// Nil when new frames go to the screen as soon as they arrive.
+        var playout: Playout?
 
         /// Marks frames as being drawn and tells whether the caller starts
         /// the queue. A queue that already draws takes the pending frame up.
@@ -208,6 +260,13 @@ final class VideoPresenter: Sendable {
         set { layer.displaySyncEnabled = newValue }
     }
 
+    /// On, new frames wait for deadlines that space them on the screen as
+    /// the host captured them, which holds them up to 16 ms longer.
+    var spacesFramesEvenly: Bool {
+        get { slot.withLock { $0.playout != nil } }
+        set { slot.withLock { $0.playout = newValue ? Playout() : nil } }
+    }
+
     /// On, Core Animation converts the frames from Rec. 709 to the color
     /// space of the Mac's screen. Off, the screen shows the host's pixel
     /// values unchanged, for a host that manages color for this screen
@@ -245,6 +304,7 @@ final class VideoPresenter: Sendable {
         capture: CFTimeInterval,
         onScreen: @escaping @Sendable (CFTimeInterval) -> Void
     ) {
+        let arrival = CACurrentMediaTime()
         startDrawing { slot in
             if slot.pending?.new != nil {
                 slot.delivery.replaced += 1
@@ -252,7 +312,11 @@ final class VideoPresenter: Sendable {
             if slot.firstArrival == nil {
                 slot.firstArrival = capture
             }
-            slot.pending = PendingFrame(pixelBuffer: pixelBuffer, new: NewFrame(capture: capture, onScreen: onScreen))
+            let deadline = slot.playout?.deadline(capture: capture, arrival: arrival)
+            slot.pending = PendingFrame(
+                pixelBuffer: pixelBuffer,
+                new: NewFrame(capture: capture, deadline: deadline, onScreen: onScreen)
+            )
             slot.newest = pixelBuffer
             return true
         }
@@ -354,7 +418,8 @@ final class VideoPresenter: Sendable {
         }
     }
 
-    /// Runs on the drawing queue. Waits for a free drawable, which Core
+    /// Runs on the drawing queue. Waits until shortly before the frame's
+    /// deadline, if it has one, and then for a free drawable, which Core
     /// Animation returns once the screen shows the next one, or after a
     /// second without one.
     private func draw(_ taken: TakenFrame) {
@@ -387,6 +452,13 @@ final class VideoPresenter: Sendable {
         CVMetalTextureCacheCreateTextureFromImage(
             kCFAllocatorDefault, textureCache, pixelBuffer, nil, pixelFormat, width, height, 0, &cvTexture
         )
+        let deadline = taken.frame.new?.deadline
+        if let deadline {
+            let wait = deadline - Self.drawingTime - CACurrentMediaTime()
+            if wait > 0 {
+                Thread.sleep(forTimeInterval: wait)
+            }
+        }
         guard let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture),
               let drawable = layer.nextDrawable(),
               let commandBuffer = queue.makeCommandBuffer()
@@ -411,7 +483,11 @@ final class VideoPresenter: Sendable {
         drawable.addPresentedHandler { [self] drawable in
             drawingFinished(taken, presented: drawable.presentedTime > 0 ? drawable.presentedTime : nil)
         }
-        commandBuffer.present(drawable)
+        if let deadline {
+            commandBuffer.present(drawable, atTime: deadline)
+        } else {
+            commandBuffer.present(drawable)
+        }
         // The frame's memory stays with the texture until the GPU copied it.
         nonisolated(unsafe) let frameTexture = cvTexture
         commandBuffer.addCompletedHandler { _ in
