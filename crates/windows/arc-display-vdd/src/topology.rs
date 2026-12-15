@@ -400,18 +400,45 @@ pub fn apply_virtual_only(vdd_fragment: &str, layouts: &[VirtualLayout]) -> Resu
         None,
         SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_VIRTUAL_MODE_AWARE,
     )?;
+    let targets: Vec<(LUID, u32)> = chosen.iter().map(|path| (path.targetInfo.adapterId, path.targetInfo.id)).collect();
+    set_virtual_modes(vdd_fragment, &targets, layouts)
+}
 
-    // Sizes, positions, and refresh rates go through the same calls, since
-    // the GDI mode calls would bring back the monitors that the GDI settings
-    // still list as attached. Each source gets its size and position, the
-    // one at the origin becomes primary, and Windows picks the target timing
-    // for the size at the requested refresh rate from VDD's mode list.
+/// Changes the modes of the active virtual monitors, in the order of the
+/// active VDD paths, while the adapter keeps running. Only the active paths
+/// go to Windows, so the physical monitors stay dark.
+pub fn resize_virtual(vdd_fragment: &str, layouts: &[VirtualLayout]) -> Result<Vec<Monitor>, DisplayError> {
+    let active = query(QDC_ONLY_ACTIVE_PATHS)?;
+    let targets: Vec<(LUID, u32)> = active
+        .paths
+        .iter()
+        .filter(|path| is_vdd_adapter(path.targetInfo.adapterId, Some(vdd_fragment)))
+        .map(|path| (path.targetInfo.adapterId, path.targetInfo.id))
+        .take(layouts.len())
+        .collect();
+    if targets.len() < layouts.len() {
+        return Err(DisplayError::MonitorsMissing(layouts.len() - targets.len()));
+    }
+    set_virtual_modes(vdd_fragment, &targets, layouts)
+}
+
+/// Gives the active virtual monitor on each target its layout. Sizes,
+/// positions, and refresh rates go through the display configuration calls,
+/// since the GDI mode calls would bring back the monitors that the GDI
+/// settings still list as attached. Each source gets its size and position,
+/// the one at the origin becomes primary, and Windows picks the target
+/// timing for the size at the requested refresh rate from VDD's mode list.
+fn set_virtual_modes(
+    vdd_fragment: &str,
+    targets: &[(LUID, u32)],
+    layouts: &[VirtualLayout],
+) -> Result<Vec<Monitor>, DisplayError> {
     let mut active = query(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)?;
     let origin = layouts.first().map_or((0, 0), |first| (first.x, first.y));
-    for (requested, layout) in chosen.iter().zip(layouts) {
-        let Some(path) = active.paths.iter_mut().find(|path| {
-            path.targetInfo.adapterId == requested.targetInfo.adapterId && path.targetInfo.id == requested.targetInfo.id
-        }) else {
+    for (&(adapter, target), layout) in targets.iter().zip(layouts) {
+        let Some(path) =
+            active.paths.iter_mut().find(|path| path.targetInfo.adapterId == adapter && path.targetInfo.id == target)
+        else {
             return Err(DisplayError::TopologyReverted(layouts.len()));
         };
         let source_mode = (unsafe { path.sourceInfo.Anonymous.modeInfoIdx } >> 16) as usize;

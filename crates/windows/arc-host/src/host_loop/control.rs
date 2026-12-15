@@ -711,6 +711,8 @@ impl HostLoop {
         match &mut session.flow {
             Flow::StartingStreams(started) => started.clear(),
             Flow::Streaming => {}
+            // The new agent instance opens the displays at the modes they have.
+            Flow::ResizingDisplay => session.flow = Flow::Streaming,
             Flow::Idle => return,
             Flow::SavingTopology(..) | Flow::ApplyingTopology | Flow::ListingMonitors(_) => {
                 session.flow = Flow::Idle;
@@ -722,6 +724,7 @@ impl HostLoop {
             }
         }
         self.restart_streams();
+        self.apply_pending_fit();
     }
 
     pub(super) fn agent_event(&mut self, event: Event) {
@@ -777,7 +780,7 @@ impl HostLoop {
         let display_lost = display_error
             && match flow {
                 Some(Flow::StartingStreams(_)) => virtual_mode,
-                Some(Flow::Streaming) => true,
+                Some(Flow::Streaming | Flow::ResizingDisplay) => true,
                 _ => false,
             };
         if !display_lost {

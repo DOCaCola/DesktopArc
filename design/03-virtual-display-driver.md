@@ -93,7 +93,7 @@ The mode list is fixed per adapter initialization and capped at 100 entries, so 
 | Fixed layouts the user saved | The saved refresh rate | Fixed displays |
 | Common sizes from 1280 × 720 to 3840 × 2160 | 60 Hz and each client screen's refresh rate | Resizing during the session |
 
-When the client window is resized, the client asks for the fitting mode, and the host switches to the largest catalog mode that fits the window at the same refresh rate. `SetDisplayConfig` applies that mode without reinitializing the adapter, and the client scales the remaining difference. Writing the exact size and reinitializing the adapter stays an explicit user action, because it moves windows on the host. Spike S0 measures how disruptive that is.
+When the client window is resized, the client asks for the fitting mode, and the host switches to the largest catalog mode that fits the window at the same refresh rate. `SetDisplayConfig` applies that mode to the active paths only, so the adapter keeps running and the physical monitors stay dark. The stream keeps its transport, track, and codec. Desktop Duplication loses access at the mode change, and the agent opens the display again at the new size with a new encoder and a keyframe. The client scales the remaining difference. When no catalog mode fits, the session streams no single virtual display, or the fitting mode already runs, the display keeps its mode and the host answers with the current display status. Writing the exact size and reinitializing the adapter stays an explicit user action, because it moves windows on the host. Spike S0 measures how disruptive that is.
 
 ## Render GPU and hybrid systems
 
