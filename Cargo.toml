@@ -163,6 +163,11 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+# str0m comes from our fork, which carries changes on their way upstream.
+# Its desktoparc branch is upstream main plus those changes.
+[patch.crates-io]
+str0m = { git = "https://github.com/DOCaCola/str0m", rev = "e4f54827b22aa938982c42665ebbb599bee68d51" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

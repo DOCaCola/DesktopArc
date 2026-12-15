@@ -1698,8 +1698,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "is"
 version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04258fe9dc0a6452010c36db2fd2bb63ab98554aaaac46bd9daa3696ccbfbc00"
+source = "git+https://github.com/DOCaCola/str0m?rev=e4f54827b22aa938982c42665ebbb599bee68d51#e4f54827b22aa938982c42665ebbb599bee68d51"
 dependencies = [
  "crc",
  "serde",
@@ -2816,14 +2815,13 @@ dependencies = [
 
 [[package]]
 name = "sctp-proto"
-version = "0.10.9"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f052184dccaad4d50eaf4f748a9c732da07a9adbdce584128747fe588009622"
+checksum = "3a1c9e22bf34eb861a63efbfedc352ec067e388658681750c458818797feee30"
 dependencies = [
  "bytes",
  "crc",
  "log",
- "rand 0.9.5",
  "rustc-hash",
  "slab",
  "thiserror 2.0.21",
@@ -3138,15 +3136,14 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "str0m"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83d8ae460e1e5b327b60abc80ac8ef9c97f0ed8148d92df4c6e1294d9b8a58e0"
+source = "git+https://github.com/DOCaCola/str0m?rev=e4f54827b22aa938982c42665ebbb599bee68d51#e4f54827b22aa938982c42665ebbb599bee68d51"
 dependencies = [
  "arrayvec",
  "base64ct",
  "combine",
  "dimpl",
- "fastrand",
  "is",
+ "memchr",
  "sctp-proto",
  "serde",
  "str0m-apple-crypto",
@@ -3160,8 +3157,7 @@ dependencies = [
 [[package]]
 name = "str0m-apple-crypto"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45f06db67d575095d9c87d152e8b45c85e13ab4a21e2132e494d294eaa11bad4"
+source = "git+https://github.com/DOCaCola/str0m?rev=e4f54827b22aa938982c42665ebbb599bee68d51#e4f54827b22aa938982c42665ebbb599bee68d51"
 dependencies = [
  "core-foundation",
  "der 0.8.3",
@@ -3181,12 +3177,10 @@ dependencies = [
 [[package]]
 name = "str0m-proto"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6a9a46a0f013add7a1d0d53d9bc92c85c1ac95243140fe0d073fb6e57c99b63"
+source = "git+https://github.com/DOCaCola/str0m?rev=e4f54827b22aa938982c42665ebbb599bee68d51#e4f54827b22aa938982c42665ebbb599bee68d51"
 dependencies = [
  "base64ct",
  "dimpl",
- "fastrand",
  "serde",
  "subtle",
  "time",
@@ -3195,8 +3189,7 @@ dependencies = [
 [[package]]
 name = "str0m-wincrypto"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f8c61998828be8dd31e00601df220b4eff97839e5027ad2a52929d1501bdae5"
+source = "git+https://github.com/DOCaCola/str0m?rev=e4f54827b22aa938982c42665ebbb599bee68d51#e4f54827b22aa938982c42665ebbb599bee68d51"
 dependencies = [
  "dimpl",
  "str0m-proto",
@@ -3315,7 +3308,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
