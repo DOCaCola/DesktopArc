@@ -99,6 +99,10 @@ struct DisplaySettings: Codable, Hashable {
     var usesRetinaResolution: Bool?
     /// The virtual display's refresh rate in hertz, nil for the rate of the Mac screen the window is on.
     var refreshRate: Int?
+    /// A virtual display that matches the window follows the window's size
+    /// during the session. Off, the window's size at the start of the
+    /// session stays, and the picture scales to the window. Nil means on.
+    var updatesResolutionOnResize: Bool?
     /// The host keeps the virtual display and its monitors dark after the
     /// session ends. Nil, as in computers saved before the setting, is off.
     var keepsVirtualDisplay: Bool?
@@ -107,6 +111,12 @@ struct DisplaySettings: Codable, Hashable {
 
     static let scales = [100, 125, 150, 175, 200, 225, 250, 300]
     static let refreshRates = [30, 60, 75, 90, 120, 144, 165, 240]
+
+    /// The virtual display matches the window but keeps the size it got at
+    /// the start of the session.
+    var keepsSessionResolution: Bool {
+        resolution == .matchWindow && updatesResolutionOnResize == false
+    }
 
     /// Removes a preset, and a size that used it goes back to Match Window.
     mutating func removePreset(_ preset: DisplayPreset) {
@@ -143,6 +153,9 @@ struct DisplaySettingsPickers: View {
             }
         }
         .disabled(settings.mode != .virtualDisplay)
+        Toggle("Update Session Resolution on Resize", isOn: updatesResolutionOnResize)
+            .disabled(settings.mode != .virtualDisplay || settings.resolution != .matchWindow)
+            .help("The virtual display takes the window's new size after you resize the window or move it to another screen. Turned off, it keeps the size the window had when the session started, and the picture scales to the window.")
         Toggle("Retina Resolution", isOn: usesRetinaResolution)
             .disabled(settings.mode != .virtualDisplay || !settings.resolution.isMatched)
             .help("A virtual display that matches the window or a screen gets this Mac's full pixel resolution in HiDPI mode, with the desktop scale doubled on a Retina screen. Turned off, it gets one pixel per point, which looks less sharp and needs less bandwidth.")
@@ -160,6 +173,13 @@ struct DisplaySettingsPickers: View {
         Binding(
             get: { settings.usesRetinaResolution ?? true },
             set: { settings.usesRetinaResolution = $0 }
+        )
+    }
+
+    private var updatesResolutionOnResize: Binding<Bool> {
+        Binding(
+            get: { settings.updatesResolutionOnResize ?? true },
+            set: { settings.updatesResolutionOnResize = $0 }
         )
     }
 
