@@ -9,7 +9,8 @@
 //! then gets a renegotiation that adds a video track for each display that
 //! has none yet on its connection. The lead client decides the displays,
 //! and the other clients of a shared session get the displays that run,
-//! design document 18.
+//! design document 18. A window resize changes the running virtual
+//! display's mode while its stream and tracks keep running.
 
 use std::collections::HashMap;
 
@@ -19,8 +20,8 @@ use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::control_message::Body;
 use arc_proto::v1::{
     ApplyTopology, ClientScreen, CodecCapability, DisplayMode, DisplayRequest, DisplayStatus, EncoderSettings,
-    ErrorCode, HostMonitor, RequestKeyframe, StartStream, StreamStarted, StreamTarget, StreamedDisplay,
-    TopologyApplied, VirtualDisplayAbsence, VirtualDisplaySizing, VirtualDisplaySpec,
+    ErrorCode, HostMonitor, RequestKeyframe, ResizeVirtualDisplays, StartStream, StreamStarted, StreamTarget,
+    StreamedDisplay, TopologyApplied, VirtualDisplayAbsence, VirtualDisplaySizing, VirtualDisplaySpec,
 };
 use arc_session::catalog;
 use arc_session::codec;
@@ -79,12 +80,17 @@ impl HostLoop {
             self.send_error(id, ErrorCode::AgentUnavailable, "the host agent is not running");
             return;
         }
+        if request.fit_running_modes {
+            self.fit_virtual(request);
+            return;
+        }
         let mode = DisplayMode::try_from(request.mode).unwrap_or(DisplayMode::Unspecified);
         if session.flow.busy() {
             self.send_error(id, ErrorCode::InvalidMessage, "a display change is in progress");
             return;
         }
         session.request = Some(request.clone());
+        session.pending_fit = None;
         if let Some(client) = session.client_mut(id) {
             client.wants_video = true;
         }
@@ -110,8 +116,84 @@ impl HostLoop {
         };
         client.wants_video = true;
         tracing::info!(client = id, "a client joins the running displays");
-        if matches!(session.flow, Flow::Streaming) {
+        if session.flow.streams() {
             self.negotiate(id);
+        }
+    }
+
+    /// The lead client's window changed size. A running virtual display
+    /// takes the largest mode of the running catalog that fits, while the
+    /// adapter, the stream, and its track keep running. Otherwise the display
+    /// keeps its mode, and the display status tells the client the size it
+    /// scales. A size that arrives during a display change waits for its end.
+    fn fit_virtual(&mut self, request: DisplayRequest) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.flow.busy() {
+            session.pending_fit = Some(request);
+            return;
+        }
+        session.pending_fit = None;
+        let Some(specs) = self.fitted_specs(&request) else {
+            self.send_display_status();
+            return;
+        };
+        tracing::info!(displays = ?specs, "the virtual display changes its mode");
+        if let Some(session) = self.session.as_mut() {
+            session.request = Some(request);
+            session.flow = Flow::ResizingDisplay;
+        }
+        self.agent.send(Command::ResizeVirtualDisplays(ResizeVirtualDisplays { virtual_displays: specs }));
+    }
+
+    /// The running catalog's mode for the request while the session streams
+    /// one virtual display only, or `None` when no mode fits or the fitting
+    /// mode already runs.
+    fn fitted_specs(&self, request: &DisplayRequest) -> Option<Vec<VirtualDisplaySpec>> {
+        let session = self.session.as_ref()?;
+        let streams_virtual = request.mode == DisplayMode::VirtualDisplaysOnly as i32
+            && session.mode == DisplayMode::VirtualDisplaysOnly
+            && matches!(session.flow, Flow::Streaming)
+            && self.restoring.is_none();
+        if !streams_virtual {
+            return None;
+        }
+        let specs = self.vdd.as_ref()?.fit(&virtual_specs(request, &self.lead_screens())?)?;
+        let already_running = session.targets.len() == specs.len()
+            && session.targets.iter().zip(&specs).all(|(target, spec)| {
+                self.monitors.iter().any(|monitor| {
+                    monitor.device_name == target.device_name
+                        && monitor.width_px == spec.width_px
+                        && monitor.height_px == spec.height_px
+                        && (monitor.refresh_mhz + 500) / 1000 == (spec.refresh_mhz + 500) / 1000
+                })
+            });
+        (!already_running).then_some(specs)
+    }
+
+    /// The agent changed the virtual display's mode, or kept it when Windows
+    /// refused. The stream announces the new size as it opens the display
+    /// again, and a window size that arrived meanwhile applies next.
+    fn display_resized(&mut self, resized: &[StreamTarget]) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        for target in &mut session.targets {
+            if let Some(size) = resized.iter().find(|resized| resized.device_name == target.device_name) {
+                target.width_px = size.width_px;
+                target.height_px = size.height_px;
+            }
+        }
+        session.flow = Flow::Streaming;
+        self.send_display_status();
+        self.apply_pending_fit();
+    }
+
+    /// Applies the window size that arrived while the displays changed.
+    pub(super) fn apply_pending_fit(&mut self) {
+        if let Some(request) = self.session.as_mut().and_then(|session| session.pending_fit.take()) {
+            self.fit_virtual(request);
         }
     }
 
@@ -212,10 +294,6 @@ impl HostLoop {
             );
             return;
         };
-        let specs = match &self.vdd {
-            Some(running) if request.fit_running_modes => running.fit(&specs).unwrap_or(specs),
-            _ => specs,
-        };
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -277,6 +355,7 @@ impl HostLoop {
         self.monitors = applied.monitors;
         match self.take_flow() {
             Some(Flow::ApplyingTopology) => self.start_streams(applied.targets),
+            Some(Flow::ResizingDisplay) => self.display_resized(&applied.targets),
             Some(flow) => self.set_flow(flow),
             None => {
                 self.restore_at.get_or_insert_with(std::time::Instant::now);
@@ -469,8 +548,8 @@ impl HostLoop {
                 list.len() >= session.targets.len()
             }
             // The agent opened the display again, for example after the
-            // input desktop changed, possibly with another encoder.
-            Flow::Streaming => {
+            // input desktop or its mode changed, possibly with another encoder.
+            Flow::Streaming | Flow::ResizingDisplay => {
                 if let Some(streamed) = session.streamed.iter_mut().find(|streamed| streamed.display == started.display)
                 {
                     streamed.codec = started.codec;
@@ -558,6 +637,7 @@ impl HostLoop {
         }
         self.apply_pauses();
         self.apply_bitrates();
+        self.apply_pending_fit();
     }
 
     /// Adds video tracks for the displays without one on the client's
@@ -572,7 +652,7 @@ impl HostLoop {
         let Some(client) = session.clients.iter_mut().find(|client| client.id == id) else {
             return;
         };
-        if client.offer.is_some() || !matches!(session.flow, Flow::Streaming) {
+        if client.offer.is_some() || !session.flow.streams() {
             return;
         }
         if !decodes_stream(client, &session.streamed) {

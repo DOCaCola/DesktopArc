@@ -107,12 +107,21 @@ enum Flow {
     /// The agent streams, and each client that asked for the displays
     /// negotiates its tracks.
     Streaming,
+    /// The agent changes the running virtual displays' modes while the
+    /// streams and their tracks keep running.
+    ResizingDisplay,
 }
 
 impl Flow {
     /// A display change is under way, so a new request has to wait.
     fn busy(&self) -> bool {
         !matches!(self, Flow::Idle | Flow::Streaming)
+    }
+
+    /// The streamed displays and their tracks stay as they are, so clients
+    /// can negotiate them.
+    fn streams(&self) -> bool {
+        matches!(self, Flow::Streaming | Flow::ResizingDisplay)
     }
 }
 
@@ -208,6 +217,8 @@ struct Session {
     /// Encoder target of each display.
     display_kbps: u32,
     request: Option<DisplayRequest>,
+    /// The latest window size that arrived while the displays changed.
+    pending_fit: Option<DisplayRequest>,
     mode: DisplayMode,
     flow: Flow,
     targets: Vec<StreamTarget>,
@@ -234,6 +245,7 @@ impl Session {
             clients: Vec::new(),
             display_kbps: 0,
             request: None,
+            pending_fit: None,
             mode: DisplayMode::Unspecified,
             flow: Flow::Idle,
             targets: Vec::new(),

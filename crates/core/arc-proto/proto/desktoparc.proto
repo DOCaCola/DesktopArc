@@ -287,10 +287,11 @@ message DisplayRequest {
   // A resize of a running virtual display, such as a client window that
   // changed size. A request with one virtual display then takes the largest
   // mode of the running mode catalog that fits within the requested size at
-  // its refresh rate, so the host changes the mode without restarting the
-  // virtual display adapter, and the client scales the remaining difference.
-  // Without it, or when no running mode fits, the host restarts the adapter
-  // with the exact sizes, which moves windows on the host, design document 03.
+  // its refresh rate. The host changes the mode while the adapter, the
+  // stream, and its track keep running, and the client scales the remaining
+  // difference. When the session streams no single virtual display, no
+  // running mode fits, or the mode already runs, the display keeps its mode
+  // and the host answers with the display status, design document 03.
   bool fit_running_modes = 6;
 }
 
@@ -978,6 +979,15 @@ message ApplyTopology {
   string restore_file = 4;
 }
 
+// Changes the modes of the running virtual displays while the adapter and
+// the streams keep running, design document 03. The agent answers with
+// TopologyApplied, which lists the unchanged monitors when Windows refused
+// the modes.
+message ResizeVirtualDisplays {
+  // In the order of the virtual monitors.
+  repeated VirtualDisplaySpec virtual_displays = 1;
+}
+
 message StartStream {
   repeated StreamTarget targets = 1;
   EncoderSettings encoder = 2;
@@ -1066,6 +1076,7 @@ message AgentCommand {
     QualityPreference quality_preference = 26;
     // The list of files the host user copied, for the agent's clipboard offer.
     ClipboardFileList clipboard_file_list = 27;
+    ResizeVirtualDisplays resize_virtual_displays = 28;
   }
 }
 

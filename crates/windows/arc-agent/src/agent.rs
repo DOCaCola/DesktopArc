@@ -8,14 +8,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arc_display_vdd::Monitor;
 use arc_display_vdd::device::VddDevice;
 use arc_display_vdd::topology::{self, VirtualLayout};
 use arc_proto::framing::read_message;
 use arc_proto::v1::agent_command::Body as Command;
 use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::{
-    AgentCommand, AgentReady, ApplyTopology, CodecCapability, DisplayMode, ErrorCode, QualityPreference, StartAudio,
-    StartMicrophone, StartStream, StreamTarget, TopologyApplied,
+    AgentCommand, AgentReady, ApplyTopology, CodecCapability, DisplayMode, ErrorCode, QualityPreference,
+    ResizeVirtualDisplays, StartAudio, StartMicrophone, StartStream, StreamTarget, TopologyApplied, VirtualDisplaySpec,
 };
 use crossbeam_channel::Sender;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -125,6 +126,7 @@ impl Agent {
         match command {
             Command::SaveTopology(path) => self.save_topology(&path),
             Command::ApplyTopology(apply) => self.apply_topology(apply),
+            Command::ResizeVirtualDisplays(resize) => self.resize_virtual_displays(resize),
             Command::RestoreTopology(path) => self.restore_topology(&path),
             Command::StartStream(start) => self.start_stream(start),
             Command::StopStream(_) => self.stop_streams(),
@@ -211,18 +213,7 @@ impl Agent {
         }
         let fragment = VddDevice { instance_id: apply.vdd_instance_id }.adapter_path_fragment();
         *self.shared.vdd_fragment.lock().expect("VDD fragment lock") = Some(fragment.clone());
-        let layouts: Vec<VirtualLayout> = apply
-            .virtual_displays
-            .iter()
-            .map(|spec| VirtualLayout {
-                width: spec.width_px,
-                height: spec.height_px,
-                refresh_mhz: spec.refresh_mhz,
-                scale_percent: spec.scale_percent,
-                x: spec.x,
-                y: spec.y,
-            })
-            .collect();
+        let layouts = virtual_layouts(&apply.virtual_displays);
         let applied = topology::wait_for_virtual_targets(&fragment, layouts.len(), VIRTUAL_MONITOR_TIMEOUT)
             .and_then(|()| topology::apply_virtual_only(&fragment, &layouts));
         let monitors = match applied {
@@ -232,21 +223,43 @@ impl Agent {
                 return;
             }
         };
-        let targets = monitors
+        self.shared.events.send(Event::TopologyApplied(TopologyApplied {
+            monitors: monitors::to_host(&monitors),
+            targets: virtual_targets(&monitors),
+        }));
+    }
+
+    /// Changes the running virtual monitors' modes. Each stream thread loses
+    /// Desktop Duplication's access, opens its monitor again at the new size
+    /// with a new encoder, and announces the size. The injector gets the new
+    /// rectangles. When Windows refuses the modes, the answer lists the
+    /// unchanged monitors.
+    fn resize_virtual_displays(&self, resize: ResizeVirtualDisplays) {
+        let Some(fragment) = self.shared.vdd_fragment.lock().expect("VDD fragment lock").clone() else {
+            self.shared.events.error(ErrorCode::DisplayUnavailable, 0, "the agent knows no virtual display adapter");
+            return;
+        };
+        if let Err(error) = topology::resize_virtual(&fragment, &virtual_layouts(&resize.virtual_displays)) {
+            tracing::warn!(%error, "the virtual displays keep their modes");
+        }
+        let monitors = match monitors::current(&self.shared) {
+            Ok(monitors) => monitors,
+            Err(error) => {
+                self.shared.events.error(ErrorCode::DisplayUnavailable, 0, format!("monitor list failed: {error}"));
+                return;
+            }
+        };
+        let rects = monitors
             .iter()
             .filter(|monitor| monitor.is_virtual)
-            .enumerate()
-            .map(|(display, monitor)| StreamTarget {
-                display: display as u32,
-                device_name: monitor.device_name.clone(),
-                width_px: monitor.width,
-                height_px: monitor.height,
-                is_virtual: true,
-            })
+            .zip(0..)
+            .map(|(monitor, display)| (display, monitors::rect(monitor)))
             .collect();
-        self.shared
-            .events
-            .send(Event::TopologyApplied(TopologyApplied { monitors: monitors::to_host(&monitors), targets }));
+        self.send_input(InputCommand::Displays(rects));
+        self.shared.events.send(Event::TopologyApplied(TopologyApplied {
+            monitors: monitors::to_host(&monitors),
+            targets: virtual_targets(&monitors),
+        }));
     }
 
     fn restore_topology(&mut self, path: &str) {
@@ -332,4 +345,34 @@ impl Agent {
         self.microphone = None;
         self.microphone = Some(MicrophonePlayback::start(start.endpoint_id));
     }
+}
+
+fn virtual_layouts(specs: &[VirtualDisplaySpec]) -> Vec<VirtualLayout> {
+    specs
+        .iter()
+        .map(|spec| VirtualLayout {
+            width: spec.width_px,
+            height: spec.height_px,
+            refresh_mhz: spec.refresh_mhz,
+            scale_percent: spec.scale_percent,
+            x: spec.x,
+            y: spec.y,
+        })
+        .collect()
+}
+
+/// The virtual monitors as stream targets, numbered in their order.
+fn virtual_targets(monitors: &[Monitor]) -> Vec<StreamTarget> {
+    monitors
+        .iter()
+        .filter(|monitor| monitor.is_virtual)
+        .zip(0..)
+        .map(|(monitor, display)| StreamTarget {
+            display,
+            device_name: monitor.device_name.clone(),
+            width_px: monitor.width,
+            height_px: monitor.height,
+            is_virtual: true,
+        })
+        .collect()
 }
