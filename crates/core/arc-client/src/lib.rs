@@ -585,6 +585,11 @@ pub struct StreamedDisplayInfo {
     pub color_format: ColorFormat,
     /// The stream carries HDR video with the PQ transfer function and BT.2020 primaries.
     pub hdr: bool,
+    /// An app on the host, such as a game, set the display's mode. The host
+    /// keeps that mode through window resizes until the app gives it back.
+    pub resolution_set_by_app: bool,
+    /// The app that set the mode, empty when the host cannot tell.
+    pub resolution_app_name: String,
 }
 
 /// Why the host refused a sign-in, design document 06. Locked, disabled,

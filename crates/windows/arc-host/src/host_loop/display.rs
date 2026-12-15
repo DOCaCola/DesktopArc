@@ -621,6 +621,8 @@ impl HostLoop {
                 chroma: started.chroma,
                 bit_depth: started.bit_depth,
                 hdr: started.hdr,
+                resolution_set_by_app: false,
+                resolution_app_name: String::new(),
             })
             .collect();
         // The agent reports the displays as they start, and clients get them in display order.

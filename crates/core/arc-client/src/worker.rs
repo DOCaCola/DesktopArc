@@ -1582,5 +1582,7 @@ fn streamed_info(streamed: StreamedDisplay) -> StreamedDisplayInfo {
         encoder: streamed.encoder_name,
         color_format,
         hdr: streamed.hdr,
+        resolution_set_by_app: streamed.resolution_set_by_app,
+        resolution_app_name: streamed.resolution_app_name,
     }
 }

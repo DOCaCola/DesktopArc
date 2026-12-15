@@ -314,6 +314,13 @@ message StreamedDisplay {
   // The HostMonitor.index of the monitor this display shows, in
   // DisplayStatus.monitors.
   uint32 monitor_index = 12;
+  // An app on the host, such as a game, set this display's mode after the
+  // host applied its own. Requests with fit_running_modes leave the mode
+  // alone while this is set, and the client scales the video to its window.
+  // The host clears it when the display runs the mode the host applied again.
+  bool resolution_set_by_app = 13;
+  // The name of the app that set the mode, when the host can tell.
+  string resolution_app_name = 14;
 }
 
 message DisplayStatus {
