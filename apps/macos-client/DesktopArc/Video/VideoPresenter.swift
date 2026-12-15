@@ -24,15 +24,21 @@ struct VideoPlacement: Equatable {
 ///
 /// The decoder hands over frames from its own thread and returns at once,
 /// so neither the decoder nor the session that feeds it ever waits for the
-/// screen. The frame waits in a single slot, and a serial queue draws one
-/// frame at a time. It draws the next frame once the screen showed the
-/// previous one, taking whatever frame the slot holds then. A frame that a
-/// newer one replaces in the slot is never drawn. So at most one frame waits
-/// for the screen, and frames that the screen has no time for give way to
-/// newer ones instead of filling the layer's drawables and delaying every
-/// later frame. With vertical sync off the frame reaches the screen without
-/// waiting for the next refresh, which saves up to one refresh interval and
-/// may tear.
+/// screen. The frame waits in a single slot, and a serial queue draws the
+/// frame in the slot as soon as the layer has a free drawable. A frame that
+/// a newer one replaces in the slot is never drawn. The layer has two
+/// drawables, one on the screen and one on its way there, so frames that
+/// the screen has no time for give way to newer ones instead of queueing
+/// in Core Animation and delaying every later frame. With three drawables
+/// a stream of 120 frames per second reached a 120 Hz screen about 10 ms
+/// later. Drawing at a display link's refresh callbacks added another
+/// 10 ms, and drawing only after Core Animation reported the previous
+/// frame on the screen showed about 40 of the 120 frames. With vertical
+/// sync off the frame reaches the screen without waiting for the next
+/// refresh, which may tear.
+///
+/// The reports of frames on the screen only feed the statistics, because
+/// they sometimes never come for a visible window.
 ///
 /// Frames of an HDR stream carry the PQ or HLG transfer function, which
 /// turns on extended dynamic range for the layer with the matching BT.2100
@@ -62,25 +68,98 @@ final class VideoPresenter: Sendable {
         var range = DynamicRange.standard
     }
 
-    /// A frame waiting to be drawn. A frame drawn again for a new placement
-    /// reports no time on screen.
-    private struct PendingFrame: @unchecked Sendable {
-        let pixelBuffer: CVPixelBuffer
-        let onScreen: (@Sendable (CFTimeInterval) -> Void)?
+    /// A new frame from the host, as opposed to one drawn again.
+    private struct NewFrame: @unchecked Sendable {
+        /// When the host captured it, in seconds on the host's clock.
+        let capture: CFTimeInterval
+        let onScreen: @Sendable (CFTimeInterval) -> Void
     }
 
-    /// The newest decoded frame that waits to be drawn, whether a drawn
-    /// frame has yet to reach the screen, and where frames go.
+    /// A frame waiting to be drawn. A frame drawn again for a new placement
+    /// has no `new` part and reports no time on screen.
+    private struct PendingFrame: @unchecked Sendable {
+        let pixelBuffer: CVPixelBuffer
+        let new: NewFrame?
+    }
+
+    /// A frame taken from the slot to be drawn.
+    private struct TakenFrame: @unchecked Sendable {
+        let frame: PendingFrame
+        /// For a new frame, the capture time of the first new frame that
+        /// arrived since the last new frame was taken.
+        let firstArrival: CFTimeInterval?
+        let placement: VideoPlacement
+    }
+
+    /// When a new frame reached the screen and when the host captured it.
+    private struct ShownFrame {
+        let presented: CFTimeInterval
+        let capture: CFTimeInterval
+    }
+
+    /// How new frames reached the screen since the last report.
+    ///
+    /// The host sends nothing while its screen stays the same, so a gap
+    /// between two frames on the screen only counts when the host captured
+    /// new content within `motion` after the earlier frame. Frames that a
+    /// newer one replaced count as such content. Frames lost on the network
+    /// look like an idle host, because the first one to arrive was captured
+    /// late.
+    private struct Delivery {
+        var shown = 0
+        /// New frames that a newer one replaced before they were drawn.
+        var replaced = 0
+        /// New frames that Core Animation discarded without showing them,
+        /// or that found no drawable.
+        var notShown = 0
+        /// Times between two frames on the screen while the host had new
+        /// content.
+        var gaps: [CFTimeInterval] = []
+        /// For the same frames, how much longer each gap was than the time
+        /// from the earlier frame's capture to the capture of the first new
+        /// frame after it.
+        var delays: [CFTimeInterval] = []
+    }
+
+    /// How new frames reached the screen since the last report.
+    struct Presentation {
+        var shown = 0
+        var replaced = 0
+        var notShown = 0
+        /// Median and 99th percentile of the times between frames on the
+        /// screen while the host had new content, nil without two such gaps.
+        var gaps: (median: CFTimeInterval, p99: CFTimeInterval)?
+        /// Such gaps of `freeze` or longer.
+        var freezes = 0
+        /// Screen refreshes that showed an older frame although the host's
+        /// capture times called for a newer one.
+        var missedRefreshes = 0
+    }
+
+    /// The host captured new content within this time after the frame on the
+    /// screen, so the screen should have changed about as quickly.
+    private static let motion: CFTimeInterval = 0.1
+    /// A frame stays on the screen this long or longer although the host had
+    /// new content, the freeze threshold of common remote desktop benchmarks.
+    private static let freeze: CFTimeInterval = 0.18
+
+    /// The newest decoded frame that waits to be drawn, whether the queue
+    /// draws frames, and where frames go.
     private struct Slot: @unchecked Sendable {
         var pending: PendingFrame?
         var drawing = false
+        /// The capture time of the first new frame that arrived since the
+        /// last new frame was taken.
+        var firstArrival: CFTimeInterval?
+        /// The last new frame on the screen.
+        var lastShown: ShownFrame?
+        var delivery = Delivery()
         /// The newest decoded frame, drawn again when the placement changes.
         var newest: CVPixelBuffer?
         var placement = VideoPlacement(source: CGRect(x: 0, y: 0, width: 1, height: 1), pixelSize: .zero)
 
-        /// Marks a frame as on its way and tells whether the caller starts
-        /// drawing it. A frame still on its way to the screen takes the
-        /// pending one up once it is there.
+        /// Marks frames as being drawn and tells whether the caller starts
+        /// the queue. A queue that already draws takes the pending frame up.
         mutating func startDrawing() -> Bool {
             let idle = !drawing
             drawing = true
@@ -93,11 +172,11 @@ final class VideoPresenter: Sendable {
     nonisolated(unsafe) let layer: CAMetalLayer
     private let queue: MTLCommandQueue
     /// Scaling pipelines for the drawable's 8-bit and 10-bit pixel formats.
-    nonisolated(unsafe) private let pipelines: [MTLPixelFormat: MTLRenderPipelineState]
+    private let pipelines: [MTLPixelFormat: MTLRenderPipelineState]
     nonisolated(unsafe) private let textureCache: CVMetalTextureCache
     private let colorState = Mutex(ColorState())
     private let slot = Mutex(Slot())
-    private let drawing = DispatchQueue(label: "org.desktoparc.client.video-presenter", qos: .userInteractive)
+    private let drawingQueue = DispatchQueue(label: "org.desktoparc.client.video-presenter", qos: .userInteractive)
 
     init() {
         let device = MTLCreateSystemDefaultDevice()!
@@ -120,6 +199,7 @@ final class VideoPresenter: Sendable {
         layer.contentsGravity = .resize
         layer.magnificationFilter = .linear
         layer.minificationFilter = .linear
+        layer.maximumDrawableCount = 2
     }
 
     var waitsForVerticalSync: Bool {
@@ -157,63 +237,127 @@ final class VideoPresenter: Sendable {
     /// `onScreen` receives the time on the clock of `CACurrentMediaTime` when
     /// the frame reached the screen. A frame that a newer one replaced before
     /// the screen showed it never calls it.
-    func present(_ pixelBuffer: CVPixelBuffer, onScreen: @escaping @Sendable (CFTimeInterval) -> Void) {
-        let startsDrawing = slot.withLock { slot in
-            slot.pending = PendingFrame(pixelBuffer: pixelBuffer, onScreen: onScreen)
+    /// `capture` is when the host captured the frame, in seconds on the
+    /// host's clock.
+    func present(
+        _ pixelBuffer: CVPixelBuffer,
+        capture: CFTimeInterval,
+        onScreen: @escaping @Sendable (CFTimeInterval) -> Void
+    ) {
+        startDrawing { slot in
+            if slot.pending?.new != nil {
+                slot.delivery.replaced += 1
+            }
+            if slot.firstArrival == nil {
+                slot.firstArrival = capture
+            }
+            slot.pending = PendingFrame(pixelBuffer: pixelBuffer, new: NewFrame(capture: capture, onScreen: onScreen))
             slot.newest = pixelBuffer
-            return slot.startDrawing()
-        }
-        if startsDrawing {
-            drawNext()
+            return true
         }
     }
 
     /// Moves the frames to a new part of the video or a new size, and draws
     /// the newest frame again there unless a newer one already waits.
     func place(_ placement: VideoPlacement) {
-        let startsDrawing = slot.withLock { slot in
+        startDrawing { slot in
             guard slot.placement != placement else { return false }
             slot.placement = placement
             guard let newest = slot.newest else { return false }
             if slot.pending == nil {
-                slot.pending = PendingFrame(pixelBuffer: newest, onScreen: nil)
+                slot.pending = PendingFrame(pixelBuffer: newest, new: nil)
             }
-            return slot.startDrawing()
-        }
-        if startsDrawing {
-            drawNext()
+            return true
         }
     }
 
-    /// Draws the frame in the slot on the drawing queue. Called while
-    /// `drawing` is set and the slot holds a frame.
-    private func drawNext() {
-        drawing.async { [self] in
-            let (frame, placement) = slot.withLock { ($0.pending.take()!, $0.placement) }
-            draw(frame, at: placement)
+    /// Updates the slot with `update`, which tells whether it left a frame
+    /// to draw, and starts the drawing queue unless it runs.
+    private func startDrawing(_ update: (inout Slot) -> Bool) {
+        let starts = slot.withLock { slot in
+            update(&slot) && slot.startDrawing()
+        }
+        guard starts else { return }
+        drawingQueue.async { [self] in
+            while let taken = take() {
+                draw(taken)
+            }
         }
     }
 
-    /// The drawn frame reached the screen or will not. The newest frame that
-    /// arrived meanwhile goes next.
-    private func drawingFinished() {
-        let drawsAgain = slot.withLock { slot in
-            slot.drawing = slot.pending != nil
-            return slot.drawing
+    /// How new frames reached the screen since the last call. A screen
+    /// refresh takes `refreshInterval`.
+    func takePresentation(refreshInterval: CFTimeInterval) -> Presentation {
+        let delivery = slot.withLock { slot in
+            defer { slot.delivery = Delivery() }
+            return slot.delivery
         }
-        if drawsAgain {
-            drawNext()
+        let gaps = delivery.gaps.sorted()
+        return Presentation(
+            shown: delivery.shown,
+            replaced: delivery.replaced,
+            notShown: delivery.notShown,
+            gaps: gaps.count < 2 ? nil : (gaps[gaps.count / 2], gaps[gaps.count * 99 / 100]),
+            freezes: gaps.count { $0 >= Self.freeze },
+            missedRefreshes: delivery.delays.reduce(0) { $0 + max(0, Int($1 / refreshInterval)) }
+        )
+    }
+
+    /// Takes the pending frame to draw it. Without one, the queue stops
+    /// drawing.
+    private func take() -> TakenFrame? {
+        slot.withLock { slot in
+            guard let frame = slot.pending.take() else {
+                slot.drawing = false
+                return nil
+            }
+            let firstArrival = frame.new == nil ? nil : slot.firstArrival.take()
+            return TakenFrame(frame: frame, firstArrival: firstArrival, placement: slot.placement)
         }
     }
 
-    /// Runs on the drawing queue.
-    private func draw(_ frame: PendingFrame, at placement: VideoPlacement) {
+    /// Counts a new frame that reached the screen at `presented`, or that
+    /// never will at nil.
+    private func newFrameFinished(_ frame: NewFrame, firstArrival: CFTimeInterval, presented: CFTimeInterval?) {
+        slot.withLock { slot in
+            guard let presented else {
+                // The frames that arrived since take its place on the screen.
+                slot.firstArrival = min(slot.firstArrival ?? firstArrival, firstArrival)
+                slot.delivery.notShown += 1
+                return
+            }
+            slot.delivery.shown += 1
+            if let last = slot.lastShown, firstArrival - last.capture <= Self.motion {
+                let gap = presented - last.presented
+                slot.delivery.gaps.append(gap)
+                slot.delivery.delays.append(gap - (firstArrival - last.capture))
+            }
+            slot.lastShown = ShownFrame(presented: presented, capture: frame.capture)
+        }
+        if let presented {
+            frame.onScreen(presented)
+        }
+    }
+
+    /// The drawn frame reached the screen at `presented`, or will not at
+    /// nil.
+    private func drawingFinished(_ taken: TakenFrame, presented: CFTimeInterval?) {
+        if let new = taken.frame.new {
+            newFrameFinished(new, firstArrival: taken.firstArrival!, presented: presented)
+        }
+    }
+
+    /// Runs on the drawing queue. Waits for a free drawable, which Core
+    /// Animation returns once the screen shows the next one, or after a
+    /// second without one.
+    private func draw(_ taken: TakenFrame) {
+        let placement = taken.placement
         // A view without area has no drawable.
         guard placement.pixelSize.width > 0, placement.pixelSize.height > 0 else {
-            drawingFinished()
+            drawingFinished(taken, presented: nil)
             return
         }
-        let pixelBuffer = frame.pixelBuffer
+        let pixelBuffer = taken.frame.pixelBuffer
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         if layer.drawableSize != placement.pixelSize {
@@ -240,7 +384,7 @@ final class VideoPresenter: Sendable {
               let drawable = layer.nextDrawable(),
               let commandBuffer = queue.makeCommandBuffer()
         else {
-            drawingFinished()
+            drawingFinished(taken, presented: nil)
             return
         }
         let pass = MTLRenderPassDescriptor()
@@ -257,12 +401,8 @@ final class VideoPresenter: Sendable {
         encoder.setFragmentTexture(texture, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
-        let onScreen = frame.onScreen
         drawable.addPresentedHandler { [self] drawable in
-            if let onScreen, drawable.presentedTime > 0 {
-                onScreen(drawable.presentedTime)
-            }
-            drawingFinished()
+            drawingFinished(taken, presented: drawable.presentedTime > 0 ? drawable.presentedTime : nil)
         }
         commandBuffer.present(drawable)
         // The frame's memory stays with the texture until the GPU copied it.
