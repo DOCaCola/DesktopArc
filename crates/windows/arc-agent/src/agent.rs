@@ -226,6 +226,7 @@ impl Agent {
         self.shared.events.send(Event::TopologyApplied(TopologyApplied {
             monitors: monitors::to_host(&monitors),
             targets: virtual_targets(&monitors),
+            full_screen_app: String::new(),
         }));
     }
 
@@ -259,6 +260,7 @@ impl Agent {
         self.shared.events.send(Event::TopologyApplied(TopologyApplied {
             monitors: monitors::to_host(&monitors),
             targets: virtual_targets(&monitors),
+            full_screen_app: String::new(),
         }));
     }
 
@@ -282,6 +284,7 @@ impl Agent {
             Ok(monitors) => self.shared.events.send(Event::MonitorsChanged(TopologyApplied {
                 monitors: monitors::to_host(&monitors),
                 targets: Vec::new(),
+                full_screen_app: String::new(),
             })),
             Err(error) => {
                 self.shared.events.error(ErrorCode::DisplayUnavailable, 0, format!("monitor list failed: {error}"))

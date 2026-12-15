@@ -11,6 +11,11 @@
 //! and the other clients of a shared session get the displays that run,
 //! design document 18. A window resize changes the running virtual
 //! display's mode while its stream and tracks keep running.
+//!
+//! An app such as a game may set a virtual display's mode itself. The host
+//! compares each virtual monitor's mode with the one it applied last, marks
+//! a display that runs another mode in the display status, and leaves that
+//! mode alone on window resizes until the host's mode runs again.
 
 use std::collections::HashMap;
 
@@ -43,6 +48,25 @@ const VIRTUAL_DISPLAY_REMOVED_NOTICE: &str =
 
 const HOST_MONITOR_REMOVED_NOTICE: &str =
     "A host monitor was turned off or disconnected, so the session shows the remaining monitors.";
+
+/// A monitor's size and its refresh rate in whole hertz, which tells modes
+/// apart that Windows reports with slightly different refresh rates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RunningMode {
+    width_px: u32,
+    height_px: u32,
+    refresh_hz: u32,
+}
+
+impl RunningMode {
+    fn new(width_px: u32, height_px: u32, refresh_mhz: u32) -> RunningMode {
+        RunningMode { width_px, height_px, refresh_hz: (refresh_mhz + 500) / 1000 }
+    }
+
+    fn of(monitor: &HostMonitor) -> RunningMode {
+        RunningMode::new(monitor.width_px, monitor.height_px, monitor.refresh_mhz)
+    }
+}
 
 impl HostLoop {
     /// VDD's device node when virtual displays are installed and turned on
@@ -148,14 +172,15 @@ impl HostLoop {
     }
 
     /// The running catalog's mode for the request while the session streams
-    /// one virtual display only, or `None` when no mode fits or the fitting
-    /// mode already runs.
+    /// one virtual display only, or `None` when no mode fits, the fitting
+    /// mode already runs, or an app set the display's mode.
     fn fitted_specs(&self, request: &DisplayRequest) -> Option<Vec<VirtualDisplaySpec>> {
         let session = self.session.as_ref()?;
         let streams_virtual = request.mode == DisplayMode::VirtualDisplaysOnly as i32
             && session.mode == DisplayMode::VirtualDisplaysOnly
             && matches!(session.flow, Flow::Streaming)
-            && self.restoring.is_none();
+            && self.restoring.is_none()
+            && !session.streamed.iter().any(|streamed| streamed.resolution_set_by_app);
         if !streams_virtual {
             return None;
         }
@@ -164,9 +189,7 @@ impl HostLoop {
             && session.targets.iter().zip(&specs).all(|(target, spec)| {
                 self.monitors.iter().any(|monitor| {
                     monitor.device_name == target.device_name
-                        && monitor.width_px == spec.width_px
-                        && monitor.height_px == spec.height_px
-                        && (monitor.refresh_mhz + 500) / 1000 == (spec.refresh_mhz + 500) / 1000
+                        && RunningMode::of(monitor) == RunningMode::new(spec.width_px, spec.height_px, spec.refresh_mhz)
                 })
             });
         (!already_running).then_some(specs)
@@ -354,13 +377,34 @@ impl HostLoop {
     pub(super) fn topology_applied(&mut self, applied: TopologyApplied) {
         self.monitors = applied.monitors;
         match self.take_flow() {
-            Some(Flow::ApplyingTopology) => self.start_streams(applied.targets),
-            Some(Flow::ResizingDisplay) => self.display_resized(&applied.targets),
+            Some(Flow::ApplyingTopology) => {
+                self.record_applied_modes();
+                self.start_streams(applied.targets);
+            }
+            Some(Flow::ResizingDisplay) => {
+                self.record_applied_modes();
+                self.display_resized(&applied.targets);
+            }
             Some(flow) => self.set_flow(flow),
             None => {
                 self.restore_at.get_or_insert_with(std::time::Instant::now);
             }
         }
+    }
+
+    /// Remembers the modes the virtual monitors run after the host applied
+    /// them, before any display change that Windows reports afterwards, so
+    /// the host's own changes never count as an app's.
+    fn record_applied_modes(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        session.applied_modes = self
+            .monitors
+            .iter()
+            .filter(|monitor| monitor.is_virtual)
+            .map(|monitor| (monitor.device_name.clone(), RunningMode::of(monitor)))
+            .collect();
     }
 
     /// Has the agent put the saved topology back. VDD turns off once the
@@ -419,10 +463,42 @@ impl HostLoop {
             Some(Flow::ListingMonitors(request)) => self.start_host_displays(&request),
             Some(Flow::Streaming) => {
                 self.set_flow(Flow::Streaming);
+                self.mark_app_modes(&changed.full_screen_app);
                 self.send_display_status();
             }
             Some(flow) => self.set_flow(flow),
             None => {}
+        }
+    }
+
+    /// Marks each streamed virtual display whose monitor runs another mode
+    /// than the host applied, which an app such as a game set, and clears
+    /// the mark once the host's mode runs again. The app's name comes from
+    /// the display change that set the mark or from a later one.
+    fn mark_app_modes(&mut self, full_screen_app: &str) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        for streamed in session.streamed.iter_mut().filter(|streamed| streamed.is_virtual) {
+            let Some(target) = session.targets.iter().find(|target| target.display == streamed.display) else {
+                continue;
+            };
+            let running = self.monitors.iter().find(|monitor| monitor.device_name == target.device_name);
+            let set_by_app = match (running, session.applied_modes.get(&target.device_name)) {
+                (Some(running), Some(applied)) => RunningMode::of(running) != *applied,
+                _ => false,
+            };
+            if set_by_app && !streamed.resolution_set_by_app {
+                tracing::info!(display = streamed.display, app = full_screen_app, "an app set the display's mode");
+            } else if !set_by_app && streamed.resolution_set_by_app {
+                tracing::info!(display = streamed.display, "the display runs the host's mode again");
+            }
+            if !set_by_app {
+                streamed.resolution_app_name.clear();
+            } else if !full_screen_app.is_empty() {
+                streamed.resolution_app_name = full_screen_app.to_owned();
+            }
+            streamed.resolution_set_by_app = set_by_app;
         }
     }
 
@@ -621,6 +697,7 @@ impl HostLoop {
                 chroma: started.chroma,
                 bit_depth: started.bit_depth,
                 hdr: started.hdr,
+                // The host just applied the modes of the displays that start.
                 resolution_set_by_app: false,
                 resolution_app_name: String::new(),
             })
