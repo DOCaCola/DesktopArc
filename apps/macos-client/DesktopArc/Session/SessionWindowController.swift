@@ -1260,11 +1260,19 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             )
         }
         let frameTimes = decoder.frameTimes()
+        if let handOver = frameTimes.handOver, let inDecoder = frameTimes.inDecoder {
+            lines.append(
+                String(
+                    format: "Handed to the decoder in %.2f ms median, %.2f ms longest, up to %.0f frames in it, %d dropped by it",
+                    handOver.median * 1000, handOver.largest * 1000, inDecoder.largest, frameTimes.dropped
+                )
+            )
+        }
         if let decode = frameTimes.decode {
-            lines.append(String(format: "Decode %.1f ms median, %.1f ms longest", decode.median * 1000, decode.longest * 1000))
+            lines.append(String(format: "Decode %.1f ms median, %.1f ms longest", decode.median * 1000, decode.largest * 1000))
         }
         if let present = frameTimes.present {
-            lines.append(String(format: "Decoded to screen %.1f ms median, %.1f ms longest", present.median * 1000, present.longest * 1000))
+            lines.append(String(format: "Decoded to screen %.1f ms median, %.1f ms longest", present.median * 1000, present.largest * 1000))
         }
         if statistics.roundTripUs > 0 {
             lines.append(String(format: "Round trip %.1f ms, %.1f%% lost", Double(statistics.roundTripUs) / 1000, statistics.lossFraction * 100))
@@ -2553,9 +2561,6 @@ private final class ButtonToolbarItem: NSToolbarItem {
     }
 }
 
-/// Video sink of the core's media ABI, called on the session's thread with
-/// one access unit in Annex B format. A top-level function, because a closure
-/// written inside the controller would inherit its main actor isolation.
 /// The decoders of a session window, one per display number of the stream.
 private final class DisplayDecoders: Sendable {
     let decoders: [VideoDecoder]
@@ -2565,6 +2570,9 @@ private final class DisplayDecoders: Sendable {
     }
 }
 
+/// Video sink of the core's media ABI, called on the session's thread with
+/// one access unit in Annex B format. A top-level function, because a closure
+/// written inside the controller would inherit its main actor isolation.
 private func receiveAccessUnit(
     context: UnsafeMutableRawPointer?,
     display: UInt32,
