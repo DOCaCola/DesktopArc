@@ -76,9 +76,6 @@ enum AppSettings {
     /// Frames reach the screen without waiting for the next refresh, which
     /// lowers latency and may tear.
     static let presentsWithoutVerticalSync = "presentsWithoutVerticalSync"
-    /// New frames wait so that the times between them on the screen follow
-    /// the times between their captures on the host.
-    static let spacesFramesEvenly = "spacesFramesEvenly"
     /// A short trail follows the pointer over sessions.
     static let showsInputTrail = "showsInputTrail"
     /// Six hexadecimal digits of the trail's color in sRGB.
@@ -130,7 +127,6 @@ enum AppSettings {
             fullScreenHidesMenuBar: false,
             fullScreenShowsName: true,
             presentsWithoutVerticalSync: false,
-            spacesFramesEvenly: false,
             showsInputTrail: false,
             inputTrailColor: "FF9500",
             inputTrailWidth: 3.0,
@@ -554,18 +550,16 @@ private struct SoundDeviceSettings: View {
 private struct AdvancedSettings: View {
     let updates: AppUpdates
     @AppStorage(AppSettings.presentsWithoutVerticalSync) private var presentsWithoutVerticalSync = false
-    @AppStorage(AppSettings.spacesFramesEvenly) private var spacesFramesEvenly = false
     @AppStorage(AppSettings.keepsCrashReports) private var keepsCrashReports = false
 
     var body: some View {
         Form {
             Section {
                 Toggle("Show frames without waiting for the display", isOn: $presentsWithoutVerticalSync)
-                Toggle("Space frames evenly", isOn: $spacesFramesEvenly)
             } header: {
                 Text("Video")
             } footer: {
-                Text("Showing frames without waiting lowers latency by up to one refresh of the display, and the picture may tear. Even spacing shows each frame for as long as the remote computer did, which smooths motion and adds up to 16 ms of latency. Both apply to new sessions.")
+                Text("Lowers latency, but motion is less even and the picture may tear. Applies to new sessions.")
                     .formFooter()
             }
             Section {

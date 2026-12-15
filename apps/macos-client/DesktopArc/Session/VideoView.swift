@@ -221,7 +221,6 @@ final class VideoView: NSView {
         videoLayerView = VideoLayerView(videoLayer: presenter.layer)
         super.init(frame: frameRect)
         presenter.waitsForVerticalSync = !UserDefaults.standard.bool(forKey: AppSettings.presentsWithoutVerticalSync)
-        presenter.spacesFramesEvenly = UserDefaults.standard.bool(forKey: AppSettings.spacesFramesEvenly)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         addSubview(videoLayerView)
