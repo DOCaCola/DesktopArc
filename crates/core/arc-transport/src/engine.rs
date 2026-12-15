@@ -31,6 +31,20 @@ const STATISTICS_INTERVAL: Duration = Duration::from_secs(1);
 /// largest message, 256 KiB, or such a message would never be accepted.
 const SCTP_SEND_BUFFER: usize = 1024 * 1024;
 
+/// Sent packets whose send time and size str0m keeps for the bandwidth
+/// estimate. Feedback for a packet arrives one round trip plus the peer's
+/// feedback interval after it was sent, and str0m ignores feedback for packets
+/// it no longer keeps. 10,000 packets last about 1.8 s at 50 Mbps with packets
+/// of 1150 bytes, enough for a 240 ms round trip at twice that rate.
+const TWCC_SEND_HISTORY: usize = 10_000;
+
+/// Sent packets each video track keeps for retransmissions, and str0m keeps
+/// none for longer than 3 s. A NACK for a lost packet arrives at least one
+/// round trip after it was sent. 4,000 packets last about 0.7 s at 50 Mbps
+/// with packets of 1150 bytes, enough to answer a repeated NACK on a 240 ms
+/// round trip.
+const SEND_BUFFER_VIDEO: usize = 4_000;
+
 /// Owner of the `Rtc` instance on the transport thread.
 pub(crate) struct Engine {
     rtc: Rtc,
@@ -76,6 +90,8 @@ impl Engine {
             .enable_bwe(Some(Bitrate::kbps(config.initial_bitrate_kbps as u64)))
             .set_stats_interval(Some(STATISTICS_INTERVAL))
             .set_sctp_max_buffered_amount(SCTP_SEND_BUFFER)
+            .set_twcc_send_history(TWCC_SEND_HISTORY)
+            .set_send_buffer_video(SEND_BUFFER_VIDEO)
             .build(now);
         // Relay only keeps the host's addresses out of the session description.
         if config.candidate_policy != CandidatePolicy::RelayOnly {
