@@ -73,6 +73,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arc-audio",
+ "arc-build-info",
  "arc-capture-dxgi",
  "arc-clipboard",
  "arc-display-vdd",
@@ -163,6 +164,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-build-info"
+version = "0.1.0"
+
+[[package]]
 name = "arc-capture-dxgi"
 version = "0.1.0"
 dependencies = [
@@ -180,6 +185,7 @@ dependencies = [
  "arc-broker",
  "arc-broker-link",
  "arc-broker-proto",
+ "arc-build-info",
  "arc-clipboard",
  "arc-discovery",
  "arc-files",
@@ -283,6 +289,7 @@ dependencies = [
  "arc-audio",
  "arc-broker-link",
  "arc-broker-proto",
+ "arc-build-info",
  "arc-discovery",
  "arc-display-vdd",
  "arc-files",

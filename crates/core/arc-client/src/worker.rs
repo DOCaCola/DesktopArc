@@ -918,7 +918,7 @@ impl Worker {
             protocol_minor: arc_proto::PROTOCOL_MINOR,
             platform: platform as i32,
             device_name: self.config.device_name.clone(),
-            app_version: env!("CARGO_PKG_VERSION").into(),
+            app_version: arc_build_info::VERSION.into(),
             screens: self.config.screens.iter().map(client_screen).collect(),
             codecs,
             audio_channels: audio::speaker_channels(self.config.speakers) as u32,
@@ -1050,6 +1050,7 @@ impl Worker {
                     let message = "the host restarted, so the session cannot resume".to_string();
                     return Err(SessionEnded { end: SessionEnd::HostRestarted, message }.into());
                 }
+                tracing::info!(host = %hello.device_name, version = %hello.app_version, "host hello");
                 self.host_instance = Some(hello.instance_id);
                 self.host_name = hello.device_name;
                 self.host_platform = match Platform::try_from(hello.platform) {

@@ -32,6 +32,7 @@ pub enum Stop {
 }
 
 pub fn run(stop: Stop, session_changes: Receiver<()>) -> anyhow::Result<()> {
+    tracing::info!(version = arc_build_info::VERSION, "host starts");
     let paths = Paths::locate()?;
     let config = HostConfig::load(&paths.config).context("host.toml")?;
     let key: Arc<dyn DeviceKey> = keystore::load_or_create(&paths)?;
