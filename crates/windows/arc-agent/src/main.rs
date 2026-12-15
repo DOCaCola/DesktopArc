@@ -10,6 +10,7 @@
 //! and encoded media goes through the shared-memory ring.
 
 mod agent;
+mod apps;
 mod audio;
 mod clipboard;
 mod hints;

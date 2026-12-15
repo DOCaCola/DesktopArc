@@ -12,11 +12,11 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_RATIONAL,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
-    DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
-    QDC_VIRTUAL_MODE_AWARE, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
-    SDC_SAVE_TO_DATABASE, SDC_USE_DATABASE_CURRENT, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VIRTUAL_MODE_AWARE,
-    SET_DISPLAY_CONFIG_FLAGS, SetDisplayConfig,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_ID,
+    DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ALL_PATHS,
+    QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS, QDC_VIRTUAL_MODE_AWARE, QUERY_DISPLAY_CONFIG_FLAGS,
+    QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_USE_DATABASE_CURRENT,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VIRTUAL_MODE_AWARE, SET_DISPLAY_CONFIG_FLAGS, SetDisplayConfig,
 };
 use windows::Win32::Foundation::{LUID, POINTL, WIN32_ERROR};
 use windows::Win32::Graphics::Gdi::{
@@ -73,8 +73,19 @@ fn query(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Configuration, DisplayErro
         unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count).ok()? };
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        // Windows reports the topology of the database configuration and
+        // refuses the argument for the other queries.
+        let mut topology = DISPLAYCONFIG_TOPOLOGY_ID::default();
+        let topology = (flags == QDC_DATABASE_CURRENT).then_some(&mut topology as *mut DISPLAYCONFIG_TOPOLOGY_ID);
         let result = unsafe {
-            QueryDisplayConfig(flags, &mut path_count, paths.as_mut_ptr(), &mut mode_count, modes.as_mut_ptr(), None)
+            QueryDisplayConfig(
+                flags,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                topology,
+            )
         };
         // The topology can change between the two calls, which asks for a retry.
         if result == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER {
@@ -274,9 +285,12 @@ fn boot_id() -> Result<u32, DisplayError> {
     Ok(value)
 }
 
-/// Saves the active topology to the restore file, design document 03.
+/// Saves the topology to the restore file, design document 03. The display
+/// database's configuration for the connected monitors leaves out modes that
+/// an app set for a while, such as a game in exclusive full screen, which
+/// the restore would otherwise make permanent.
 pub fn save(path: &Path) -> Result<(), DisplayError> {
-    let configuration = query(QDC_ONLY_ACTIVE_PATHS)?;
+    let configuration = query(QDC_DATABASE_CURRENT)?;
     let file = RestoreFile {
         boot_id: boot_id()?,
         paths: BASE64.encode(as_bytes(&configuration.paths)),

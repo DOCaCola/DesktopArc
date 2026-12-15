@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::clipboard::Clipboard;
-use crate::{Shared, monitors};
+use crate::{Shared, apps, monitors};
 
 /// Posted to the window when commands wait in its channel.
 pub const WM_COMMANDS: u32 = WM_APP + 1;
@@ -175,12 +175,14 @@ impl WindowState {
     }
 
     /// Monitors changed outside a session request, for example after a
-    /// monitor was unplugged or Win+P switched the projection mode.
+    /// monitor was unplugged, Win+P switched the projection mode, or an app
+    /// such as a game set a monitor's mode.
     fn report_monitors(&self) {
         match monitors::current(&self.shared) {
             Ok(list) => self.shared.events.send(Event::MonitorsChanged(TopologyApplied {
                 monitors: monitors::to_host(&list),
                 targets: Vec::new(),
+                full_screen_app: apps::full_screen_app(),
             })),
             Err(error) => tracing::warn!(%error, "monitor list failed after a display change"),
         }

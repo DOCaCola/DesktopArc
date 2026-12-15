@@ -1098,6 +1098,10 @@ message TopologyApplied {
   repeated HostMonitor monitors = 1;
   // Monitors to stream, in display order.
   repeated StreamTarget targets = 2;
+  // In a report of a display change that the agent noticed, the app in the
+  // foreground while Windows says a full-screen app runs, by its file
+  // description or its file name without the extension. Empty otherwise.
+  string full_screen_app = 3;
 }
 
 message StreamStarted {

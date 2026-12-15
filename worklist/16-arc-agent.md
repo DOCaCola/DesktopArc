@@ -6,6 +6,7 @@ The session agent in the console session. Design references are [03](../design/0
 
 - [x] Startup with the pipe and ring names from the service, and a ready event with the monitor list
 - [x] Display topology for host displays and virtual displays only, and restore on request
+- [x] A display change that the agent's window notices reports the monitors with the app in the foreground while `SHQueryUserNotificationState` reports a full-screen app, by its file description or its file name without the extension. Untested, including whether the call answers for the agent's SYSTEM token
 - [x] Mode change of the running virtual displays for window resizes. The stream threads open their displays again at the new size after Desktop Duplication loses access, and the injector gets the new display rectangles. Windows refusing the modes answers with the unchanged monitors. Untested
 - [x] Capture and encode loop per streamed display with frame admission, the frame rate limit, keyframe requests, and bitrate changes
 - [x] One refinement frame 250 ms after the screen stops changing, and keyframes for requests on an unchanged screen

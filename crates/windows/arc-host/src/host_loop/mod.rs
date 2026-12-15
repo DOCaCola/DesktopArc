@@ -225,6 +225,9 @@ struct Session {
     /// The displays the agent streams. Each client has its own track mids,
     /// so the mids here stay empty.
     streamed: Vec<StreamedDisplay>,
+    /// The mode the host last applied to each virtual monitor, by device
+    /// name. A virtual monitor that runs another mode runs an app's.
+    applied_modes: HashMap<String, display::RunningMode>,
     /// Notice for the next display status.
     notice: String,
     statistics_at: HashMap<u32, Instant>,
@@ -250,6 +253,7 @@ impl Session {
             flow: Flow::Idle,
             targets: Vec::new(),
             streamed: Vec::new(),
+            applied_modes: HashMap::new(),
             notice: String::new(),
             statistics_at: HashMap::new(),
             running_transfers: Vec::new(),

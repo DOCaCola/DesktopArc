@@ -17,7 +17,6 @@
 //! apps. The files' names stay as text until then.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,22 +28,19 @@ use arc_proto::v1::ClipboardFileList;
 use arc_proto::v1::agent_event::Body as Event;
 use arc_proto::v1::clipboard_message::Body as ClipboardBody;
 use crossbeam_channel::{Receiver, RecvTimeoutError};
-use windows::Win32::Foundation::{CloseHandle, GlobalFree};
+use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
     GetOpenClipboardWindow, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW};
-use windows::core::{PWSTR, w};
+use windows::core::w;
 
-use crate::Shared;
 use crate::image;
 use crate::window::{WM_COMMANDS, WindowCommand};
+use crate::{Shared, apps};
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
@@ -474,22 +470,7 @@ fn requesting_app() -> String {
     };
     let mut process_id = 0;
     unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
-    let unknown = format!("process {process_id}");
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }) else {
-        return unknown;
-    };
-    let mut path = [0u16; 1024];
-    let mut length = path.len() as u32;
-    let queried =
-        unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length) };
-    unsafe {
-        let _ = CloseHandle(process);
-    }
-    match queried {
-        Ok(()) => {
-            let path = String::from_utf16_lossy(&path[..length as usize]);
-            Path::new(&path).file_name().map_or(unknown, |name| name.to_string_lossy().into_owned())
-        }
-        Err(_) => unknown,
-    }
+    apps::executable(process_id)
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| format!("process {process_id}"))
 }
