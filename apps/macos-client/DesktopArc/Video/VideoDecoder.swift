@@ -49,7 +49,7 @@ final class VideoDecoder: Sendable {
 
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "video")
 
-    private let presenter: VideoPresenter
+    let presenter: VideoPresenter
     private let onVideoSize: @MainActor @Sendable (CGSize) -> Void
     private let onKeyframeNeeded: @MainActor @Sendable () -> Void
     private let state = Mutex(State())
@@ -174,8 +174,8 @@ final class VideoDecoder: Sendable {
             sampleBuffer: sampleBuffer,
             flags: ._EnableAsynchronousDecompression,
             infoFlagsOut: nil
-        ) { [self] status, _, imageBuffer, _, _ in
-            frameDecoded(status: status, imageBuffer: imageBuffer, arrived: arrived)
+        ) { [self] status, _, imageBuffer, captureTime, _ in
+            frameDecoded(status: status, imageBuffer: imageBuffer, capture: captureTime.seconds, arrived: arrived)
         }
         if status != noErr {
             Self.logger.error("A frame was not decoded: \(status)")
@@ -184,8 +184,9 @@ final class VideoDecoder: Sendable {
         }
     }
 
-    /// Runs on a thread of VideoToolbox.
-    private func frameDecoded(status: OSStatus, imageBuffer: CVImageBuffer?, arrived: CFTimeInterval) {
+    /// Runs on a thread of VideoToolbox. `capture` is when the host captured
+    /// the frame, the sample's presentation time.
+    private func frameDecoded(status: OSStatus, imageBuffer: CVImageBuffer?, capture: CFTimeInterval, arrived: CFTimeInterval) {
         guard status == noErr, let imageBuffer else {
             Self.logger.error("Decoding failed: \(status)")
             decodingFailed.store(true, ordering: .relaxed)
@@ -194,7 +195,7 @@ final class VideoDecoder: Sendable {
         }
         let decoded = CACurrentMediaTime()
         timings.withLock { $0.decodes.append((decoded, decoded - arrived)) }
-        presenter.present(imageBuffer) { [self] onScreen in
+        presenter.present(imageBuffer, capture: capture) { [self] onScreen in
             timings.withLock { $0.presents.append((onScreen, onScreen - decoded)) }
         }
     }

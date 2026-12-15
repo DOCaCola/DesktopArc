@@ -1230,6 +1230,19 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         var lines = [
             [statistics.encoder, streamFormats[statistics.display]].compactMap { $0 }.joined(separator: ", "),
             String(format: "%.1f fps received, %u encoded", statistics.receivedFps, statistics.encodedFrames),
+        ]
+        let decoder = decoders.decoders[Int(statistics.display)]
+        let presentation = decoder.presenter.takePresentation(refreshInterval: 1 / Double(menuState.screenRate))
+        lines.append("\(presentation.shown) shown, \(presentation.replaced) replaced before drawn, \(presentation.notShown) not shown")
+        if let gaps = presentation.gaps {
+            lines.append(
+                String(
+                    format: "Between frames %.1f ms median, %.1f ms at 99%%, %d freezes, %d missed refreshes",
+                    gaps.median * 1000, gaps.p99 * 1000, presentation.freezes, presentation.missedRefreshes
+                )
+            )
+        }
+        lines += [
             "Received \(Self.mbps(statistics.receivedKbps)), sent \(Self.mbps(statistics.sentKbps))",
             "Target \(Self.mbps(statistics.targetKbps)), estimate \(Self.mbps(statistics.estimateKbps))",
             String(format: "Encode %.1f ms median, %.1f ms at 95%%", Double(statistics.encodeP50Us) / 1000, Double(statistics.encodeP95Us) / 1000),
@@ -1243,7 +1256,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 )
             )
         }
-        let frameTimes = decoders.decoders[Int(statistics.display)].frameTimes()
+        let frameTimes = decoder.frameTimes()
         if let decode = frameTimes.decode {
             lines.append(String(format: "Decode %.1f ms median, %.1f ms longest", decode.median * 1000, decode.longest * 1000))
         }
