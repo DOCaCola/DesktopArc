@@ -40,11 +40,13 @@ struct VideoPlacement: Equatable {
 /// The reports of frames on the screen only feed the statistics, because
 /// they sometimes never come for a visible window.
 ///
-/// With even spacing, each new frame waits for a deadline that keeps the
+/// With vertical sync, each new frame waits for a deadline that keeps the
 /// times between frames on the screen as they were between their captures
-/// on the host. Without it, a stream of 60 frames per second on a 120 Hz
-/// screen shows frames for one, two or three refreshes, depending on how
-/// the network and the decoder moved each frame against the refreshes.
+/// on the host. Without the deadlines, a stream of 60 frames per second on
+/// a 120 Hz screen showed frames for one, two or three refreshes, depending
+/// on how the network and the decoder moved each frame against the
+/// refreshes. The deadlines follow the measured arrival jitter, so frames
+/// on a steady network barely wait.
 ///
 /// Frames of an HDR stream carry the PQ or HLG transfer function, which
 /// turns on extended dynamic range for the layer with the matching BT.2100
@@ -78,7 +80,7 @@ final class VideoPresenter: Sendable {
     private struct NewFrame: @unchecked Sendable {
         /// When the host captured it, in seconds on the host's clock.
         let capture: CFTimeInterval
-        /// With even spacing, when it should reach the screen, on the clock
+        /// With vertical sync, when it should reach the screen, on the clock
         /// of `CACurrentMediaTime`.
         let deadline: CFTimeInterval?
         let onScreen: @Sendable (CFTimeInterval) -> Void
@@ -208,8 +210,9 @@ final class VideoPresenter: Sendable {
         /// The newest decoded frame, drawn again when the placement changes.
         var newest: CVPixelBuffer?
         var placement = VideoPlacement(source: CGRect(x: 0, y: 0, width: 1, height: 1), pixelSize: .zero)
-        /// Nil when new frames go to the screen as soon as they arrive.
-        var playout: Playout?
+        /// Nil without vertical sync, when new frames go to the screen as
+        /// soon as they arrive.
+        var playout: Playout? = Playout()
 
         /// Marks frames as being drawn and tells whether the caller starts
         /// the queue. A queue that already draws takes the pending frame up.
@@ -257,14 +260,10 @@ final class VideoPresenter: Sendable {
 
     var waitsForVerticalSync: Bool {
         get { layer.displaySyncEnabled }
-        set { layer.displaySyncEnabled = newValue }
-    }
-
-    /// On, new frames wait for deadlines that space them on the screen as
-    /// the host captured them, which holds them up to 16 ms longer.
-    var spacesFramesEvenly: Bool {
-        get { slot.withLock { $0.playout != nil } }
-        set { slot.withLock { $0.playout = newValue ? Playout() : nil } }
+        set {
+            layer.displaySyncEnabled = newValue
+            slot.withLock { $0.playout = newValue ? Playout() : nil }
+        }
     }
 
     /// On, Core Animation converts the frames from Rec. 709 to the color
