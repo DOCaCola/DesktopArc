@@ -2262,22 +2262,23 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     func windowDidChangeScreen(_ notification: Notification) {
         applyVideoSettings()
         // Another screen may have another scale or refresh rate.
-        if menuState.showsVirtualDisplay {
+        if menuState.showsVirtualDisplay, !menuState.display.keepsSessionResolution {
             requestVirtualDisplay()
         }
     }
 
     /// Virtual displays that match Mac screens follow their sizes and number.
     @objc private func screensDidChange(_ notification: Notification) {
-        if menuState.showsVirtualDisplay {
+        if menuState.showsVirtualDisplay, !menuState.display.keepsSessionResolution {
             requestVirtualDisplay()
         }
     }
 
     /// A virtual display that matches the window follows its size once the
-    /// resize settles, at a size the host already runs where one fits.
+    /// resize settles or the user lets go of the window's edge, at a size
+    /// the host already runs where one fits.
     func windowDidResize(_ notification: Notification) {
-        guard menuState.showsVirtualDisplay, menuState.display.resolution == .matchWindow else { return }
+        guard followsWindowSize else { return }
         pendingResize?.cancel()
         pendingResize = Task { [weak self] in
             do {
@@ -2287,6 +2288,19 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             }
             self?.requestVirtualDisplay(fitsRunningModes: true)
         }
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        guard followsWindowSize else { return }
+        pendingResize?.cancel()
+        pendingResize = nil
+        requestVirtualDisplay(fitsRunningModes: true)
+    }
+
+    private var followsWindowSize: Bool {
+        menuState.showsVirtualDisplay
+            && menuState.display.resolution == .matchWindow
+            && !menuState.display.keepsSessionResolution
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
