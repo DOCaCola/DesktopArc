@@ -102,9 +102,10 @@ final class VideoPresenter: Sendable {
     /// The host sends nothing while its screen stays the same, so a gap
     /// between two frames on the screen only counts when the host captured
     /// new content within `motion` after the earlier frame. Frames that a
-    /// newer one replaced count as such content. Frames lost on the network
-    /// look like an idle host, because the first one to arrive was captured
-    /// late.
+    /// newer one replaced count as such content. A frame captured before the
+    /// one on the screen brings no new content, such as the frame the host
+    /// held while the video was paused. Frames lost on the network look like
+    /// an idle host, because the first one to arrive was captured late.
     private struct Delivery {
         var shown = 0
         /// New frames that a newer one replaced before they were drawn.
@@ -303,6 +304,12 @@ final class VideoPresenter: Sendable {
         )
     }
 
+    /// The video resumes after the client paused it. The time until the next
+    /// frame reaches the screen is the pause, so it counts as no gap.
+    func resumeAfterPause() {
+        slot.withLock { $0.lastShown = nil }
+    }
+
     /// Takes the pending frame to draw it. Without one, the queue stops
     /// drawing.
     private func take() -> TakenFrame? {
@@ -327,7 +334,7 @@ final class VideoPresenter: Sendable {
                 return
             }
             slot.delivery.shown += 1
-            if let last = slot.lastShown, firstArrival - last.capture <= Self.motion {
+            if let last = slot.lastShown, (0...Self.motion).contains(firstArrival - last.capture) {
                 let gap = presented - last.presented
                 slot.delivery.gaps.append(gap)
                 slot.delivery.delays.append(gap - (firstArrival - last.capture))

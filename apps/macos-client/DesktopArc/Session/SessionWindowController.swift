@@ -973,6 +973,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         Self.logger.notice("Video \(paused ? "paused" : "resumed", privacy: .public)")
         for display in streamedDisplays {
             session.setVideoPaused(display: display, paused: paused)
+            if !paused {
+                decoders.decoders[Int(display)].presenter.resumeAfterPause()
+            }
         }
     }
 
