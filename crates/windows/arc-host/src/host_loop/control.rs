@@ -446,7 +446,8 @@ impl HostLoop {
         if kind != SignInKind::AttendedApproval {
             client.participant_name = account.to_string();
         }
-        tracing::info!(client = id, account, ?role, ?kind, "signed in");
+        let version = client.host.client_hello().map(|hello| hello.app_version.as_str());
+        tracing::info!(client = id, account, ?role, ?kind, version, "signed in");
         self.audit.record(
             "sign_in",
             json!({

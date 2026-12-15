@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/core/arc-build-info",
     "crates/core/arc-proto",
     "crates/core/arc-identity",
     "crates/core/arc-keymap",
@@ -37,6 +38,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 arc-proto = { path = "crates/core/arc-proto" }
+arc-build-info = { path = "crates/core/arc-build-info" }
 arc-identity = { path = "crates/core/arc-identity" }
 arc-keymap = { path = "crates/core/arc-keymap" }
 arc-clipboard = { path = "crates/core/arc-clipboard" }

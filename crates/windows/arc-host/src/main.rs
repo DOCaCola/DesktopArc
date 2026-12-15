@@ -41,7 +41,7 @@ use crate::install::{InstallOptions, VddPackage};
 use crate::paths::Paths;
 
 #[derive(Parser, Debug)]
-#[command(name = "arc-host", version, about = "DesktopArc host service")]
+#[command(name = "arc-host", version = arc_build_info::VERSION, about = "DesktopArc host service")]
 struct Args {
     #[command(subcommand)]
     command: Command,

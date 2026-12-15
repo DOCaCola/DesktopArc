@@ -37,7 +37,11 @@ use crossbeam_channel::{Receiver, Sender};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 #[derive(Parser, Debug)]
-#[command(name = "arc-agent", about = "DesktopArc session agent, started by the arc-host service")]
+#[command(
+    name = "arc-agent",
+    version = arc_build_info::VERSION,
+    about = "DesktopArc session agent, started by the arc-host service"
+)]
 struct Args {
     /// Pipe on which the service sends commands.
     #[arg(long)]
@@ -125,7 +129,7 @@ fn main() -> anyhow::Result<()> {
     let commands = pipe::connect(&args.command_pipe, Direction::ToAgent, args.service_pid)?;
     let event_pipe = pipe::connect(&args.event_pipe, Direction::ToService, args.service_pid)?;
     let ring = RingProducer::open(&args.ring)?;
-    tracing::info!(pid = std::process::id(), "agent connected to the service");
+    tracing::info!(pid = std::process::id(), version = arc_build_info::VERSION, "agent connected to the service");
 
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
     std::thread::Builder::new().name("events".into()).spawn(move || write_events(event_pipe, event_rx))?;

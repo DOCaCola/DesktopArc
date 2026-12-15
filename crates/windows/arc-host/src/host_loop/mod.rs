@@ -598,7 +598,7 @@ impl HostLoop {
             .map_err(|_| anyhow!("the client left during the handshake"))?;
         let info = HostInfo {
             device_name: self.device_name.clone(),
-            app_version: env!("CARGO_PKG_VERSION").into(),
+            app_version: arc_build_info::VERSION.into(),
             encoders: self.agent_ready.as_ref().map(|ready| ready.encoders.clone()).unwrap_or_default(),
             sign_in_methods: self.config.sign_in_methods(),
             max_displays: MAX_DISPLAYS,
