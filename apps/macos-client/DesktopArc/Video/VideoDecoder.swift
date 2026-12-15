@@ -11,39 +11,65 @@ import VideoToolbox
 /// and AV1 temporal units into samples of their OBUs, decodes them with
 /// VideoToolbox, and hands each frame to the presenter as soon as it is
 /// decoded. It measures how long each frame takes from its arrival to the
-/// end of decoding, and from there until it is on the screen.
+/// end of decoding, and from there until it is on the screen, how long the
+/// core's call that hands over a frame takes, and how many frames wait in
+/// VideoToolbox.
 ///
 /// The core calls `decode` on its own thread, so the decoder keeps its state
 /// behind a lock and reports to the main actor. VideoToolbox returns frames
 /// on a thread of its own, which touches only the presenter, the timings,
-/// and the failure flag.
+/// and the atomic counters.
+///
+/// Every keyframe starts a new chain of frames that reference each other.
+/// A frame that fails to decode breaks its chain, and the frames after it
+/// wait for the next keyframe. Only the first failure of a chain asks the
+/// core for a keyframe, which repeats the request until one arrives. A
+/// failure that VideoToolbox reports for a frame of an older chain, after a
+/// keyframe already started a new one, changes nothing. A frame that
+/// VideoToolbox drops without a picture breaks nothing, because a missing
+/// reference shows as an error of a later frame.
 final class VideoDecoder: Sendable {
     /// Only used while the lock holds it, so its Core Foundation objects
     /// never cross threads unguarded.
     private struct State: @unchecked Sendable {
         var formatDescription: CMVideoFormatDescription?
         var session: VTDecompressionSession?
-        var waitingForKeyframe = true
     }
 
-    /// The median and the longest of the times of the last second, in seconds.
+    /// The median and the largest of the values of the last second.
     struct Spread {
-        let median: CFTimeInterval
-        let longest: CFTimeInterval
+        let median: Double
+        let largest: Double
     }
 
-    /// Frame times of the last second, for the statistics, on the clock of
+    /// How the decoder handled the frames of the last second.
+    struct FrameTimes {
+        /// Seconds the core's call that hands over a frame took.
+        var handOver: Spread?
+        /// Seconds from a frame's arrival until it was decoded.
+        var decode: Spread?
+        /// Seconds from decoding until the frame was on the screen.
+        var present: Spread?
+        /// Frames in VideoToolbox, counted as each frame went in.
+        var inDecoder: Spread?
+        /// Frames that VideoToolbox dropped without a picture.
+        var dropped = 0
+    }
+
+    /// Samples of the last second, for the statistics, on the clock of
     /// `CACurrentMediaTime`, which also times when a frame reached the screen.
     private struct Timings {
-        var decodes: [(at: CFTimeInterval, duration: CFTimeInterval)] = []
-        var presents: [(at: CFTimeInterval, duration: CFTimeInterval)] = []
+        var handOvers: [(at: CFTimeInterval, value: Double)] = []
+        var decodes: [(at: CFTimeInterval, value: Double)] = []
+        var presents: [(at: CFTimeInterval, value: Double)] = []
+        var inDecoder: [(at: CFTimeInterval, value: Double)] = []
+        var drops: [CFTimeInterval] = []
 
-        static func spread(of samples: inout [(at: CFTimeInterval, duration: CFTimeInterval)]) -> Spread? {
-            let oldest = CACurrentMediaTime() - 1
+        static func spread(of samples: inout [(at: CFTimeInterval, value: Double)], since oldest: CFTimeInterval) -> Spread? {
             samples.removeAll { $0.at < oldest }
-            let durations = samples.map(\.duration).sorted()
-            guard let longest = durations.last else { return nil }
-            return Spread(median: durations[durations.count / 2], longest: longest)
+            let values = samples.map(\.value).sorted()
+            guard let largest = values.last else { return nil }
+            return Spread(median: values[values.count / 2], largest: largest)
         }
     }
 
@@ -54,8 +80,14 @@ final class VideoDecoder: Sendable {
     private let onKeyframeNeeded: @MainActor @Sendable () -> Void
     private let state = Mutex(State())
     private let timings = Mutex(Timings())
-    /// A frame failed to decode, so decoding waits for the next keyframe.
-    private let decodingFailed = Atomic(false)
+    /// The chain that the decoder decodes, counted up by every keyframe.
+    /// Only the core's thread changes it.
+    private let chain = Atomic<UInt64>(0)
+    /// The newest chain that broke. The decoder starts in chain 0, which no
+    /// keyframe started, so it waits for the first keyframe.
+    private let brokenChain = Atomic<UInt64>(0)
+    /// Frames handed to VideoToolbox whose callback has yet to come.
+    private let framesInDecoder = Atomic<Int>(0)
 
     init(
         presenter: VideoPresenter,
@@ -75,11 +107,18 @@ final class VideoDecoder: Sendable {
         }
     }
 
-    /// Times of the frames of the last second from their arrival until they
-    /// were decoded, and from there until they were on the screen.
-    func frameTimes() -> (decode: Spread?, present: Spread?) {
-        timings.withLock { timings in
-            (Timings.spread(of: &timings.decodes), Timings.spread(of: &timings.presents))
+    /// How the decoder handled the frames of the last second.
+    func frameTimes() -> FrameTimes {
+        let oldest = CACurrentMediaTime() - 1
+        return timings.withLock { timings in
+            timings.drops.removeAll { $0 < oldest }
+            return FrameTimes(
+                handOver: Timings.spread(of: &timings.handOvers, since: oldest),
+                decode: Timings.spread(of: &timings.decodes, since: oldest),
+                present: Timings.spread(of: &timings.presents, since: oldest),
+                inDecoder: Timings.spread(of: &timings.inDecoder, since: oldest),
+                dropped: timings.drops.count
+            )
         }
     }
 
@@ -88,19 +127,20 @@ final class VideoDecoder: Sendable {
     /// copied once into the sample buffer.
     func decode(_ accessUnit: UnsafeRawBufferPointer, codec: VideoCodecID, keyframe: Bool, captureMicroseconds: UInt64) {
         let arrived = CACurrentMediaTime()
+        defer { handedOver(since: arrived) }
         state.withLock { state in
-            if decodingFailed.exchange(false, ordering: .relaxed) {
-                state.waitingForKeyframe = true
-            }
-
+            guard let chain = chain(startedBy: keyframe) else { return }
             let units = AnnexB.nalUnits(in: accessUnit)
             let types = units.map { codec.nalUnitType(accessUnit[$0.lowerBound]) }
             if keyframe {
                 let parameterSets = zip(units, types).filter { codec.isParameterSet($0.1) }.map(\.0)
-                let formatDescription = Self.makeFormatDescription(
+                guard let formatDescription = Self.makeFormatDescription(
                     codec: codec,
                     parameterSets: parameterSets.map { UnsafeRawBufferPointer(rebasing: accessUnit[$0]) }
-                )
+                ) else {
+                    breakChain(chain)
+                    return
+                }
                 updateFormat(&state, formatDescription: formatDescription)
             }
             let sampleUnits = zip(units, types)
@@ -112,7 +152,8 @@ final class VideoDecoder: Sendable {
                 lengthPrefixed: true,
                 keyframe: keyframe,
                 captureMicroseconds: captureMicroseconds,
-                arrived: arrived
+                arrived: arrived,
+                chain: chain
             )
         }
     }
@@ -121,19 +162,21 @@ final class VideoDecoder: Sendable {
     /// carry the sequence header, which describes the stream.
     func decodeAV1(_ temporalUnit: UnsafeRawBufferPointer, keyframe: Bool, captureMicroseconds: UInt64) {
         let arrived = CACurrentMediaTime()
+        defer { handedOver(since: arrived) }
         state.withLock { state in
-            if decodingFailed.exchange(false, ordering: .relaxed) {
-                state.waitingForKeyframe = true
-            }
+            guard let chain = chain(startedBy: keyframe) else { return }
             guard let obus = AV1.obus(in: temporalUnit) else {
                 Self.logger.error("A temporal unit has a broken OBU")
-                state.waitingForKeyframe = true
-                notifyMain { $0.onKeyframeNeeded() }
+                breakChain(chain)
                 return
             }
             if keyframe, let sequenceHeader = obus.first(where: \.isSequenceHeader) {
                 let header = UnsafeRawBufferPointer(rebasing: temporalUnit[sequenceHeader.range])
-                updateFormat(&state, formatDescription: AV1.formatDescription(sequenceHeader: header))
+                guard let formatDescription = AV1.formatDescription(sequenceHeader: header) else {
+                    breakChain(chain)
+                    return
+                }
+                updateFormat(&state, formatDescription: formatDescription)
             }
             let sampleOBUs = obus.filter(\.belongsInSample).map { UnsafeRawBufferPointer(rebasing: temporalUnit[$0.range]) }
             submit(
@@ -142,9 +185,34 @@ final class VideoDecoder: Sendable {
                 lengthPrefixed: false,
                 keyframe: keyframe,
                 captureMicroseconds: captureMicroseconds,
-                arrived: arrived
+                arrived: arrived,
+                chain: chain
             )
         }
+    }
+
+    /// The chain that a frame belongs to, a new one for a keyframe, or nil
+    /// while the frame's chain is broken. Called with the lock held.
+    private func chain(startedBy keyframe: Bool) -> UInt64? {
+        let chain = keyframe ? self.chain.wrappingAdd(1, ordering: .relaxed).newValue : self.chain.load(ordering: .relaxed)
+        return brokenChain.load(ordering: .relaxed) == chain ? nil : chain
+    }
+
+    /// Marks the chain as broken, so its later frames wait for a keyframe,
+    /// and asks for one on the chain's first failure. Changes nothing for a
+    /// chain that a keyframe already replaced.
+    private func breakChain(_ chain: UInt64) {
+        guard self.chain.load(ordering: .relaxed) == chain,
+              brokenChain.exchange(chain, ordering: .relaxed) != chain
+        else {
+            return
+        }
+        notifyMain { $0.onKeyframeNeeded() }
+    }
+
+    private func handedOver(since arrived: CFTimeInterval) {
+        let now = CACurrentMediaTime()
+        timings.withLock { $0.handOvers.append((now, now - arrived)) }
     }
 
     /// Decodes a sample made of these parts once a keyframe described the
@@ -155,9 +223,10 @@ final class VideoDecoder: Sendable {
         lengthPrefixed: Bool,
         keyframe: Bool,
         captureMicroseconds: UInt64,
-        arrived: CFTimeInterval
+        arrived: CFTimeInterval,
+        chain: UInt64
     ) {
-        guard !state.waitingForKeyframe, let formatDescription = state.formatDescription,
+        guard let formatDescription = state.formatDescription,
               let session = state.session,
               let sampleBuffer = Self.makeSampleBuffer(
                   parts: parts,
@@ -167,30 +236,52 @@ final class VideoDecoder: Sendable {
                   captureMicroseconds: captureMicroseconds
               )
         else {
+            breakChain(chain)
             return
         }
+        let waiting = framesInDecoder.wrappingAdd(1, ordering: .relaxed).newValue
+        timings.withLock { $0.inDecoder.append((arrived, Double(waiting))) }
         let status = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
             flags: ._EnableAsynchronousDecompression,
             infoFlagsOut: nil
-        ) { [self] status, _, imageBuffer, captureTime, _ in
-            frameDecoded(status: status, imageBuffer: imageBuffer, capture: captureTime.seconds, arrived: arrived)
+        ) { [self] status, infoFlags, imageBuffer, captureTime, _ in
+            framesInDecoder.wrappingSubtract(1, ordering: .relaxed)
+            frameDecoded(
+                status: status,
+                dropped: infoFlags.contains(.frameDropped),
+                imageBuffer: imageBuffer,
+                capture: captureTime.seconds,
+                arrived: arrived,
+                chain: chain
+            )
         }
         if status != noErr {
+            // VideoToolbox calls no handler for a frame it refused.
+            framesInDecoder.wrappingSubtract(1, ordering: .relaxed)
             Self.logger.error("A frame was not decoded: \(status)")
-            state.waitingForKeyframe = true
-            notifyMain { $0.onKeyframeNeeded() }
+            breakChain(chain)
         }
     }
 
     /// Runs on a thread of VideoToolbox. `capture` is when the host captured
     /// the frame, the sample's presentation time.
-    private func frameDecoded(status: OSStatus, imageBuffer: CVImageBuffer?, capture: CFTimeInterval, arrived: CFTimeInterval) {
+    private func frameDecoded(
+        status: OSStatus,
+        dropped: Bool,
+        imageBuffer: CVImageBuffer?,
+        capture: CFTimeInterval,
+        arrived: CFTimeInterval,
+        chain: UInt64
+    ) {
+        if status == noErr, dropped {
+            timings.withLock { $0.drops.append(CACurrentMediaTime()) }
+            return
+        }
         guard status == noErr, let imageBuffer else {
             Self.logger.error("Decoding failed: \(status)")
-            decodingFailed.store(true, ordering: .relaxed)
-            notifyMain { $0.onKeyframeNeeded() }
+            breakChain(chain)
             return
         }
         let decoded = CACurrentMediaTime()
@@ -200,13 +291,9 @@ final class VideoDecoder: Sendable {
         }
     }
 
-    private func updateFormat(_ state: inout State, formatDescription: CMVideoFormatDescription?) {
-        guard let formatDescription else {
-            return
-        }
+    private func updateFormat(_ state: inout State, formatDescription: CMVideoFormatDescription) {
         let previous = state.formatDescription
         state.formatDescription = formatDescription
-        state.waitingForKeyframe = false
         let acceptsFormat = state.session.map { VTDecompressionSessionCanAcceptFormatDescription($0, formatDescription: formatDescription) } ?? false
         // A session puts out the pixel format it was created with, so a change of bit depth needs a new one.
         if !acceptsFormat || previous.map(Self.outputPixelFormat) != Self.outputPixelFormat(for: formatDescription) {
