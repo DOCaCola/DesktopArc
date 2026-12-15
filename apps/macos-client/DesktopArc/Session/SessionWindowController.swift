@@ -242,6 +242,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var pendingResize: Task<Void, Never>?
     /// The displays of the last virtual display request, empty while the session shows host monitors.
     private var virtualDisplays: [PlacedVirtualDisplay] = []
+    /// An app on the host, such as a game, set the mode of a streamed
+    /// display. Window and screen changes leave the host's resolution
+    /// alone then, and the video scales to the window.
+    private var hostAppSetsResolution = false
     /// Windows of the host displays after the first, while they show in windows of their own.
     private var displayWindows: [DisplayWindowController] = []
     /// The banner that counts down to the end the host announced, and its countdown.
@@ -430,6 +434,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         wakeButton.isHidden = true
         self.route = route
         virtualDisplays = []
+        hostAppSetsResolution = false
         stopClipboard()
         let keyPath: String
         do {
@@ -651,6 +656,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             if !notice.isEmpty {
                 showMessage(notice)
             }
+            followAppResolution(displays)
             updateVideoPause()
             // A host monitor came back or was plugged in while the user shows all of them.
             if !virtualDisplays, menuState.showsAllDisplays,
@@ -1661,6 +1667,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// pick a smaller size it already runs, and the video scales to the window.
     private func requestVirtualDisplay(fitsRunningModes: Bool = false) {
         guard let displays = currentVirtualDisplays(), displays != virtualDisplays else { return }
+        showVirtualDisplays(displays, fitsRunningModes: fitsRunningModes)
+    }
+
+    private func showVirtualDisplays(_ displays: [PlacedVirtualDisplay], fitsRunningModes: Bool) {
         for display in displays {
             let size = display.size
             Self.logger.notice(
@@ -2262,14 +2272,14 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     func windowDidChangeScreen(_ notification: Notification) {
         applyVideoSettings()
         // Another screen may have another scale or refresh rate.
-        if menuState.showsVirtualDisplay, !menuState.display.keepsSessionResolution {
+        if followsMacScreens {
             requestVirtualDisplay()
         }
     }
 
     /// Virtual displays that match Mac screens follow their sizes and number.
     @objc private func screensDidChange(_ notification: Notification) {
-        if menuState.showsVirtualDisplay, !menuState.display.keepsSessionResolution {
+        if followsMacScreens {
             requestVirtualDisplay()
         }
     }
@@ -2298,9 +2308,33 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     private var followsWindowSize: Bool {
+        followsMacScreens && menuState.display.resolution == .matchWindow
+    }
+
+    /// Virtual displays follow the window and the Mac's screens unless the
+    /// settings keep the session's resolution or an app on the host set it.
+    private var followsMacScreens: Bool {
         menuState.showsVirtualDisplay
-            && menuState.display.resolution == .matchWindow
             && !menuState.display.keepsSessionResolution
+            && !hostAppSetsResolution
+    }
+
+    /// Tells the user when an app on the host takes over the resolution,
+    /// and sizes the virtual displays for the window and screens again once
+    /// the app gives it back. The host refuses fitted requests while the app
+    /// holds the mode, so the request goes out even when the window kept its size.
+    private func followAppResolution(_ displays: [StreamedDisplayInfo]) {
+        let appDisplay = displays.first(where: \.resolutionSetByApp)
+        let wasSetByApp = hostAppSetsResolution
+        hostAppSetsResolution = appDisplay != nil
+        let adjustsResolution = menuState.showsVirtualDisplay && !menuState.display.keepsSessionResolution
+        if let appDisplay, !wasSetByApp, adjustsResolution {
+            let app = appDisplay.resolutionAppName.isEmpty ? "An app on \(computer.name)" : appDisplay.resolutionAppName
+            showMessage("\(app) set the resolution. The picture scales to the window until the app changes it back.")
+        }
+        if appDisplay == nil, wasSetByApp, followsMacScreens, let current = currentVirtualDisplays() {
+            showVirtualDisplays(current, fitsRunningModes: true)
+        }
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
