@@ -20,7 +20,7 @@ Session state, signaling messages, capability negotiation, the sign-in protocol,
 - [x] A failure reason in every failed sign-in result, with one answer for every account state that the operating system reports whatever the password
 - [x] Paired device store
 - [x] Resume tokens valid for 60 seconds
-- [x] Virtual display mode catalog from the client's screens
+- [x] Virtual display mode catalog from the client's screens, with the sizes the client anticipates right after the requested displays
 
 ## Later
 

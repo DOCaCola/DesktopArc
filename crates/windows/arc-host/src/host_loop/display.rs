@@ -333,12 +333,13 @@ impl HostLoop {
     }
 
     /// Has the agent apply the topology. When VDD lacks a monitor or a mode
-    /// for the displays, the service first writes a new mode catalog and
-    /// restarts VDD, which turns the physical monitors on until the agent
-    /// applies the topology.
+    /// for the displays or the sizes the client anticipates, the service
+    /// first writes a new mode catalog and restarts VDD, which turns the
+    /// physical monitors on until the agent applies the topology.
     fn apply_virtual(&mut self, specs: Vec<VirtualDisplaySpec>, device: VddDevice) {
-        if !self.vdd.as_ref().is_some_and(|running| running.serves(&specs)) {
-            let modes = catalog::build(&self.lead_screens(), &specs, &[]);
+        let anticipated = self.anticipated_specs();
+        if !self.vdd.as_ref().is_some_and(|running| running.serves(&specs, &anticipated)) {
+            let modes = catalog::build(&self.lead_screens(), &specs, &anticipated, &[]);
             tracing::info!(monitors = specs.len(), modes = modes.len(), "VDD restarts with a new mode catalog");
             match displays::turn_on(&device, specs.len() as u32, modes) {
                 Ok(running) => self.vdd = Some(running),
@@ -361,6 +362,22 @@ impl HostLoop {
             vdd_instance_id: device.instance_id,
             restore_file: self.restore_file(),
         }));
+    }
+
+    /// The sizes the lead client's display request anticipates, bounded as
+    /// the requested displays are.
+    fn anticipated_specs(&self) -> Vec<VirtualDisplaySpec> {
+        let Some(request) = self.session.as_ref().and_then(|session| session.request.as_ref()) else {
+            return Vec::new();
+        };
+        // A size of zero or one pixel becomes zero at an even size, which no catalog holds.
+        request
+            .anticipated_sizes
+            .iter()
+            .filter(|spec| spec.width_px > 1 && spec.height_px > 1)
+            .cloned()
+            .map(bounded)
+            .collect()
     }
 
     pub(super) fn topology_saved(&mut self) {
@@ -908,16 +925,17 @@ fn virtual_specs(request: &DisplayRequest, screens: &[ClientScreen]) -> Option<V
     } else {
         request.virtual_displays.clone()
     };
-    Some(
-        specs
-            .into_iter()
-            .map(|spec| VirtualDisplaySpec {
-                width_px: spec.width_px.min(MAX_VIRTUAL_WIDTH) & !1,
-                height_px: spec.height_px.min(MAX_VIRTUAL_HEIGHT) & !1,
-                refresh_mhz: if spec.refresh_mhz == 0 { DEFAULT_REFRESH_MHZ } else { spec.refresh_mhz },
-                scale_percent: spec.scale_percent.clamp(100, 300),
-                ..spec
-            })
-            .collect(),
-    )
+    Some(specs.into_iter().map(bounded).collect())
+}
+
+/// A virtual display within the host's limits, at an even size and with a
+/// refresh rate.
+fn bounded(spec: VirtualDisplaySpec) -> VirtualDisplaySpec {
+    VirtualDisplaySpec {
+        width_px: spec.width_px.min(MAX_VIRTUAL_WIDTH) & !1,
+        height_px: spec.height_px.min(MAX_VIRTUAL_HEIGHT) & !1,
+        refresh_mhz: if spec.refresh_mhz == 0 { DEFAULT_REFRESH_MHZ } else { spec.refresh_mhz },
+        scale_percent: spec.scale_percent.clamp(100, 300),
+        ..spec
+    }
 }

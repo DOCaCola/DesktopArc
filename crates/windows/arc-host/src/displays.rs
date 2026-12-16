@@ -19,10 +19,12 @@ pub struct RunningVdd {
 }
 
 impl RunningVdd {
-    /// The running adapter has a monitor and the mode for every display, so
-    /// the topology changes without restarting it.
-    pub fn serves(&self, specs: &[VirtualDisplaySpec]) -> bool {
-        specs.len() <= self.monitor_count as usize && specs.iter().all(|spec| self.modes.contains(&VddMode::of(spec)))
+    /// The running adapter has a monitor and the mode for every display, and
+    /// the modes of the sizes the client anticipates, so the topology changes
+    /// without restarting it.
+    pub fn serves(&self, specs: &[VirtualDisplaySpec], anticipated: &[VirtualDisplaySpec]) -> bool {
+        specs.len() <= self.monitor_count as usize
+            && specs.iter().chain(anticipated).all(|spec| self.modes.contains(&VddMode::of(spec)))
     }
 
     /// A single display at the largest running mode that fits within its
