@@ -87,6 +87,7 @@ The mode list is fixed per adapter initialization and capped at 100 entries, so 
 
 | Catalog entries | Refresh rates | Purpose |
 | --- | --- | --- |
+| The requested displays, then the sizes the client anticipates in `anticipated_sizes`, such as a full-screen window on each client screen with the session's Retina and refresh settings | Their own refresh rates | The session's displays, and Enter Full Screen at an exact size. The host reuses a running catalog only when it holds these modes |
 | Each client screen's native resolution, which on Retina Macs is the full panel resolution | The client's refresh rate and 60 Hz | Matched displays |
 | Each client screen's full-screen window size, which on MacBooks with a notch leaves out the menu bar strip beside the notch | The client's refresh rate | Matched displays in full screen |
 | Each client screen at 90 %, 80 %, 75 %, 66 %, 60 %, and 50 % size | The client's refresh rate | Windowed sessions and lower bandwidth |

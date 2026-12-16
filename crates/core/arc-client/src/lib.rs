@@ -1136,9 +1136,13 @@ impl ClientSession {
     /// requested size, without restarting the display driver, which would
     /// turn its monitors on for a moment. Clients set it for sizes that
     /// follow a window, and the Streaming state reports the size the host chose.
+    /// `anticipated_sizes` are sizes the client may ask for later with
+    /// `fit_running_modes`, such as a full-screen window, which the host
+    /// keeps among its running modes.
     pub fn request_virtual_displays(
         &self,
         displays: Vec<PlacedVirtualDisplay>,
+        anticipated_sizes: Vec<VirtualDisplaySize>,
         keep_after_disconnect: bool,
         fit_running_modes: bool,
     ) {
@@ -1158,6 +1162,16 @@ impl ClientSession {
                 .collect(),
             keep_after_disconnect,
             fit_running_modes,
+            anticipated_sizes: anticipated_sizes
+                .into_iter()
+                .map(|size| VirtualDisplaySpec {
+                    width_px: size.width,
+                    height_px: size.height,
+                    refresh_mhz: size.refresh_mhz,
+                    scale_percent: size.scale_percent,
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         }));
     }

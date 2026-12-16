@@ -1684,9 +1684,21 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         displayPopUp.selectItem(withTag: Self.virtualDisplayTag)
         session?.requestVirtualDisplays(
             displays: displays,
+            anticipatedSizes: fullScreenDisplaySizes(),
             keepAfterDisconnect: menuState.display.keepsVirtualDisplay ?? false,
             fitRunningModes: fitsRunningModes
         )
+    }
+
+    /// The displays a full-screen window asks for on each Mac screen while
+    /// the display follows the window, so the host keeps their exact sizes
+    /// among its running modes and Enter Full Screen needs no scaling.
+    private func fullScreenDisplaySizes() -> [VirtualDisplaySize] {
+        guard let offer = menuState.virtualDisplayOffer,
+              menuState.display.resolution == .matchWindow,
+              !menuState.display.keepsSessionResolution
+        else { return [] }
+        return NSScreen.screens.map { matchedDisplaySize(points: Self.fullScreenPoints(of: $0), screen: $0, offer: offer) }
     }
 
     /// The virtual displays for the window's screen and the settings, in

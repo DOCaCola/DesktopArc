@@ -293,6 +293,13 @@ message DisplayRequest {
   // running mode fits, or the mode already runs, the display keeps its mode
   // and the host answers with the display status, design document 03.
   bool fit_running_modes = 6;
+  // Sizes the client may ask for later in the session with
+  // fit_running_modes, such as a full-screen window on each client screen.
+  // A host that builds a new mode catalog for this request puts them right
+  // after the requested displays, and reuses a running catalog only when it
+  // has them, so the later request finds its exact size. Only the size and
+  // refresh rate count.
+  repeated VirtualDisplaySpec anticipated_sizes = 7;
 }
 
 message StreamedDisplay {
