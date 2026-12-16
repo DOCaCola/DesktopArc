@@ -727,7 +727,7 @@ fn main() -> anyhow::Result<()> {
                             display
                         })
                         .collect();
-                    session.request_virtual_displays(displays, args.keep_virtual_display, false);
+                    session.request_virtual_displays(displays, Vec::new(), args.keep_virtual_display, false);
                 }
                 if let Some(user) = &args.console_sign_in {
                     session.console_sign_in(user.clone(), console_password.clone());
