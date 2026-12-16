@@ -96,6 +96,17 @@ const PRESENCE_PERIOD: Duration = Duration::from_millis(33);
 /// How often the session measures the offset between its clock and the host's.
 const CLOCK_PROBE_PERIOD: Duration = Duration::from_secs(1);
 
+/// The host answers every clock probe, so while the connection works
+/// something arrives from it at least once per `CLOCK_PROBE_PERIOD`. After
+/// this long without anything from the host, the session tells the
+/// delegate that the connection is interrupted.
+const HOST_SILENCE: Duration = Duration::from_secs(2);
+
+/// After this long without anything from the host, the session counts the
+/// connection as lost and reconnects. ICE alone notices a lost path only
+/// after about 20 seconds.
+const HOST_LOST: Duration = Duration::from_secs(6);
+
 /// Clock probes the session keeps. The one with the shortest round trip
 /// gives the offset, and older probes drop out, so the offset follows the
 /// drift between the two clocks.
@@ -309,6 +320,10 @@ struct Worker {
     clock: ClockSync,
     /// Ticks every `CLOCK_PROBE_PERIOD` while the control channel is open.
     clock_ticks: Receiver<Instant>,
+    /// When anything last arrived from the host on this connection.
+    heard_at: Instant,
+    /// The delegate heard that nothing arrives from the host.
+    host_silent: bool,
 }
 
 /// Frames, bytes, keyframe requests, and frame delays of one display since a point in time.
@@ -411,6 +426,8 @@ impl Worker {
             clock_start: Instant::now(),
             clock: ClockSync::new(CLOCK_SAMPLES),
             clock_ticks: never(),
+            heard_at: Instant::now(),
+            host_silent: false,
         })
     }
 
@@ -456,7 +473,7 @@ impl Worker {
                 recv(microphone_ticks) -> _ => self.send_microphone(),
                 recv(gamepad_ticks) -> now => self.gamepad_tick(now.expect("tick channels stay open")),
                 recv(presence_due) -> now => self.send_pending_presence(now.expect("timer channels stay open")),
-                recv(clock_ticks) -> _ => self.send_clock_probe(),
+                recv(clock_ticks) -> _ => self.clock_tick(),
                 recv(file_messages) -> output => self.files_output(output.expect("the file transfer thread runs while the session does")),
             };
             match step {
@@ -480,6 +497,8 @@ impl Worker {
         // clock stops while it sleeps.
         self.clock_ticks = never();
         self.clock = ClockSync::new(CLOCK_SAMPLES);
+        // The Reconnecting state replaces the interruption.
+        self.host_silent = false;
         self.update_microphone()?;
         self.update_gamepads()?;
         self.connection += 1;
@@ -883,12 +902,16 @@ impl Worker {
     }
 
     fn transport_event(&mut self, event: TransportEvent) -> anyhow::Result<()> {
+        if matches!(event, TransportEvent::ChannelData(..) | TransportEvent::Video(_) | TransportEvent::Audio(_)) {
+            self.heard_from_host();
+        }
         match event {
             TransportEvent::Connected => tracing::info!("peer connection established"),
             TransportEvent::Disconnected => {
                 return Err(ConnectionLost("the connection to the host was lost".into()).into());
             }
             TransportEvent::ChannelOpen(Channel::Control) => {
+                self.heard_at = Instant::now();
                 self.send_hello()?;
                 self.send_clock_probe()?;
                 self.clock_ticks = tick(CLOCK_PROBE_PERIOD);
@@ -941,6 +964,30 @@ impl Worker {
     /// Asks for the host's clock, which turns frame capture times into delays, design document 04.
     fn send_clock_probe(&self) -> anyhow::Result<()> {
         self.send_control(Body::ClockProbe(ClockProbe { client_send_us: self.client_us() }))
+    }
+
+    /// Checks how long the host has been silent and sends the next clock
+    /// probe, whose answer counts as hearing from the host.
+    fn clock_tick(&mut self) -> anyhow::Result<()> {
+        let silence = self.heard_at.elapsed();
+        if silence >= HOST_LOST {
+            return Err(ConnectionLost(format!("nothing arrived from the host for {} seconds", silence.as_secs())).into());
+        }
+        if silence >= HOST_SILENCE && !self.host_silent {
+            tracing::info!(silence_ms = silence.as_millis() as u64, "nothing arrives from the host");
+            self.host_silent = true;
+            self.delegate.on_connection_interrupted(true);
+        }
+        self.send_clock_probe()
+    }
+
+    fn heard_from_host(&mut self) {
+        self.heard_at = Instant::now();
+        if self.host_silent {
+            tracing::info!("the host is heard again");
+            self.host_silent = false;
+            self.delegate.on_connection_interrupted(false);
+        }
     }
 
     /// Microseconds on this client's clock.

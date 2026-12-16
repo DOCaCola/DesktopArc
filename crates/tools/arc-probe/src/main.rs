@@ -311,6 +311,10 @@ impl SessionDelegate for Printer {
         println!("owns input: {owns_input}");
     }
 
+    fn on_connection_interrupted(&self, interrupted: bool) {
+        println!("connection interrupted: {interrupted}");
+    }
+
     fn on_capture_hint(&self, hint: CaptureHint) {
         println!("capture hint: {hint:?}");
     }

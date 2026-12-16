@@ -260,3 +260,5 @@ Apple ISO keyboards, such as the German layout, report the key left of 1 and the
 ## Reconnection
 
 A network change on the client triggers an ICE restart within the same session. When the peer connection drops completely, the client reconnects with a resume token that the host accepts for 60 seconds without a new sign-in, and the agent keeps the display topology for that period.
+
+The client does not wait for ICE to notice a lost path, which takes about 20 seconds with the default STUN timing. The host answers the client's clock probe every second in every phase of the session, so something arrives from it at least once a second. After 2 seconds without anything from the host, the client shows that the connection is interrupted over the last frame. After 6 seconds it counts the connection as lost and reconnects.
