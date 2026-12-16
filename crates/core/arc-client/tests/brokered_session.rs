@@ -284,6 +284,7 @@ impl SessionDelegate for States {
     fn on_clipboard_files(&self, _sequence: u64, _files: HostFileList) {}
     fn on_clipboard_read(&self, _sequence: u64, _mimes: Vec<String>) {}
     fn on_input_ownership(&self, _owns_input: bool) {}
+    fn on_connection_interrupted(&self, _interrupted: bool) {}
     fn on_capture_hint(&self, _hint: CaptureHint) {}
     fn on_host_audio_endpoints(&self, _endpoints: Vec<HostAudioEndpoint>, _cable: Option<HostMicrophoneCable>) {}
     fn on_host_log(&self, _name: String, _size: u64, _text: String) {}

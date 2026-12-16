@@ -996,6 +996,10 @@ pub trait SessionDelegate: Send + Sync {
     /// sent after sign-in and after every change. Input from a client that
     /// observes stays on the client.
     fn on_input_ownership(&self, owns_input: bool);
+    /// Nothing arrived from the host for two seconds, or something arrives
+    /// again. After six seconds of silence the session reconnects, and the
+    /// Reconnecting state follows without a call with false.
+    fn on_connection_interrupted(&self, interrupted: bool);
     /// The host's signs that the app in front wants relative mouse input,
     /// sent when they change. Game mode captures the mouse while `capture` is set.
     fn on_capture_hint(&self, hint: CaptureHint);

@@ -2215,6 +2215,18 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         statusPanel.isHidden = true
     }
 
+    /// Nothing arrives from the host for a moment, or something arrives
+    /// again. The last frame stays under the message. When the silence
+    /// lasts, the Reconnecting state replaces the message.
+    fileprivate func showConnectionInterrupted(_ interrupted: Bool) {
+        Self.logger.notice("Connection interrupted: \(interrupted)")
+        if interrupted {
+            showStatus("The connection to \(computer.name) is interrupted. Waiting for it to answer…")
+        } else {
+            hideStatus()
+        }
+    }
+
     // MARK: - Window
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -2730,6 +2742,10 @@ private final class SessionEvents: SessionDelegate {
 
     func onInputOwnership(ownsInput: Bool) {
         deliver { $0.showInputOwnership(ownsInput) }
+    }
+
+    func onConnectionInterrupted(interrupted: Bool) {
+        deliver { $0.showConnectionInterrupted(interrupted) }
     }
 
     func onCaptureHint(hint: CaptureHint) {
