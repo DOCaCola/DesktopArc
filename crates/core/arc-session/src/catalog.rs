@@ -52,9 +52,16 @@ pub fn largest_fitting(modes: &[VddMode], spec: &VirtualDisplaySpec) -> Option<V
 /// Builds the catalog in the order of the design's table, so the modes the
 /// session needs survive the cap. VDD adds the global refresh rate to every
 /// resolution, so each new resolution costs that mode as well.
-pub fn build(screens: &[ClientScreen], requested: &[VirtualDisplaySpec], saved: &[VirtualDisplaySpec]) -> Vec<VddMode> {
+/// The sizes the client anticipates, such as a full-screen window on each of
+/// its screens, follow the requested displays.
+pub fn build(
+    screens: &[ClientScreen],
+    requested: &[VirtualDisplaySpec],
+    anticipated: &[VirtualDisplaySpec],
+    saved: &[VirtualDisplaySpec],
+) -> Vec<VddMode> {
     let mut catalog = Catalog::default();
-    for display in requested {
+    for display in requested.iter().chain(anticipated) {
         catalog.add(display.width_px, display.height_px, hz(display.refresh_mhz));
     }
     for screen in screens {
@@ -111,4 +118,37 @@ impl Catalog {
 /// Rounds millihertz to whole hertz, 59940 to 60.
 fn hz(refresh_mhz: u32) -> u32 {
     (refresh_mhz + 500) / 1000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(width_px: u32, height_px: u32, refresh_mhz: u32) -> VirtualDisplaySpec {
+        VirtualDisplaySpec { width_px, height_px, refresh_mhz, ..Default::default() }
+    }
+
+    /// A session without Retina resolution on a 120 Hz MacBook screen, whose
+    /// full-screen display of 1512x950 at 1x appears nowhere among the
+    /// screen's own sizes in backing pixels.
+    #[test]
+    fn anticipated_sizes_follow_the_requested_displays() {
+        let screen = ClientScreen {
+            width_px: 3024,
+            height_px: 1964,
+            scale_percent: 200,
+            refresh_mhz: 120_000,
+            fullscreen_width_px: 3024,
+            fullscreen_height_px: 1900,
+            ..Default::default()
+        };
+        let window = spec(1200, 800, 120_000);
+        let full_screen = spec(1512, 950, 120_000);
+
+        let modes = build(&[screen], &[window], &[full_screen], &[]);
+
+        let mode = |width, height, refresh_hz| VddMode { width, height, refresh_hz };
+        assert_eq!(modes[..4], [mode(1200, 800, 120), mode(1200, 800, 60), mode(1512, 950, 120), mode(1512, 950, 60)]);
+        assert!(modes.len() <= MAX_MODES);
+    }
 }

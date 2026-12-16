@@ -10,7 +10,7 @@ use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersio
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use windows::core::{HSTRING, PWSTR, w};
 
@@ -29,13 +29,14 @@ pub fn executable(process_id: u32) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&path[..length as usize])))
 }
 
-/// The app in the foreground while Windows reports a full-screen app, such
-/// as a game in exclusive full screen, by its file description or its file
-/// name without the extension. Empty while no full-screen app runs or the
-/// foreground process refuses the query.
+/// The app in the foreground while Windows reports a Direct3D app in
+/// exclusive full screen, such as a game, by its file description or its
+/// file name without the extension. Empty otherwise, since the busy state
+/// that Windows also reports for any window covering the screen names apps
+/// that never set a mode.
 pub fn full_screen_app() -> String {
-    let full_screen = unsafe { SHQueryUserNotificationState() }
-        .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY);
+    let full_screen =
+        unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN);
     if !full_screen {
         return String::new();
     }
