@@ -475,8 +475,11 @@ impl Worker {
         self.clipboard_actions(ended)?;
         // Input, the microphone, and file transfers wait for the resumed session's ownership answer.
         self.owns_input = false;
-        // Clock probes wait for the new connection's control channel.
+        // Clock probes wait for the new connection's control channel. The
+        // offset to the host's clock is measured again, because this Mac's
+        // clock stops while it sleeps.
         self.clock_ticks = never();
+        self.clock = ClockSync::new(CLOCK_SAMPLES);
         self.update_microphone()?;
         self.update_gamepads()?;
         self.connection += 1;
