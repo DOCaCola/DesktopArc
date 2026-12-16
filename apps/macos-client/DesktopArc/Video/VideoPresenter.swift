@@ -162,7 +162,8 @@ final class VideoPresenter: Sendable {
     /// them. A frame's deadline is its capture time plus a delay that most
     /// recent frames met, measured from capture on the host to arrival here
     /// and so including the difference between the two clocks. Frames that
-    /// arrive later go to the screen at once.
+    /// arrive later go to the screen at once. A frame never waits longer
+    /// than `maxWait` after it arrived.
     private struct Playout {
         /// The delays of the latest frames, oldest first.
         var delays: [CFTimeInterval] = []
@@ -178,21 +179,36 @@ final class VideoPresenter: Sendable {
         /// by more than this. A delay that moved with every frame would show
         /// frames near a refresh alternately one refresh earlier or later.
         static let settle: CFTimeInterval = 0.002
+        /// A frame that would wait longer than this arrived far earlier than
+        /// the recent frames. Either the clocks moved apart, because the Mac
+        /// slept or a new connection counts capture times from another
+        /// origin, or a network queue drained. The recent delays then no
+        /// longer describe the path.
+        static let maxWait: CFTimeInterval = 0.05
 
         /// Counts a frame captured at `capture` that arrived at `arrival` and
-        /// returns its deadline.
+        /// returns its deadline. When the frame would wait longer than
+        /// `maxWait`, measuring starts again with it, and it goes to the
+        /// screen at once.
         mutating func deadline(capture: CFTimeInterval, arrival: CFTimeInterval) -> CFTimeInterval {
-            delays.append(arrival - capture)
+            let sample = arrival - capture
+            delays.append(sample)
             if delays.count > Self.window {
                 delays.removeFirst()
             }
             let sorted = delays.sorted()
             let met = min(sorted[sorted.count * 9 / 10], sorted[sorted.count / 2] + Self.maxHold)
+            var chosen = met
             if let current = delay, met <= current, met > current - Self.settle {
-                return capture + current
+                chosen = current
             }
-            delay = met
-            return capture + met
+            guard chosen - sample <= Self.maxWait else {
+                delays = [sample]
+                delay = sample
+                return arrival
+            }
+            delay = chosen
+            return capture + chosen
         }
     }
 
@@ -371,6 +387,18 @@ final class VideoPresenter: Sendable {
     /// frame reaches the screen is the pause, so it counts as no gap.
     func resumeAfterPause() {
         slot.withLock { $0.lastShown = nil }
+    }
+
+    /// A new connection starts, whose capture times may count from another
+    /// origin. The deadlines start measuring again, and the first frame on
+    /// the screen counts as no gap. The last frame stays on the screen.
+    func connectionStarts() {
+        slot.withLock { slot in
+            if slot.playout != nil {
+                slot.playout = Playout()
+            }
+            slot.lastShown = nil
+        }
     }
 
     /// Takes the pending frame to draw it. Without one, the queue stops

@@ -475,7 +475,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         transfers.onUpdate = { [weak self] item, update in
             self?.showFileTransfer(item, update)
         }
-        let events = SessionEvents(controller: self, hostClipboard: hostClipboard, transfers: transfers)
+        let events = SessionEvents(controller: self, decoders: decoders, hostClipboard: hostClipboard, transfers: transfers)
         let session = switch route {
         case .address:
             ClientSession.connect(config: config, delegate: events)
@@ -2616,6 +2616,12 @@ private final class DisplayDecoders: Sendable {
     init(decoders: [VideoDecoder]) {
         self.decoders = decoders
     }
+
+    func connectionStarts() {
+        for decoder in decoders {
+            decoder.presenter.connectionStarts()
+        }
+    }
 }
 
 /// Video sink of the core's media ABI, called on the session's thread with
@@ -2647,16 +2653,28 @@ private func receiveAccessUnit(
 /// session's thread, because a paste waits for it on the main thread.
 private final class SessionEvents: SessionDelegate {
     private weak let controller: SessionWindowController?
+    private let decoders: DisplayDecoders
     private let hostClipboard: HostClipboard
     private let transfers: SessionTransfers
 
-    init(controller: SessionWindowController, hostClipboard: HostClipboard, transfers: SessionTransfers) {
+    init(controller: SessionWindowController, decoders: DisplayDecoders, hostClipboard: HostClipboard, transfers: SessionTransfers) {
         self.controller = controller
+        self.decoders = decoders
         self.hostClipboard = hostClipboard
         self.transfers = transfers
     }
 
     func onState(state: SessionState) {
+        // The core reports these states on this thread before it opens the
+        // connection whose frames follow, so the presenters forget the old
+        // connection's timing before the first new frame. The main thread
+        // would handle the state too late.
+        switch state {
+        case .connecting, .reconnecting:
+            decoders.connectionStarts()
+        default:
+            break
+        }
         deliver { $0.apply(state) }
     }
 
