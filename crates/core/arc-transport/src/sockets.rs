@@ -11,6 +11,14 @@ use rand::Rng;
 
 use crate::TransportError;
 
+/// Socket buffers for the bursts of a keyframe on a fast path. The system
+/// defaults, 208 KB on Linux, 768 KB on macOS, and 64 KB on Windows, hold
+/// only a few milliseconds of such a burst, and the receiving socket drops
+/// what does not fit before the reader thread takes it. Linux caps the
+/// sizes at net.core.rmem_max and net.core.wmem_max.
+const RECEIVE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const SEND_BUFFER_BYTES: usize = 1024 * 1024;
+
 /// A datagram from one of the ICE sockets.
 pub(crate) struct Packet {
     pub source: SocketAddr,
@@ -107,7 +115,12 @@ pub(crate) fn bind_host_sockets(ports: &RangeInclusive<u16>) -> Result<HostSocke
             continue;
         }
         match search.iter().find_map(|&port| UdpSocket::bind(SocketAddr::new(ip, port)).ok()) {
-            Some(socket) => sockets.push(socket),
+            Some(socket) => {
+                let options = socket2::SockRef::from(&socket);
+                options.set_recv_buffer_size(RECEIVE_BUFFER_BYTES)?;
+                options.set_send_buffer_size(SEND_BUFFER_BYTES)?;
+                sockets.push(socket);
+            }
             None => tracing::warn!(%ip, "no free port in the ICE range"),
         }
     }

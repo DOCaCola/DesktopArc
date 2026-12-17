@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! The receiver, which takes the stream like a client and reports on it.
+
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use arc_transport::{CandidatePolicy, ReceivedVideo, Transport, TransportConfig, TransportEvent};
+use crossbeam_channel::select;
+use serde::Serialize;
+
+use crate::report::{Arrival, PhaseResult, Second, phase_results};
+use crate::scene;
+use crate::signal::{Signal, SignalLink};
+
+/// The client's start value of the bandwidth estimate.
+const INITIAL_BITRATE_KBPS: u32 = 5_000;
+
+/// The client repeats an unanswered keyframe request after this time.
+const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
+
+/// Time after the end of the scene for frames still on their way.
+const GRACE: Duration = Duration::from_secs(3);
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// The sender's signaling address as host:port.
+    #[arg(long)]
+    connect: String,
+    /// File for the report as JSON.
+    #[arg(long)]
+    out: PathBuf,
+    /// Name of the network profile, copied into the report.
+    #[arg(long, default_value = "")]
+    profile: String,
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    profile: &'a str,
+    scene: &'a str,
+    phases: Vec<PhaseResult>,
+    seconds: &'a [Second],
+}
+
+pub fn run(args: Args) -> anyhow::Result<()> {
+    let link = SignalLink::new(connect(&args.connect)?)?;
+    let transport = Transport::start(TransportConfig {
+        ice_ports: 0..=0,
+        initial_bitrate_kbps: INITIAL_BITRATE_KBPS,
+        ice_servers: Vec::new(),
+        candidate_policy: CandidatePolicy::All,
+        proxy: None,
+        port_mapping: false,
+    })?;
+    link.send(&Signal::Offer { sdp: transport.create_channel_offer()? })?;
+    let mut video = VideoState::default();
+    let sender = loop {
+        select! {
+            recv(transport.events()) -> event => match event? {
+                TransportEvent::LocalCandidate(candidate) => link.send(&Signal::Candidate { candidate })?,
+                TransportEvent::Video(received) => video.received(&transport, received),
+                TransportEvent::Disconnected => tracing::warn!("the path to the sender was lost"),
+                TransportEvent::Closed => bail!("the transport closed"),
+                _ => {}
+            },
+            recv(link.incoming()) -> signal => match signal.context("the sender hung up")? {
+                Signal::Answer { sdp } => transport.accept_answer(sdp)?,
+                Signal::Offer { sdp } => link.send(&Signal::Answer { sdp: transport.accept_offer(sdp)? })?,
+                Signal::Candidate { candidate } => transport.add_remote_candidate(candidate)?,
+                Signal::Finished { report } => break report,
+            },
+        }
+    };
+    let until = Instant::now() + GRACE;
+    while let Ok(event) = transport.events().recv_deadline(until) {
+        if let TransportEvent::Video(received) = event {
+            video.received(&transport, received);
+        }
+    }
+
+    let phases = phase_results(&sender, &video.arrivals);
+    for phase in &phases {
+        println!(
+            "{:<24} shown {:>5.1} fps, latency p50 {:>6.1} p99 {:>7.1} ms, freezes {:>2} ({:>5.0} ms), sent {:>5.2} Mbps, target {:>6.0} kbps, paused {:>4.1} %",
+            phase.name,
+            phase.shown_fps,
+            phase.latency_ms.p50,
+            phase.latency_ms.p99,
+            phase.freezes,
+            phase.frozen_ms,
+            phase.sent_mbps,
+            phase.mean_target_kbps,
+            phase.paused_share * 100.0,
+        );
+    }
+    let report = Report { profile: &args.profile, scene: &sender.scene, phases, seconds: &sender.seconds };
+    std::fs::write(&args.out, serde_json::to_vec_pretty(&report)?)
+        .with_context(|| format!("writing {}", args.out.display()))?;
+    Ok(())
+}
+
+/// Retries while the sender starts up.
+fn connect(address: &str) -> anyhow::Result<TcpStream> {
+    let until = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        match TcpStream::connect(address) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if Instant::now() > until => return Err(error).context(format!("connecting to {address}")),
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+}
+
+/// The client's handling of loss: after a lost packet, frames wait for a
+/// keyframe, which the client requests and repeats while none comes.
+struct VideoState {
+    awaiting_keyframe: bool,
+    requested_at: Option<Instant>,
+    arrivals: Vec<Arrival>,
+}
+
+impl Default for VideoState {
+    fn default() -> VideoState {
+        VideoState { awaiting_keyframe: true, requested_at: None, arrivals: Vec::new() }
+    }
+}
+
+impl VideoState {
+    fn received(&mut self, transport: &Transport, video: ReceivedVideo) {
+        let arrived_us = crate::unix_us();
+        if video.keyframe {
+            self.awaiting_keyframe = false;
+        } else if !video.contiguous || self.awaiting_keyframe {
+            self.awaiting_keyframe = true;
+            let now = Instant::now();
+            if self.requested_at.is_none_or(|at| now - at >= KEYFRAME_RETRY) {
+                self.requested_at = Some(now);
+                if let Err(error) = transport.request_keyframe(video.mid.clone()) {
+                    tracing::error!(%error, "keyframe request not sent");
+                }
+            }
+        }
+        let Some(stamp) = scene::read_payload(&video.data) else {
+            tracing::error!(bytes = video.data.len(), "frame without a stamp");
+            return;
+        };
+        self.arrivals.push(Arrival {
+            phase: stamp.phase,
+            sent_us: stamp.sent_us,
+            arrived_us,
+            shown: !self.awaiting_keyframe,
+        });
+    }
+}

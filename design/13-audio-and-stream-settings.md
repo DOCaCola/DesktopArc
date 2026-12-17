@@ -95,7 +95,7 @@ Mac hosts install a Core Audio HAL plug-in that appears as the DesktopArc Microp
 
 | Mode | Behavior |
 | --- | --- |
-| Automatic | Default. The bandwidth estimator works from transport-wide congestion control feedback, and the encoders target 90 % of its estimate, between 0.3 and 50 Mbps. The estimator is a setting of our str0m fork tuned for screen content. It keeps its estimate while the screen is idle or nearly idle, ignores delay noise from a nearly idle sender, and reports every new estimate without averaging, so the encoders follow a drop at once. The pacer sends at a multiple of the estimate with bursts sized by the estimator's state |
+| Automatic | Default. The bandwidth estimator works from transport-wide congestion control feedback, and the encoders target 90 % of its estimate, between 0.3 and 50 Mbps. The estimator is a setting of our str0m fork tuned for screen content. It keeps its estimate while the screen is idle or nearly idle, ignores delay noise from a nearly idle sender, and reports every new estimate without averaging, so the encoders follow a drop at once. The pacer sends at a multiple of the estimate with bursts sized by the estimator's state. Loss before the queue delay reaches 100 ms marks a short router queue, and from then on the pacer stays close to the estimate with bursts that shrink with each such loss |
 | Automatic with a limit | As Automatic, never above a limit the user sets, for metered or shared connections |
 | Fixed | The encoders hold a rate the user sets between 1 and 150 Mbps. When the estimator reports congestion for more than 2 s, the statistics overlay shows a warning |
 

@@ -26,6 +26,7 @@ members = [
     "crates/windows/arc-credprov",
     "crates/tools/uniffi-bindgen",
     "crates/tools/arc-probe",
+    "crates/tools/arc-linksim",
     "services/broker",
 ]
 
@@ -168,7 +169,7 @@ features = [
 # str0m comes from our fork, which carries changes on their way upstream.
 # Its desktoparc branch is upstream main plus those changes.
 [patch.crates-io]
-str0m = { git = "https://github.com/DOCaCola/str0m", rev = "df997f222a3ff23bb8478543264572592832a0ec" }
+str0m = { git = "https://github.com/DOCaCola/str0m", rev = "a655651f4f2272db8f6d1bf08b359f948f3401a5" }
 
 [profile.release]
 lto = "thin"
