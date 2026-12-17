@@ -17,6 +17,7 @@ netdev.workspace = true
 rand.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
+socket2.workspace = true
 stun-proto.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -31,6 +32,9 @@ windows.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 str0m = { workspace = true, features = ["apple-crypto"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+str0m = { workspace = true, features = ["aws-lc-rs"] }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
