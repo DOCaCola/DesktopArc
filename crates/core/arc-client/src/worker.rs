@@ -983,7 +983,9 @@ impl Worker {
     fn clock_tick(&mut self) -> anyhow::Result<()> {
         let silence = self.heard_at.elapsed();
         if silence >= HOST_LOST {
-            return Err(ConnectionLost(format!("nothing arrived from the host for {} seconds", silence.as_secs())).into());
+            return Err(
+                ConnectionLost(format!("nothing arrived from the host for {} seconds", silence.as_secs())).into()
+            );
         }
         if silence >= HOST_SILENCE && !self.host_silent {
             tracing::info!(silence_ms = silence.as_millis() as u64, "nothing arrives from the host");
