@@ -39,6 +39,11 @@ pub enum SyncAction {
     PlaceDelayed { sequence: u64, mimes: Vec<String>, sensitive: bool },
     /// A delayed format finished its transfer, so a waiting paste can complete.
     FormatReady { sequence: u64, mime: String, data: Vec<u8> },
+    /// A chunk of a remote offer arrived, with the bytes of the requested
+    /// formats so far. The total is 0 while a size is unknown, for an on-demand offer.
+    Receiving { sequence: u64, mimes: Vec<String>, bytes: u64, total_bytes: u64 },
+    /// Every requested format of a remote offer arrived.
+    TransferFinished { sequence: u64 },
     /// The transfer of a remote offer ended without data, for a newer offer or a cancel.
     TransferCancelled { sequence: u64 },
     /// The remote side pastes formats of an on-demand offer. The platform
@@ -60,6 +65,22 @@ struct IncomingFormat {
 struct IncomingTransfer {
     sequence: u64,
     formats: HashMap<String, IncomingFormat>,
+}
+
+impl IncomingTransfer {
+    fn progress(&self) -> SyncAction {
+        let requested: Vec<(&String, &IncomingFormat)> =
+            self.formats.iter().filter(|(_, format)| format.requested).collect();
+        let mut mimes: Vec<String> = requested.iter().map(|(mime, _)| (*mime).clone()).collect();
+        mimes.sort();
+        let bytes = requested.iter().map(|(_, format)| format.data.len() as u64).sum();
+        let total_bytes = requested.iter().map(|(_, format)| format.expected).sum::<Option<u64>>().unwrap_or(0);
+        SyncAction::Receiving { sequence: self.sequence, mimes, bytes, total_bytes }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.formats.values().filter(|format| format.requested).all(|format| format.complete)
+    }
 }
 
 /// What this side offered last.
@@ -324,14 +345,20 @@ impl ClipboardSync {
         }
         format.data.extend_from_slice(&chunk.data);
         if !chunk.last {
-            return Vec::new();
+            return vec![transfer.progress()];
         }
         if format.expected.is_some_and(|expected| format.data.len() as u64 != expected) {
             return self.cancel_incoming_with_notice();
         }
         format.complete = true;
-        self.remote_holds.push((chunk.mime.clone(), format.data.clone()));
-        vec![SyncAction::FormatReady { sequence: chunk.sequence, mime: chunk.mime, data: format.data.clone() }]
+        let data = format.data.clone();
+        self.remote_holds.push((chunk.mime.clone(), data.clone()));
+        let mut actions =
+            vec![transfer.progress(), SyncAction::FormatReady { sequence: chunk.sequence, mime: chunk.mime, data }];
+        if transfer.is_complete() {
+            actions.push(SyncAction::TransferFinished { sequence: chunk.sequence });
+        }
+        actions
     }
 
     fn remote_cancel(&mut self, cancel: ClipboardCancel) -> Vec<SyncAction> {
@@ -444,7 +471,11 @@ mod tests {
         let (ready, _) = deliver(mac.local_read(1, text(b"copied")), &mut windows);
         assert_eq!(
             ready,
-            vec![SyncAction::FormatReady { sequence: 1, mime: MIME_TEXT.into(), data: b"copied".to_vec() }]
+            vec![
+                SyncAction::Receiving { sequence: 1, mimes: vec![MIME_TEXT.into()], bytes: 6, total_bytes: 0 },
+                SyncAction::FormatReady { sequence: 1, mime: MIME_TEXT.into(), data: b"copied".to_vec() },
+                SyncAction::TransferFinished { sequence: 1 },
+            ]
         );
     }
 
@@ -472,7 +503,11 @@ mod tests {
         let (ready, _) = deliver(chunks, &mut client);
         assert_eq!(
             ready,
-            vec![SyncAction::FormatReady { sequence: 1, mime: MIME_TEXT.into(), data: b"host".to_vec() }]
+            vec![
+                SyncAction::Receiving { sequence: 1, mimes: vec![MIME_TEXT.into()], bytes: 4, total_bytes: 4 },
+                SyncAction::FormatReady { sequence: 1, mime: MIME_TEXT.into(), data: b"host".to_vec() },
+                SyncAction::TransferFinished { sequence: 1 },
+            ]
         );
         assert!(client.accept_held_remote().is_empty());
     }

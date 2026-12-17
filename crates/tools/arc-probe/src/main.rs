@@ -30,12 +30,12 @@ use arc_client::video::arc_client_set_video_sink;
 use arc_client::{
     AccountDelegate, AccountHost, AccountInfo, AccountStatus, AudioSettings, Bandwidth, BrokerAccount,
     BrokerConnectionMode, BrokerEnrollment, BrokerSettings, CaptureHint, ClientConfig, ClientSession, ClipboardData,
-    ClipboardOptions, CodecPreference, ColorFormat, CursorImage, CursorPlacement, DecoderFormat, EnrollmentCode,
-    EnrollmentDelegate, FileOptions, FileTransferId, FileTransferUpdate, GamepadFeedback, GamepadInfo, GamepadInput,
-    GamepadKind, HostAudioEndpoint, HostFileList, HostMicrophoneCable, LockKeyState, ParticipantPlacement,
-    PlacedVirtualDisplay, QualityPreference, SessionDelegate, SessionEndWarningReason, SessionParticipant,
-    SessionState, SpeakerLayout, StreamStatistics, StreamedDisplayInfo, TouchContact, VideoCodecKind, VideoSettings,
-    VirtualDisplaySize, device_fingerprint,
+    ClipboardOptions, ClipboardTransferUpdate, CodecPreference, ColorFormat, CursorImage, CursorPlacement,
+    DecoderFormat, EnrollmentCode, EnrollmentDelegate, FileOptions, FileTransferId, FileTransferUpdate,
+    GamepadFeedback, GamepadInfo, GamepadInput, GamepadKind, HostAudioEndpoint, HostFileList, HostMicrophoneCable,
+    LockKeyState, ParticipantPlacement, PlacedVirtualDisplay, QualityPreference, SessionDelegate,
+    SessionEndWarningReason, SessionParticipant, SessionState, SpeakerLayout, StreamStatistics, StreamedDisplayInfo,
+    TouchContact, TransferDirection, VideoCodecKind, VideoSettings, VirtualDisplaySize, device_fingerprint,
 };
 use arc_clipboard::{DEFAULT_MAX_FORMAT_BYTES, MIME_FILE_LIST, MIME_TEXT};
 use arc_proto::gamepad;
@@ -288,6 +288,12 @@ impl SessionDelegate for Printer {
 
     fn on_clipboard_cancelled(&self, sequence: u64) {
         println!("host clipboard {sequence} cancelled");
+    }
+
+    fn on_clipboard_transfer(&self, direction: TransferDirection, sequence: u64, update: ClipboardTransferUpdate) {
+        if !matches!(update, ClipboardTransferUpdate::Progress { .. }) {
+            println!("clipboard {direction:?} {sequence}: {update:?}");
+        }
     }
 
     fn on_clipboard_files(&self, sequence: u64, files: HostFileList) {

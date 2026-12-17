@@ -16,6 +16,7 @@ use anyhow::Context;
 use arc_clipboard::{ClipboardSettings, ClipboardSync, LocalContent, MIME_TEXT, SyncAction, text};
 use arc_proto::Message;
 use arc_proto::v1::ClipboardMessage;
+use arc_proto::v1::clipboard_message::Body;
 
 /// Which clipboard content crosses between this client and the host. The
 /// host owner's settings can restrict it further.
@@ -45,6 +46,22 @@ impl From<ClipboardOptions> for ClipboardSettings {
 pub struct ClipboardData {
     pub mime: String,
     pub data: Vec<u8>,
+}
+
+/// How a clipboard transfer goes, for a progress display.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ClipboardTransferUpdate {
+    /// The formats on their way as MIME types, and their bytes that reached
+    /// the other side. The total is 0 while it is unknown, for formats the
+    /// host offered on demand.
+    Progress {
+        mimes: Vec<String>,
+        bytes: u64,
+        total_bytes: u64,
+    },
+    Finished,
+    /// The transfer ended early, for a newer offer or a lost connection.
+    Cancelled,
 }
 
 pub(crate) enum ClipboardRequest {
@@ -152,4 +169,75 @@ fn local_content(formats: Vec<ClipboardData>, sensitive: bool) -> LocalContent {
         })
         .collect();
     LocalContent { formats, sensitive }
+}
+
+/// Follows the client's clipboard data to the host. The transport reports
+/// the bytes of the clipboard channel that the host has not acknowledged
+/// yet, and positions count the bytes of every message this connection
+/// handed to the channel.
+#[derive(Default)]
+pub(crate) struct ClipboardDelivery {
+    handed: u64,
+    transfer: Option<OutgoingTransfer>,
+}
+
+/// The chunks of one offer, between two positions of the clipboard channel.
+struct OutgoingTransfer {
+    sequence: u64,
+    mimes: Vec<String>,
+    start: u64,
+    end: u64,
+}
+
+impl ClipboardDelivery {
+    /// Counts a message handed to the clipboard channel. Chunks belong to
+    /// the transfer of their offer, and a newer offer's chunks start a new one.
+    pub(crate) fn handed(&mut self, message: &ClipboardMessage, size: usize) {
+        let start = self.handed;
+        self.handed += size as u64;
+        let Some(Body::Chunk(chunk)) = &message.body else {
+            return;
+        };
+        let transfer = match &mut self.transfer {
+            Some(transfer) if transfer.sequence == chunk.sequence => transfer,
+            _ => self.transfer.insert(OutgoingTransfer {
+                sequence: chunk.sequence,
+                mimes: Vec::new(),
+                start,
+                end: start,
+            }),
+        };
+        transfer.end = self.handed;
+        if !transfer.mimes.contains(&chunk.mime) {
+            transfer.mimes.push(chunk.mime.clone());
+        }
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.transfer.is_some()
+    }
+
+    /// The transfer's progress while the channel holds this many
+    /// unacknowledged bytes, followed by its end once the host acknowledged all of it.
+    pub(crate) fn progress(&mut self, backlog: u64) -> Vec<(u64, ClipboardTransferUpdate)> {
+        let Some(transfer) = &self.transfer else {
+            return Vec::new();
+        };
+        let acknowledged = self.handed - backlog;
+        let total_bytes = transfer.end - transfer.start;
+        let bytes = acknowledged.saturating_sub(transfer.start).min(total_bytes);
+        let sequence = transfer.sequence;
+        let progress = ClipboardTransferUpdate::Progress { mimes: transfer.mimes.clone(), bytes, total_bytes };
+        if bytes < total_bytes {
+            return vec![(sequence, progress)];
+        }
+        self.transfer = None;
+        vec![(sequence, progress), (sequence, ClipboardTransferUpdate::Finished)]
+    }
+
+    /// The connection dropped with its transport. Returns the sequence of the transfer that ends with it.
+    pub(crate) fn connection_lost(&mut self) -> Option<u64> {
+        self.handed = 0;
+        self.transfer.take().map(|transfer| transfer.sequence)
+    }
 }

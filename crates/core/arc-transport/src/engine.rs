@@ -241,6 +241,9 @@ impl Engine {
                 let _ = reply.send(self.accept_answer(&sdp));
             }
             Command::Send { channel, data } => self.send(channel, &data)?,
+            Command::ChannelBacklog { channel, reply } => {
+                let _ = reply.send(Ok(self.channel_backlog(channel)));
+            }
             Command::WriteVideo(frame) => self.write_video(frame)?,
             Command::WriteAudio(packet) => self.write_audio(packet)?,
             Command::RequestKeyframe { mid } => self.request_keyframe(&mid)?,
@@ -338,6 +341,17 @@ impl Engine {
             Delivery::Unreliable => tracing::trace!(?channel, "send buffer full, message dropped"),
         }
         Ok(())
+    }
+
+    /// The queued bytes of a channel and the bytes str0m holds for it until the peer acknowledges them.
+    fn channel_backlog(&mut self, channel: Channel) -> u64 {
+        let queued: usize = self.outgoing.get(&channel).map_or(0, |queue| queue.iter().map(Vec::len).sum());
+        let buffered = self
+            .channel_ids
+            .get(&channel)
+            .and_then(|&id| self.rtc.channel(id))
+            .map_or(0, |mut open| open.buffered_amount());
+        (queued + buffered) as u64
     }
 
     /// Writes queued messages until the send buffer is full again. Channels

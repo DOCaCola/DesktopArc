@@ -31,7 +31,7 @@ pub use account::{
     AccountDelegate, AccountHost, AccountInfo, AccountStatus, BrokerAccount, BrokerConnectionMode, BrokerEnrollment,
     BrokerSettings, EnrollmentCode, EnrollmentDelegate,
 };
-pub use clipboard::{ClipboardData, ClipboardOptions};
+pub use clipboard::{ClipboardData, ClipboardOptions, ClipboardTransferUpdate};
 pub use files::{FileOptions, FileTransferId, FileTransferUpdate, HostFileList, TransferDirection};
 pub use nearby::{NearbyBrowser, NearbyDelegate, NearbyHostInfo};
 
@@ -992,6 +992,10 @@ pub trait SessionDelegate: Send + Sync {
     /// The host pastes formats of the client's last types-only offer. The
     /// client reads them and answers with `ClientSession::provide_clipboard`.
     fn on_clipboard_read(&self, sequence: u64, mimes: Vec<String>);
+    /// A clipboard transfer progressed or ended, for a progress display. The
+    /// sequence is the sender's offer. Data to the host counts once the host
+    /// acknowledged it, and data from the host once it arrived.
+    fn on_clipboard_transfer(&self, direction: TransferDirection, sequence: u64, update: ClipboardTransferUpdate);
     /// Whether this client owns the host's keyboard, mouse, and clipboard,
     /// sent after sign-in and after every change. Input from a client that
     /// observes stays on the client.

@@ -179,6 +179,8 @@ impl Clipboard {
                     placed.cancelled = true;
                 }
             }
+            // The host shows no progress of the client's clipboard data.
+            SyncAction::Receiving { .. } | SyncAction::TransferFinished { .. } => {}
             SyncAction::ReadLocal { .. } => unreachable!("the agent reads its clipboard before it offers it"),
         }
     }

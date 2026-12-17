@@ -132,6 +132,78 @@ final class BannerStackView: NSStackView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// The content of the banner of a clipboard transfer, with its progress while it runs.
+final class ClipboardTransferView: NSStackView {
+    private let symbol = NSImageView()
+    private let title = NSTextField(labelWithString: "")
+    private let progress = NSProgressIndicator()
+    private let detail = NSTextField(labelWithString: "")
+
+    init() {
+        super.init(frame: .zero)
+        symbol.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 22, weight: .regular)
+        symbol.contentTintColor = .secondaryLabelColor
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        progress.style = .bar
+        progress.controlSize = .small
+        progress.minValue = 0
+        progress.maxValue = 1
+        progress.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        detail.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        detail.textColor = .secondaryLabelColor
+        let text = NSStackView(views: [title, progress, detail])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 4
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 12
+        addArrangedSubview(symbol)
+        addArrangedSubview(text)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    /// Shows the bytes that arrived so far. A total of 0 stands for an unknown size.
+    func showRunning(_ text: String, bytes: UInt64, totalBytes: UInt64) {
+        symbol.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)
+        title.stringValue = text
+        progress.isHidden = false
+        detail.isHidden = false
+        progress.isIndeterminate = totalBytes == 0
+        if totalBytes == 0 {
+            progress.startAnimation(nil)
+            detail.stringValue = Self.size(bytes)
+        } else {
+            progress.doubleValue = Double(bytes) / Double(totalBytes)
+            detail.stringValue = "\(Self.size(bytes)) of \(Self.size(totalBytes))"
+        }
+    }
+
+    func showFinished(_ text: String) {
+        symbol.image = NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: nil)
+        title.stringValue = text
+        progress.stopAnimation(nil)
+        progress.isHidden = true
+        detail.isHidden = true
+    }
+
+    private static func size(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+}
+
+/// The clipboard transfer whose banner the window shows.
+private struct ClipboardBanner {
+    let direction: TransferDirection
+    let sequence: UInt64
+    let isImage: Bool
+    let banner: OverlayView
+    let view: ClipboardTransferView
+}
+
 extension LockKeyState {
     /// Whether the lock key that a Send keys entry toggles is on, nil for other entries.
     func isOn(_ action: SendKeysAction) -> Bool? {
@@ -209,6 +281,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private let statisticsOverlay = OverlayView()
     /// Messages, the session end warning and short notes at the top of the window, oldest first.
     private let banners = BannerStackView()
+    /// Shows a clipboard transfer while it runs and for a moment after it finished.
+    private var clipboardBanner: ClipboardBanner?
     /// Seconds in a row in which the network carried less than a fixed rate.
     private var congestedSeconds = 0
     private let displayPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -1453,6 +1527,40 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         clipboard?.place(offer)
     }
 
+    /// Shows a clipboard transfer that carries an image or at least this many bytes.
+    private static let clipboardBannerBytes: UInt64 = 1_000_000
+
+    /// Shows a clipboard transfer with an image or a large size in a banner,
+    /// which stays for a moment after the transfer finished. A newer
+    /// transfer takes over the banner while it shows.
+    fileprivate func showClipboardTransfer(direction: TransferDirection, sequence: UInt64, update: ClipboardTransferUpdate) {
+        let shown = clipboardBanner.flatMap { $0.direction == direction && $0.sequence == sequence ? $0 : nil }
+        switch update {
+        case .progress(let mimes, let bytes, let totalBytes):
+            let isImage = mimes.contains("image/png")
+            guard shown != nil || isImage || totalBytes >= Self.clipboardBannerBytes else { return }
+            let view = clipboardBanner?.view ?? ClipboardTransferView()
+            let banner = clipboardBanner?.banner ?? addBanner(containing: view)
+            clipboardBanner = ClipboardBanner(direction: direction, sequence: sequence, isImage: isImage, banner: banner, view: view)
+            view.showRunning(clipboardText(direction: direction, isImage: isImage, finished: false), bytes: bytes, totalBytes: totalBytes)
+        case .finished:
+            guard let shown else { return }
+            shown.view.showFinished(clipboardText(direction: direction, isImage: shown.isImage, finished: true))
+            removeBanner(shown.banner, after: .milliseconds(1500))
+            clipboardBanner = nil
+        case .cancelled:
+            guard let shown else { return }
+            removeBanner(shown.banner, after: .zero)
+            clipboardBanner = nil
+        }
+    }
+
+    private func clipboardText(direction: TransferDirection, isImage: Bool, finished: Bool) -> String {
+        let content = isImage ? "image" : "clipboard"
+        let place = direction == .toHost ? "to \(computer.name)" : "from \(computer.name)"
+        return finished ? "\(content.capitalized) copied \(place)" : "Copying \(content) \(place)…"
+    }
+
     fileprivate func placeHostFiles(of offer: HostOffer, list: HostFileList) {
         clipboard?.placeFiles(of: offer, list: list)
     }
@@ -2413,18 +2521,23 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Adds a banner with the label below the banners the window shows.
     private func addBanner(with label: NSTextField) -> OverlayView {
         label.preferredMaxLayoutWidth = 480
-        label.translatesAutoresizingMaskIntoConstraints = false
+        return addBanner(containing: label)
+    }
+
+    /// Adds a banner with the view below the banners the window shows.
+    private func addBanner(containing content: NSView) -> OverlayView {
+        content.translatesAutoresizingMaskIntoConstraints = false
         let banner = OverlayView()
         banner.material = .hudWindow
         banner.state = .active
         banner.wantsLayer = true
         banner.layer?.cornerRadius = 12
-        banner.addSubview(label)
+        banner.addSubview(content)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: banner.leadingAnchor, constant: 20),
-            label.trailingAnchor.constraint(equalTo: banner.trailingAnchor, constant: -20),
-            label.topAnchor.constraint(equalTo: banner.topAnchor, constant: 12),
-            label.bottomAnchor.constraint(equalTo: banner.bottomAnchor, constant: -12),
+            content.leadingAnchor.constraint(equalTo: banner.leadingAnchor, constant: 20),
+            content.trailingAnchor.constraint(equalTo: banner.trailingAnchor, constant: -20),
+            content.topAnchor.constraint(equalTo: banner.topAnchor, constant: 12),
+            content.bottomAnchor.constraint(equalTo: banner.bottomAnchor, constant: -12),
         ])
         banners.addArrangedSubview(banner)
         return banner
@@ -2820,6 +2933,10 @@ private final class SessionEvents: SessionDelegate {
 
     func onClipboardRead(sequence: UInt64, mimes: [String]) {
         deliver { $0.hostPastes(sequence: sequence, mimes: mimes) }
+    }
+
+    func onClipboardTransfer(direction: TransferDirection, sequence: UInt64, update: ClipboardTransferUpdate) {
+        deliver { $0.showClipboardTransfer(direction: direction, sequence: sequence, update: update) }
     }
 
     /// Transfers reach the app's list also after the window closed, since

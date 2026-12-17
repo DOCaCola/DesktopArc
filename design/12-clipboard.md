@@ -41,6 +41,7 @@ sequenceDiagram
 - The target then requests every offered format up to the size limit in the background. A paste that comes before the data arrives waits for the rest, and a paste after it returns at once.
 - Data travels in 64 KB chunks on the `clipboard` channel, paced below the bandwidth estimate. The transport serves the control and input channels first, so a large image never delays a key press ([05](05-connectivity-and-protocol.md)).
 - A newer offer cancels any unfinished transfer.
+- The client shows a banner over the video for a transfer that carries an image or at least 1 MB, with its progress while it runs and a short note when it finished. Progress from the host counts the bytes that arrived, and progress to the host counts the bytes the host acknowledged on the `clipboard` channel.
 - The size limit applies per format, with 32 MB as the default and a setting per computer. Formats above the limit are left out of the offer, so a huge image still leaves its text and HTML formats.
 
 ## Sensitive content
