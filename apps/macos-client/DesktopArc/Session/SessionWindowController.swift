@@ -1123,6 +1123,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Keeps a shape whose pixels the host sent. Pixels sent again for a
     /// shape in the cache make it the newest, as the host counts it.
     fileprivate func addCursorShape(_ shape: CursorShape) {
+        Self.logger.debug("Host cursor shape \(shape.hash, format: .hex) arrived, \(shape.width)×\(shape.height) pixels")
         cursorHashes.removeAll { $0 == shape.hash }
         cursorHashes.append(shape.hash)
         cursorShapes[shape.hash] = shape
@@ -1137,6 +1138,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     fileprivate func showCachedCursorShape(hash: UInt64) {
+        Self.logger.debug("Host cursor shape \(hash, format: .hex) shown again")
         if cursorShapes[hash] == nil {
             Self.logger.error("Host cursor shape \(hash, format: .hex) is not cached")
         }
