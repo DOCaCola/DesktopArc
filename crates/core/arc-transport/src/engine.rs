@@ -64,10 +64,6 @@ pub(crate) struct Engine {
     remote_mids: HashMap<String, Mid>,
     pending_offer: Option<SdpPendingOffer>,
     budget: SendBudget,
-    /// The estimate the session and the send budget work with.
-    estimate: Bitrate,
-    /// The peer paused every video track, so new estimates are ignored.
-    video_paused: bool,
     /// Dropping it deletes the router port mapping.
     _port_mapping: Option<Sender<()>>,
 }
@@ -88,6 +84,8 @@ impl Engine {
             .enable_av1(true)
             .enable_opus(true, false)
             .enable_bwe(Some(Bitrate::kbps(config.initial_bitrate_kbps as u64)))
+            .set_bwe_screen_content(true)
+            .set_bwe_smoothing(false)
             .set_stats_interval(Some(STATISTICS_INTERVAL))
             .set_sctp_max_buffered_amount(SCTP_SEND_BUFFER)
             .set_twcc_send_history(TWCC_SEND_HISTORY)
@@ -115,8 +113,6 @@ impl Engine {
             remote_mids: HashMap::new(),
             pending_offer: None,
             budget: SendBudget::new(config.initial_bitrate_kbps, now),
-            estimate: Bitrate::kbps(config.initial_bitrate_kbps as u64),
-            video_paused: false,
             _port_mapping: port_mapping,
         })
     }
@@ -251,7 +247,6 @@ impl Engine {
             Command::SetDesiredBitrate { desired_kbps } => {
                 self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(desired_kbps as u64));
             }
-            Command::SetVideoPaused { paused } => self.set_video_paused(paused),
             Command::AddRemoteCandidate { candidate: Some(line) } => {
                 let candidate = Candidate::from_sdp_string(&line).map_err(rtc_error)?;
                 self.rtc.add_remote_candidate(candidate);
@@ -501,10 +496,8 @@ impl Engine {
             }
             Event::MediaData(data) => self.received_media(data),
             Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
-                tracing::debug!(kbps = estimate.as_u64() / 1000, paused = self.video_paused, "bitrate estimate");
-                if !self.video_paused {
-                    self.apply_estimate(estimate);
-                }
+                tracing::debug!(kbps = estimate.as_u64() / 1000, "bitrate estimate");
+                self.apply_estimate(estimate);
             }
             Event::PeerStats(stats) => {
                 tracing::debug!(bytes_tx = stats.bytes_tx, peer_bytes_tx = stats.peer_bytes_tx, rtt = ?stats.rtt, "peer statistics");
@@ -524,30 +517,8 @@ impl Engine {
         }
     }
 
-    /// While the peer has every video track paused, only audio feeds the
-    /// estimator, and its estimate falls toward the audio rate within
-    /// seconds. Resuming restarts the estimator from the estimate held over
-    /// the pause, so the encoder gets its rate back with the first frame.
-    /// A link that got worse in the meantime shows as rising delay, which
-    /// lowers the estimate again.
-    fn set_video_paused(&mut self, paused: bool) {
-        if paused == self.video_paused {
-            return;
-        }
-        self.video_paused = paused;
-        if !paused {
-            tracing::debug!(
-                kbps = self.estimate.as_u64() / 1000,
-                "video resumed, the estimator restarts from the held estimate"
-            );
-            self.rtc.bwe().reset(self.estimate);
-            self.apply_estimate(self.estimate);
-        }
-    }
-
     fn apply_estimate(&mut self, estimate: Bitrate) {
         let kbps = (estimate.as_u64() / 1000) as u32;
-        self.estimate = estimate;
         self.budget.set_rate(kbps, Instant::now());
         self.emit(TransportEvent::BitrateEstimate { kbps });
     }

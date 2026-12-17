@@ -199,11 +199,6 @@ impl HostLoop {
             paused = pause.paused,
             "the client paused or resumed video"
         );
-        // Each client has its own connection and bandwidth estimate.
-        let all_paused = session.streamed.iter().all(|streamed| client.client_paused.contains(&streamed.display));
-        if let Err(error) = client.transport.set_video_paused(all_paused) {
-            tracing::debug!(%error, client = id, "video pause not passed to the transport");
-        }
         self.apply_pauses();
         if !pause.paused {
             self.agent.send(Command::RequestKeyframe(RequestKeyframe { display: pause.display }));
