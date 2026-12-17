@@ -95,7 +95,7 @@ Mac hosts install a Core Audio HAL plug-in that appears as the DesktopArc Microp
 
 | Mode | Behavior |
 | --- | --- |
-| Automatic | Default. The bandwidth estimator of the WebRTC library from spike S3 works from transport-wide congestion control feedback, and the encoders target 90 % of its estimate, between 1 and 50 Mbps |
+| Automatic | Default. The bandwidth estimator works from transport-wide congestion control feedback, and the encoders target 90 % of its estimate, between 0.3 and 50 Mbps. The estimator is a setting of our str0m fork tuned for screen content. It keeps its estimate while the screen is idle or nearly idle, ignores delay noise from a nearly idle sender, and reports every new estimate without averaging, so the encoders follow a drop at once. The pacer sends at a multiple of the estimate with bursts sized by the estimator's state |
 | Automatic with a limit | As Automatic, never above a limit the user sets, for metered or shared connections |
 | Fixed | The encoders hold a rate the user sets between 1 and 150 Mbps. When the estimator reports congestion for more than 2 s, the statistics overlay shows a warning |
 
@@ -124,7 +124,7 @@ When bandwidth runs short, the encoder lowers image quality, frame rate, or both
 - A session that starts with a limit adds the limit's refresh rate to its virtual display mode catalog, and matched virtual displays run at that rate, which also lowers the host's GPU load. A change during a session applies to pacing at once. The agent also switches the virtual display to the new rate with `SetDisplayConfig` when the catalog has it, and otherwise at the next session, because new modes need an adapter reinitialization ([03](03-virtual-display-driver.md)).
 - An optional battery limit applies a lower frame rate while the client runs on battery, read from IOKit power sources on the Mac and `GetSystemPowerStatus` on Windows.
 - When a session window is minimized, or fully covered as macOS reports through `NSWindow.occlusionState`, the client asks the host to pause that display's video. The host sends a keyframe when the window returns.
-- While a client has every display paused, only audio reaches it, and the bandwidth estimate of its connection falls toward the audio rate within seconds. The host keeps the estimate from before the pause and restarts the estimator from it when video resumes, so the stream comes back at full quality. A link that got worse during the pause shows as rising delay and lowers the estimate again.
+- While a client has every display paused, only audio reaches it. The bandwidth estimator counts that as an idle sender and keeps its estimate, so the stream comes back at the rate it had before the pause. A link that got worse during the pause shows as rising delay or loss and lowers the estimate again.
 
 ## Spikes
 

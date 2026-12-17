@@ -183,9 +183,6 @@ pub(crate) enum Command {
     SetDesiredBitrate {
         desired_kbps: u32,
     },
-    SetVideoPaused {
-        paused: bool,
-    },
     AddRemoteCandidate {
         candidate: Option<String>,
     },
@@ -363,14 +360,6 @@ impl Transport {
     /// probes toward.
     pub fn set_desired_bitrate(&self, desired_kbps: u32) -> Result<(), TransportError> {
         self.commands.send(Command::SetDesiredBitrate { desired_kbps }).map_err(|_| TransportError::Stopped)
-    }
-
-    /// Tells the transport whether the peer has paused every video track.
-    /// Only audio flows then, and the estimates its few packets yield fall
-    /// far below the link's capacity. The transport keeps the estimate it had
-    /// before the pause and starts from it again when video resumes.
-    pub fn set_video_paused(&self, paused: bool) -> Result<(), TransportError> {
-        self.commands.send(Command::SetVideoPaused { paused }).map_err(|_| TransportError::Stopped)
     }
 
     fn request<T>(
