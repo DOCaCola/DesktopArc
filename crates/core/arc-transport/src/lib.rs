@@ -175,6 +175,10 @@ pub(crate) enum Command {
         channel: Channel,
         data: Vec<u8>,
     },
+    ChannelBacklog {
+        channel: Channel,
+        reply: Sender<Result<u64, TransportError>>,
+    },
     WriteVideo(VideoFrame),
     WriteAudio(AudioPacket),
     RequestKeyframe {
@@ -349,6 +353,12 @@ impl Transport {
 
     pub fn send(&self, channel: Channel, data: Vec<u8>) -> Result<(), TransportError> {
         self.commands.send(Command::Send { channel, data }).map_err(|_| TransportError::Stopped)
+    }
+
+    /// Bytes sent on a reliable channel that the peer has not acknowledged
+    /// yet, including messages that wait for room in the send buffer.
+    pub fn channel_backlog(&self, channel: Channel) -> Result<u64, TransportError> {
+        self.request(|reply| Command::ChannelBacklog { channel, reply })
     }
 
     /// Asks the host for a keyframe on a received video track with a PLI.

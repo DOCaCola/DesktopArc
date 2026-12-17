@@ -59,8 +59,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, at, never, select, tick};
 
 use crate::account::{AccountShared, SessionIce};
 use crate::audio::{self, MicrophoneSender, SoundReceiver};
-use crate::clipboard::{Clipboard, ClipboardOptions, ClipboardRequest};
-use crate::files::{Files, FilesOutput, FilesRequest, HostFileList};
+use crate::clipboard::{Clipboard, ClipboardDelivery, ClipboardOptions, ClipboardRequest, ClipboardTransferUpdate};
+use crate::files::{Files, FilesOutput, FilesRequest, HostFileList, TransferDirection};
 use crate::gamepad::{self, Gamepads};
 use crate::input::{InputEncoder, InputEvent};
 use crate::signaling::{self, Signaling};
@@ -89,6 +89,9 @@ const RECONNECT_DELAYS: [Duration; 4] =
 
 /// How often the session encodes and sends what the microphone recorded.
 const MICROPHONE_PERIOD: Duration = Duration::from_millis(10);
+
+/// How often the session reports how far its clipboard data got to the host while it is on its way.
+const CLIPBOARD_PROGRESS_PERIOD: Duration = Duration::from_millis(100);
 
 /// Least time between two pointer positions for the other clients of a shared session.
 const PRESENCE_PERIOD: Duration = Duration::from_millis(33);
@@ -307,6 +310,10 @@ struct Worker {
     /// Ticks every `gamepad::REPEAT_PERIOD` while `gamepad_ticking` is set.
     gamepad_ticks: Receiver<Instant>,
     gamepad_ticking: bool,
+    clipboard_delivery: ClipboardDelivery,
+    /// Ticks every `CLIPBOARD_PROGRESS_PERIOD` while `clipboard_ticking` is set.
+    clipboard_ticks: Receiver<Instant>,
+    clipboard_ticking: bool,
     /// The addresses the media flows between, from the transport.
     route: Option<Route>,
     /// The host's last participant list names other clients.
@@ -422,6 +429,9 @@ impl Worker {
             gamepads: Gamepads::default(),
             gamepad_ticks: never(),
             gamepad_ticking: false,
+            clipboard_delivery: ClipboardDelivery::default(),
+            clipboard_ticks: never(),
+            clipboard_ticking: false,
             route: None,
             shared: false,
             presence_sent_at: None,
@@ -462,6 +472,7 @@ impl Worker {
             let presence_due = self.presence_due.clone();
             let clock_ticks = self.clock_ticks.clone();
             let keyframe_retry = self.keyframe_retry.clone();
+            let clipboard_ticks = self.clipboard_ticks.clone();
             let step = select! {
                 recv(requests) -> request => match request {
                     Ok(request) => self.request(request),
@@ -479,6 +490,7 @@ impl Worker {
                 recv(gamepad_ticks) -> now => self.gamepad_tick(now.expect("tick channels stay open")),
                 recv(presence_due) -> now => self.send_pending_presence(now.expect("timer channels stay open")),
                 recv(clock_ticks) -> _ => self.clock_tick(),
+                recv(clipboard_ticks) -> _ => self.clipboard_tick(),
                 recv(keyframe_retry) -> _ => {
                     self.retry_keyframes();
                     Ok(())
@@ -499,6 +511,14 @@ impl Worker {
         let reason = format!("{lost:#}");
         let ended = self.clipboard.connection_lost();
         self.clipboard_actions(ended)?;
+        if let Some(sequence) = self.clipboard_delivery.connection_lost() {
+            self.delegate.on_clipboard_transfer(
+                TransferDirection::ToHost,
+                sequence,
+                ClipboardTransferUpdate::Cancelled,
+            );
+        }
+        self.update_clipboard_ticks();
         // Input, the microphone, and file transfers wait for the resumed session's ownership answer.
         self.owns_input = false;
         // Clock probes wait for the new connection's control channel. The
@@ -1011,13 +1031,14 @@ impl Worker {
 
     /// Carries out what the clipboard sync asks for, on the clipboard channel or at the delegate.
     /// A list of the host's files reaches the delegate decoded.
-    fn clipboard_actions(&self, actions: Vec<SyncAction>) -> anyhow::Result<()> {
+    fn clipboard_actions(&mut self, actions: Vec<SyncAction>) -> anyhow::Result<()> {
         for action in actions {
             match action {
-                SyncAction::Send(message) => self
-                    .transport
-                    .send(Channel::Clipboard, message.encode_to_vec())
-                    .map_err(|error| ConnectionLost(error.to_string()))?,
+                SyncAction::Send(message) => {
+                    let data = message.encode_to_vec();
+                    self.clipboard_delivery.handed(&message, data.len());
+                    self.transport.send(Channel::Clipboard, data).map_err(|error| ConnectionLost(error.to_string()))?
+                }
                 SyncAction::PlaceDelayed { sequence, mimes, sensitive } => {
                     self.delegate.on_clipboard_offer(sequence, mimes, sensitive)
                 }
@@ -1033,11 +1054,49 @@ impl Worker {
                 SyncAction::FormatReady { sequence, mime, data } => {
                     self.delegate.on_clipboard_data(sequence, mime, data)
                 }
-                SyncAction::TransferCancelled { sequence } => self.delegate.on_clipboard_cancelled(sequence),
+                SyncAction::Receiving { sequence, mimes, bytes, total_bytes } => self.delegate.on_clipboard_transfer(
+                    TransferDirection::FromHost,
+                    sequence,
+                    ClipboardTransferUpdate::Progress { mimes, bytes, total_bytes },
+                ),
+                SyncAction::TransferFinished { sequence } => self.delegate.on_clipboard_transfer(
+                    TransferDirection::FromHost,
+                    sequence,
+                    ClipboardTransferUpdate::Finished,
+                ),
+                SyncAction::TransferCancelled { sequence } => {
+                    self.delegate.on_clipboard_cancelled(sequence);
+                    self.delegate.on_clipboard_transfer(
+                        TransferDirection::FromHost,
+                        sequence,
+                        ClipboardTransferUpdate::Cancelled,
+                    );
+                }
                 SyncAction::ReadLocal { sequence, mimes } => self.delegate.on_clipboard_read(sequence, mimes),
             }
         }
+        self.update_clipboard_ticks();
         Ok(())
+    }
+
+    /// Reports how far the client's clipboard data got to the host.
+    fn clipboard_tick(&mut self) -> anyhow::Result<()> {
+        let backlog =
+            self.transport.channel_backlog(Channel::Clipboard).map_err(|error| ConnectionLost(error.to_string()))?;
+        for (sequence, update) in self.clipboard_delivery.progress(backlog) {
+            self.delegate.on_clipboard_transfer(TransferDirection::ToHost, sequence, update);
+        }
+        self.update_clipboard_ticks();
+        Ok(())
+    }
+
+    /// Starts or stops the progress tick of the client's clipboard data.
+    fn update_clipboard_ticks(&mut self) {
+        let ticking = self.clipboard_delivery.is_running();
+        if ticking != self.clipboard_ticking {
+            self.clipboard_ticking = ticking;
+            self.clipboard_ticks = if ticking { tick(CLIPBOARD_PROGRESS_PERIOD) } else { never() };
+        }
     }
 
     fn channel_data(&mut self, channel: Channel, data: &[u8]) -> anyhow::Result<()> {

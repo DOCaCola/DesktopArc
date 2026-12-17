@@ -17,11 +17,11 @@ use arc_broker_link::{BrokerAddress, Link, LinkEvent, LinkSettings};
 use arc_broker_proto::{DeviceRole, FromBroker, SessionId, ToBroker};
 use arc_client::{
     AccountDelegate, AccountHost, AccountInfo, AccountStatus, BrokerAccount, BrokerConnectionMode, BrokerEnrollment,
-    BrokerSettings, CaptureHint, ClientConfig, ClientSession, ClipboardOptions, CodecPreference, ColorFormat,
-    CursorImage, CursorPlacement, DecoderFormat, EnrollmentCode, EnrollmentDelegate, FileOptions, FileTransferId,
-    FileTransferUpdate, GamepadFeedback, GamepadKind, HostAudioEndpoint, HostFileList, HostMicrophoneCable,
-    LockKeyState, ParticipantPlacement, SessionDelegate, SessionEndWarningReason, SessionParticipant, SessionState,
-    SignInOption, SpeakerLayout, StreamStatistics, VideoCodecKind,
+    BrokerSettings, CaptureHint, ClientConfig, ClientSession, ClipboardOptions, ClipboardTransferUpdate,
+    CodecPreference, ColorFormat, CursorImage, CursorPlacement, DecoderFormat, EnrollmentCode, EnrollmentDelegate,
+    FileOptions, FileTransferId, FileTransferUpdate, GamepadFeedback, GamepadKind, HostAudioEndpoint, HostFileList,
+    HostMicrophoneCable, LockKeyState, ParticipantPlacement, SessionDelegate, SessionEndWarningReason,
+    SessionParticipant, SessionState, SignInOption, SpeakerLayout, StreamStatistics, TransferDirection, VideoCodecKind,
 };
 use arc_identity::{DeviceKey, Fingerprint, PeerRole, SoftwareKey, VerifyingKey};
 use arc_proto::Message;
@@ -283,6 +283,7 @@ impl SessionDelegate for States {
     fn on_clipboard_cancelled(&self, _sequence: u64) {}
     fn on_clipboard_files(&self, _sequence: u64, _files: HostFileList) {}
     fn on_clipboard_read(&self, _sequence: u64, _mimes: Vec<String>) {}
+    fn on_clipboard_transfer(&self, _direction: TransferDirection, _sequence: u64, _update: ClipboardTransferUpdate) {}
     fn on_input_ownership(&self, _owns_input: bool) {}
     fn on_connection_interrupted(&self, _interrupted: bool) {}
     fn on_capture_hint(&self, _hint: CaptureHint) {}
