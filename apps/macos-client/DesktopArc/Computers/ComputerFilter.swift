@@ -7,7 +7,7 @@ enum ComputerFilter: Hashable {
     case all
     case favorites
     case recent
-    /// Computers with an open session window.
+    /// Computers with a session that connects or is connected.
     case connected
     case nearby
     /// Saved computers that do not answer on the local network.
@@ -37,7 +37,7 @@ enum ComputerFilter: Hashable {
         case .all: true
         case .favorites: computer.isFavorite == true
         case .recent: computer.lastConnected != nil
-        case .connected: sessions.sessionComputerIDs.contains(computer.id)
+        case .connected: sessions.activity(of: computer.id) != nil
         case .nearby: nearby.host(matching: computer) != nil
         case .offline: nearby.host(matching: computer) == nil
         case .account: account.host(matching: computer) != nil

@@ -9,6 +9,19 @@ protocol VideoWindowController: NSWindowController {
     var videoView: VideoView { get }
 }
 
+/// How far the session of a window got, which the computer list shows.
+enum SessionActivity {
+    case connecting
+    case connected
+    case reconnecting
+}
+
+/// A session window whose session connects or is connected.
+struct LiveSession {
+    let computerID: Computer.ID
+    let activity: SessionActivity
+}
+
 /// Keeps the open session and stream capture windows alive until they
 /// close, and tracks the key one for the Session and View menus.
 @MainActor
@@ -21,8 +34,9 @@ final class SessionWindows: NSObject {
     @ObservationIgnored private let gameControllers = GameControllers()
     @ObservationIgnored private var fileTransfersWindow: FileTransfersWindowController?
     @ObservationIgnored private var controllers: [NSWindowController] = []
-    /// The computers with an open session window, once for each window.
-    private(set) var sessionComputerIDs: [Computer.ID] = []
+    /// The session windows whose session connects or is connected. A window
+    /// that shows an ended session has none.
+    private(set) var liveSessions: [LiveSession] = []
     /// The video window the user works in.
     private(set) var keyVideoWindow: VideoWindowController?
     /// The session window that was key last, which takes new tabs.
@@ -30,6 +44,11 @@ final class SessionWindows: NSObject {
 
     var keySession: SessionWindowController? {
         keyVideoWindow as? SessionWindowController
+    }
+
+    /// What the session of a computer does, from its first session window with a live session.
+    func activity(of computerID: Computer.ID) -> SessionActivity? {
+        liveSessions.first { $0.computerID == computerID }?.activity
     }
 
     init(computers: ComputerStore, nearby: NearbyComputers, account: AccountModel, fileTransfers: FileTransferList) {
@@ -84,6 +103,9 @@ final class SessionWindows: NSObject {
         controller.onClose = { [weak self, weak controller] in
             self?.windowClosed(controller)
         }
+        controller.onActivityChange = { [weak self] in
+            self?.updateLiveSessions()
+        }
         controller.onShowFileTransfers = { [weak self] in
             self?.showFileTransfers()
         }
@@ -92,7 +114,7 @@ final class SessionWindows: NSObject {
 
     private func open(_ controller: NSWindowController) {
         controllers.append(controller)
-        updateSessionComputerIDs()
+        updateLiveSessions()
         controller.showWindow(nil)
     }
 
@@ -103,8 +125,11 @@ final class SessionWindows: NSObject {
         }
     }
 
-    private func updateSessionComputerIDs() {
-        sessionComputerIDs = controllers.compactMap { ($0 as? SessionWindowController)?.computerID }
+    private func updateLiveSessions() {
+        liveSessions = controllers.compactMap { controller in
+            guard let session = controller as? SessionWindowController, let activity = session.activity else { return nil }
+            return LiveSession(computerID: session.computerID, activity: activity)
+        }
     }
 
     /// Connects to the saved computer at this address, or else without saving
@@ -147,7 +172,7 @@ final class SessionWindows: NSObject {
 
     private func windowClosed(_ controller: NSWindowController?) {
         controllers.removeAll { $0 === controller }
-        updateSessionComputerIDs()
+        updateLiveSessions()
         if keyVideoWindow === controller {
             keyVideoWindow = nil
         }

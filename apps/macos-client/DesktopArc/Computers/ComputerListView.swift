@@ -104,7 +104,7 @@ struct ComputerListView: View {
             sidebarItem(.all, systemImage: "desktopcomputer")
             sidebarItem(.favorites, systemImage: "star")
             sidebarItem(.recent, systemImage: "clock")
-            sidebarItem(.connected, systemImage: "play.display", badge: windows.sessionComputerIDs.count)
+            sidebarItem(.connected, systemImage: "play.display", badge: windows.liveSessions.count)
             if showsNearbyComputers {
                 sidebarItem(.nearby, systemImage: "dot.radiowaves.left.and.right", badge: nearby.hosts.count)
                 sidebarItem(.offline, systemImage: "moon.zzz")
@@ -342,7 +342,7 @@ struct ComputerListView: View {
         let chosen = savedComputers(in: items)
         let hosts = nearbyHosts(in: items)
         let accountHosts = accountHosts(in: items)
-        let connected = chosen.filter { windows.sessionComputerIDs.contains($0.id) }
+        let connected = chosen.filter { windows.activity(of: $0.id) != nil }
         if !items.isEmpty {
             Button("Connect") { connect(items) }
             Button("Connect in New Tab") { connect(items, asTabs: true) }
@@ -384,8 +384,8 @@ struct ComputerListView: View {
             : HostAddress(host: computer.address, port: computer.port).text
         return ComputerRow(name: computer.name, detail: detail, iconName: computer.iconName, status: status(of: computer)) {
             peopleLabel(for: account.host(matching: computer))
-            if windows.sessionComputerIDs.contains(computer.id) {
-                Text("Connected")
+            if let activity = windows.activity(of: computer.id) {
+                Text(Self.title(of: activity))
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else if let lastConnected = computer.lastConnected {
@@ -396,6 +396,14 @@ struct ComputerListView: View {
             }
         }
         .tag(ListItem.saved(computer.id))
+    }
+
+    private static func title(of activity: SessionActivity) -> String {
+        switch activity {
+        case .connecting: "Connecting…"
+        case .connected: "Connected"
+        case .reconnecting: "Reconnecting…"
+        }
     }
 
     private func nearbyRow(_ host: NearbyHostInfo) -> some View {
