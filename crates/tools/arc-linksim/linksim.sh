@@ -42,8 +42,9 @@ built_binary="$repo/target/linux/release/arc-linksim"
 recorded_traces=(ATT-LTE-driving TMobile-LTE-driving TMobile-UMTS-driving Verizon-LTE-driving Verizon-LTE-short)
 
 # name|one-way delay ms|downlink|uplink|downlink queue|downlink loss|uplink loss|on/off|cross traffic
-# Links are a rate in Mbps, jitter-RATE for a link of that mean rate with
-# Wi-Fi-like delivery, or a recorded trace. The queue is drop-tail in bytes,
+# Links are a rate in Mbps, jitter-RATE or jitter-RATE-STALL for a link of
+# that mean rate with Wi-Fi-like delivery and stalls of up to STALL ms (80
+# by default), or a recorded trace. The queue is drop-tail in bytes,
 # or "infinite". The on/off column takes mean on and off times in seconds
 # for random outages of the downlink. Cross traffic "tcp" runs a TCP
 # download over the same downlink during the whole scene.
@@ -51,6 +52,7 @@ profiles=(
   "lan|0|500|500|1000000|0|0||"
   "wifi|1|40|33|250000|0|0||"
   "wifi-jitter|1|jitter-40|jitter-33|250000|0|0||"
+  "wifi-stalls|2|jitter-20-400|jitter-20-400|64000|0|0||"
   "wifi-ac|1|250|100|1500000|0|0||"
   "cable|2|6|1|60000|0.00017|0.0001||"
   "cable-busy|2|6|1|60000|0.00017|0.0001||tcp"
@@ -102,17 +104,17 @@ steps_trace() {
 
 # A link of a mean rate in Mbps that delivers in batches after random gaps
 # of 3 ms on average, as Wi-Fi does with frame aggregation, and stalls for
-# 20 to 80 ms after one batch in a thousand, as during a channel scan or
-# contention. Capacity during a stall is lost. The seed picks the gaps, over
-# 60 seconds that Mahimahi repeats.
+# 20 ms up to the longest stall after one batch in a thousand, as during a
+# channel scan or contention. Capacity during a stall is lost. The seed
+# picks the gaps, over 60 seconds that Mahimahi repeats.
 jitter_trace() {
-  awk -v rate="$1" -v seed="$2" 'BEGIN {
+  awk -v rate="$1" -v longest="$2" -v seed="$3" 'BEGIN {
     srand(seed); t = 0; carry = 0
     while (t < 60000) {
       gap = -3 * log(1 - rand())
       carry += gap * rate / 12
       t += gap
-      if (rand() < 0.001) t += 20 + 60 * rand()
+      if (rand() < 0.001) t += 20 + (longest - 20) * rand()
       n = int(carry); carry -= n
       for (i = 0; i < n; i++) print int(t) + 1
     }
@@ -134,9 +136,10 @@ trace_file() {
     steps) steps_trace | save_trace "steps.$direction"; echo "steps.$direction" ;;
     jitter-*)
       # The uplink gets other gaps than the downlink.
-      local stream=1
+      local stream=1 rate stall
       [[ "$direction" == up ]] && stream=2
-      jitter_trace "${link#jitter-}" "$((seed * 2 + stream))" | save_trace "$link-$seed.$direction"
+      IFS=- read -r _ rate stall <<< "$link"
+      jitter_trace "$rate" "${stall:-80}" "$((seed * 2 + stream))" | save_trace "$link-$seed.$direction"
       echo "$link-$seed.$direction"
       ;;
     [0-9]*) fixed_trace "$link" | save_trace "fixed-$link.$direction"; echo "fixed-$link.$direction" ;;
