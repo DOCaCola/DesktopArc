@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use arc_capture_dxgi::pointer::CursorImage;
+use arc_capture_dxgi::pointer::{self, CursorImage};
 use arc_capture_dxgi::{CaptureError, Captured, Duplicator, PointerPosition, desktop};
 use arc_encode_win::{Candidate, EncodeError, EncoderSettings, FrameKind, VideoEncoder};
 use arc_ipc_win::IpcError;
@@ -475,10 +475,11 @@ impl Stream {
     }
 
     /// Sends every shape with its pixels. The host knows which shapes each
-    /// client keeps, design document 11.
+    /// client keeps, design document 11. The hash covers the scale too,
+    /// since the same pixels drawn for another scale show at another size.
     fn send_shape(&self, shape: CursorImage) {
         self.shared.events.send(Event::Cursor(CursorShape {
-            hash: shape.hash,
+            hash: pointer::extend_hash(shape.hash, &self.scale_percent.to_le_bytes()),
             width: shape.width,
             height: shape.height,
             hotspot_x: shape.hotspot_x,
