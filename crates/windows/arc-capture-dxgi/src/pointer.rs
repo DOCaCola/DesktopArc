@@ -3,7 +3,7 @@
 //! Conversion of Desktop Duplication pointer shapes, design document 11.
 //!
 //! Every shape becomes ARGB with an optional 1-bit inversion mask, keyed by a
-//! 64-bit hash, so the agent sends the pixels of a shape only once.
+//! 64-bit hash, so the host sends the pixels of a shape only once.
 
 /// Shape types of `DXGI_OUTDUPL_POINTER_SHAPE_TYPE`.
 pub const SHAPE_MONOCHROME: u32 = 1;
@@ -118,14 +118,18 @@ pub fn convert(shape: &RawShape<'_>) -> CursorImage {
     }
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
 /// FNV-1a over the size, hotspot, pixels, and mask.
 fn hash_shape(width: u32, height: u32, hotspot_x: i32, hotspot_y: i32, argb: &[u8], mask: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let parts: [&[u8]; 6] =
         [&width.to_le_bytes(), &height.to_le_bytes(), &hotspot_x.to_le_bytes(), &hotspot_y.to_le_bytes(), argb, mask];
-    for byte in parts.iter().flat_map(|part| part.iter()) {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    parts.iter().fold(FNV_OFFSET, |hash, part| extend_hash(hash, part))
+}
+
+/// Continues a shape's FNV-1a hash over more bytes, for properties that
+/// change how the shape shows, such as the scale it was drawn for.
+pub fn extend_hash(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| (hash ^ *byte as u64).wrapping_mul(FNV_PRIME))
 }

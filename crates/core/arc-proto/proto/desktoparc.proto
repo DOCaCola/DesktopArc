@@ -650,6 +650,7 @@ message ControlMessage {
 
 // Cursor shape as ARGB with an optional inversion mask.
 message CursorShape {
+  // Names the shape by its size, hotspot, pixels, mask, and scale.
   uint64 hash = 1;
   uint32 width = 2;
   uint32 height = 3;
