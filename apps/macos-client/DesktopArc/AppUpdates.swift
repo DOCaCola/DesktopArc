@@ -55,7 +55,7 @@ final class AppUpdates: NSObject, SPUUpdaterDelegate {
         shouldPostponeRelaunchForUpdate item: SUAppcastItem,
         untilInvokingBlock installHandler: @escaping () -> Void
     ) -> Bool {
-        guard !windows.sessionComputerIDs.isEmpty else { return false }
+        guard !windows.liveSessions.isEmpty else { return false }
         let alert = NSAlert()
         alert.messageText = "DesktopArc \(item.displayVersionString) installs when the last session ends"
         alert.informativeText = "Installing restarts DesktopArc, which would end the open sessions."
@@ -66,9 +66,9 @@ final class AppUpdates: NSObject, SPUUpdaterDelegate {
     }
 
     private func installWhenSessionsEnd() {
-        guard windows.sessionComputerIDs.isEmpty else {
+        guard windows.liveSessions.isEmpty else {
             withObservationTracking {
-                _ = windows.sessionComputerIDs
+                _ = windows.liveSessions
             } onChange: { [weak self] in
                 Task { @MainActor in self?.installWhenSessionsEnd() }
             }

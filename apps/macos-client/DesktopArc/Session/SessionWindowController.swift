@@ -168,6 +168,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private static let cursorCacheSize = 64
 
     var onClose: (() -> Void)?
+    /// Called when `activity` changes.
+    var onActivityChange: (() -> Void)?
     var onShowFileTransfers: (() -> Void)?
     let menuState: SessionMenuState
     /// Shows the first streamed display and takes the keyboard.
@@ -181,6 +183,14 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private let computers: ComputerStore
     private let nearby: NearbyComputers
     private let account: AccountModel
+    /// What the session does. Nil while the window shows an ended session.
+    private(set) var activity: SessionActivity? {
+        didSet {
+            if activity != oldValue {
+                onActivityChange?()
+            }
+        }
+    }
     /// Where the current connection attempt goes.
     private var route = Route.address("")
     private let decoders: DisplayDecoders
@@ -487,6 +497,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         // sink before it lets go of the session.
         arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoders).toOpaque())
         self.session = session
+        activity = .connecting
         transfers.session = session
         self.transfers = transfers
         gameControllers.update()
@@ -598,6 +609,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             _, _, let hostChoosesCodec, let consoleSignIn
         ):
             Self.logger.notice("Signed in, \(monitors.count) monitors")
+            activity = .connected
             if let signInModel, menuState.isSaved, !signInModel.isAsking {
                 storePassword(from: signInModel)
             }
@@ -619,6 +631,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             }
         case .streaming(let displays, let monitors, let virtualDisplays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
+            // A resumed session reports no sign-in, only the stream.
+            activity = .connected
             guard !displays.isEmpty else { return }
             hideStatus()
             listMonitors(monitors)
@@ -665,6 +679,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             }
         case .reconnecting(let attempt, let reason):
             Self.logger.notice("Reconnecting, attempt \(attempt): \(reason, privacy: .public)")
+            activity = .reconnecting
             // The last frame stays visible under the message. The core
             // resets the host's input when it reconnects.
             menuState.isStreaming = false
@@ -675,6 +690,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showStatus("Reconnecting to \(computer.name)…")
         case .closed(let end, let reason):
             Self.logger.notice("Closed: \(reason, privacy: .public)")
+            // A retry on another route below marks the window as connecting again.
+            activity = nil
             if end == .hostUnreachable, connectToAdvertisedAddress() || connectThroughAccount() || connectWhileWaking() {
                 return
             }
