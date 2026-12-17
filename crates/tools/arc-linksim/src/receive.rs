@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use arc_transport::{CandidatePolicy, ReceivedVideo, Transport, TransportConfig, TransportEvent};
-use crossbeam_channel::select;
+use crossbeam_channel::{Receiver, at, never, select};
 use serde::Serialize;
 
 use crate::report::{Arrival, PhaseResult, Second, phase_results};
@@ -60,6 +60,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     link.send(&Signal::Offer { sdp: transport.create_channel_offer()? })?;
     let mut video = VideoState::default();
     let sender = loop {
+        let retry = video.retry.clone();
         select! {
             recv(transport.events()) -> event => match event? {
                 TransportEvent::LocalCandidate(candidate) => link.send(&Signal::Candidate { candidate })?,
@@ -68,6 +69,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
                 TransportEvent::Closed => bail!("the transport closed"),
                 _ => {}
             },
+            recv(retry) -> _ => video.ask_for_keyframe(&transport),
             recv(link.incoming()) -> signal => match signal.context("the sender hung up")? {
                 Signal::Answer { sdp } => transport.accept_answer(sdp)?,
                 Signal::Offer { sdp } => link.send(&Signal::Answer { sdp: transport.accept_offer(sdp)? })?,
@@ -76,10 +78,15 @@ pub fn run(args: Args) -> anyhow::Result<()> {
             },
         }
     };
-    let until = Instant::now() + GRACE;
-    while let Ok(event) = transport.events().recv_deadline(until) {
-        if let TransportEvent::Video(received) = event {
-            video.received(&transport, received);
+    let grace_end = at(Instant::now() + GRACE);
+    loop {
+        let retry = video.retry.clone();
+        select! {
+            recv(transport.events()) -> event => if let TransportEvent::Video(received) = event? {
+                video.received(&transport, received);
+            },
+            recv(retry) -> _ => video.ask_for_keyframe(&transport),
+            recv(grace_end) -> _ => break,
         }
     }
 
@@ -120,33 +127,41 @@ fn connect(address: &str) -> anyhow::Result<TcpStream> {
 }
 
 /// The client's handling of loss: after a lost packet, frames wait for a
-/// keyframe, which the client requests and repeats while none comes.
+/// keyframe, which the client requests and repeats on a timer while none
+/// comes, also when no further frame arrives on a still screen.
 struct VideoState {
+    /// Mid of the video track, known from the first frame.
+    mid: String,
     awaiting_keyframe: bool,
     requested_at: Option<Instant>,
+    /// Fires when an unanswered keyframe request is due again.
+    retry: Receiver<Instant>,
     arrivals: Vec<Arrival>,
 }
 
 impl Default for VideoState {
     fn default() -> VideoState {
-        VideoState { awaiting_keyframe: true, requested_at: None, arrivals: Vec::new() }
+        VideoState {
+            mid: String::new(),
+            awaiting_keyframe: true,
+            requested_at: None,
+            retry: never(),
+            arrivals: Vec::new(),
+        }
     }
 }
 
 impl VideoState {
     fn received(&mut self, transport: &Transport, video: ReceivedVideo) {
         let arrived_us = crate::unix_us();
+        self.mid = video.mid;
         if video.keyframe {
             self.awaiting_keyframe = false;
+            self.requested_at = None;
+            self.retry = never();
         } else if !video.contiguous || self.awaiting_keyframe {
             self.awaiting_keyframe = true;
-            let now = Instant::now();
-            if self.requested_at.is_none_or(|at| now - at >= KEYFRAME_RETRY) {
-                self.requested_at = Some(now);
-                if let Err(error) = transport.request_keyframe(video.mid.clone()) {
-                    tracing::error!(%error, "keyframe request not sent");
-                }
-            }
+            self.ask_for_keyframe(transport);
         }
         let Some(stamp) = scene::read_payload(&video.data) else {
             tracing::error!(bytes = video.data.len(), "frame without a stamp");
@@ -158,5 +173,20 @@ impl VideoState {
             arrived_us,
             shown: !self.awaiting_keyframe,
         });
+    }
+
+    /// Sends a keyframe request, at most once per `KEYFRAME_RETRY`, and
+    /// sets the timer that repeats it. The timer runs only while a keyframe
+    /// is awaited.
+    fn ask_for_keyframe(&mut self, transport: &Transport) {
+        let now = Instant::now();
+        if self.requested_at.is_some_and(|requested| now - requested < KEYFRAME_RETRY) {
+            return;
+        }
+        self.requested_at = Some(now);
+        self.retry = at(now + KEYFRAME_RETRY);
+        if let Err(error) = transport.request_keyframe(self.mid.clone()) {
+            tracing::error!(%error, "keyframe request not sent");
+        }
     }
 }

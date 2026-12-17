@@ -13,6 +13,7 @@ mod report;
 mod scene;
 mod send;
 mod signal;
+mod summary;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -24,6 +25,8 @@ enum Command {
     Send(send::Args),
     /// Connects to the sender and reports what arrived, like a client.
     Receive(receive::Args),
+    /// Prints the means over the runs in result folders as a markdown table.
+    Summarize(summary::Args),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -32,6 +35,7 @@ fn main() -> anyhow::Result<()> {
     match Command::parse() {
         Command::Send(args) => send::run(args),
         Command::Receive(args) => receive::run(args),
+        Command::Summarize(args) => summary::run(args),
     }
 }
 

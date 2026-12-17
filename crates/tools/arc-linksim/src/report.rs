@@ -59,7 +59,7 @@ pub struct Arrival {
     pub shown: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PhaseResult {
     pub name: String,
     pub activity: Option<Activity>,
@@ -86,7 +86,7 @@ pub struct PhaseResult {
     pub frozen_ms: f64,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Percentiles {
     pub mean: f64,
     pub p50: f64,
