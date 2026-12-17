@@ -85,12 +85,15 @@ pub fn run(args: Args) -> anyhow::Result<()> {
 
     let phases = phase_results(&sender, &video.arrivals);
     for phase in &phases {
+        let screen_age = phase.screen_age_ms.as_ref().map_or((0.0, 0.0), |age| (age.mean, age.p95));
         println!(
-            "{:<24} shown {:>5.1} fps, latency p50 {:>6.1} p99 {:>7.1} ms, freezes {:>2} ({:>5.0} ms), sent {:>5.2} Mbps, target {:>6.0} kbps, paused {:>4.1} %",
+            "{:<24} shown {:>5.1} fps, latency p50 {:>6.1} p99 {:>7.1} ms, screen age mean {:>6.1} p95 {:>7.1} ms, freezes {:>2} ({:>5.0} ms), sent {:>5.2} Mbps, target {:>6.0} kbps, paused {:>4.1} %",
             phase.name,
             phase.shown_fps,
             phase.latency_ms.p50,
             phase.latency_ms.p99,
+            screen_age.0,
+            screen_age.1,
             phase.freezes,
             phase.frozen_ms,
             phase.sent_mbps,

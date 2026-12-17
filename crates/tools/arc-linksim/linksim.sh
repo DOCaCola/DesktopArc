@@ -12,6 +12,8 @@
 #
 # LINKSIM_STR0M names a local checkout of str0m that the build uses in place
 # of the pinned revision, for trying changes to it before they are pushed.
+# LINKSIM_BINARY runs a saved binary in place of the last build, for
+# comparing builds side by side.
 
 set -euo pipefail
 
@@ -37,6 +39,7 @@ profiles=(
   "3g-good|90|0.85|0.42|infinite|0.00008|0.00014|"
   "very-bad|500|1|1|infinite|0.1|0.1|"
   "vpn-uplink|9|8|50|16000|0.005|0|"
+  "vpn-lossy|9|8|50|16000|0.03|0|"
   "long-240|120|50|50|1500000|0|0|"
   "capacity-steps|10|steps|50|150000|0|0|"
   "outages|20|20|20|250000|0|0|10,0.5"
@@ -128,7 +131,7 @@ run_profile() {
   chain+=(mm-link "/traces/$up_trace" "/traces/$down_trace")
   [[ "$queue" != infinite ]] && chain+=(--downlink-queue=droptail "--downlink-queue-args=bytes=$queue")
   local run="$name-$scene-$seed"
-  local binary="$repo/target/linux/release/arc-linksim"
+  local binary="${LINKSIM_BINARY:-$repo/target/linux/release/arc-linksim}"
   chain+=("--downlink-log=/results/$run.downlink.log" "--uplink-log=/results/$run.uplink.log")
   docker run --rm --privileged -v "$binary:/usr/local/bin/arc-linksim:ro" -v "$traces:/traces:ro" -v "$results:/results" \
     -e ARC_LINKSIM_LOG="${ARC_LINKSIM_LOG:-info,str0m::bwe=debug}" "$image" bash -c "

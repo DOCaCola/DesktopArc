@@ -259,6 +259,9 @@ struct Worker {
     /// Displays whose frames wait for a keyframe after loss or a new track.
     awaiting_keyframe: HashSet<u32>,
     keyframe_requested_at: HashMap<u32, Instant>,
+    /// Fires when a display that still waits for a keyframe may ask again. A
+    /// lost keyframe on a still screen is followed by no frame that would ask.
+    keyframe_retry: Receiver<Instant>,
     input: InputEncoder,
     /// Turns physical keys into host keys, rebuilt when the host's hello names its platform.
     keyboard: keymap::Keyboard,
@@ -393,6 +396,7 @@ impl Worker {
             display_mids: HashMap::new(),
             awaiting_keyframe: HashSet::new(),
             keyframe_requested_at: HashMap::new(),
+            keyframe_retry: never(),
             input: InputEncoder::default(),
             keyboard: keymap::Keyboard::new(client, client),
             chosen_profile: None,
@@ -457,6 +461,7 @@ impl Worker {
             let gamepad_ticks = self.gamepad_ticks.clone();
             let presence_due = self.presence_due.clone();
             let clock_ticks = self.clock_ticks.clone();
+            let keyframe_retry = self.keyframe_retry.clone();
             let step = select! {
                 recv(requests) -> request => match request {
                     Ok(request) => self.request(request),
@@ -474,6 +479,10 @@ impl Worker {
                 recv(gamepad_ticks) -> now => self.gamepad_tick(now.expect("tick channels stay open")),
                 recv(presence_due) -> now => self.send_pending_presence(now.expect("timer channels stay open")),
                 recv(clock_ticks) -> _ => self.clock_tick(),
+                recv(keyframe_retry) -> _ => {
+                    self.retry_keyframes();
+                    Ok(())
+                }
                 recv(file_messages) -> output => self.files_output(output.expect("the file transfer thread runs while the session does")),
             };
             match step {
@@ -661,10 +670,13 @@ impl Worker {
             Request::ClipboardOptions(options) => self.clipboard.set_options(options),
             Request::VideoPause { display, paused } => {
                 mark_paused(&mut self.paused_displays, display, paused);
-                // The host answers a resume with a keyframe, and frames before it are dropped.
+                // The host answers a resume with a keyframe, and frames before it are dropped. The
+                // resume counts as a request, so a lost keyframe is asked for again.
                 if !paused {
                     self.awaiting_keyframe.insert(display);
+                    self.keyframe_requested_at.insert(display, Instant::now());
                 }
+                self.schedule_keyframe_retry();
                 if self.resume_token.is_some() {
                     self.send_control(Body::VideoPause(VideoPause { display, paused }))?;
                 }
@@ -1362,6 +1374,34 @@ impl Worker {
         if let Err(error) = self.transport.request_keyframe(mid.clone()) {
             tracing::debug!(%error, %mid, "keyframe request not sent");
         }
+        self.schedule_keyframe_retry();
+    }
+
+    /// Asks again for each keyframe that has not arrived within `KEYFRAME_RETRY`.
+    fn retry_keyframes(&mut self) {
+        let waiting: Vec<u32> = self.displays_awaiting_keyframe().collect();
+        for display in waiting {
+            self.ask_for_keyframe(display);
+        }
+        self.schedule_keyframe_retry();
+    }
+
+    /// Sets the retry timer to the earliest request that may be repeated.
+    fn schedule_keyframe_retry(&mut self) {
+        let earliest = self
+            .displays_awaiting_keyframe()
+            .filter_map(|display| self.keyframe_requested_at.get(&display))
+            .min()
+            .copied();
+        self.keyframe_retry = earliest.map_or_else(never, |requested| at(requested + KEYFRAME_RETRY));
+    }
+
+    /// Displays that wait for a keyframe while the host sends their video on a track.
+    fn displays_awaiting_keyframe(&self) -> impl Iterator<Item = u32> + '_ {
+        self.awaiting_keyframe
+            .iter()
+            .copied()
+            .filter(|display| !self.paused_displays.contains(display) && self.display_mids.contains_key(display))
     }
 
     /// Adds what reached the client since the previous report to the host's statistics.

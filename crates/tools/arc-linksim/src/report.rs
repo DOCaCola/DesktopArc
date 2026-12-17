@@ -11,6 +11,9 @@ use crate::scene::Activity;
 /// freeze.
 const FREEZE_MS: f64 = 180.0;
 
+/// How often the age of the shown picture is sampled during motion.
+const SCREEN_AGE_STEP_US: usize = 1000;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SenderReport {
     pub scene: String,
@@ -73,6 +76,10 @@ pub struct PhaseResult {
     pub mean_estimate_kbps: f64,
     pub mean_target_kbps: f64,
     pub latency_ms: Percentiles,
+    /// How long ago the newest shown frame was captured, sampled throughout
+    /// a motion phase. Lost and late frames count as waiting time here,
+    /// which the latency of shown frames leaves out.
+    pub screen_age_ms: Option<Percentiles>,
     /// Gaps between shown frames, for motion phases.
     pub interval_ms: Option<Percentiles>,
     pub freezes: usize,
@@ -81,6 +88,7 @@ pub struct PhaseResult {
 
 #[derive(Debug, Default, Serialize)]
 pub struct Percentiles {
+    pub mean: f64,
     pub p50: f64,
     pub p95: f64,
     pub p99: f64,
@@ -92,10 +100,31 @@ impl Percentiles {
         if values.is_empty() {
             return Percentiles::default();
         }
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
         values.sort_by(f64::total_cmp);
         let at = |share: f64| values[((values.len() - 1) as f64 * share).round() as usize];
-        Percentiles { p50: at(0.5), p95: at(0.95), p99: at(0.99), max: at(1.0) }
+        Percentiles { mean, p50: at(0.5), p95: at(0.95), p99: at(0.99), max: at(1.0) }
     }
+}
+
+/// The age of the shown picture at every sample of a phase. The screen is
+/// current until the phase starts, so the age counts from the later of the
+/// phase start and the capture of the newest shown frame.
+fn screen_ages(arrivals: &[Arrival], phase: &SenderPhase) -> Vec<f64> {
+    let mut shown: Vec<&Arrival> = arrivals.iter().filter(|arrival| arrival.shown).collect();
+    shown.sort_by_key(|arrival| arrival.arrived_us);
+    let mut next = 0;
+    let mut current_since_us = phase.start_us;
+    (phase.start_us..phase.end_us)
+        .step_by(SCREEN_AGE_STEP_US)
+        .map(|at_us| {
+            while next < shown.len() && shown[next].arrived_us <= at_us {
+                current_since_us = current_since_us.max(shown[next].sent_us);
+                next += 1;
+            }
+            (at_us - current_since_us) as f64 / 1000.0
+        })
+        .collect()
 }
 
 pub fn phase_results(sender: &SenderReport, arrivals: &[Arrival]) -> Vec<PhaseResult> {
@@ -137,6 +166,7 @@ pub fn phase_results(sender: &SenderReport, arrivals: &[Arrival]) -> Vec<PhaseRe
                 mean_estimate_kbps: mean(|sample| sample.estimate_kbps),
                 mean_target_kbps: mean(|sample| sample.target_kbps),
                 latency_ms: Percentiles::of(latency),
+                screen_age_ms: motion.then(|| Percentiles::of(screen_ages(arrivals, phase))),
                 interval_ms: motion.then(|| Percentiles::of(intervals)),
                 freezes: if motion { freezes.len() } else { 0 },
                 frozen_ms: if motion { freezes.iter().fold(0.0, |total, gap| total + gap) } else { 0.0 },
