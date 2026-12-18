@@ -255,7 +255,9 @@ struct Worker {
     resume_token: Option<String>,
     /// A reconnected session signs in with the resume token and requests its display again.
     resuming: bool,
-    /// The displays the client asked for, which a resumed session requests again.
+    /// The displays the client asked for, which a resumed session requests
+    /// again. The latest request may be a resize of the running virtual
+    /// display, and its displays and sizes are the ones the window wants now.
     requested_display: Option<DisplayRequest>,
     /// Video track mid of each streamed display.
     display_mids: HashMap<u32, String>,
@@ -1235,8 +1237,13 @@ impl Worker {
                     retry_after_seconds: result.retry_after_seconds,
                 })
             }
+            // The host stopped the displays' streams when the connection dropped, so
+            // a resize of running displays would start nothing. The resumed session
+            // asks for its displays at their latest sizes instead.
             Body::DisplayOffer(offer) => match self.requested_display.clone().filter(|_| self.resuming) {
-                Some(request) => self.request(Request::Display(request))?,
+                Some(request) => {
+                    self.request(Request::Display(DisplayRequest { fit_running_modes: false, ..request }))?
+                }
                 None => {
                     self.resuming = false;
                     let virtual_display = virtual_display_offer(&offer);
