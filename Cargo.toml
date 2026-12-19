@@ -169,7 +169,7 @@ features = [
 # str0m comes from our fork, which carries changes on their way upstream.
 # Its desktoparc branch is upstream main plus those changes.
 [patch.crates-io]
-str0m = { git = "https://github.com/DOCaCola/str0m", rev = "0e790341d4b57ee51cb5ce21b492b9c21836d1c3" }
+str0m = { git = "https://github.com/DOCaCola/str0m", rev = "930b6d18cab70126c0bf5ac48e5bea44fa83a386" }
 
 [profile.release]
 lto = "thin"

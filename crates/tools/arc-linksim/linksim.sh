@@ -44,7 +44,9 @@ recorded_traces=(ATT-LTE-driving TMobile-LTE-driving TMobile-UMTS-driving Verizo
 # name|one-way delay ms|downlink|uplink|downlink queue|downlink loss|uplink loss|on/off|cross traffic
 # Links are a rate in Mbps, jitter-RATE or jitter-RATE-STALL for a link of
 # that mean rate with Wi-Fi-like delivery and stalls of up to STALL ms (80
-# by default), or a recorded trace. The queue is drop-tail in bytes,
+# by default), radio-RATE-STALL for such a link whose radio also stops in
+# both directions at once for half to all of STALL ms every 6 to 10 s, as
+# on a scan or a roam, or a recorded trace. The queue is drop-tail in bytes,
 # or "infinite". The on/off column takes mean on and off times in seconds
 # for random outages of the downlink. Cross traffic "tcp" runs a TCP
 # download over the same downlink during the whole scene.
@@ -53,6 +55,7 @@ profiles=(
   "wifi|1|40|33|250000|0|0||"
   "wifi-jitter|1|jitter-40|jitter-33|250000|0|0||"
   "wifi-stalls|2|jitter-20-400|jitter-20-400|64000|0|0||"
+  "wifi-roam|1|radio-40-1000|radio-33-1000|250000|0|0||"
   "wifi-ac|1|250|100|1500000|0|0||"
   "cable|2|6|1|60000|0.00017|0.0001||"
   "cable-busy|2|6|1|60000|0.00017|0.0001||tcp"
@@ -108,13 +111,19 @@ steps_trace() {
 # channel scan or contention. Capacity during a stall is lost. The seed
 # picks the gaps, over 60 seconds that Mahimahi repeats.
 jitter_trace() {
-  awk -v rate="$1" -v longest="$2" -v seed="$3" 'BEGIN {
-    srand(seed); t = 0; carry = 0
+  awk -v rate="$1" -v longest="$2" -v seed="$3" -v radio_stall="${4:-0}" -v radio_seed="${5:-0}" 'BEGIN {
+    # Stops of the whole radio, from a seed that both directions share.
+    srand(radio_seed); stops = 0
+    for (at = 6000 + 4000 * rand(); radio_stall > 0 && at < 60000; at += 6000 + 4000 * rand()) {
+      stops++; stop_at[stops] = at; stop_for[stops] = radio_stall * (0.5 + 0.5 * rand())
+    }
+    srand(seed); t = 0; carry = 0; next_stop = 1
     while (t < 60000) {
       gap = -3 * log(1 - rand())
       carry += gap * rate / 12
       t += gap
       if (rand() < 0.001) t += 20 + (longest - 20) * rand()
+      if (next_stop <= stops && t >= stop_at[next_stop]) t += stop_for[next_stop++]
       n = int(carry); carry -= n
       for (i = 0; i < n; i++) print int(t) + 1
     }
@@ -140,6 +149,14 @@ trace_file() {
       [[ "$direction" == up ]] && stream=2
       IFS=- read -r _ rate stall <<< "$link"
       jitter_trace "$rate" "${stall:-80}" "$((seed * 2 + stream))" | save_trace "$link-$seed.$direction"
+      echo "$link-$seed.$direction"
+      ;;
+    radio-*)
+      # Both directions stop together, and only the gaps between batches differ.
+      local stream=1 rate stall
+      [[ "$direction" == up ]] && stream=2
+      IFS=- read -r _ rate stall <<< "$link"
+      jitter_trace "$rate" 80 "$((seed * 2 + stream))" "$stall" "$seed" | save_trace "$link-$seed.$direction"
       echo "$link-$seed.$direction"
       ;;
     [0-9]*) fixed_trace "$link" | save_trace "fixed-$link.$direction"; echo "fixed-$link.$direction" ;;
