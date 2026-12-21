@@ -67,6 +67,7 @@ if-addrs = "0.13"
 igd-next = "0.18"
 mdns-sd = "0.22"
 netdev = { version = "0.48", default-features = false, features = ["gateway"] }
+nfq = "0.2"
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 openh264-sys2 = { version = "0.9", default-features = false }
 opus = "0.4"
@@ -80,6 +81,7 @@ rtrb = "0.4"
 rcgen = { version = "0.13", default-features = false, features = ["pem"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 rustls-platform-verifier = "0.6"
+rustix = { version = "1", features = ["event"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -169,7 +171,7 @@ features = [
 # str0m comes from our fork, which carries changes on their way upstream.
 # Its desktoparc branch is upstream main plus those changes.
 [patch.crates-io]
-str0m = { git = "https://github.com/DOCaCola/str0m", rev = "c6c0edd3fe71bbb04d405e5203885a01413acb28" }
+str0m = { git = "https://github.com/DOCaCola/str0m", rev = "f5170cc6064a47fe89f8f282b2f93729187c26db" }
 
 [profile.release]
 lto = "thin"

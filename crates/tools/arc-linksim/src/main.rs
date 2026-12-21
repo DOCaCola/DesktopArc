@@ -6,8 +6,12 @@
 //! capture, and keyframe requests reach its encoder model. The receiver
 //! stands in for the client, with the client's handling of incomplete frames
 //! and keyframe requests. The receiver writes a report with frame rate,
-//! latency, intervals, and freezes per phase of the scene.
+//! latency, intervals, and freezes per phase of the scene. On Linux a
+//! further stage holds the sender's packets like a Wi-Fi access point does
+//! for a sleeping station.
 
+#[cfg(target_os = "linux")]
+mod powersave;
 mod receive;
 mod report;
 mod scene;
@@ -27,6 +31,9 @@ enum Command {
     Receive(receive::Args),
     /// Prints the means over the runs in result folders as a markdown table.
     Summarize(summary::Args),
+    /// Holds the sender's packets from a netfilter queue like Wi-Fi power save.
+    #[cfg(target_os = "linux")]
+    Powersave(powersave::Args),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -36,6 +43,8 @@ fn main() -> anyhow::Result<()> {
         Command::Send(args) => send::run(args),
         Command::Receive(args) => receive::run(args),
         Command::Summarize(args) => summary::run(args),
+        #[cfg(target_os = "linux")]
+        Command::Powersave(args) => powersave::run(args),
     }
 }
 
