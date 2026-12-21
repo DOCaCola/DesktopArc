@@ -41,7 +41,7 @@ traces="$work/traces"
 built_binary="$repo/target/linux/release/arc-linksim"
 recorded_traces=(ATT-LTE-driving TMobile-LTE-driving TMobile-UMTS-driving Verizon-LTE-driving Verizon-LTE-short)
 
-# name|one-way delay ms|downlink|uplink|downlink queue|downlink loss|uplink loss|on/off|cross traffic
+# name|one-way delay ms|downlink|uplink|downlink queue|downlink loss|uplink loss|on/off|cross traffic|power save
 # Links are a rate in Mbps, jitter-RATE or jitter-RATE-STALL for a link of
 # that mean rate with Wi-Fi-like delivery and stalls of up to STALL ms (80
 # by default), radio-RATE-STALL for such a link whose radio also stops in
@@ -49,7 +49,10 @@ recorded_traces=(ATT-LTE-driving TMobile-LTE-driving TMobile-UMTS-driving Verizo
 # on a scan or a roam, or a recorded trace. The queue is drop-tail in bytes,
 # or "infinite". The on/off column takes mean on and off times in seconds
 # for random outages of the downlink. Cross traffic "tcp" runs a TCP
-# download over the same downlink during the whole scene.
+# download over the same downlink during the whole scene. Power save takes
+# SLEEP,BEACON in ms for a receiving radio that sleeps after SLEEP ms
+# without packets, while the access point holds the sender's packets until
+# the next beacon every BEACON ms.
 profiles=(
   "lan|0|500|500|1000000|0|0||"
   "wifi|1|40|33|250000|0|0||"
@@ -58,6 +61,7 @@ profiles=(
   "wifi-roam|1|radio-40-1000|radio-33-1000|250000|0|0||"
   "wifi-ac|1|250|100|1500000|0|0||"
   "wifi-ac-holds|1|jitter-250-120|jitter-100-120|1500000|0|0||"
+  "wifi-powersave|1|250|100|1500000|0|0|||40,204.8"
   "cable|2|6|1|60000|0.00017|0.0001||"
   "cable-busy|2|6|1|60000|0.00017|0.0001||tcp"
   "dsl|5|2|0.256|25000|0.0005|0.00039||"
@@ -194,7 +198,7 @@ build() {
 
 run_profile() {
   local name="$1" scene="${2:-standard}" seed="${3:-1}"
-  IFS='|' read -r _ delay down up queue down_loss up_loss onoff cross <<< "$(profile_line "$name")"
+  IFS='|' read -r _ delay down up queue down_loss up_loss onoff cross power_save <<< "$(profile_line "$name")"
   fetch_traces
   mkdir -p "$results"
   local down_trace up_trace
@@ -218,6 +222,13 @@ run_profile() {
     cross_start="iperf3 --client \$address --reverse --time 600 > /results/$run.cross.log 2>&1 & cross=\\\$!;"
     cross_stop="kill \\\$cross;"
   fi
+  # The power save stage takes the sender's UDP packets on their way into
+  # the emulated link. Packets pass unheld until the stage has bound.
+  local power_save_start=""
+  if [[ -n "$power_save" ]]; then
+    power_save_start="iptables -A OUTPUT -p udp -j NFQUEUE --queue-num 0 --queue-bypass
+      arc-linksim powersave --sleep-ms ${power_save%,*} --beacon-ms ${power_save#*,} > /results/$run.powersave.log 2>&1 &"
+  fi
   docker run --rm --privileged -v "$binary:/usr/local/bin/arc-linksim:ro" -v "$traces:/traces:ro" -v "$results:/results" \
     -e ARC_LINKSIM_LOG="${ARC_LINKSIM_LOG:-info,str0m::bwe=debug}" "$image" bash -c "
       set -e
@@ -227,9 +238,11 @@ run_profile() {
       address=\$(hostname -I | awk '{print \$1}')
       grep Udp: /proc/net/snmp > /results/$run.udp-send.before
       $cross_server
+      $power_save_start
       arc-linksim send --listen 0.0.0.0:7000 --scene $scene --seed $seed > /results/$run.send.log 2>&1 &
+      sender=\$!
       runuser -u linksim -- ${chain[*]} -- sh -c \"$cross_start grep Udp: /proc/net/snmp > /results/$run.udp-receive.before; arc-linksim receive --connect \$address:7000 --profile $name --out /results/$run.json 2> /results/$run.receive.log; $cross_stop grep Udp: /proc/net/snmp > /results/$run.udp-receive.after; cat /proc/net/dev > /results/$run.dev-receive.after\"
-      wait
+      wait \$sender
       grep Udp: /proc/net/snmp > /results/$run.udp-send.after
       cat /proc/net/dev > /results/$run.dev-send.after
     "
