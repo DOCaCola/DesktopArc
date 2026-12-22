@@ -389,7 +389,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         window.tabbingIdentifier = "DesktopArc Session"
         super.init(window: window)
         window.session = self
-        videoView.capturesSystemShortcuts = menuState.capturesSystemShortcuts
+        setCapturesSystemShortcuts(menuState.capturesSystemShortcuts)
         applyColorMatching()
         videoView.onMouseCaptureChange = { [weak self] captures in
             self?.mouseCaptureChanged(captures)
@@ -2323,8 +2323,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         restoreFrame()
     }
 
-    /// Turning system shortcuts on asks for the Accessibility permission,
-    /// which the event tap needs.
+    /// Asks for the Accessibility permission, which the event tap needs,
+    /// when system shortcuts are turned on and when a session starts with
+    /// them on.
     func setCapturesSystemShortcuts(_ captures: Bool) {
         if captures {
             SystemShortcutTap.requestPermission()
