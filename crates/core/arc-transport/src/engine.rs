@@ -31,6 +31,14 @@ const STATISTICS_INTERVAL: Duration = Duration::from_secs(1);
 /// largest message, 256 KiB, or such a message would never be accepted.
 const SCTP_SEND_BUFFER: usize = 1024 * 1024;
 
+/// Least time before data channel data without an acknowledgement goes out
+/// again. A key press or click that is lost, with no other input after it,
+/// waits this long, and twice as long after each further loss. The default
+/// of 1 second held input back for up to 7 seconds in tests with bursts of
+/// loss while video kept playing. The peer may hold an acknowledgement back
+/// for 200 ms, so a much lower value would send data again that arrived.
+const SCTP_MIN_RTO: Duration = Duration::from_millis(300);
+
 /// Sent packets whose send time and size str0m keeps for the bandwidth
 /// estimate. Feedback for a packet arrives one round trip plus the peer's
 /// feedback interval after it was sent, and str0m ignores feedback for packets
@@ -88,6 +96,7 @@ impl Engine {
             .set_bwe_smoothing(false)
             .set_stats_interval(Some(STATISTICS_INTERVAL))
             .set_sctp_max_buffered_amount(SCTP_SEND_BUFFER)
+            .set_sctp_min_rto(SCTP_MIN_RTO)
             .set_twcc_send_history(TWCC_SEND_HISTORY)
             .set_send_buffer_video(SEND_BUFFER_VIDEO)
             .build(now);
