@@ -171,7 +171,7 @@ features = [
 # str0m comes from our fork, which carries changes on their way upstream.
 # Its desktoparc branch is upstream main plus those changes.
 [patch.crates-io]
-str0m = { git = "https://github.com/DOCaCola/str0m", rev = "d847ea720376d244484bd99ea095d17c406c684c" }
+str0m = { git = "https://github.com/DOCaCola/str0m", rev = "6fb2508546cfc0a3f985a51e85ea3713ec06e851" }
 
 # Backtraces through dependencies keep their line numbers. The full debug
 # information of all dependencies is about a quarter of a dev build's size.

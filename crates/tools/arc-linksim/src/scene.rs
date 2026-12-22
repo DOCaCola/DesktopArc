@@ -17,6 +17,8 @@ pub enum Activity {
     /// A still screen with a small change twice a second, such as a cursor
     /// blink or a clock.
     Idle,
+    /// Typing and small updates, with a menu or another window now and then.
+    Work,
     /// Scrolling text, which changes most of the screen in every frame.
     Scroll,
     /// Full-screen video.
@@ -40,7 +42,17 @@ pub fn scene(name: &str) -> anyhow::Result<Vec<Phase>> {
         ],
         "scroll" => &[("idle", Activity::Idle, 4), ("scroll", Activity::Scroll, 30), ("still", Activity::Idle, 4)],
         "video" => &[("idle", Activity::Idle, 4), ("video", Activity::Video, 30), ("still", Activity::Idle, 4)],
-        _ => anyhow::bail!("unknown scene {name}, known are standard, scroll, and video"),
+        // Desktop work between short scrolls, which rarely uses the estimate.
+        "desktop" => &[
+            ("idle", Activity::Idle, 8),
+            ("scroll", Activity::Scroll, 2),
+            ("work", Activity::Work, 15),
+            ("scroll again", Activity::Scroll, 2),
+            ("more work", Activity::Work, 15),
+            ("last scroll", Activity::Scroll, 2),
+            ("still", Activity::Idle, 4),
+        ],
+        _ => anyhow::bail!("unknown scene {name}, known are standard, scroll, video, and desktop"),
     };
     Ok(phases
         .iter()
@@ -60,12 +72,18 @@ pub enum FrameKind {
     Motion,
     /// A small change on a still screen.
     Change,
+    /// A menu or another window during desktop work.
+    Window,
     /// The still screen again at a higher rate, so text turns sharp.
     Refinement,
 }
 
 /// Ticks between the small changes of a still screen.
 const IDLE_CHANGE_TICKS: u64 = 30;
+/// Ticks between the small updates of desktop work.
+const WORK_CHANGE_TICKS: u64 = 4;
+/// Ticks between two windows or menus of desktop work.
+const WINDOW_TICKS: u64 = 120;
 
 /// Time without a frame before the refinement frame, as in the agent.
 const REFINEMENT_DELAY: Duration = Duration::from_millis(250);
@@ -88,6 +106,11 @@ const SCROLL_SPREAD: f64 = 0.9;
 const VIDEO_SPREAD: f64 = 0.5;
 const MOTION_START_FACTOR: f64 = 3.0;
 const CHANGE_BYTES: f64 = 1_500.0;
+// Desktop work sent 0.2 to 1.3 Mbps in a session at 1512 x 950 with AV1,
+// with frames of 32 to 85 KB when a menu or a window appeared.
+const WORK_CHANGE_BYTES: f64 = 4_000.0;
+const WORK_CHANGE_SPREAD: f64 = 0.8;
+const WINDOW_BYTES: f64 = 60_000.0;
 /// The agent encodes the refinement frame at 16 times the target.
 const REFINEMENT_BUDGETS: f64 = 16.0;
 /// Detail a refinement frame adds after motion, and after a small change.
@@ -143,12 +166,19 @@ impl Encoder {
         let (kind, bytes) = if self.keyframe_pending {
             let bytes = (budget * KEYFRAME_BUDGETS).clamp(KEYFRAME_FLOOR, KEYFRAME_CEILING);
             (FrameKind::Keyframe, bytes * self.noise(0.15))
+        } else if changed && activity == Activity::Work {
+            self.missing_detail = self.missing_detail.max(CHANGE_DETAIL);
+            if tick % WINDOW_TICKS == 0 {
+                (FrameKind::Window, WINDOW_BYTES * self.noise(0.3))
+            } else {
+                (FrameKind::Change, WORK_CHANGE_BYTES * self.noise(WORK_CHANGE_SPREAD))
+            }
         } else if changed && activity != Activity::Idle {
             let (floor, spread) =
                 if activity == Activity::Scroll { (SCROLL_FLOOR, SCROLL_SPREAD) } else { (VIDEO_FLOOR, VIDEO_SPREAD) };
             let bytes = (budget * self.noise(0.4)).max(floor * self.noise(spread));
             self.missing_detail = MOTION_DETAIL;
-            let (kind, bytes) = if self.last_activity == Activity::Idle {
+            let (kind, bytes) = if matches!(self.last_activity, Activity::Idle | Activity::Work) {
                 (FrameKind::MotionStart, bytes * MOTION_START_FACTOR)
             } else {
                 (FrameKind::Motion, bytes)
@@ -184,7 +214,11 @@ impl Encoder {
 }
 
 fn changed(activity: Activity, tick: u64) -> bool {
-    activity != Activity::Idle || tick % IDLE_CHANGE_TICKS == 0
+    match activity {
+        Activity::Idle => tick % IDLE_CHANGE_TICKS == 0,
+        Activity::Work => tick % WORK_CHANGE_TICKS == 0,
+        Activity::Scroll | Activity::Video => true,
+    }
 }
 
 /// Text that the receiver reads back from a frame, after the Annex B start
