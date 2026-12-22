@@ -183,6 +183,17 @@ impl Keyboard {
             && self.host == Platform::Windows
     }
 
+    /// Windows ignores an injected Ctrl+Alt+Del, so the combination travels as
+    /// a request with every layout. The Windows layout has Alt on the Command
+    /// key, and the Option key, which is labeled Alt too, counts as well.
+    fn asks_for_secure_attention(&self, key: u16) -> bool {
+        self.client == Platform::Mac
+            && self.host == Platform::Windows
+            && matches!(key, usage::BACKSPACE | usage::DELETE)
+            && self.host_holds(is_ctrl)
+            && (self.host_holds(is_alt) || self.held.iter().any(|held| is_alt(held.physical)))
+    }
+
     fn press(&mut self, physical: u16) -> Vec<KeyAction> {
         // Key repeat sends the last key of the held combination again.
         if let Some(held) = self.held.iter().find(|held| held.physical == physical) {
@@ -210,6 +221,10 @@ impl Keyboard {
             return;
         }
         actions.extend(self.send_pending_modifiers());
+        if self.asks_for_secure_attention(key) {
+            actions.push(KeyAction::SecureAttention);
+            return;
+        }
         if !self.converts() {
             actions.push(KeyAction::Down(key));
             held.sent.push(key);
@@ -218,10 +233,6 @@ impl Keyboard {
         if is_command(key) {
             self.pending_command.push(key);
             held.sent.push(key);
-            return;
-        }
-        if matches!(key, usage::BACKSPACE | usage::DELETE) && self.host_holds(is_ctrl) && self.host_holds(is_alt) {
-            actions.push(KeyAction::SecureAttention);
             return;
         }
         if is_modifier(key) || (self.pending_command.is_empty() && !self.command_as_ctrl) {
@@ -430,6 +441,22 @@ mod tests {
         let mut keyboard = mac_on_windows();
         let actions = run(&mut keyboard, &[(LEFT_CTRL, true), (LEFT_ALT, true), (BACKSPACE, true), (BACKSPACE, false)]);
         assert_eq!(actions, [Down(LEFT_CTRL), Down(LEFT_ALT), SecureAttention]);
+    }
+
+    #[test]
+    fn the_windows_layout_asks_for_secure_attention_with_either_alt_key() {
+        for alt in [LEFT_ALT, LEFT_GUI] {
+            for delete in [BACKSPACE, DELETE] {
+                let mut keyboard = mac_on_windows();
+                keyboard.set_profile(KeyboardProfile {
+                    layout: KeyLayout::Windows,
+                    ..KeyboardProfile::default_for(Platform::Mac, Platform::Windows)
+                });
+                let actions = run(&mut keyboard, &[(LEFT_CTRL, true), (alt, true), (delete, true), (delete, false)]);
+                assert_eq!(actions.last(), Some(&SecureAttention));
+                assert!(!actions.contains(&Down(delete)));
+            }
+        }
     }
 
     #[test]

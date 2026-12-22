@@ -234,7 +234,7 @@ Keyboard profiles also hold key remapping, the switch between Mac and Windows ke
 | Mac client, Windows host | Cmd+C, Cmd+X, Cmd+V, Cmd+A, Cmd+Z, Cmd+S, Cmd+P, Cmd+F, Cmd+T | Ctrl with the same key |
 | Mac client, Windows host | Shift+Cmd+Z | Ctrl+Y |
 | Mac client, Windows host | Cmd+Q | Alt+F4 |
-| Mac client, Windows host | Ctrl+Option+Delete | Secure attention request |
+| Mac client, Windows host | Ctrl+Option+Delete with either key layout, or Ctrl+Cmd+Delete with the Windows layout | Secure attention request |
 | Windows client, Windows host | Ctrl+Alt+End | Secure attention request |
 | Windows client, Windows host | Ctrl+Alt+Tab | Alt+Tab |
 | Windows client, Mac host | Left Ctrl with most keys | Cmd with the same key, with Ctrl+Tab and Ctrl+arrow keys unchanged |
