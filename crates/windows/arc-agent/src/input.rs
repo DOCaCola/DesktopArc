@@ -12,9 +12,7 @@ use arc_proto::input::{InputKind, InputRecord};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, IsHungAppWindow, WindowFromPoint,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, IsHungAppWindow, WindowFromPoint};
 
 use crate::{Shared, apps, priority};
 
@@ -117,8 +115,8 @@ struct UnresponsiveApp {
 
 impl UnresponsiveApp {
     fn check(&mut self, window: HWND) {
-        let process_id =
-            (unsafe { IsHungAppWindow(window) }.as_bool() || is_ghost(window)).then(|| apps::window_process(window));
+        let window = app_window(window);
+        let process_id = unsafe { IsHungAppWindow(window) }.as_bool().then(|| apps::window_process(window));
         if process_id == self.process_id {
             return;
         }
@@ -132,12 +130,21 @@ impl UnresponsiveApp {
     }
 }
 
-/// Windows covers a window that stopped responding with a stand-in of this
-/// class, which belongs to the desktop window manager.
-fn is_ghost(window: HWND) -> bool {
-    let mut name = [0u16; 16];
-    let length = unsafe { GetClassNameW(window, &mut name) } as usize;
-    String::from_utf16_lossy(&name[..length]) == "Ghost"
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// The window that a "Not Responding" stand-in covers, or null for any
+    /// other window. user32.dll exports it without documentation, and the
+    /// SDK's import library leaves it out.
+    fn HungWindowFromGhostWindow(ghost: HWND) -> HWND;
+}
+
+/// The app's own window for a window that received input. About five
+/// seconds after a window stops responding, Windows covers it with a stand-in
+/// of class "Ghost" that belongs to dwm.exe and takes the foreground and the
+/// clicks, so the app's name comes from the window it covers.
+fn app_window(window: HWND) -> HWND {
+    let hung = unsafe { HungWindowFromGhostWindow(window) };
+    if hung.is_invalid() { window } else { hung }
 }
 
 /// The window that received a key press or a click. A click moves the
