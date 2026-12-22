@@ -10,10 +10,11 @@ use arc_capture_dxgi::desktop;
 use arc_input_win::{Injector, InputError};
 use arc_proto::input::{InputKind, InputRecord};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, IsHungAppWindow, WindowFromPoint};
 
-use crate::{Shared, priority};
+use crate::{Shared, apps, priority};
 
 /// How long the agent waits for held input to be released before it exits.
 const RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -51,6 +52,7 @@ fn run(shared: Arc<Shared>, commands: Receiver<InputCommand>) {
         tracing::warn!(%error, "input thread could not attach to the input desktop");
     }
     let mut injector = Injector::new();
+    let mut unresponsive = UnresponsiveApp::default();
     loop {
         // Fingers that stay still go in again while no frame arrives.
         let received = match injector.touch_repeat_due() {
@@ -76,6 +78,9 @@ fn run(shared: Arc<Shared>, commands: Receiver<InputCommand>) {
                 };
                 for record in &records {
                     with_retry(&mut injector, |injector| injector.apply(record));
+                    if let Some(window) = target_window(record.kind) {
+                        unresponsive.check(window);
+                    }
                     if is_pointer_input(record.kind) {
                         shared.last_pointer_input_us.store(arc_ipc_win::clock::now_micros(), Ordering::Relaxed);
                     } else if is_key_input(record.kind) {
@@ -96,6 +101,64 @@ fn run(shared: Arc<Shared>, commands: Receiver<InputCommand>) {
             InputCommand::Reset => with_retry(&mut injector, Injector::reset),
             InputCommand::Displays(rects) => injector.set_displays(rects),
         }
+    }
+}
+
+/// The app the client's input goes to while that app does not respond.
+/// Windows accepts input for such an app without an error, and the keys and
+/// clicks then look ignored to the user. The log names the app once when
+/// that starts and once when the input reaches a responding app again.
+#[derive(Default)]
+struct UnresponsiveApp {
+    process_id: Option<u32>,
+}
+
+impl UnresponsiveApp {
+    fn check(&mut self, window: HWND) {
+        let window = app_window(window);
+        let process_id = unsafe { IsHungAppWindow(window) }.as_bool().then(|| apps::window_process(window));
+        if process_id == self.process_id {
+            return;
+        }
+        self.process_id = process_id;
+        match process_id {
+            Some(process_id) => {
+                tracing::warn!(app = apps::executable_name(process_id), "input goes to an app that does not respond")
+            }
+            None => tracing::info!("input goes to a responding app again"),
+        }
+    }
+}
+
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// The window that a "Not Responding" stand-in covers, or null for any
+    /// other window. user32.dll exports it without documentation, and the
+    /// SDK's import library leaves it out.
+    fn HungWindowFromGhostWindow(ghost: HWND) -> HWND;
+}
+
+/// The app's own window for a window that received input. About five
+/// seconds after a window stops responding, Windows covers it with a stand-in
+/// of class "Ghost" that belongs to dwm.exe and takes the foreground and the
+/// clicks, so the app's name comes from the window it covers.
+fn app_window(window: HWND) -> HWND {
+    let hung = unsafe { HungWindowFromGhostWindow(window) };
+    if hung.is_invalid() { window } else { hung }
+}
+
+/// The window that received a key press or a click. A click moves the
+/// pointer first, so this holds once the record went in. Other input is too
+/// frequent to look up its window each time.
+fn target_window(kind: InputKind) -> Option<HWND> {
+    match kind {
+        InputKind::KeyDown => Some(unsafe { GetForegroundWindow() }),
+        InputKind::ButtonDown => {
+            let mut position = POINT::default();
+            unsafe { GetCursorPos(&mut position) }.ok()?;
+            Some(unsafe { WindowFromPoint(position) })
+        }
+        _ => None,
     }
 }
 

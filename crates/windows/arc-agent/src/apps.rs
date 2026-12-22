@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -29,6 +29,21 @@ pub fn executable(process_id: u32) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&path[..length as usize])))
 }
 
+/// The process that owns a window.
+pub fn window_process(window: HWND) -> u32 {
+    let mut process_id = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+    process_id
+}
+
+/// The file name of a process's executable, or the process ID when the
+/// process ended or refuses the query.
+pub fn executable_name(process_id: u32) -> String {
+    executable(process_id)
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| format!("process {process_id}"))
+}
+
 /// The app in the foreground while Windows reports a Direct3D app in
 /// exclusive full screen, such as a game, by its file description or its
 /// file name without the extension. Empty otherwise, since the busy state
@@ -40,8 +55,7 @@ pub fn full_screen_app() -> String {
     if !full_screen {
         return String::new();
     }
-    let mut process_id = 0;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process_id)) };
+    let process_id = window_process(unsafe { GetForegroundWindow() });
     executable(process_id).map(|path| display_name(&path)).unwrap_or_default()
 }
 
