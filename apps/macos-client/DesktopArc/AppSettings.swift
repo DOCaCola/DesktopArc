@@ -446,7 +446,7 @@ private struct KeyboardAndMouseSettings: View {
             } header: {
                 Text("Shortcuts")
             } footer: {
-                Text("DesktopArc shortcuts use Control-Option-Command, and all other keys go to the remote computer. Sending system shortcuts such as Command-Tab needs Accessibility permission.")
+                Text("DesktopArc shortcuts use Control-Option-Command, and all other keys go to the remote computer. Sending system shortcuts such as Command-Tab, Option-Tab, and Command-Space needs Accessibility permission.")
                     .formFooter()
             }
             Section("Pointer") {

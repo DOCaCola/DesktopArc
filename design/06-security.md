@@ -142,7 +142,7 @@ VDD's named pipe grants full access to every local user, so any process can chan
 
 - The macOS client, the agent, and the daemon are signed with Developer ID, run with the hardened runtime, and are notarized by Apple. A signed and notarized installer package delivers the Mac host.
 - macOS records privacy permissions against the app's bundle identifier and code signature. A stable Developer ID identity keeps the Screen Recording and Accessibility grants across updates (open question 3 in the [README](README.md)).
-- The Mac client asks for Accessibility only when the user turns on system shortcuts or game mode first captures the mouse, and for the Microphone permission only when the user first turns the microphone on.
+- The Mac client asks for Accessibility only when the user turns on system shortcuts, a session starts with them on, or game mode first captures the mouse, and for the Microphone permission only when the user first turns the microphone on.
 - On macOS 15.4 and later, the Mac client and the Mac host agent read the pasteboard only as the pasteboard access behavior allows ([12](12-clipboard.md)).
 - [08 macOS host](08-macos-host.md) covers the Mac host's permissions, the Remote Desktop permission, and the Persistent Content Capture entitlement.
 
