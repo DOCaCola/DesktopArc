@@ -184,14 +184,13 @@ impl Keyboard {
     }
 
     /// Windows ignores an injected Ctrl+Alt+Del, so the combination travels as
-    /// a request with every layout. The Windows layout has Alt on the Command
-    /// key, and the Option key, which is labeled Alt too, counts as well.
+    /// a request with either layout, using the keys that are Ctrl and Alt there.
     fn asks_for_secure_attention(&self, key: u16) -> bool {
         self.client == Platform::Mac
             && self.host == Platform::Windows
             && matches!(key, usage::BACKSPACE | usage::DELETE)
             && self.host_holds(is_ctrl)
-            && (self.host_holds(is_alt) || self.held.iter().any(|held| is_alt(held.physical)))
+            && self.host_holds(is_alt)
     }
 
     fn press(&mut self, physical: u16) -> Vec<KeyAction> {
@@ -444,19 +443,23 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_layout_asks_for_secure_attention_with_either_alt_key() {
-        for alt in [LEFT_ALT, LEFT_GUI] {
-            for delete in [BACKSPACE, DELETE] {
-                let mut keyboard = mac_on_windows();
-                keyboard.set_profile(KeyboardProfile {
-                    layout: KeyLayout::Windows,
-                    ..KeyboardProfile::default_for(Platform::Mac, Platform::Windows)
-                });
-                let actions = run(&mut keyboard, &[(LEFT_CTRL, true), (alt, true), (delete, true), (delete, false)]);
-                assert_eq!(actions.last(), Some(&SecureAttention));
-                assert!(!actions.contains(&Down(delete)));
-            }
+    fn the_windows_layout_asks_for_secure_attention_with_command_as_alt() {
+        let windows_layout = || {
+            let mut keyboard = mac_on_windows();
+            keyboard.set_profile(KeyboardProfile {
+                layout: KeyLayout::Windows,
+                ..KeyboardProfile::default_for(Platform::Mac, Platform::Windows)
+            });
+            keyboard
+        };
+        for delete in [BACKSPACE, DELETE] {
+            let events = [(LEFT_CTRL, true), (LEFT_GUI, true), (delete, true), (delete, false)];
+            assert_eq!(run(&mut windows_layout(), &events), [Down(LEFT_CTRL), Down(LEFT_ALT), SecureAttention]);
         }
+
+        // Option is the Windows key there.
+        let events = [(LEFT_CTRL, true), (LEFT_ALT, true), (DELETE, true)];
+        assert_eq!(run(&mut windows_layout(), &events), [Down(LEFT_CTRL), Down(LEFT_GUI), Down(DELETE)]);
     }
 
     #[test]
