@@ -1872,7 +1872,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "is"
 version = "0.12.1"
-source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
+source = "git+https://github.com/DOCaCola/str0m?rev=6fb2508546cfc0a3f985a51e85ea3713ec06e851#6fb2508546cfc0a3f985a51e85ea3713ec06e851"
 dependencies = [
  "crc",
  "serde",
@@ -3387,7 +3387,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "str0m"
 version = "0.26.0"
-source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
+source = "git+https://github.com/DOCaCola/str0m?rev=6fb2508546cfc0a3f985a51e85ea3713ec06e851#6fb2508546cfc0a3f985a51e85ea3713ec06e851"
 dependencies = [
  "arrayvec",
  "base64ct",
@@ -3409,7 +3409,7 @@ dependencies = [
 [[package]]
 name = "str0m-apple-crypto"
 version = "0.7.0"
-source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
+source = "git+https://github.com/DOCaCola/str0m?rev=6fb2508546cfc0a3f985a51e85ea3713ec06e851#6fb2508546cfc0a3f985a51e85ea3713ec06e851"
 dependencies = [
  "core-foundation",
  "der 0.8.3",
@@ -3429,7 +3429,7 @@ dependencies = [
 [[package]]
 name = "str0m-aws-lc-rs"
 version = "0.7.0"
-source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
+source = "git+https://github.com/DOCaCola/str0m?rev=6fb2508546cfc0a3f985a51e85ea3713ec06e851#6fb2508546cfc0a3f985a51e85ea3713ec06e851"
 dependencies = [
  "aws-lc-rs",
  "dimpl",
@@ -3440,7 +3440,7 @@ dependencies = [
 [[package]]
 name = "str0m-proto"
 version = "0.8.0"
-source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
+source = "git+https://github.com/DOCaCola/str0m?rev=6fb2508546cfc0a3f985a51e85ea3713ec06e851#6fb2508546cfc0a3f985a51e85ea3713ec06e851"
 dependencies = [
  "base64ct",
  "dimpl",
@@ -3452,7 +3452,7 @@ dependencies = [
 [[package]]
 name = "str0m-wincrypto"
 version = "0.9.0"
-source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
+source = "git+https://github.com/DOCaCola/str0m?rev=6fb2508546cfc0a3f985a51e85ea3713ec06e851#6fb2508546cfc0a3f985a51e85ea3713ec06e851"
 dependencies = [
  "dimpl",
  "str0m-proto",
@@ -3582,7 +3582,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
