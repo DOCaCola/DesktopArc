@@ -35,7 +35,7 @@ use windows::Win32::System::DataExchange::{
     GetOpenClipboardWindow, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::w;
 
 use crate::image;
@@ -470,9 +470,5 @@ fn requesting_app() -> String {
     let Ok(window) = (unsafe { GetOpenClipboardWindow() }) else {
         return "an app that opened the clipboard without a window".into();
     };
-    let mut process_id = 0;
-    unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
-    apps::executable(process_id)
-        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| format!("process {process_id}"))
+    apps::executable_name(apps::window_process(window))
 }
