@@ -173,6 +173,11 @@ features = [
 [patch.crates-io]
 str0m = { git = "https://github.com/DOCaCola/str0m", rev = "d847ea720376d244484bd99ea095d17c406c684c" }
 
+# Backtraces through dependencies keep their line numbers. The full debug
+# information of all dependencies is about a quarter of a dev build's size.
+[profile.dev.package."*"]
+debug = "line-tables-only"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
