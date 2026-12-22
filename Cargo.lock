@@ -1872,7 +1872,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "is"
 version = "0.12.1"
-source = "git+https://github.com/DOCaCola/str0m?rev=7d2c96bf932c09b75598f33428ef5910b4d03e18#7d2c96bf932c09b75598f33428ef5910b4d03e18"
+source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
 dependencies = [
  "crc",
  "serde",
@@ -3387,7 +3387,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "str0m"
 version = "0.26.0"
-source = "git+https://github.com/DOCaCola/str0m?rev=7d2c96bf932c09b75598f33428ef5910b4d03e18#7d2c96bf932c09b75598f33428ef5910b4d03e18"
+source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
 dependencies = [
  "arrayvec",
  "base64ct",
@@ -3409,7 +3409,7 @@ dependencies = [
 [[package]]
 name = "str0m-apple-crypto"
 version = "0.7.0"
-source = "git+https://github.com/DOCaCola/str0m?rev=7d2c96bf932c09b75598f33428ef5910b4d03e18#7d2c96bf932c09b75598f33428ef5910b4d03e18"
+source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
 dependencies = [
  "core-foundation",
  "der 0.8.3",
@@ -3429,7 +3429,7 @@ dependencies = [
 [[package]]
 name = "str0m-aws-lc-rs"
 version = "0.7.0"
-source = "git+https://github.com/DOCaCola/str0m?rev=7d2c96bf932c09b75598f33428ef5910b4d03e18#7d2c96bf932c09b75598f33428ef5910b4d03e18"
+source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
 dependencies = [
  "aws-lc-rs",
  "dimpl",
@@ -3440,7 +3440,7 @@ dependencies = [
 [[package]]
 name = "str0m-proto"
 version = "0.8.0"
-source = "git+https://github.com/DOCaCola/str0m?rev=7d2c96bf932c09b75598f33428ef5910b4d03e18#7d2c96bf932c09b75598f33428ef5910b4d03e18"
+source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
 dependencies = [
  "base64ct",
  "dimpl",
@@ -3452,7 +3452,7 @@ dependencies = [
 [[package]]
 name = "str0m-wincrypto"
 version = "0.9.0"
-source = "git+https://github.com/DOCaCola/str0m?rev=7d2c96bf932c09b75598f33428ef5910b4d03e18#7d2c96bf932c09b75598f33428ef5910b4d03e18"
+source = "git+https://github.com/DOCaCola/str0m?rev=d847ea720376d244484bd99ea095d17c406c684c#d847ea720376d244484bd99ea095d17c406c684c"
 dependencies = [
  "dimpl",
  "str0m-proto",
