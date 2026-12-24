@@ -139,7 +139,7 @@ struct Incoming {
     Started started() const {
         Names names;
         for (auto &path : directory.roots())
-            names.push_back(path.filename().string());
+            names.push_back(store::filename_utf8(path));
         return {id, std::move(names), offer.total_size(), {}, offer.request()};
     }
     void write(const FileChunk &chunk) {

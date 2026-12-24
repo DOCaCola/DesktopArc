@@ -5,7 +5,10 @@
 #include <iostream>
 #include <deque>
 #include <cstdlib>
-#include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <winioctl.h>
+#endif
 
 namespace {
 using namespace arc::files;
@@ -91,6 +94,36 @@ struct Pair {
         return std::ranges::count_if(log, [](auto &e) { return std::holds_alternative<T>(e); });
     }
 };
+void link_directory(const fs::path &target, const fs::path &link) {
+#ifdef _WIN32
+    // A local junction exercises reparse handling without symlink privileges.
+    fs::create_directory(link);
+    struct Junction {
+        DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+        WORD length, reserved = 0;
+        WORD target_offset = 0, target_length, label_offset, label_length;
+        wchar_t paths[4096]{};
+    } data;
+    auto label = target.native();
+    auto substitute = L"\\??\\" + label;
+    require(substitute.size() + label.size() + 2 <= std::size(data.paths), "junction path length");
+    data.target_length = WORD(substitute.size() * sizeof(wchar_t));
+    data.label_offset = data.target_length + sizeof(wchar_t);
+    data.label_length = WORD(label.size() * sizeof(wchar_t));
+    data.length = WORD(8 + data.label_offset + data.label_length + sizeof(wchar_t));
+    substitute.copy(data.paths, substitute.size());
+    label.copy(data.paths + substitute.size() + 1, label.size());
+    auto folder = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    require(folder != INVALID_HANDLE_VALUE, "open junction");
+    DWORD count;
+    auto ok = DeviceIoControl(folder, FSCTL_SET_REPARSE_POINT, &data, 8 + data.length, nullptr, 0, &count, nullptr);
+    CloseHandle(folder);
+    require(ok, "create junction");
+#else
+    fs::create_directory_symlink(target, link);
+#endif
+}
 void transfer() {
     Temp tmp;
     auto folder = tmp.root / "in", album = tmp.root / "Album";
@@ -100,14 +133,27 @@ void transfer() {
     for (size_t i = 0; i < bytes.size(); i += 153)
         bytes[i] = char(i % 253);
     std::ofstream(album / "a.txt", std::ios::binary) << bytes;
-    std::ofstream(album / "a:b") << "second";
+#ifdef _WIN32
+    auto another = album / "a_b";
+    std::ofstream(album / "nul_") << "";
+#else
+    auto another = album / "a:b";
     std::ofstream(album / "nul") << "";
-    fs::create_symlink(album / "a.txt", album / "ref");
+#endif
+    std::ofstream(another) << "second";
+    fs::create_directory(tmp.root / "outside");
+    std::ofstream(tmp.root / "outside" / "secret") << "unshared";
+    link_directory(tmp.root / "outside", album / "ref");
+    Names skipped{"Album/ref"};
+#ifndef _WIN32
+    fs::create_symlink(album / "a.txt", album / "soft");
+    skipped.emplace_back("Album/soft");
+#endif
     Pair p(folder);
     auto events = p.tx.send({album});
-    require(std::get<Started>(events.front()).skipped == Names{"Album/ref"}, "skip symlink");
+    require(std::get<Started>(events.front()).skipped == skipped, "skip symlink");
     p.submit(true, std::move(events));
-    p.submit(true, p.tx.send({album / "a:b"}));
+    p.submit(true, p.tx.send({another}));
     require(p.wire.size() == 1, "only front offered");
     p.flush();
     require(p.count<Finished>() == 4 && p.count<Failed>() == 0 && p.max_bytes == window, "queue and window");
@@ -170,11 +216,91 @@ void failures() {
     offer.mutable_offer()->set_total_size(0);
     require(std::get<FileMessage>(p.rx.receive(offer.SerializeAsString()).front()).has_refuse(),
             "forged size");
-    fs::create_symlink(source, folder / "data");
+    fs::create_directory(tmp.root / "outside");
+    link_directory(tmp.root / "outside", folder / "data");
     Pair collision(folder);
     collision.submit(true, collision.tx.send({source}));
     collision.flush();
-    require(fs::is_symlink(folder / "data") && read(folder / "data (2)") == read(source), "link collision");
+    require(fs::equivalent(folder / "data", tmp.root / "outside") &&
+                read(folder / "data (2)") == read(source),
+            "link collision");
+}
+void unicode() {
+    Temp tmp;
+    auto folder = tmp.root / "in";
+    auto name = fs::path(u8"café-撮影-📷.bin");
+    std::ofstream(tmp.root / name, std::ios::binary) << "content";
+    Pair p(folder);
+    p.submit(true, p.tx.send({tmp.root / name}));
+    p.flush();
+    require(p.count<Finished>() == 2 && read(folder / name) == "content", "Unicode transfer");
+    auto difference = fs::last_write_time(tmp.root / name) - fs::last_write_time(folder / name);
+    require(std::chrono::abs(difference) < std::chrono::milliseconds(1), "modification time");
+    for (auto &event : p.log)
+        if (auto info = std::get_if<Started>(&event))
+            require(info->names == Names{"café-撮影-📷.bin"}, "Unicode event");
+}
+void publication() {
+    Temp tmp;
+    auto folder = tmp.root / "in";
+    auto source = tmp.root / "data";
+    std::ofstream(source) << "incoming";
+    Pair p(folder);
+    p.submit(true, p.tx.send({source}));
+    p.step();
+    p.step();
+    p.step();
+    std::ofstream(folder / "data") << "local";
+    p.flush();
+    require(p.count<Failed>() >= 1 && read(folder / "data") == "local" &&
+                std::ranges::distance(fs::directory_iterator(folder)) == 1,
+            "late collision must preserve the existing file and remove the partial");
+}
+void replacement() {
+    Temp tmp;
+    auto source = tmp.root / "data";
+    auto folder = tmp.root / "in";
+    std::ofstream(source) << "first";
+    Pair p(folder);
+    p.submit(true, p.tx.send({source}));
+    fs::rename(source, tmp.root / "old");
+    std::ofstream(source) << "other";
+    p.flush();
+    require(p.count<Failed>() >= 1 && fs::is_empty(folder), "source replaced with same size");
+}
+void directories() {
+    Temp tmp;
+    auto album = tmp.root / "Album", folder = tmp.root / "in", outside = tmp.root / "outside";
+    fs::create_directory(album);
+    fs::create_directory(outside);
+    std::ofstream(album / "file") << "sent";
+    for (bool redirect : {false, true}) {
+        Pair p(folder);
+        p.submit(true, p.tx.send({album}));
+        p.step();
+        auto target = folder / "Album";
+        fs::rename(target, tmp.root / (redirect ? "old-2" : "old-1"));
+        if (redirect) {
+            link_directory(outside, target);
+            p.flush();
+            require(p.count<Failed>() >= 1 && fs::is_empty(outside), "directory redirected after acceptance");
+        } else {
+            fs::create_directory(target);
+            p.submit(false, p.rx.cancel({1, true}));
+            p.flush();
+            require(fs::is_directory(target) && fs::is_empty(target), "cleanup removed a replacement");
+        }
+        fs::remove(target);
+    }
+
+    // Exercise multiple batches of directory records, including a non-ASCII child.
+    for (unsigned i = 0; i < 300; ++i)
+        std::ofstream(album / std::to_string(i)) << i;
+    std::ofstream(album / fs::path(u8"目録")) << "index";
+    Transfers tx;
+    auto shared = tx.share({album});
+    require(shared.list.entries_size() == 303 && shared.list.entries(302).path() == "Album/目録",
+            "directory enumeration");
 }
 void selections() {
     Temp tmp;
@@ -229,7 +355,7 @@ void selections() {
     auto second = tmp.root / "cache2";
     fs::create_directory(second);
     fs::create_directory(tmp.root / "outside");
-    fs::create_directory_symlink(tmp.root / "outside", second / "Album");
+    link_directory(tmp.root / "outside", second / "Album");
     p.submit(false, p.rx.request(5, shared.list, std::array{1u}, second));
     p.flush();
     require(fs::is_empty(tmp.root / "outside") && p.count<Unavailable>() == 3, "parent link");
@@ -238,7 +364,11 @@ void selections() {
 int main() try {
     paths();
     transfer();
+    unicode();
     failures();
+    publication();
+    replacement();
+    directories();
     selections();
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

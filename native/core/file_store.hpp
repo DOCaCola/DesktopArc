@@ -3,16 +3,21 @@
 #include "files.hpp"
 
 namespace arc::files::store {
+struct FileId {
+    uint64_t volume, low, high = 0;
+    bool operator==(const FileId &) const = default;
+};
 struct Source {
     desktoparc::v1::FileEntry entry;
     fs::path path;
-    uint64_t volume, id;
+    FileId identity;
 };
 struct Listing {
     std::vector<Source> files;
     Names skipped;
 };
 Listing list(const Paths &paths);
+std::string filename_utf8(const fs::path &path);
 class Reader {
     struct Handle;
     std::unique_ptr<Handle> handle;

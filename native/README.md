@@ -118,6 +118,10 @@ The [Linux channel test](tests/channels.cpp) drops an isolated click and measure
 
 [File and clipboard transfers](core/transfers.cpp) share a priority writer. Process one protocol transition when the pump is ready, stage its replies, call `pump` and flush the writer. Retry pending replies before consuming more input. The pump alternates sources and requests one chunk at a time. Each writer turn serves interactive traffic, then dispatches one bulk message. Return to input handling before the next turn. Both sources leave 64 KiB of a 1 MiB queue for interactive traffic. The file protocol has a separate 8 MiB unacknowledged window. The SCTP stack tracks unacknowledged data separately.
 
+The [file store](core/file_store.cpp) uses one transfer protocol on Windows, macOS and Linux. It enumerates folders by handle, skips links and Windows reparse points, and checks file identity and size again before reading. The receiver opens each destination component relative to a directory handle. After the protocol verifies the digest, the store flushes and publishes the partial file without replacing an existing name. Cancellation discards the current partial and checks the identity of empty directories created by this transfer before removing them. Files completed earlier in the transfer remain available.
+
+The [user file component](user/user_files.cpp) implements the file commands of the signed-in helper. Give it a local downloads directory, forward file-related service commands on its owner thread and deliver the returned user events in order. Call `produce` only when there is room for the next file record. Paste results belong to the requesting application. The Windows process launcher, service pipe integration and shell clipboard still need to be connected.
+
 ### Sharing in a paired session
 
 The [client worker](client/sharing.cpp) runs the file and clipboard protocols on a separate thread. It enumerates folders, reads and writes files and checks digests. The session thread owns the channels and callbacks. Between them there is room for one incoming datagram and one batch with at most one outgoing message. The [channel writer](core/channels.cpp) still reserves capacity for interactive input. A newer clipboard change supersedes a pending directory walk. Losing control invalidates work from that grant and discards queued transfer messages. The worker joins before the session reports a disconnect.
@@ -289,6 +293,8 @@ On an isolated Windows runner matching the target architecture, extract the arch
 cmake -S . -B runner
 ctest --test-dir runner --output-on-failure --no-tests=error
 ```
+
+Run the [file tests](tests/files.cpp) with a local NTFS temporary directory. They create temporary directory junctions, exercise Unicode names and verify that transfers reject paths redirected after acceptance. The test removes its own temporary tree.
 
 Record skipped checks separately. The service and agent tests that require LocalSystem need a separate isolated runner with that identity. The [certificate fixture](tests/windows_trust.cpp) creates an in-memory root and leaves the system certificate stores unchanged. The [relay tests](tests/relay_stream.py) exercise loopback TCP, HTTP CONNECT, refusal, TLS and an untrusted issuer. The Windows TLS path checks unpinned server identities through the Windows SSL chain policy using cached revocation information. Network retrieval and stapled revocation evidence still require platform validation.
 
