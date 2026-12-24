@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "worker.hpp"
+#include <algorithm>
+#include <limits>
+#include <set>
+#include <system_error>
+namespace arc::host {
+namespace {
+void require(bool test) {
+    if (!test)
+        throw std::invalid_argument("invalid worker request");
+}
+identity::Proof dtls(identity::Role role, std::string_view fingerprint) {
+    identity::validate_dtls_fingerprint(fingerprint);
+    return identity::Proof::description(role, "a=fingerprint:" + std::string(fingerprint));
+}
+} // namespace
+Worker::Connection::Connection(identity::PublicKey client, Access &access, const pb::Hello &policy,
+                               Fingerprint host, std::optional<std::string> address)
+    : peer(std::move(client)), session(access, policy, {}, host, peer, std::move(address)) {
+}
+Worker::Worker(uint64_t id, const identity::Device &key, Access &store, ServiceEvents &owner)
+    : signer(key), access(store), events(owner), generation(id) {
+    require(generation != 0);
+}
+Worker::~Worker() {
+    stop();
+}
+bool Worker::enable_gamepads(const pb::Hello &policy) {
+    if (!policy.gamepad_input() || !motor_wake)
+        return false;
+    if (!gamepads) {
+        gamepads = events.gamepad_factory;
+#ifdef _WIN32
+        if (!*gamepads)
+            gamepads = windows_gamepads();
+#endif
+    }
+    return bool(*gamepads);
+}
+ConnectionId Worker::open(identity::PublicKey peer, const pb::Hello &policy,
+                          std::optional<std::string> address) {
+    auto id = allocate();
+    auto greeting = policy;
+    greeting.set_gamepad_input(enable_gamepads(policy));
+    connections.try_emplace(id, std::move(peer), access, greeting, signer.public_key().fingerprint(),
+                            std::move(address));
+    return id;
+}
+ConnectionId Worker::allocate() {
+    require(running() && last_connection < std::numeric_limits<uint32_t>::max());
+    return ++last_connection;
+}
+ConnectionId Worker::attach(std::shared_ptr<DirectEndpoint> endpoint, pb::Hello policy, std::string address) {
+    auto id = allocate();
+    policy.set_gamepad_input(enable_gamepads(policy));
+    direct.emplace(id, Direct{std::move(endpoint), std::move(policy), std::move(address)});
+    return id;
+}
+void Worker::disconnect(ConnectionId id, Time now) {
+    auto entry = connections.find(id);
+    bool signed_in = entry != connections.end() && entry->second.session.stage() == Stage::Active;
+    if (prompt && prompt->connection == id)
+        prompt.reset();
+    if (entry != connections.end()) {
+        entry->second.session.finish(now);
+        connections.erase(entry);
+        events.release(id);
+    }
+    if (auto socket = direct.extract(id); !socket.empty())
+        socket.mapped().endpoint->cancel();
+    if (signed_in) {
+        refresh_sound();
+        participants();
+    }
+}
+
+// Expiry or replacement revokes all authority, including the resume grant,
+// before notifying the worker. Only the bounded final signaling write remains.
+void Worker::retire(ConnectionId id, ipc::Departure reason) {
+    connections.erase(id);
+    refresh_sound();
+    events.release(id);
+    if (auto link = direct.find(id); link != direct.end()) {
+        link->second.departure = reason;
+        link->second.remaining = 512;
+        auto &end = notice(id);
+        end.mutable_header()->set_request(link->second.endpoint->ending());
+        end.set_departure(reason);
+    } else {
+        notice(id).mutable_closed();
+    }
+}
+uint64_t Worker::Connection::begin(Pending next) {
+    require(pending == Pending::None && session.stage() != Stage::Ended &&
+            negotiation != std::numeric_limits<uint64_t>::max());
+    pending = next;
+    return ++negotiation;
+}
+uint64_t Worker::permit_answer(ConnectionId id) {
+    return connections.at(id).begin(Connection::Pending::Answer);
+}
+void Worker::select_displays(ConnectionId id, std::span<const uint8_t> permitted) {
+    auto &connection = connections.at(id);
+    connection.displays.reset();
+    for (auto display : permitted)
+        connection.displays.set(display);
+}
+bool Worker::reserve_media(ConnectionId id, size_t bytes) {
+    auto &connection = connections.at(id);
+    if (connection.session.stage() != Stage::Active || connection.pending != Connection::Pending::None ||
+        bytes > media_window - connection.outstanding)
+        return false;
+    connection.outstanding += bytes;
+    return true;
+}
+void Worker::media_ready(ConnectionId id, uint64_t request) {
+    auto entry = connections.find(id);
+    if (entry == connections.end() || entry->second.waiting_for_media != request)
+        return;
+    auto &connection = entry->second;
+    connection.waiting_for_media = 0;
+    if (connection.session.stage() == Stage::Active && connection.pending == Connection::Pending::None)
+        notice(id).mutable_media_ready();
+}
+void Worker::read_media(ConnectionId id, Connection &connection, ipc::Reply &reply) {
+    auto &chunk = *reply.mutable_media();
+    using arc::ipc::Kind;
+    require(connection.session.stage() == Stage::Active && connection.pending == Connection::Pending::None &&
+            connection.feed.has_value());
+    auto &feed = *connection.feed;
+    while (!connection.sending) {
+        require(!connection.outstanding);
+        connection.waiting_for_media = 0;
+        MediaWake wake;
+        if (media_wake)
+            wake = [notify = media_wake, id, request = last_request] { notify(id, request); };
+        auto result = feed.take(std::move(wake));
+        if (auto end = std::get_if<MediaEnd>(&result)) {
+            reply.set_media_failure(*end == MediaEnd::Overrun ? ipc::MEDIA_OVERRUN : ipc::AGENT_STOPPED);
+            return;
+        }
+        auto frame = std::get<FrameRef>(std::move(result));
+        if (!frame) {
+            connection.waiting_for_media = last_request;
+            return;
+        }
+        require(!frame->data.empty());
+        if (frame->kind == Kind::Video)
+            require(feed.video.test(frame->display));
+        else if (!connection.accepts(*frame))
+            continue;
+        require(reserve_media(id, frame->data.size()));
+        chunk.set_kind(static_cast<uint32_t>(frame->kind));
+        chunk.set_display(frame->display);
+        chunk.set_codec(frame->codec);
+        chunk.set_keyframe(frame->keyframe);
+        chunk.set_capture_us(frame->capture_us);
+        chunk.set_encode_start_us(frame->encode_start_us);
+        chunk.set_encode_end_us(frame->encode_end_us);
+        connection.sending = std::move(frame);
+    }
+    const auto &data = connection.sending->data;
+    auto count = std::min(data.size() - connection.offset, arc::ipc::media_chunk_limit);
+    chunk.set_total(static_cast<uint32_t>(data.size()));
+    chunk.set_offset(static_cast<uint32_t>(connection.offset));
+    chunk.set_payload(data.data() + connection.offset, count);
+    connection.offset += count;
+    if (connection.offset == data.size()) {
+        connection.offset = 0;
+        connection.sending.reset();
+    }
+}
+Time Worker::feedback(Time now, const std::function<void(ConnectionId, const pb::GamepadMessage &)> &send) {
+    auto next = Time::max();
+    for (auto &[id, connection] : connections)
+        if (connection.session.controls())
+            next = std::min(next, connection.pads.poll(now, [&](const auto &message) { send(id, message); }));
+    return next;
+}
+void Worker::Connection::stop_microphone() noexcept {
+    if (auto cable = std::exchange(microphone, {})) {
+        pb::AgentCommand command;
+        command.set_stop_microphone(true);
+        cable->agent->enqueue(std::move(command));
+    }
+}
+void Worker::Connection::release_input() {
+    stop_microphone();
+    pads.clear();
+}
+static void unavailable(ipc::Controls &reply, const char *reason) {
+    pb::ControlMessage message;
+    message.mutable_error()->set_code(pb::ERROR_CODE_DEVICE_UNAVAILABLE);
+    message.mutable_error()->set_message(reason);
+    reply.add_messages(message.SerializeAsString());
+}
+AudioReport::AudioReport(pb::AudioEndpoints endpoints) {
+    endpoints.DiscardUnknownFields();
+    auto valid = [](const std::string &text) { return text.find('\0') == std::string::npos; };
+    if (endpoints.has_microphone_cable()) {
+        auto &cable = endpoints.microphone_cable();
+        render_id = cable.render_id();
+        if (render_id.empty() || !valid(render_id) || !valid(cable.render_name()) || !valid(cable.capture_name()))
+            throw std::invalid_argument("invalid microphone cable");
+    }
+    std::set<std::string_view> ids;
+    bool seen_default = false;
+    for (auto &output : endpoints.endpoints()) {
+        if (output.id().empty() || output.id() == render_id || !valid(output.id()) || !valid(output.name()) ||
+            !ids.insert(output.id()).second || (output.is_default() && std::exchange(seen_default, true)))
+            throw std::invalid_argument("invalid host audio endpoint");
+    }
+    pb::ControlMessage control;
+    *control.mutable_audio_endpoints() = std::move(endpoints);
+    if (control.ByteSizeLong() > max_channel_message)
+        throw std::length_error("host audio endpoints exceed control channel limit");
+    message = control.SerializeAsString();
+}
+bool ConsoleEvents::dispatch(pb::AgentEvent &event) {
+    if (!event.has_audio_endpoints())
+        return false;
+    update(AudioReport(std::move(*event.mutable_audio_endpoints())));
+    return true;
+}
+void Worker::Connection::subscribe() {
+    if (feed && feed->audio) {
+        feed->listen(sound.has_value());
+        if (!sound)
+            compatible_audio = false;
+    }
+}
+bool Worker::Connection::accepts(const arc::ipc::Frame &frame) {
+    using arc::ipc::Kind;
+    require(feed->audio && sound && (frame.kind == Kind::Audio || frame.kind == Kind::AudioFormat));
+    if (frame.kind == Kind::Audio)
+        return compatible_audio;
+    // A joining stereo listener can see the previous surround layout until
+    // the console drains the old capture and publishes its replacement.
+    pb::AudioFormat layout;
+    require(frame.data.size() <= max_channel_message &&
+            layout.ParseFromArray(frame.data.data(), int(frame.data.size())));
+    require(layout.channels() == 2 || layout.channels() == 6 || layout.channels() == 8);
+    compatible_audio = layout.channels() <= sound->channels;
+    return compatible_audio && session.audio_channels() != 0;
+}
+void Worker::stop_sound() noexcept {
+    if (!capture)
+        return;
+    pb::AgentCommand command;
+    command.set_stop_audio(true);
+    console->enqueue(std::move(command));
+    capture.reset();
+}
+void Worker::refresh_sound() {
+    if (!console)
+        return;
+    std::optional<Sound> wanted;
+    // Connection IDs preserve arrival order. The first listener selects
+    // the device and quality, and everyone must be able to play the mix.
+    for (auto &[id, connection] : connections) {
+        if (connection.session.stage() != Stage::Active || !connection.sound)
+            continue;
+        if (!wanted)
+            wanted = connection.sound;
+        else
+            wanted->channels = std::min(wanted->channels, connection.sound->channels);
+    }
+    if (wanted == capture)
+        return;
+    if (!wanted)
+        return stop_sound();
+    pb::AgentCommand command;
+    auto start = command.mutable_start_audio();
+    start->set_endpoint_id(wanted->endpoint);
+    start->set_high_quality(wanted->quality);
+    // Always request an internal layout. Only peers advertising their
+    // channel count receive that record, including in a mixed session.
+    start->set_max_channels(wanted->channels);
+    if (console->enqueue(std::move(command)))
+        capture = std::move(wanted);
+    else
+        capture.reset();
+}
+void Worker::attach_console(std::shared_ptr<AgentCommands> agent) {
+    if (!agent || agent == console)
+        throw std::invalid_argument("expected a fresh console command queue");
+    if (console)
+        audio_endpoints(*console, std::nullopt);
+    console = std::move(agent);
+    refresh_sound();
+}
+void Worker::audio_endpoints(AgentCommands &source, std::optional<AudioReport> report) {
+    if (console.get() != &source)
+        return; // A late event from the previous launch.
+    if (report) {
+        publish_audio(std::move(*report));
+    } else {
+        stop_sound();
+        console.reset();
+        publish_audio(AudioReport(pb::AudioEndpoints{}));
+    }
+}
+void Worker::publish_audio(AudioReport report) {
+    if (endpoint_message == report.message)
+        return;
+    endpoint_message = std::move(report.message);
+    microphone_cable.reset();
+    if (!report.render_id.empty())
+        microphone_cable = MicrophoneCable{console, std::move(report.render_id)};
+    for (auto &[id, connection] : connections) {
+        if (connection.session.stage() != Stage::Active)
+            continue;
+        auto &out = *notice(id).mutable_control();
+        if (connection.microphone && connection.microphone != microphone_cable) {
+            connection.stop_microphone();
+            unavailable(out, "the host microphone connection closed");
+        }
+        out.add_messages(*endpoint_message);
+    }
+}
+void Worker::microphone(ConnectionId id, bool on, ipc::Controls &reply) {
+    auto &connection = connections.at(id);
+    if (!on) {
+        connection.stop_microphone();
+        return;
+    }
+    // Session::active checked the input owner. Bind this grant to one
+    // console launch so a replacement agent cannot inherit its packets.
+    const auto &cable = microphone_cable;
+    if (connection.microphone) {
+        if (connection.microphone == cable)
+            return;
+        connection.stop_microphone();
+    }
+    if (!cable || cable->render_id.empty())
+        return unavailable(reply, "this host has no virtual audio cable for the microphone");
+    pb::AgentCommand command;
+    command.mutable_start_microphone()->set_endpoint_id(cable->render_id);
+    if (!cable->agent->enqueue(std::move(command)))
+        return unavailable(reply, "the host microphone connection is unavailable");
+    connection.microphone = cable;
+    auto &session = connection.session;
+    events.action(id, MicrophoneStarted{session.fingerprint(), session.account_name(), cable->render_id});
+}
+void Worker::controls(ConnectionId id, Actions actions, ipc::Controls &reply) {
+    for (auto &action : actions) {
+        if (auto outbound = std::get_if<pb::ControlMessage>(&action))
+            reply.add_messages(outbound->SerializeAsString());
+        else if (auto read = std::get_if<LogsRead>(&action))
+            logs(id, std::move(*read), reply);
+        else if (auto request = std::get_if<Dispatch>(&action)) {
+            auto &command = request->message;
+            if (command.has_microphone()) {
+                microphone(id, command.microphone().on(), reply);
+                continue;
+            }
+            if (command.has_gamepad_arrived()) {
+                auto &pads = connections.at(id).pads;
+                pb::ControlMessage status;
+                *status.mutable_gamepad_status() =
+                    pads.attach(command.gamepad_arrived().index(), *gamepads, motor_wake);
+                reply.add_messages(status.SerializeAsString());
+                continue;
+            }
+            if (command.has_gamepad_removed()) {
+                connections.at(id).pads.remove(command.gamepad_removed().index());
+                continue;
+            }
+            auto &connection = connections.at(id);
+            if (command.has_stream_settings()) {
+                const auto &settings = command.stream_settings();
+                if (settings.audio_enabled()) {
+                    auto channels = connection.session.audio_channels();
+                    connection.sound = Sound{settings.audio_endpoint_id(), channels ? channels : 2,
+                                             settings.high_audio_quality()};
+                } else {
+                    connection.sound.reset();
+                }
+                connection.subscribe();
+                refresh_sound();
+            }
+            auto result = events.dispatch(id, std::move(request->message));
+            for (auto &message : result.messages)
+                reply.add_messages(message.SerializeAsString());
+            if (result.media) {
+                require(connection.session.stage() == Stage::Active && connection.verified() &&
+                        !connection.outstanding);
+                connection.waiting_for_media = 0;
+                connection.feed = std::move(result.media);
+                connection.compatible_audio = false;
+                connection.subscribe();
+                auto offer = reply.mutable_offer();
+                offer->set_negotiation(connection.begin(Connection::Pending::Confirmation));
+                offer->set_signature(signer.sign(dtls(identity::Role::Host, connection.local_fingerprint)));
+                if (auto link = direct.find(id); link != direct.end())
+                    link->second.endpoint->negotiating();
+            }
+        } else {
+            if (std::holds_alternative<InputReleased>(action) || std::holds_alternative<End>(action))
+                connections.at(id).release_input();
+            events.action(id, std::move(action));
+        }
+    }
+}
+std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context context) {
+    auto &header = request.header();
+    require(header.version() == 1 && header.generation() == generation && header.request() > last_request);
+    last_request = header.request();
+    expire(context);
+    auto id = header.connection();
+    auto it = connections.find(id);
+    auto stream = direct.find(id);
+    ipc::Reply reply;
+    *reply.mutable_header() = header;
+    // A socket may have closed while its final request crossed the pipe.
+    // Allocated IDs are never reused within a generation.
+    require(id && id <= last_connection);
+    if (request.has_close() || (it == connections.end() && stream == direct.end()) ||
+        (it != connections.end() && it->second.session.stage() == Stage::Ended)) {
+        disconnect(id, context.now);
+        reply.mutable_closed();
+        return reply;
+    }
+    if (stream != direct.end()) {
+        auto &link = stream->second;
+        if (link.departure != ipc::NO_DEPARTURE) {
+            // A request can cross the service's notice. Deny the operation
+            // and let the session thread finish signaling on the same socket.
+            if (!request.has_direct_write()) {
+                reply.set_departure(link.departure);
+                return reply;
+            }
+            if (request.direct_write().size() > link.remaining) {
+                disconnect(id, context.now);
+                reply.mutable_closed();
+                return reply;
+            }
+            link.remaining -= request.direct_write().size();
+        }
+        if (request.has_direct_read()) {
+            link.endpoint->read(header);
+            return {};
+        }
+        if (request.has_direct_write()) {
+            require(!request.direct_write().empty() &&
+                    request.direct_write().size() <= arc::ipc::plaintext_limit);
+            link.endpoint->write(header, request.direct_write());
+            return {};
+        }
+        if (request.has_upgraded()) {
+            require(!link.upgraded);
+            link.upgraded = true;
+            link.endpoint->upgraded();
+            reply.set_accepted(true);
+            return reply;
+        }
+        if (request.has_identify()) {
+            auto &encoded = request.identify().public_key();
+            require(link.upgraded && it == connections.end() && encoded.size() <= 128);
+            auto key = identity::PublicKey::parse(encoded);
+            connections.try_emplace(id, std::move(key), access, link.policy,
+                                    signer.public_key().fingerprint(), std::move(link.address));
+            link.endpoint->identified();
+            reply.mutable_permit()->set_negotiation(permit_answer(id));
+            return reply;
+        }
+    }
+    require(it != connections.end());
+    auto &connection = it->second;
+    if (request.has_answer()) {
+        const auto &answer = request.answer();
+        require(connection.pending == Connection::Pending::Answer &&
+                answer.negotiation() == connection.negotiation && answer.peer_signature().size() <= 128);
+        require(connection.peer.verify(dtls(identity::Role::Client, answer.peer_fingerprint()),
+                                       answer.peer_signature()));
+        connection.pending = Connection::Pending::None;
+        reply.set_answer_signature(signer.sign(dtls(identity::Role::Host, answer.local_fingerprint())));
+        if (!connection.verified() && stream != direct.end())
+            stream->second.endpoint->verified();
+        connection.local_fingerprint = answer.local_fingerprint();
+        connection.peer_fingerprint = answer.peer_fingerprint();
+        return reply;
+    }
+    require(connection.verified());
+    if (request.has_confirm()) {
+        auto &proof = request.confirm();
+        require(connection.pending == Connection::Pending::Confirmation &&
+                connection.negotiation == proof.negotiation() &&
+                connection.peer_fingerprint == proof.peer_fingerprint() &&
+                proof.peer_signature().size() <= 128 &&
+                connection.peer.verify(dtls(identity::Role::Client, connection.peer_fingerprint),
+                                       proof.peer_signature()));
+        connection.pending = Connection::Pending::None;
+        if (stream != direct.end())
+            stream->second.endpoint->confirmed();
+        reply.set_accepted(true);
+        return reply;
+    }
+    switch (request.operation_case()) {
+    case ipc::Request::kControl: {
+        const auto &bytes = request.control();
+        pb::ControlMessage message;
+        require(!bytes.empty() && bytes.size() <= 64 * 1024 && message.ParseFromString(bytes));
+        auto &session = connection.session;
+        auto before = session.stage();
+        bool controlled = session.controls();
+        auto actions = before == Stage::SignIn && message.has_sign_in() && !may_join(id, context)
+                           ? session.busy(message.sign_in().method_case(), context.now)
+                           : session.handle(std::move(message), context);
+        changed(id, before, controlled, std::move(actions), context, *reply.mutable_control());
+        break;
+    }
+    case ipc::Request::kPresence:
+        reply.set_accepted(presence(id, request.presence()));
+        break;
+    case ipc::Request::kInput: {
+        auto &bytes = request.input();
+        require(bytes.size() <= 64 * 1024);
+        auto batch = InputBatch::decode({reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
+        auto permitted = [&](const Input &record) {
+            // The frame marker has no display. Each contact carries its own.
+            return connection.session.permits(record) &&
+                   (record.kind == Input::TouchFrame ? connection.displays.any()
+                                                     : connection.displays.test(record.display));
+        };
+        bool allowed = connection.session.controls() && std::ranges::all_of(batch.records(), permitted);
+        if (allowed) {
+            activity(id, context.now);
+            events.input(id, batch.records());
+        }
+        reply.set_accepted(allowed);
+        break;
+    }
+    case ipc::Request::kMicrophonePacket: {
+        const auto &bytes = request.microphone_packet();
+        require(!bytes.empty() && bytes.size() <= arc::ipc::microphone_packet_limit);
+        bool allowed = connection.microphone && connection.session.controls();
+        if (allowed) {
+            pb::AgentCommand command;
+            command.set_microphone_packet(bytes);
+            if (connection.microphone != microphone_cable ||
+                !connection.microphone->agent->enqueue(std::move(command))) {
+                connection.stop_microphone();
+                unavailable(*notice(id).mutable_control(), "the host microphone connection closed");
+                allowed = false;
+            }
+        }
+        reply.set_accepted(allowed);
+        break;
+    }
+    case ipc::Request::kGamepadState: {
+        const auto &bytes = request.gamepad_state();
+        pb::GamepadMessage message;
+        require(bytes.size() <= 64 * 1024 && message.ParseFromString(bytes) && message.has_state());
+        const auto &state = message.state();
+        bool changed = false;
+        if (connection.session.controls()) {
+            try {
+                changed = connection.pads.apply(state);
+            } catch (const std::system_error &error) {
+                connection.pads.remove(state.index());
+                pb::ControlMessage failed;
+                auto status = failed.mutable_gamepad_status();
+                status->set_index(state.index());
+                status->set_emulated(pb::GAMEPAD_KIND_XBOX);
+                status->set_message(error.what());
+                reply.mutable_control()->add_messages(failed.SerializeAsString());
+                break;
+            }
+        }
+        if (changed) {
+            activity(id, context.now);
+            events.action(id, GamepadActivity{state.index()});
+        }
+        reply.set_accepted(changed);
+        break;
+    }
+    case ipc::Request::kReadMedia:
+        read_media(id, connection, reply);
+        break;
+    case ipc::Request::kMediaConsumed: {
+        auto consumed = request.media_consumed();
+        require(consumed && !connection.sending && consumed <= connection.outstanding);
+        if (connection.feed)
+            require(consumed == connection.outstanding);
+        connection.outstanding -= consumed;
+        reply.set_accepted(true);
+        break;
+    }
+    default:
+        throw std::invalid_argument("unsupported worker operation");
+    }
+    return reply;
+}
+std::optional<std::string> Worker::receive(std::string_view data, Context context) {
+    try {
+        // Service-bound messages carry commands only. Bulk video travels in
+        // the other direction and has its own credit window.
+        require(running() && data.size() <= arc::ipc::worker_request_limit);
+        auto reply = dispatch(unframe<ipc::Request>(data), context);
+        if (!reply)
+            return {};
+        return frame(*reply);
+    } catch (...) {
+        stop();
+        throw;
+    }
+}
+void Worker::stop() noexcept {
+    stop_sound();
+    generation = 0;
+    notices.clear();
+    prompt.reset();
+    for (auto &[id, link] : direct)
+        link.endpoint->cancel();
+    direct.clear();
+    while (!connections.empty()) {
+        auto id = connections.begin()->first;
+        // An abrupt worker exit removes the session's active resume grant.
+        connections.erase(connections.begin());
+        events.release(id);
+    }
+}
+} // namespace arc::host

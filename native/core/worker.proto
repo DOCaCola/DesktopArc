@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MPL-2.0
+syntax = "proto3";
+package desktoparc.worker.v1;
+
+// Private service IPC. The service creates connections, assigns generations
+// and permits negotiations. The worker cannot open a privileged session.
+message Header {
+  uint32 version = 1;
+  uint64 generation = 2;
+  uint64 connection = 3;
+  uint64 request = 4;
+}
+
+message Answer {
+  uint64 negotiation = 1;
+  string peer_fingerprint = 2;
+  string peer_signature = 3;
+  string local_fingerprint = 4;
+}
+
+// A service-approved track change can reuse only this session's DTLS pair.
+// The service signs its stored fingerprint and checks the peer's answer.
+message Offer {
+  uint64 negotiation = 1;
+  string signature = 2;
+}
+
+message Confirm {
+  uint64 negotiation = 1;
+  string peer_fingerprint = 2;
+  string peer_signature = 3;
+}
+
+message Close {}
+
+// Only a service decision can retire a connection and allow a final Bye.
+enum Departure {
+  NO_DEPARTURE = 0;
+  REPLACED = 1;
+  IDLE_TIMEOUT = 2;
+  TIME_LIMIT = 3;
+  ACCESS_REMOVED = 4;
+}
+
+// Only the service can announce a live TLS connection. The transport
+// requests one bounded plaintext operation at a time in each direction.
+message DirectOpen {}
+message DirectRead {}
+message ReadMedia {}
+message MediaReady {}
+enum MediaFailure {
+  MEDIA_FAILURE_UNSPECIFIED = 0;
+  AGENT_STOPPED = 1;
+  MEDIA_OVERRUN = 2;
+}
+
+// Offset zero includes the agent record metadata. A zero total and empty
+// payload indicate that no complete record is available on this session.
+message MediaChunk {
+  uint32 total = 1;
+  uint32 offset = 2;
+  bytes payload = 3;
+  uint32 kind = 4;
+  uint32 display = 5;
+  uint32 codec = 6;
+  bool keyframe = 7;
+  uint64 capture_us = 8;
+  uint64 encode_start_us = 9;
+  uint64 encode_end_us = 10;
+}
+message Upgraded {}
+message Identify {
+  string public_key = 1;
+}
+
+message Request {
+  Header header = 1;
+  oneof operation {
+    Answer answer = 2;
+    bytes control = 3;
+    bytes input = 4;
+    uint32 media_consumed = 5;
+    Close close = 6;
+    DirectRead direct_read = 7;
+    bytes direct_write = 8;
+    Upgraded upgraded = 9;
+    Identify identify = 17;
+    Confirm confirm = 18;
+    ReadMedia read_media = 19;
+    bytes gamepad_state = 21;
+    bytes presence = 23;
+    // One encoded packet. The service alone selects the console endpoint.
+    bytes microphone_packet = 28;
+  }
+}
+
+// Service-initiated events use request zero. A permit is tied to exactly
+// one service-opened connection in the current generation.
+message Permit {
+  uint64 negotiation = 1;
+}
+
+message Controls {
+  repeated bytes messages = 1;
+  Offer offer = 2;
+}
+
+// A reply can never be parsed as a request with an actionable operation.
+message Reply {
+  Header header = 1;
+  oneof decision {
+    string answer_signature = 10;
+    Controls control = 11;
+    bool accepted = 12;
+    Close closed = 13;
+    Permit permit = 14;
+    DirectOpen direct_open = 15;
+    bytes direct_data = 16;
+    MediaChunk media = 20;
+    // Unsolicited, addressed only to the session that owns this device.
+    bytes gamepad_feedback = 22;
+    // The service sets the participant ID from the authenticated connection.
+    bytes participant_pointer = 24;
+    // A notice, or the result of a pending read or command at retirement.
+    Departure departure = 25;
+    // One unsolicited edge after a read found an empty agent queue.
+    MediaReady media_ready = 26;
+    MediaFailure media_failure = 27;
+  }
+}

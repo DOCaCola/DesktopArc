@@ -1,65 +1,70 @@
-#!/bin/sh
+#!/bin/bash
 # SPDX-License-Identifier: MPL-2.0
-#
-# Builds the Rust client core, crates/core/arc-client, into the static
-# library Build/Core/libarc_client.a with its headers and module map in
-# Build/Core/Headers, and generates its Swift bindings with UniFFI. Xcode runs
-# this script before it compiles the app, and it also runs on its own from
-# any directory.
-#
-# Architectures come from ARCHS when Xcode runs the script, and default to a
-# universal build. CONFIGURATION=Release builds the core with Cargo's release
-# profile.
-
-set -eu
-
-client_dir="$(cd "$(dirname "$0")/.." && pwd)"
-repo_dir="$(cd "$client_dir/../.." && pwd)"
-core_dir="$client_dir/Build/Core"
-headers_dir="$core_dir/Headers"
-bindings_dir="$core_dir/Bindings"
-
-# Xcode runs build phases with a minimal PATH.
-export PATH="$HOME/.cargo/bin:$PATH"
-export MACOSX_DEPLOYMENT_TARGET=15.0
-
-if [ "${CONFIGURATION:-Debug}" = "Release" ]; then
-    cargo_profile=release
-    profile_dir=release
-else
-    cargo_profile=dev
-    profile_dir=debug
+# Build each slice independently so Intel and Apple Silicon can use different
+# dependency prefixes. Leave the last completed archive intact on failure.
+set -euo pipefail
+app="$(cd "$(dirname "$0")/.." && pwd)"
+repo="$(cd "$app/../.." && pwd)"
+native="$repo/native"
+export PATH="${ARC_TOOL_DIR:-/opt/homebrew/bin}:/usr/bin:/bin:/usr/sbin:/sbin"
+config="${CONFIGURATION:-Release}"
+output="$app/Build/Native/$config"
+cache="${ARC_SOURCE_CACHE:-$repo/target/native-apple-sources}"
+deps="${ARC_APPLE_DEPS:-$repo/target/native-apple-deps}"
+host=$(uname -m)
+mkdir -p "$output"
+if [[ ! -f "$cache/deps/.inputs" || ! -f "$cache/pugixml/.inputs" ]]; then
+    echo "Missing native source exports. Run Scripts/prepare-dependencies.sh." >&2
+    exit 1
 fi
-
-# The static library of each architecture, collected as positional parameters
-# so paths with spaces stay intact.
-set --
-for arch in ${ARCHS:-arm64 x86_64}; do
+(cd "$native" && shasum -a 256 -c "$cache/deps/.inputs")
+(cd "$cache/pugixml" && shasum -a 256 -c .inputs)
+archives=()
+read -r -a architectures <<<"${ARCHS:-$(uname -m)}"
+for arch in "${architectures[@]}"; do
     case "$arch" in
-        arm64) target=aarch64-apple-darwin ;;
-        x86_64) target=x86_64-apple-darwin ;;
-        *) echo "error: unsupported architecture $arch" >&2; exit 1 ;;
+        arm64) prefix="${ARC_PREFIX_ARM64:-}" ;;
+        x86_64) prefix="${ARC_PREFIX_X86_64:-}" ;;
+        *) echo "Unsupported macOS architecture $arch" >&2; exit 1 ;;
     esac
-    cargo build --manifest-path "$repo_dir/Cargo.toml" -p arc-client --lib \
-        --profile "$cargo_profile" --target "$target"
-    set -- "$@" "$repo_dir/target/$target/$profile_dir/libarc_client.a"
-    bindings_library="$repo_dir/target/$target/$profile_dir/libarc_client.dylib"
+    protoc="${ARC_PROTOC:-}"
+    options=("-DCMAKE_PREFIX_PATH=$prefix")
+    if [[ -z "$prefix" ]]; then
+        if [[ ! -f "$deps/manifest.sha256" ]]; then
+            echo "Missing $arch libraries. Run Scripts/prepare-dependencies.sh." >&2
+            exit 1
+        fi
+        cmp "$app/Scripts/prepare-dependencies.sh" "$deps/recipe.sh"
+        # Pin the architecture-specific libraries before configuring the
+        # transport, which performs its own OpenSSL discovery on macOS.
+        prefix="$deps/$arch"
+        options=("-DCMAKE_PREFIX_PATH=$prefix;$deps/common"
+                 "-DOPENSSL_ROOT_DIR=$prefix"
+                 "-DOPENSSL_INCLUDE_DIR=$prefix/include"
+                 "-DProtobuf_INCLUDE_DIR=$prefix/include"
+                 "-DProtobuf_LIBRARY_RELEASE=$prefix/lib/libprotobuf.a"
+                 "-DOPUS_INCLUDE_DIR=$prefix/include"
+                 "-DOPUS_LIBRARY=$prefix/lib/libopus.a"
+                 "-DARC_BOOST_HEADERS=$deps/common/include"
+                 "-Dnlohmann_json_DIR=$deps/common/share/cmake/nlohmann_json")
+        protoc="${protoc:-$deps/$host/bin/protoc}"
+    fi
+    if [[ -n "$protoc" ]]; then
+        options+=("-DProtobuf_PROTOC_EXECUTABLE=$protoc")
+    fi
+    # CMake caches resolved headers and libraries independently of the prefix.
+    key=$(printf '%s\n' "${options[@]}" "$cache" | shasum -a 256 | cut -c1-16)
+    build="$output/$arch-$key"
+    cmake -S "$native" -B "$build" -G Ninja \
+        -DCMAKE_BUILD_TYPE="$config" -DCMAKE_OSX_ARCHITECTURES="$arch" \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}" \
+        "${options[@]}" -DARC_RTC_SOURCE="$cache/deps" \
+        -DARC_XML_SOURCE="$cache/pugixml" -DBUILD_TESTING=OFF -DARC_APPLE_CLIENT_ARCHIVE=ON
+    cmake --build "$build" --target arc-apple-client --parallel "${ARC_JOBS:-4}"
+    archives+=("$build/libDesktopArcCore.a")
 done
-
-rm -rf "$core_dir"
-mkdir -p "$headers_dir" "$bindings_dir"
-
-lipo -create "$@" -output "$core_dir/libarc_client.a"
-
-cargo run --manifest-path "$repo_dir/Cargo.toml" -p uniffi-bindgen -- \
-    generate --library "$bindings_library" --language swift --out-dir "$bindings_dir"
-
-cp "$bindings_dir/arc_clientFFI.h" "$headers_dir/"
-cp "$repo_dir/crates/core/arc-client/include/arc_client.h" "$headers_dir/"
-cat > "$headers_dir/module.modulemap" <<'MODULEMAP'
-module arc_clientFFI {
-    header "arc_clientFFI.h"
-    header "arc_client.h"
-    export *
-}
-MODULEMAP
+stage=$(mktemp -d "$output/stage.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+xcrun lipo -create "${archives[@]}" -output "$stage/libDesktopArcCore.a"
+xcrun lipo "$stage/libDesktopArcCore.a" -verify_arch "${architectures[@]}"
+mv "$stage/libDesktopArcCore.a" "$output/libDesktopArcCore.a"

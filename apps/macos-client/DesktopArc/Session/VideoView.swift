@@ -69,7 +69,7 @@ final class VideoView: NSView {
     let presenter = VideoPresenter()
 
     /// Receives input while it is set.
-    var session: ClientSession? {
+    var session: StreamSession? {
         didSet {
             if session == nil {
                 setCapturesMouse(false)
@@ -526,7 +526,7 @@ final class VideoView: NSView {
     /// and password managers post text this way, often with one key code for
     /// every character or several characters in one event, which as a key
     /// would type the key's own character on the host.
-    private func sendPostedText(_ event: NSEvent, to session: ClientSession) -> Bool {
+    private func sendPostedText(_ event: NSEvent, to session: StreamSession) -> Bool {
         if event.type == .keyUp {
             return postedTextKeys.remove(event.keyCode) != nil
         }
@@ -569,7 +569,7 @@ final class VideoView: NSView {
     /// flags of an event. Every input event carries the flags, so the host
     /// also learns about modifiers held down while the window became key,
     /// which sent no flagsChanged event to this window.
-    private func syncModifiers(_ flags: NSEvent.ModifierFlags, to session: ClientSession) {
+    private func syncModifiers(_ flags: NSEvent.ModifierFlags, to session: StreamSession) {
         let keysDown = Self.heldModifierKeys(in: flags)
         for keyCode in hostModifierKeys.subtracting(keysDown) {
             sendKey(keyCode, down: false, to: session)
@@ -580,7 +580,7 @@ final class VideoView: NSView {
         hostModifierKeys = keysDown
     }
 
-    private func sendKey(_ keyCode: UInt16, down: Bool, to session: ClientSession) {
+    private func sendKey(_ keyCode: UInt16, down: Bool, to session: StreamSession) {
         if let usage = MacKeyboard.usage(forKeyCode: keyCode) {
             session.sendKey(usage: usage, down: down)
         }

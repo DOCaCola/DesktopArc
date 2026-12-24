@@ -1,0 +1,537 @@
+--- a/deps/libjuice/include/juice/juice.h
++++ b/deps/libjuice/include/juice/juice.h
+@@ -36,6 +36,8 @@
+ #  define JUICE_EXPORT
+ #endif
+ 
++// Separate a rejected TURN stream enqueue from a failed stream.
++#define JUICE_STREAM_FULL -4096
+ #define JUICE_ERR_SUCCESS 0
+ #define JUICE_ERR_INVALID -1   // invalid argument
+ #define JUICE_ERR_FAILED -2    // runtime error
+@@ -123,6 +125,8 @@
+ 
+ 	void *user_ptr;
+ 	int relay_only;
++	// Signal the session after a local UDP refusal or a change to the path.
++	void (*paced_writable)(void *user_ptr);
+ 	int (*allow_host)(const char *address, void *user_ptr);
+ 
+ } juice_config_t;
+@@ -138,6 +142,10 @@
+ JUICE_EXPORT int juice_set_remote_gathering_done(juice_agent_t *agent);
+ JUICE_EXPORT int juice_send(juice_agent_t *agent, const char *data, size_t size);
+ JUICE_EXPORT int juice_send_diffserv(juice_agent_t *agent, const char *data, size_t size, int ds);
++// AGAIN arms one wake on this agent's dedicated UDP socket. A full stream
++// queue returns IGNORED. Only AGAIN permits resubmission of these bytes.
++JUICE_EXPORT int juice_send_paced(juice_agent_t *agent, const char *data, size_t size, int ds);
++
+ JUICE_EXPORT juice_state_t juice_get_state(juice_agent_t *agent);
+ JUICE_EXPORT int juice_get_selected_candidates(juice_agent_t *agent, char *local, size_t local_size,
+                                                char *remote, size_t remote_size);
+--- a/deps/libjuice/src/agent.c
++++ b/deps/libjuice/src/agent.c
+@@ -110,6 +110,7 @@
+ 	agent->config.cb_recv = config->cb_recv;
+ 	agent->config.relay_only = config->relay_only;
+ 	agent->config.allow_host = config->allow_host;
++	agent->config.paced_writable = config->paced_writable;
+ 	agent->config.user_ptr = config->user_ptr;
+ 	if (alloc_failed) {
+ 		JLOG_FATAL("Memory allocation for configuration copy failed");
+--- a/deps/libjuice/src/conn_poll.c
++++ b/deps/libjuice/src/conn_poll.c
+@@ -43,6 +43,7 @@
+ 	tcp_state_t tcp_state;
+ 	mutex_t send_mutex;
+ 	int send_ds;
++	const void *blocked_entry;
+ 	timestamp_t next_timestamp;
+ } conn_impl_t;
+ 
+@@ -136,6 +137,20 @@
+ 	registry->impl = NULL;
+ }
+ 
++// The registry lock serializes registration, poll processing and cleanup.
++// The callback only signals the owner. It must not enter ICE again.
++static void finish_writable_request(juice_agent_t *agent) {
++	conn_impl_t *conn_impl = agent->conn_impl;
++	conn_impl->blocked_entry = NULL;
++	agent->config.paced_writable(agent->config.user_ptr);
++}
++
++static bool blocked_path_changed(juice_agent_t *agent, const void *entry) {
++	conn_impl_t *conn_impl = agent->conn_impl;
++	return conn_impl->state == CONN_STATE_FINISHED || agent->state == JUICE_STATE_FAILED ||
++	       entry != atomic_load(&agent->selected_entry);
++}
++
+ int conn_poll_prepare(conn_registry_t *registry, pfds_record_t *pfds, timestamp_t *next_timestamp) {
+ 	timestamp_t now = current_timestamp();
+ 	*next_timestamp = now + 60000;
+@@ -149,6 +164,9 @@
+ 		}
+ 
+ 		conn_impl_t *conn_impl = agent->conn_impl;
++		if (conn_impl && conn_impl->blocked_entry &&
++		    blocked_path_changed(agent, conn_impl->blocked_entry))
++			finish_writable_request(agent);
+ 		if (!conn_impl ||
+ 		    (conn_impl->state != CONN_STATE_NEW && conn_impl->state != CONN_STATE_READY)) {
+ 			continue;
+@@ -202,6 +220,8 @@
+ 		struct pollfd *udp_pfd = pfds->pfds + i;
+ 		udp_pfd->fd = conn_impl->udp_sock;
+ 		udp_pfd->events = POLLIN;
++		if (conn_impl->blocked_entry)
++			udp_pfd->events |= POLLOUT;
+ 		i++;
+ 
+ 		if (conn_impl->tcp_sock != INVALID_SOCKET) {
+@@ -232,6 +252,8 @@
+ 
+ 	if (pfd->revents & POLLNVAL) {
+ 		JLOG_WARN("Invalid socket");
++		agent_conn_fail(agent);
++		conn_impl->state = CONN_STATE_FINISHED;
+ 		return;
+ 	}
+ 
+@@ -240,6 +262,9 @@
+ 		agent_conn_fail(agent);
+ 		conn_impl->state = CONN_STATE_FINISHED;
+ 	}
++
++	if (conn_impl->blocked_entry && (pfd->revents & POLLOUT))
++		finish_writable_request(agent);
+ 
+ 	if (pfd->revents & POLLIN) {
+ 		char buffer[BUFFER_SIZE];
+@@ -563,6 +588,9 @@
+ void conn_poll_cleanup(juice_agent_t *agent) {
+ 	conn_impl_t *conn_impl = agent->conn_impl;
+ 
++	// Teardown can remove the connection before another poll iteration.
++	if (conn_impl->blocked_entry)
++		finish_writable_request(agent);
+ 	conn_poll_interrupt(agent);
+ 
+ 	mutex_destroy(&conn_impl->send_mutex);
+@@ -582,6 +610,21 @@
+ 	conn_impl_t *conn_impl = agent->conn_impl;
+ 	conn_registry_t *registry = conn_impl->registry;
+ 	mutex_unlock(&registry->mutex);
++}
++
++// Only after releasing the socket send mutex. poll is level-triggered, so
++// space that becomes available before we arm the request is still reported.
++void conn_poll_request_writable(juice_agent_t *agent, const void *entry) {
++	conn_impl_t *conn_impl = agent->conn_impl;
++	conn_poll_lock(agent);
++	if (blocked_path_changed(agent, entry)) {
++		finish_writable_request(agent);
++		conn_poll_unlock(agent);
++		return;
++	}
++	conn_impl->blocked_entry = entry;
++	conn_poll_unlock(agent);
++	conn_poll_interrupt(agent);
+ }
+ 
+ int conn_poll_interrupt(juice_agent_t *agent) {
+--- a/deps/libjuice/src/conn_poll.h
++++ b/deps/libjuice/src/conn_poll.h
+@@ -24,6 +24,7 @@
+ void conn_poll_cleanup(juice_agent_t *agent);
+ void conn_poll_lock(juice_agent_t *agent);
+ void conn_poll_unlock(juice_agent_t *agent);
++void conn_poll_request_writable(juice_agent_t *agent, const void *entry);
+ int conn_poll_interrupt(juice_agent_t *agent);
+ int conn_poll_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
+                         int ds);
+--- a/deps/libjuice/src/juice.c
++++ b/deps/libjuice/src/juice.c
+@@ -9,6 +9,7 @@
+ #include "juice.h"
+ #include "addr.h"
+ #include "agent.h"
++#include "conn_poll.h"
+ #include "ice.h"
+ 
+ #ifndef NO_SERVER
+@@ -100,6 +101,40 @@
+ 	if(ret == -SEMSGSIZE)
+ 		return JUICE_ERR_TOO_LARGE;
+ 	return JUICE_ERR_FAILED;
++}
++
++JUICE_EXPORT int juice_send_paced(juice_agent_t *agent, const char *data, size_t size, int ds) {
++	if (!agent || !data || !size || !agent->config.paced_writable)
++		return JUICE_ERR_INVALID;
++	agent_stun_entry_t *entry = atomic_load(&agent->selected_entry);
++	if (!entry)
++		return JUICE_ERR_NOT_AVAIL;
++	// Never replay a buffered stream write. TURN channel frames include
++	// additional bytes, so their successful write length differs from size.
++	int ret;
++	bool udp;
++	if (entry->relay_entry) {
++		conn_lock(agent);
++		udp = !entry->relay_entry->stream.write;
++		ret = agent_channel_send(agent, entry->relay_entry, &entry->record, data, size, ds);
++		conn_unlock(agent);
++		if (ret == JUICE_STREAM_FULL && !udp)
++			return JUICE_ERR_IGNORED;
++	} else {
++		udp = entry->record.socktype == SOCK_DGRAM;
++		ret = agent_direct_send(agent, &entry->record, data, size, ds);
++		if (ret >= 0 && (size_t)ret != size)
++			return JUICE_ERR_FAILED;
++	}
++	if (ret >= 0)
++		return JUICE_ERR_SUCCESS;
++	if (ret == -SEAGAIN || ret == -SEWOULDBLOCK) {
++		if (!udp || agent->config.concurrency_mode != JUICE_CONCURRENCY_MODE_POLL)
++			return JUICE_ERR_IGNORED;
++		conn_poll_request_writable(agent, entry);
++		return JUICE_ERR_AGAIN;
++	}
++	return ret == -SEMSGSIZE ? JUICE_ERR_TOO_LARGE : JUICE_ERR_FAILED;
+ }
+ 
+ JUICE_EXPORT juice_state_t juice_get_state(juice_agent_t *agent) { return agent_get_state(agent); }
+--- a/include/rtc/common.hpp
++++ b/include/rtc/common.hpp
+@@ -68,6 +68,7 @@
+ 
+ using binary = std::vector<byte>;
+ using message_variant = variant<binary, string>;
++enum class RtpWrite { Accepted, Blocked, Dropped };
+ 
+ using std::int16_t;
+ using std::int32_t;
+--- a/include/rtc/configuration.hpp
++++ b/include/rtc/configuration.hpp
+@@ -18,6 +18,7 @@
+ 
+ // One nonblocking transport instance per TURN allocation. Calls are serialized by ICE.
+ struct RTC_CPP_EXPORT TurnStream {
++    static constexpr int QueueFull = -4096;
+     virtual ~TurnStream() = default;
+     virtual int enqueue(const char *data, size_t size) noexcept = 0;
+     virtual int receive(char *data, size_t capacity) noexcept = 0;
+@@ -84,6 +85,8 @@
+ 	// Explicit allowlist for local host gathering. An empty list denies all
+ 	// host candidates. It has no effect on the STUN or TURN server lists.
+ 	optional<std::vector<string>> hostAddresses;
++	// Only signal the session loop here. Called from the ICE poll thread.
++	std::function<void()> pacedWritable;
+ 	bool enableIceTcp = false;
+ 	bool enableIceUdpMux = false; // libjuice only
+ 	bool disableAutoNegotiation = false;
+--- a/include/rtc/track.hpp
++++ b/include/rtc/track.hpp
+@@ -24,6 +24,22 @@
+ 
+ } // namespace impl
+ 
++// A move-only datagram owned by the session's single media writer. A
++// blocked send retains only the protected bytes and the original binding.
++class RTC_CPP_EXPORT PendingRtp {
++public:
++	explicit PendingRtp(binary data) : message(make_message(std::move(data))) {}
++	PendingRtp(PendingRtp &&) noexcept = default;
++	PendingRtp &operator=(PendingRtp &&) noexcept = default;
++
++private:
++	friend class impl::Track;
++	message_ptr message;
++	weak_ptr<impl::Track> owner;
++	uint64_t generation = 0;
++	bool protectedRtp = false;
++};
++
+ class RTC_CPP_EXPORT Track final : private CheshireCat<impl::Track>, public Channel {
+ public:
+ 	Track(impl_ptr<impl::Track> impl);
+@@ -37,6 +53,9 @@
+ 
+ 	void close(void) override;
+ 	bool send(message_variant data) override;
++	// For raw RTP and RTCP. Retry only Blocked on the same track after a wake.
++	// An accepted or failed datagram cannot be submitted a second time.
++	RtpWrite trySendRtp(PendingRtp &packet);
+ 	bool send(const byte *data, size_t size) override;
+ 
+ 	bool isOpen(void) const override;
+--- a/src/impl/dtlssrtptransport.cpp
++++ b/src/impl/dtlssrtptransport.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "dtlssrtptransport.hpp"
++#include "icetransport.hpp"
+ #include "logcounter.hpp"
+ #include "rtp.hpp"
+ #include "tls.hpp"
+@@ -64,7 +65,7 @@
+                                      state_callback stateChangeCallback)
+     : DtlsTransport(lower, certificate, mtu, fingerprintAlgorithm, std::move(verifierCallback),
+                     std::move(stateChangeCallback)),
+-      mSrtpRecvCallback(std::move(srtpRecvCallback)) { // distinct from Transport recv callback
++      mMediaIce(lower), mSrtpRecvCallback(std::move(srtpRecvCallback)) { // distinct from Transport recv callback
+ 
+ 	PLOG_DEBUG << "Initializing DTLS-SRTP transport";
+ 
+@@ -86,6 +87,19 @@
+ 
+ bool DtlsSrtpTransport::sendMedia(message_ptr message) {
+ 	std::lock_guard lock(sendMutex);
++	return protectMedia(message) && Transport::outgoing(std::move(message));
++}
++
++RtpWrite DtlsSrtpTransport::trySendRtp(message_ptr &message, bool protectedRtp) {
++	if (!protectedRtp) {
++		std::lock_guard lock(sendMutex);
++		if (!protectMedia(message))
++			throw std::runtime_error("SRTP transport not ready");
++	}
++	return mMediaIce->trySendRtp(message);
++}
++
++bool DtlsSrtpTransport::protectMedia(message_ptr &message) {
+ 	if (!message)
+ 		return false;
+ 
+@@ -131,7 +145,7 @@
+ 		message->dscp = 36; // AF42: Assured Forwarding class 4, medium drop probability
+ 	}
+ 
+-	return Transport::outgoing(std::move(message)); // bypass DTLS DSCP marking
++	return true;
+ }
+ 
+ void DtlsSrtpTransport::recvMedia(message_ptr message) {
+--- a/src/impl/dtlssrtptransport.hpp
++++ b/src/impl/dtlssrtptransport.hpp
+@@ -37,8 +37,11 @@
+ 	~DtlsSrtpTransport();
+ 
+ 	bool sendMedia(message_ptr message);
++	RtpWrite trySendRtp(message_ptr &message, bool protectedRtp);
+ 
+ private:
++	shared_ptr<IceTransport> mMediaIce;
++	bool protectMedia(message_ptr &message);
+ 	void recvMedia(message_ptr message);
+ 	bool demuxMessage(message_ptr message) override;
+ 	void postHandshake() override;
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -37,6 +37,26 @@
+ 
+ #if !USE_NICE // libjuice
+ 
++RtpWrite IceTransport::trySendRtp(const message_ptr &message) {
++	auto s = state();
++	if (s != State::Connected && s != State::Completed)
++		throw std::runtime_error("ICE is disconnected");
++	auto data = reinterpret_cast<const char *>(message->data());
++	int result = juice_send_paced(mAgent.get(), data, message->size(), int(message->dscp << 2));
++	switch (result) {
++	case JUICE_ERR_SUCCESS:
++		return RtpWrite::Accepted;
++	case JUICE_ERR_AGAIN:
++		return RtpWrite::Blocked;
++	case JUICE_ERR_IGNORED:
++		return RtpWrite::Dropped;
++	case JUICE_ERR_TOO_LARGE:
++		throw std::length_error("RTP datagram too large");
++	default:
++		throw std::runtime_error("RTP send failed with ICE result " + std::to_string(result));
++	}
++}
++
+ const int MAX_TURN_SERVERS_COUNT = 2;
+ 
+ void IceTransport::Init() {
+@@ -54,7 +74,8 @@
+       mMid("0"), mGatheringState(GatheringState::New),
+       mCandidateCallback(std::move(candidateCallback)),
+       mGatheringStateChangeCallback(std::move(gatheringStateChangeCallback)),
+-      mHostAddresses(config.hostAddresses), mAgent(nullptr, nullptr) {
++      mHostAddresses(config.hostAddresses), mPacedWritable(config.pacedWritable),
++      mAgent(nullptr, nullptr) {
+ 
+ 	PLOG_DEBUG << "Initializing ICE transport (libjuice)";
+ 
+@@ -90,6 +111,14 @@
+ 	jconfig.cb_gathering_done = IceTransport::GatheringDoneCallback;
+ 	jconfig.cb_recv = IceTransport::RecvCallback;
+ 	jconfig.user_ptr = this;
++	if (mPacedWritable)
++		jconfig.paced_writable = [](void *user) {
++			try {
++				static_cast<IceTransport *>(user)->mPacedWritable();
++			} catch (...) {
++				PLOG_ERROR << "Exception in writable callback";
++			}
++		};
+ 	jconfig.relay_only = config.iceTransportPolicy == TransportPolicy::Relay;
+ 	if (mHostAddresses) {
+ 		jconfig.allow_host = [](const char *address, void *user) -> int {
+@@ -184,6 +213,7 @@
+ 			throw std::runtime_error("Cannot initialize TURN stream");
+ 		mStreams.push_back(stream);
+ 		turn_server.stream.context = stream.get();
++		static_assert(TurnStream::QueueFull == JUICE_STREAM_FULL);
+ 		turn_server.stream.write = [](void *ctx, const char *data, size_t size) {
+ 			return static_cast<TurnStream *>(ctx)->enqueue(data, size);
+ 		};
+--- a/src/impl/icetransport.hpp
++++ b/src/impl/icetransport.hpp
+@@ -70,6 +70,7 @@
+ 	optional<string> getRemoteAddress() const;
+ 
+ 	bool send(message_ptr message) override; // false if dropped
++	RtpWrite trySendRtp(const message_ptr &message);
+ 
+ 	bool getSelectedCandidatePair(Candidate *local, Candidate *remote);
+ 
+@@ -96,6 +97,7 @@
+ #if !USE_NICE
+ 	std::vector<shared_ptr<TurnStream>> mStreams;
+ 	optional<std::vector<string>> mHostAddresses;
++	std::function<void()> mPacedWritable;
+ 	unique_ptr<juice_agent_t, void (*)(juice_agent_t *)> mAgent;
+ 	int mTurnServersAdded = 0;
+ 
+--- a/src/impl/track.cpp
++++ b/src/impl/track.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "track.hpp"
++#include "../../include/rtc/track.hpp"
+ #include "internals.hpp"
+ #include "logcounter.hpp"
+ #include "peerconnection.hpp"
+@@ -59,6 +60,7 @@
+ 			throw std::logic_error("Media description mid does not match track mid");
+ 
+ 		mMediaDescription = std::move(desc);
++		++mGeneration;
+ 	}
+ 
+ 	if (auto handler = getMediaHandler())
+@@ -119,6 +121,7 @@
+ 	{
+ 		std::lock_guard lock(mMutex);
+ 		mDtlsSrtpTransport = transport;
++		++mGeneration;
+ 	}
+ 
+ 	if (!mIsClosed)
+@@ -163,6 +166,45 @@
+ 	}
+ }
+ 
++RtpWrite Track::trySendRtp(PendingRtp &packet) {
++#if RTC_ENABLE_MEDIA
++	auto message = std::move(packet.message);
++	if (!message)
++		throw std::logic_error("RTP datagram already consumed");
++	shared_ptr<DtlsSrtpTransport> transport;
++	{
++		std::shared_lock lock(mMutex);
++		auto dir = mMediaDescription.direction();
++		if (mIsClosed || dir == Description::Direction::Inactive ||
++		    (dir == Description::Direction::RecvOnly && !IsRtcp(*message)))
++			throw std::runtime_error("RTP track is not sending");
++		if (mMediaHandler || (mMediaDescription.type() != "video" && mMediaDescription.type() != "audio"))
++			throw std::logic_error("Expected a raw media track");
++		transport = mDtlsSrtpTransport.lock();
++		if (!transport)
++			throw std::runtime_error("RTP track detached");
++		if (packet.protectedRtp) {
++			if (packet.owner.lock().get() != this || mGeneration != packet.generation)
++				throw std::runtime_error("RTP track changed during send");
++		} else {
++			if (message->size() < 12)
++				throw std::invalid_argument("Expected an RTP packet or RTCP report");
++			packet.generation = mGeneration;
++			message->dscp = mMediaDescription.type() == "audio" ? 46 : 36;
++		}
++	}
++	auto result = transport->trySendRtp(message, packet.protectedRtp);
++	if (result == RtpWrite::Blocked) {
++		packet.owner = weak_from_this();
++		packet.protectedRtp = true;
++		packet.message = std::move(message);
++	}
++	return result;
++#else
++	throw std::runtime_error("Track is disabled");
++#endif
++}
++
+ bool Track::outgoing(message_ptr message) {
+ 	if (mIsClosed)
+ 		throw std::runtime_error("Track is closed");
+@@ -226,6 +268,7 @@
+ 	{
+ 		std::unique_lock lock(mMutex);
+ 		mMediaHandler = handler;
++		++mGeneration;
+ 	}
+ 
+ 	if (handler)
+--- a/src/impl/track.hpp
++++ b/src/impl/track.hpp
+@@ -22,6 +22,8 @@
+ #include <atomic>
+ #include <shared_mutex>
+ 
++namespace rtc { class PendingRtp; }
++
+ namespace rtc::impl {
+ 
+ struct PeerConnection;
+@@ -34,6 +36,7 @@
+ 	void close();
+ 	void incoming(message_ptr message);
+ 	bool outgoing(message_ptr message);
++	RtpWrite trySendRtp(PendingRtp &packet);
+ 
+ 	optional<message_variant> receive() override;
+ 	optional<message_variant> peek() override;
+@@ -70,6 +73,7 @@
+ 
+ 	Description::Media mMediaDescription;
+ 	shared_ptr<MediaHandler> mMediaHandler;
++	uint64_t mGeneration = 0;
+ 
+ 	mutable std::shared_mutex mMutex;
+ 
+--- a/src/track.cpp
++++ b/src/track.cpp
+@@ -33,6 +33,8 @@
+ void Track::close() { impl()->close(); }
+ 
+ bool Track::send(message_variant data) { return impl()->outgoing(make_message(std::move(data))); }
++
++RtpWrite Track::trySendRtp(PendingRtp &packet) { return impl()->trySendRtp(packet); }
+ 
+ bool Track::send(const byte *data, size_t size) { return send(binary(data, data + size)); }
+ 
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -37,6 +37,7 @@
+ 	auto message = std::make_shared<Message>(size, orig->type);
+ 	std::copy(orig->begin(), orig->begin() + std::min(size, orig->size()), message->begin());
+ 	message->stream = orig->stream;
++	message->dscp = orig->dscp;
+ 	message->reliability = orig->reliability;
+ 	message->frameInfo = orig->frameInfo;
+ 	return message;

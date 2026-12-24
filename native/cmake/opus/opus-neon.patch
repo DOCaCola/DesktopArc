@@ -1,0 +1,13 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -558,7 +558,9 @@
+ 
+   if(COMPILER_SUPPORT_NEON)
+     if(OPUS_MAY_HAVE_NEON)
+-      if(RUNTIME_CPU_CAPABILITY_DETECTION)
++      if(OPUS_PRESUME_NEON)
++        message(STATUS "Using compile-time NEON dispatch")
++      elseif(RUNTIME_CPU_CAPABILITY_DETECTION)
+         message(STATUS "OPUS_MAY_HAVE_NEON enabling runtime detection")
+         target_compile_definitions(opus PRIVATE OPUS_HAVE_RTCD)
+         add_sources_group(opus celt ${celt_sources_arm_rtcd})

@@ -1,0 +1,131 @@
+{
+  "direct": [
+    {
+      "device_key": "fixture",
+      "device_name": "receiver",
+      "protocol_major": 1,
+      "type": "hello"
+    },
+    {
+      "sdp": "v=0",
+      "signature": "sample",
+      "type": "offer"
+    },
+    {
+      "sdp": "v=0",
+      "signature": "sample",
+      "type": "answer"
+    },
+    {
+      "candidate": null,
+      "type": "candidate"
+    },
+    {
+      "message": "done",
+      "reason": "ended",
+      "type": "bye"
+    }
+  ],
+  "from_broker": [
+    {
+      "nonce": "example",
+      "type": "challenge"
+    },
+    {
+      "type": "unknown_device"
+    },
+    {
+      "session_id": "s",
+      "signal": {
+        "candidate": null,
+        "type": "candidate"
+      },
+      "type": "signal"
+    },
+    {
+      "session_id": "s",
+      "type": "session_ended"
+    }
+  ],
+  "input": [
+    6,
+    2,
+    0,
+    1,
+    255,
+    255,
+    255,
+    136,
+    171,
+    205,
+    0,
+    3,
+    0,
+    5,
+    0,
+    1,
+    1,
+    2,
+    3,
+    4
+  ],
+  "pipe": [
+    13,
+    0,
+    0,
+    0,
+    10,
+    11,
+    8,
+    1,
+    34,
+    7,
+    102,
+    105,
+    120,
+    116,
+    117,
+    114,
+    101
+  ],
+  "to_broker": [
+    {
+      "key": "fixture",
+      "name": "host",
+      "platform": "windows",
+      "protocol_major": 1,
+      "signature": "sample",
+      "type": "authenticate"
+    },
+    {
+      "session_ids": [
+        "s"
+      ],
+      "type": "resume"
+    },
+    {
+      "host": "h",
+      "mode": "relay_only",
+      "request_id": 4,
+      "type": "connect"
+    },
+    {
+      "session_id": "s",
+      "signal": {
+        "candidate": null,
+        "type": "candidate"
+      },
+      "type": "signal"
+    },
+    {
+      "type": "presence",
+      "user_count": 1,
+      "users": [
+        "sample"
+      ]
+    },
+    {
+      "type": "leave"
+    }
+  ]
+}

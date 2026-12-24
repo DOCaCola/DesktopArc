@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "signin.hpp"
+#include "gamepad_host.hpp"
+#include "worker.pb.h"
+#include "worker_channel.hpp"
+#include "agent_media.hpp"
+#include "agent_commands.hpp"
+#include <functional>
+#include <filesystem>
+#include <bitset>
+#include <utility>
+
+namespace arc::host {
+namespace ipc = desktoparc::worker::v1;
+using ConnectionId = uint64_t;
+
+// The owner runs on the service thread. No method is exposed to the worker
+// except the framed request path. Native resource ownership remains outside
+// the IPC decoder, including input release and socket shutdown.
+struct ServiceResponse {
+    std::vector<pb::ControlMessage> messages;
+    std::optional<MediaFeed> media;
+};
+struct MicrophoneCable {
+    std::shared_ptr<AgentCommands> agent;
+    std::string render_id;
+    bool operator==(const MicrophoneCable &) const = default;
+};
+// Construct on the console event reader before posting to the service.
+class AudioReport {
+    friend class Worker;
+    std::string message, render_id;
+
+  public:
+    explicit AudioReport(pb::AudioEndpoints);
+};
+// Own this on the event reader for the lifetime of one console launch.
+// Destroying it on disconnect or a parse error also withdraws the route.
+class ConsoleEvents {
+    std::function<void(std::optional<AudioReport>)> update;
+
+  public:
+    explicit ConsoleEvents(std::function<void(std::optional<AudioReport>)> submit)
+        : update(std::move(submit)) {}
+    ConsoleEvents(const ConsoleEvents &) = delete;
+    ConsoleEvents &operator=(const ConsoleEvents &) = delete;
+    ~ConsoleEvents() { update(std::nullopt); }
+    bool dispatch(pb::AgentEvent &);
+};
+struct ServiceEvents {
+    GamepadFactory gamepad_factory;
+    std::filesystem::path log_directory;
+    virtual ~ServiceEvents() = default;
+    virtual ServiceResponse dispatch(ConnectionId, pb::ControlMessage) = 0;
+    virtual void action(ConnectionId, Action) = 0;
+    virtual void input(ConnectionId, std::span<const Input>) = 0;
+    virtual void release(ConnectionId) noexcept = 0;
+};
+
+// All operations and completions run on the service owner thread. A read
+// or write completes later with the original request header.
+struct DirectEndpoint {
+    virtual ~DirectEndpoint() = default;
+    virtual void read(ipc::Header) = 0;
+    virtual void write(ipc::Header, std::string) = 0;
+    virtual void upgraded() = 0;
+    virtual void identified() = 0;
+    virtual void verified() = 0;
+    virtual void negotiating() = 0;
+    virtual void confirmed() = 0;
+    // Claim a pending read for the departure reply. Zero means the session
+    // thread is free to receive an unsolicited departure.
+    virtual uint64_t ending() = 0;
+    virtual void cancel() noexcept = 0;
+};
+class Worker {
+    struct Direct {
+        std::shared_ptr<DirectEndpoint> endpoint;
+        pb::Hello policy;
+        std::string address;
+        bool upgraded = false;
+        ipc::Departure departure = ipc::NO_DEPARTURE;
+        size_t remaining = 0;
+    };
+    struct Sound {
+        std::string endpoint;
+        uint32_t channels;
+        bool quality;
+        bool operator==(const Sound &) const = default;
+    };
+    struct Connection {
+        identity::PublicKey peer;
+        Session session;
+        HostGamepads pads;
+        std::optional<MicrophoneCable> microphone;
+        void release_input();
+        ~Connection() { stop_microphone(); }
+        void stop_microphone() noexcept;
+        std::chrono::seconds idle{};
+        Time last_input{}, cutoff = Time::max();
+        pb::SessionEndReason warned = pb::SESSION_END_REASON_UNSPECIFIED;
+        std::pair<Time, pb::SessionEndReason> limit() const;
+        Time deadline() const;
+        uint64_t negotiation = 0;
+        enum class Pending { None, Answer, Confirmation };
+        Pending pending = Pending::None;
+        std::string local_fingerprint, peer_fingerprint;
+        bool verified() const { return !peer_fingerprint.empty(); }
+        uint64_t begin(Pending);
+        std::optional<MediaFeed> feed;
+        std::optional<Sound> sound;
+        bool compatible_audio = false;
+        void subscribe();
+        bool accepts(const arc::ipc::Frame &);
+        uint64_t waiting_for_media = 0;
+        std::shared_ptr<const arc::ipc::Frame> sending;
+        size_t offset = 0, outstanding = 0;
+        std::bitset<256> displays;
+        Connection(identity::PublicKey, Access &, const pb::Hello &, Fingerprint, std::optional<std::string>);
+    };
+    const identity::Device &signer;
+    Access &access;
+    ServiceEvents &events;
+    std::shared_ptr<AgentCommands> console;
+    std::optional<MicrophoneCable> microphone_cable;
+    std::optional<Sound> capture;
+    void refresh_sound();
+    void stop_sound() noexcept;
+    std::optional<std::string> endpoint_message;
+    void publish_audio(AudioReport);
+    std::function<void()> motor_wake;
+    std::function<void(ConnectionId, uint64_t)> media_wake;
+    std::optional<GamepadFactory> gamepads;
+    bool enable_gamepads(const pb::Hello &policy);
+    uint64_t generation, last_request = 0;
+    ConnectionId last_connection = 0;
+    uint64_t last_prompt = 0;
+    struct Prompt {
+        ConnectionId connection;
+        ApprovalId id;
+        Time deadline;
+    };
+    std::optional<Prompt> prompt;
+    std::vector<ipc::Reply> notices;
+    ipc::Reply &notice(ConnectionId);
+    bool may_join(ConnectionId, Context &) const;
+    void retire(ConnectionId, ipc::Departure);
+    void activity(ConnectionId, Time);
+    void participants(ConnectionId recipient = 0, ipc::Controls *response = nullptr);
+    void changed(ConnectionId, Stage before, bool controlled, Actions, Context, ipc::Controls &);
+    bool presence(ConnectionId, const std::string &);
+    std::map<ConnectionId, Connection> connections;
+    std::map<ConnectionId, Direct> direct;
+    ConnectionId allocate();
+    std::optional<ipc::Reply> dispatch(const ipc::Request &, Context);
+    void read_media(ConnectionId, Connection &, ipc::Reply &);
+    void microphone(ConnectionId, bool on, ipc::Controls &);
+    void controls(ConnectionId, Actions, ipc::Controls &);
+    void logs(ConnectionId, LogsRead, ipc::Controls &);
+
+  public:
+    static constexpr size_t media_window = arc::ipc::media_window;
+    Worker(uint64_t generation, const identity::Device &, Access &, ServiceEvents &);
+    ~Worker();
+    Worker(const Worker &) = delete;
+    Worker &operator=(const Worker &) = delete;
+    ConnectionId open(identity::PublicKey peer, const pb::Hello &policy, std::optional<std::string> address);
+    ConnectionId attach(std::shared_ptr<DirectEndpoint>, pb::Hello, std::string address);
+    void disconnect(ConnectionId, Time);
+    void attach_console(std::shared_ptr<AgentCommands>);
+    void audio_endpoints(AgentCommands &, std::optional<AudioReport>);
+    // Only the service can resolve a prompt. IDs are unique across worker restarts.
+    bool answer(ApprovalId, std::variant<Allow, Deny>, Context);
+    Time deadline() const;
+    void expire(Context);
+    // Drain on the service thread after each command, approval or disconnect.
+    std::vector<ipc::Reply> take_notices() { return std::exchange(notices, {}); }
+    void on_media(std::function<void(ConnectionId, uint64_t)> notify) { media_wake = std::move(notify); }
+    void media_ready(ConnectionId, uint64_t request);
+    void on_motors(std::function<void()> notify) { motor_wake = std::move(notify); }
+    Time feedback(Time now, const std::function<void(ConnectionId, const pb::GamepadMessage &)> &);
+    uint64_t permit_answer(ConnectionId);
+    void select_displays(ConnectionId, std::span<const uint8_t>);
+    bool reserve_media(ConnectionId, size_t);
+    std::optional<std::string> receive(std::string_view framed, Context);
+    void stop() noexcept;
+    bool running() const { return generation != 0; }
+};
+} // namespace arc::host

@@ -1,0 +1,3 @@
+# Unified diffs prefix context lines (including empty or tabbed lines) with a space.
+# Preserve the bytes of dependency patches across Windows and Unix checkouts.
+native/cmake/**/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

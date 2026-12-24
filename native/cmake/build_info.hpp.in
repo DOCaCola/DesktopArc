@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include <string_view>
+
+namespace arc {
+inline constexpr std::string_view version = "@PROJECT_VERSION@ (@ARC_REVISION@)";
+}

@@ -3,6 +3,17 @@
 import AppKit
 import SwiftUI
 
+/// Saves a log in the selected folder without replacing an existing file.
+enum HostLogExport {
+    static func save(name: String, text: String, in folder: URL) throws {
+        guard name.hasPrefix("arc-host.log") || name.hasPrefix("arc-agent.log"),
+              !name.contains(where: { "/\\:\0".contains($0) }) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        try Data(text.utf8).write(to: folder.appendingPathComponent(name), options: .withoutOverwriting)
+    }
+}
+
 /// A file transfer in either direction, as the transfers window lists it.
 @MainActor
 @Observable
@@ -130,7 +141,7 @@ final class FileTransferList {
 final class SessionTransfers {
     let computerName: String
     /// Cancels transfers while the session runs.
-    weak var session: ClientSession?
+    weak var session: (any FileTransferSession)?
     /// The session window shows what happened, while it is open.
     var onUpdate: ((FileTransferItem, FileTransferUpdate) -> Void)?
     private let list: FileTransferList

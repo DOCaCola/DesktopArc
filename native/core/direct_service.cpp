@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "direct_service.hpp"
+#include "tls_context.hpp"
+#include <boost/asio/ssl/stream.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/thread_pool.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/asio/ip/v6_only.hpp>
+#include <set>
+#include <utility>
+
+namespace arc::host {
+namespace asio = boost::asio;
+using Tcp = asio::ip::tcp;
+using Error = boost::system::error_code;
+using namespace std::chrono_literals;
+namespace {
+Time pipe_deadline() {
+    return Clock::now() + 5s;
+}
+} // namespace
+
+struct DirectService::State {
+    struct Client;
+    WorkerBridge &bridge;
+    std::shared_ptr<arc::ipc::WorkerChannel> channel;
+    pb::Hello policy;
+    std::function<Context()> context;
+    Limits limits;
+    asio::io_context loop;
+    asio::ssl::context tls{asio::ssl::context::tls_server};
+    Tcp::acceptor listener{loop};
+    asio::steady_timer retry{loop}, motors{loop}, timer{loop};
+    Time scheduled_deadline = Time::max();
+    asio::thread_pool reader{1};
+    std::set<std::shared_ptr<Client>> clients;
+    size_t pending = 0;
+    State(WorkerBridge &bridge, const identity::Device &identity, std::string host, Endpoint local,
+          pb::Hello policy, std::function<Context()> context, Limits limits)
+        : bridge(bridge), policy(std::move(policy)), context(std::move(context)), limits(limits) {
+        direct::configure_tls(tls);
+        identity.configure_server(tls.native_handle(), {&host, 1});
+        listener.open(local.protocol());
+        if (local.protocol() == Tcp::v6() && local.address().is_unspecified())
+            listener.set_option(asio::ip::v6_only(false));
+        listener.bind(local);
+        listener.listen();
+    }
+    void feedback() {
+        auto due = bridge.feedback(Clock::now(), pipe_deadline());
+        motors.cancel();
+        if (due != Time::max()) {
+            motors.expires_at(due);
+            motors.async_wait([this](Error error) {
+                if (!error)
+                    feedback();
+            });
+        }
+    }
+    void schedule_deadline() {
+        auto due = bridge.deadline();
+        // Continuous pointer input pushes the deadline out. Keep the earlier
+        // wakeup and check it once instead of replacing a timer per sample.
+        if (due >= scheduled_deadline)
+            return;
+        scheduled_deadline = due;
+        timer.expires_at(due);
+        timer.async_wait([this](Error error) {
+            if (!error) {
+                scheduled_deadline = Time::max();
+                bridge.expire(context(), pipe_deadline());
+                schedule_deadline();
+            }
+        });
+    }
+    void accept();
+    void next() {
+        // Queue one receive only. The reader cannot accumulate an unbounded
+        // list of requests while the owner is processing another operation.
+        asio::post(reader, [this] {
+            try {
+                auto command = channel->receive_next(5s);
+                asio::post(loop, [this, command = std::move(command)] {
+                    bridge.handle(command, context(), pipe_deadline());
+                    schedule_deadline();
+                    next();
+                });
+            } catch (...) {
+                asio::post(loop, [error = std::current_exception()] { std::rethrow_exception(error); });
+            }
+        });
+    }
+    void shutdown();
+};
+
+struct DirectService::State::Client final : DirectEndpoint, std::enable_shared_from_this<Client> {
+    State &owner;
+    asio::ssl::stream<Tcp::socket> socket;
+    asio::steady_timer stage, write_timer;
+    std::array<char, arc::ipc::plaintext_limit> incoming;
+    std::string outgoing;
+    std::optional<WorkerConnection> connection;
+    bool closed = false, pending = true;
+    uint64_t reading = 0;
+    Client(State &service, Tcp::socket tcp)
+        : owner(service), socket(std::move(tcp), service.tls), stage(service.loop),
+          write_timer(service.loop) {}
+    void deadline() {
+        stage.expires_after(owner.limits.stage);
+        stage.async_wait([self = shared_from_this()](Error error) {
+            if (!error)
+                self->disconnect();
+        });
+    }
+    void start() {
+        deadline();
+        socket.async_handshake(asio::ssl::stream_base::server, [self = shared_from_this()](Error error) {
+            if (self->closed)
+                return;
+            if (error)
+                return self->cancel();
+            auto peer = self->socket.next_layer().remote_endpoint(error);
+            if (error)
+                return self->cancel();
+            self->deadline();
+            self->connection = self->owner.bridge.attach(self, self->owner.policy, peer.address().to_string(),
+                                                         pipe_deadline());
+        });
+    }
+    void upgraded() override { deadline(); }
+    void identified() override { deadline(); }
+    void negotiating() override { deadline(); }
+    void confirmed() override { stage.cancel(); }
+    uint64_t ending() override {
+        stage.expires_after(2s);
+        stage.async_wait([self = shared_from_this()](Error error) {
+            if (!error)
+                self->disconnect();
+        });
+        // Leave TLS available for the final write. The owner thread
+        // completes the read with the reason and discards any late bytes.
+        return std::exchange(reading, 0);
+    }
+    void verified() override {
+        stage.cancel();
+        pending = false;
+        --owner.pending;
+    }
+    void cancel() noexcept override {
+        if (closed)
+            return;
+        closed = true;
+        Error ignored;
+        socket.next_layer().close(ignored);
+        stage.cancel();
+        write_timer.cancel();
+        if (pending)
+            --owner.pending;
+        owner.clients.erase(shared_from_this());
+    }
+    void disconnect() {
+        if (closed)
+            return;
+        if (connection)
+            owner.bridge.disconnected(*connection, pipe_deadline());
+        else
+            cancel();
+    }
+    void read(ipc::Header header) override {
+        if (reading)
+            throw std::invalid_argument("overlapping direct read");
+        reading = header.request();
+        socket.async_read_some(
+            asio::buffer(incoming),
+            [self = shared_from_this(), header = std::move(header)](Error error, size_t bytes) {
+                if (self->closed || !self->reading)
+                    return;
+                self->reading = 0;
+                if (error || !bytes)
+                    return self->disconnect();
+                ipc::Reply reply;
+                *reply.mutable_header() = header;
+                reply.set_direct_data(self->incoming.data(), bytes);
+                self->owner.bridge.complete(*self->connection, std::move(reply), pipe_deadline());
+            });
+    }
+    void write(ipc::Header header, std::string data) override {
+        if (!outgoing.empty())
+            throw std::invalid_argument("overlapping direct write");
+        outgoing = std::move(data);
+        write_timer.expires_after(10s);
+        write_timer.async_wait([self = shared_from_this()](Error error) {
+            if (!error)
+                self->disconnect();
+        });
+        asio::async_write(socket, asio::buffer(outgoing),
+                          [self = shared_from_this(), header = std::move(header)](Error error, size_t) {
+                              if (self->closed)
+                                  return;
+                              if (error)
+                                  return self->disconnect();
+                              self->write_timer.cancel();
+                              self->outgoing.clear();
+                              ipc::Reply reply;
+                              *reply.mutable_header() = header;
+                              reply.set_accepted(true);
+                              self->owner.bridge.complete(*self->connection, std::move(reply),
+                                                          pipe_deadline());
+                          });
+    }
+};
+void DirectService::State::accept() {
+    listener.async_accept([this](Error error, Tcp::socket tcp) {
+        if (error) {
+            if (error == asio::error::operation_aborted)
+                return;
+            retry.expires_after(100ms);
+            retry.async_wait([this](Error ec) {
+                if (!ec)
+                    accept();
+            });
+            return;
+        }
+        if (pending < limits.pending && clients.size() < limits.connections) {
+            tcp.set_option(Tcp::no_delay(true), error);
+            if (!error) {
+                auto client = std::make_shared<Client>(*this, std::move(tcp));
+                clients.insert(client);
+                ++pending;
+                client->start();
+            }
+        }
+        accept();
+    });
+}
+void DirectService::State::shutdown() {
+    loop.stop();
+    bridge.stop();
+    while (!clients.empty()) {
+        auto client = *clients.begin();
+        client->cancel();
+    }
+    Error ignored;
+    listener.close(ignored);
+    channel->interrupt();
+    reader.join();
+    channel.reset();
+}
+DirectService::DirectService(WorkerBridge &bridge, const identity::Device &identity, std::string host,
+                             Endpoint local, pb::Hello policy, std::function<Context()> context,
+                             Limits limits)
+    : state(std::make_shared<State>(bridge, identity, std::move(host), local, std::move(policy),
+                                    std::move(context), limits)) {
+}
+DirectService::~DirectService() = default;
+DirectService::Endpoint DirectService::endpoint() const {
+    return state->listener.local_endpoint();
+}
+void DirectService::run(std::shared_ptr<arc::ipc::WorkerChannel> worker) {
+    auto &s = *state;
+    s.channel = std::move(worker);
+    s.bridge.start(s.channel);
+    try {
+        s.bridge.on_media([weak = std::weak_ptr<State>(state)](WorkerConnection link, uint64_t request) {
+            if (auto owner = weak.lock())
+                asio::post(owner->loop, [service = owner.get(), link, request] {
+                    service->bridge.media_ready(link, request, pipe_deadline());
+                });
+        });
+        s.bridge.on_motors([owner = &s] { asio::post(owner->loop, [owner] { owner->feedback(); }); });
+        s.accept();
+        s.next();
+        s.loop.run();
+    } catch (...) {
+        s.shutdown();
+        throw;
+    }
+    s.shutdown();
+}
+void DirectService::answer(ApprovalId id, std::variant<Allow, Deny> decision) {
+    auto owner = state.get();
+    asio::post(owner->loop, [owner, id, decision = std::move(decision)]() mutable {
+        owner->bridge.answer(id, std::move(decision), owner->context(), pipe_deadline());
+        owner->schedule_deadline();
+    });
+}
+ConsoleEvents DirectService::attach_console(std::shared_ptr<AgentCommands> commands) {
+    asio::post(state->loop, [owner = state.get(), commands] {
+        owner->bridge.attach_console(commands, pipe_deadline());
+    });
+    return ConsoleEvents([weak = std::weak_ptr<State>(state), commands](std::optional<AudioReport> report) {
+        if (auto service = weak.lock())
+            asio::post(service->loop, [owner = service.get(), commands, report = std::move(report)]() mutable {
+                owner->bridge.audio_endpoints(*commands, std::move(report), pipe_deadline());
+            });
+    });
+}
+void DirectService::stop() {
+    state->loop.stop();
+}
+} // namespace arc::host

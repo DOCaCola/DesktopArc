@@ -4,6 +4,83 @@ import AppKit
 import os
 import Synchronization
 
+protocol FileTransferSession: AnyObject, Sendable {
+    func cancelFileTransfer(transfer: FileTransferId)
+}
+
+protocol ClipboardSession: FileTransferSession {
+    func setClipboardOptions(options: ClipboardOptions)
+    func clipboardChanged(formats: [ClipboardData], files: [String], sensitive: Bool)
+    func clipboardTypesChanged(mimes: [String], sensitive: Bool)
+    func provideClipboard(sequence: UInt64, formats: [ClipboardData], files: [String])
+    func clipboardFormatNeeded(sequence: UInt64, mime: String)
+    func sendClipboard(formats: [ClipboardData], files: [String], sensitive: Bool)
+    func getHostClipboard()
+    func requestHostFiles(list: UInt64, entries: [UInt32], folder: String) -> UInt64
+}
+
+@MainActor
+protocol SharingTarget: AnyObject {
+    func placeHostClipboard(_ offer: HostOffer)
+    func showClipboardTransfer(direction: TransferDirection, sequence: UInt64, update: ClipboardTransferUpdate)
+    func placeHostFiles(of offer: HostOffer, list: HostFileList)
+    func hostPastes(sequence: UInt64, mimes: [String])
+    func showMessage(_ message: String)
+}
+
+/// A paste can block the main thread. Resolve data and file waits on the
+/// session thread before scheduling the corresponding window updates.
+protocol SharingDelegate: Sendable {
+    var hostClipboard: HostClipboard { get }
+    var transfers: SessionTransfers { get }
+    func deliverSharing(_ action: @escaping @MainActor (any SharingTarget) -> Void)
+}
+
+extension SharingDelegate {
+    func onClipboardOffer(sequence: UInt64, mimes: [String], sensitive: Bool) {
+        let offer = hostClipboard.offer(sequence: sequence, mimes: mimes, isSensitive: sensitive)
+        deliverSharing { $0.placeHostClipboard(offer) }
+    }
+
+    func onClipboardData(sequence: UInt64, mime: String, data: Data) {
+        hostClipboard.received(data, mime: mime, sequence: sequence)
+    }
+
+    func onClipboardCancelled(sequence: UInt64) {
+        hostClipboard.cancelled(sequence: sequence)
+    }
+
+    func onClipboardFiles(sequence: UInt64, files: HostFileList) {
+        guard let offer = hostClipboard.receivedFiles(files, sequence: sequence) else { return }
+        deliverSharing { $0.placeHostFiles(of: offer, list: files) }
+    }
+
+    func onHostFilesUnavailable(request: UInt64, message: String) {
+        hostClipboard.unavailable(request: request)
+        deliverSharing { $0.showMessage("The files from the host's clipboard did not arrive, because \(message).") }
+    }
+
+    func onClipboardRead(sequence: UInt64, mimes: [String]) {
+        deliverSharing { $0.hostPastes(sequence: sequence, mimes: mimes) }
+    }
+
+    func onClipboardTransfer(direction: TransferDirection, sequence: UInt64, update: ClipboardTransferUpdate) {
+        deliverSharing { $0.showClipboardTransfer(direction: direction, sequence: sequence, update: update) }
+    }
+
+    /// Transfers reach the app's list also after the window closed, since
+    /// the end of the session ends them. Fetches of the host's clipboard
+    /// files learn of their transfer at once, since a paste may be waiting for it.
+    func onFileTransfer(transfer: FileTransferId, update: FileTransferUpdate) {
+        hostClipboard.update(update, of: transfer)
+        DispatchQueue.main.async { [transfers] in
+            MainActor.assumeIsolated {
+                transfers.apply(update, to: transfer)
+            }
+        }
+    }
+}
+
 extension NSPasteboard.PasteboardType {
     /// Markers that password managers add to copied secrets, from nspasteboard.org.
     static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
@@ -220,7 +297,7 @@ final class HostClipboard: Sendable {
     }
 
     /// Asks the session for every entry of the list, into a new folder of the caches.
-    func fetch(_ list: HostFileList, session: ClientSession) -> HostFileFetch {
+    func fetch(_ list: HostFileList, session: any ClipboardSession) -> HostFileFetch {
         let folder = Self.cacheFolder.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         let fetch = HostFileFetch(folder: folder)
         // The lock stays held across the request, so the session's answer finds the fetch.
@@ -230,7 +307,11 @@ final class HostClipboard: Sendable {
                 entries: Array(0..<list.entryCount),
                 folder: folder.path(percentEncoded: false)
             )
-            fetches.byRequest[request] = fetch
+            if request == 0 {
+                fetch.end(items: nil)
+            } else {
+                fetches.byRequest[request] = fetch
+            }
         }
         return fetch
     }
@@ -315,8 +396,8 @@ final class ClipboardSharing: NSObject {
     /// Tells the user about pastes of host files that did not work out.
     var onMessage: ((String) -> Void)?
 
-    private let pasteboard = NSPasteboard.general
-    private let session: ClientSession
+    private let pasteboard: NSPasteboard
+    private let session: any ClipboardSession
     private let host: HostClipboard
     private var settings: ClipboardSettings
     private var fileSettings: FileTransferSettings
@@ -330,7 +411,9 @@ final class ClipboardSharing: NSObject {
     /// The change count of the content this session offered by types only.
     private var offeredChangeCount: Int?
 
-    init(session: ClientSession, host: HostClipboard, settings: ClipboardSettings, fileSettings: FileTransferSettings) {
+    init(session: any ClipboardSession, host: HostClipboard, settings: ClipboardSettings, fileSettings: FileTransferSettings,
+         pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
         self.session = session
         self.host = host
         self.settings = settings

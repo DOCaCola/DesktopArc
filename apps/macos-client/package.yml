@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MPL-2.0
+include:
+  - project.yml
+targets:
+  DesktopArc:
+    sources:
+      - path: Build/Native/Notices.txt
+        buildPhase: resources

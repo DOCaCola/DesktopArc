@@ -1,0 +1,39 @@
+--- a/src/candidate.cpp
++++ b/src/candidate.cpp
+@@ -166,7 +166,8 @@
+ 	}
+ 
+ 	if (mode == ResolveMode::Simple)
+-		hints.ai_flags |= AI_NUMERICHOST;
++		// Numeric ICE addresses do not need a configured non-loopback interface.
++		hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+ 
+ 	struct addrinfo *result = nullptr;
+ 	if (getaddrinfo(mNode.c_str(), mService.c_str(), &hints, &result) == 0) {
+--- a/deps/libjuice/src/ice.c
++++ b/deps/libjuice/src/ice.c
+@@ -215,7 +215,7 @@
+ 	hints.ai_flags = AI_ADDRCONFIG;
+ #endif
+ 	if (mode != ICE_RESOLVE_MODE_LOOKUP)
+-		hints.ai_flags |= AI_NUMERICHOST | AI_NUMERICSERV;
++		hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+ 	struct addrinfo *ai_list = NULL;
+ 	if (getaddrinfo(candidate->hostname, candidate->service, &hints, &ai_list)) {
+ 		JLOG_INFO("Failed to resolve address: %s:%s", candidate->hostname, candidate->service);
+--- a/deps/libjuice/src/addr.c
++++ b/deps/libjuice/src/addr.c
+@@ -259,8 +259,12 @@
+ 	hints.ai_family = AF_UNSPEC;
+ 	hints.ai_socktype = socktype;
+ 	hints.ai_protocol = socktype == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
++// Limit DNS results to configured families, but preserve explicit IP addresses.
++	if (addr_is_numeric_hostname(hostname))
++		hints.ai_flags = AI_NUMERICHOST;
+ #ifdef AI_ADDRCONFIG
+-	hints.ai_flags = AI_ADDRCONFIG;
++	else
++		hints.ai_flags = AI_ADDRCONFIG;
+ #endif
+ 	struct addrinfo *ai_list = NULL;
+ 	if (getaddrinfo(hostname, service, &hints, &ai_list)) {

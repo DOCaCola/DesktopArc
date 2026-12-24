@@ -1,0 +1,256 @@
+--- a/include/juice/juice.h
++++ b/include/juice/juice.h
+@@ -77,7 +77,14 @@
+ 
+ typedef void (*juice_cb_mux_incoming_t)(const juice_mux_binding_request_t *info, void *user_ptr);
+ 
++typedef struct juice_turn_stream {
++	void *context;
++	int (*write)(void *, const char *, size_t);
++	int (*read)(void *, char *, size_t);
++} juice_turn_stream_t;
++
+ typedef struct juice_turn_server {
++	juice_turn_stream_t stream;
+ 	const char *host;
+ 	const char *username;
+ 	const char *password;
+@@ -115,6 +122,7 @@
+ 	juice_cb_recv_t cb_recv;
+ 
+ 	void *user_ptr;
++	int relay_only;
+ 
+ } juice_config_t;
+ 
+--- a/src/agent.h
++++ b/src/agent.h
+@@ -122,6 +122,7 @@
+ 
+ 	// TURN
+ 	agent_turn_state_t *turn;
++	juice_turn_stream_t stream;
+ 	unsigned int turn_redirections;
+ 	struct agent_stun_entry *relay_entry;
+ 
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -59,6 +59,7 @@
+ 	dst->username = alloc_string_copy(src->username, &alloc_failed);
+ 	dst->password = alloc_string_copy(src->password, &alloc_failed);
+ 	dst->port = src->port;
++	dst->stream = src->stream;
+ 
+ 	if (alloc_failed) {
+ 		JLOG_FATAL("Memory allocation for TURN server configuration copy failed");
+@@ -107,6 +108,7 @@
+ 	agent->config.cb_candidate = config->cb_candidate;
+ 	agent->config.cb_gathering_done = config->cb_gathering_done;
+ 	agent->config.cb_recv = config->cb_recv;
++	agent->config.relay_only = config->relay_only;
+ 	agent->config.user_ptr = config->user_ptr;
+ 	if (alloc_failed) {
+ 		JLOG_FATAL("Memory allocation for configuration copy failed");
+@@ -315,7 +317,7 @@
+ 
+ 		JLOG_DEBUG("Gathered host candidate: %s", buffer);
+ 
+-		if (agent->config.cb_candidate)
++		if (!agent->config.relay_only && agent->config.cb_candidate)
+ 			agent->config.cb_candidate(agent, buffer, agent->config.user_ptr);
+ 	}
+ 
+@@ -430,6 +432,7 @@
+ 					snprintf(entry->turn->credentials.username, STUN_MAX_USERNAME_LEN, "%s",
+ 					         turn_server->username);
+ 					entry->turn->password = turn_server->password;
++					entry->stream = turn_server->stream;
+ 					juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
+ 					entry->transaction_id_expired = false;
+ 					++agent->entries_count;
+@@ -497,7 +500,7 @@
+ 
+ int agent_get_local_description(juice_agent_t *agent, char *buffer, size_t size) {
+ 	conn_lock(agent);
+-	if (ice_generate_sdp(&agent->local, buffer, size) < 0) {
++	if (ice_generate_sdp(&agent->local, buffer, size, agent->config.relay_only) < 0) {
+ 		JLOG_ERROR("Failed to generate local SDP description");
+ 		conn_unlock(agent);
+ 		return -1;
+@@ -694,7 +697,15 @@
+ 
+ int agent_direct_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
+                       int ds) {
++	if (agent->config.relay_only)
++		return -1;
+ 	return conn_send(agent, dst, data, size, ds);
++}
++
++static int turn_write(juice_agent_t *agent, const agent_stun_entry_t *entry, const char *data, size_t len, int ds) {
++	if (entry->stream.write)
++		return entry->stream.write(entry->stream.context, data, len);
++	return conn_send(agent, &entry->record, data, len, ds);
+ }
+ 
+ int agent_relay_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr_record_t *dst,
+@@ -729,7 +740,7 @@
+ 		return -1;
+ 	}
+ 
+-	return agent_direct_send(agent, &entry->record, buffer, size, ds);
++	return turn_write(agent, entry, buffer, size, ds);
+ }
+ 
+ int agent_channel_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr_record_t *record,
+@@ -755,7 +766,7 @@
+ 		return -1;
+ 	}
+ 
+-	return agent_direct_send(agent, &entry->record, buffer, len, ds);
++	return turn_write(agent, entry, buffer, len, ds);
+ }
+ 
+ juice_state_t agent_get_state(juice_agent_t *agent) {
+@@ -784,11 +795,54 @@
+ }
+ 
+ int agent_conn_update(juice_agent_t *agent, timestamp_t *next_timestamp) {
+-	return agent_bookkeeping(agent, next_timestamp);
++	bool streaming = false;
++	for (int i = 0; i < agent->entries_count; ++i) {
++		agent_stun_entry_t *entry = agent->entries + i;
++		if (!entry->stream.read || entry->state == AGENT_STUN_ENTRY_STATE_FAILED)
++			continue;
++
++		streaming = true;
++		// Cap each batch so control traffic and ICE deadlines make progress.
++		for (int n = 0; n < 128; ++n) {
++			char buffer[BUFFER_SIZE];
++			int length = entry->stream.read(entry->stream.context, buffer, sizeof(buffer));
++			if (!length)
++				break;
++			if (length < 0 || (size_t)length > sizeof(buffer)) {
++				entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
++				entry->next_transmission = 0;
++				for (int j = 0; j < agent->entries_count; ++j) {
++					agent_stun_entry_t *check = agent->entries + j;
++					if (check->relay_entry == entry) {
++						check->state = AGENT_STUN_ENTRY_STATE_FAILED;
++						check->pair->state = ICE_CANDIDATE_PAIR_STATE_FAILED;
++						check->next_transmission = 0;
++					}
++				}
++				agent_update_gathering_done(agent);
++				break;
++			}
++			agent_input(agent, buffer, (size_t)length, &entry->record, NULL);
++		}
++	}
++	int ret = agent_bookkeeping(agent, next_timestamp);
++	if (streaming && *next_timestamp > current_timestamp() + 2)
++		*next_timestamp = current_timestamp() + 2;
++	return ret;
+ }
+ 
+ int agent_conn_recv(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src) {
+-	agent_input(agent, buf, len, src, NULL);
++	// Never accept a UDP packet on behalf of a stream allocation.
++	bool allowed = !agent->config.relay_only;
++	for (int i = 0; i < agent->entries_count; ++i) {
++		agent_stun_entry_t *entry = agent->entries + i;
++		if (entry->turn && addr_record_is_equal(&entry->record, src, true)) {
++			allowed = !entry->stream.read;
++			break;
++		}
++	}
++	if (allowed)
++		agent_input(agent, buf, len, src, NULL);
+ 	return 0; // ignore errors
+ }
+ 
+@@ -1944,7 +1998,7 @@
+ 			// found, then the client considers the current transaction as failed and reattempts the
+ 			// request with the server specified in the attribute, using the same transport protocol
+ 			// used for the previous request.
+-			if (!msg->alternate_server.len ||
++			if (entry->stream.read || !msg->alternate_server.len ||
+ 			    addr_record_is_equal(&msg->alternate_server, &entry->record, true)) {
+ 				JLOG_ERROR("Expected alternate server in TURN Allocate 300 Try Alternate response");
+ 				entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
+@@ -2036,7 +2090,7 @@
+ 		JLOG_ERROR("STUN message write failed");
+ 		return -1;
+ 	}
+-	if (agent_direct_send(agent, &entry->record, buffer, size, 0) < 0) {
++	if (turn_write(agent, entry, buffer, size, 0) < 0) {
+ 		JLOG_WARN("STUN message send failed");
+ 		return -1;
+ 	}
+@@ -2133,7 +2187,7 @@
+ 		JLOG_ERROR("STUN message write failed");
+ 		return -1;
+ 	}
+-	if (agent_direct_send(agent, &entry->record, buffer, size, ds) < 0) {
++	if (turn_write(agent, entry, buffer, size, ds) < 0) {
+ 		JLOG_WARN("STUN message send failed");
+ 		return -1;
+ 	}
+@@ -2241,7 +2295,7 @@
+ 		JLOG_ERROR("STUN message write failed");
+ 		return -1;
+ 	}
+-	if (agent_direct_send(agent, &entry->record, buffer, size, ds) < 0) {
++	if (turn_write(agent, entry, buffer, size, ds) < 0) {
+ 		JLOG_WARN("STUN message send failed");
+ 		return -1;
+ 	}
+@@ -2373,7 +2427,7 @@
+ 	}
+ 	JLOG_DEBUG("Gathered reflexive candidate: %s", buffer);
+ 
+-	if (type != ICE_CANDIDATE_TYPE_PEER_REFLEXIVE && agent->config.cb_candidate)
++	if (!agent->config.relay_only && type != ICE_CANDIDATE_TYPE_PEER_REFLEXIVE && agent->config.cb_candidate)
+ 		agent->config.cb_candidate(agent, buffer, agent->config.user_ptr);
+ 
+ 	return 0;
+@@ -2525,7 +2579,7 @@
+ int agent_add_candidate_pairs_for_remote(juice_agent_t *agent, ice_candidate_t *remote) {
+ 	// Here is the trick: local non-relayed candidates are undifferentiated for sending.
+ 	// Therefore, we don't need to match remote candidates with local ones.
+-	if (agent_add_candidate_pair(agent, NULL, remote))
++	if (!agent->config.relay_only && agent_add_candidate_pair(agent, NULL, remote))
+ 		return -1;
+ 
+ 	// However, we need still to differenciate local relayed candidates
+--- a/src/ice.h
++++ b/src/ice.h
+@@ -104,7 +104,7 @@
+ ice_candidate_t *ice_find_candidate_from_addr(ice_description_t *description,
+                                               const addr_record_t *record,
+                                               ice_candidate_type_t type);
+-int ice_generate_sdp(const ice_description_t *description, char *buffer, size_t size);
++int ice_generate_sdp(const ice_description_t *description, char *buffer, size_t size, bool relay_only);
+ int ice_generate_candidate_sdp(const ice_candidate_t *candidate, char *buffer, size_t size);
+ int ice_create_candidate_pair(ice_candidate_t *local, ice_candidate_t *remote, bool is_controlling,
+                               ice_candidate_pair_t *pair); // local or remote might be NULL
+--- a/src/ice.c
++++ b/src/ice.c
+@@ -285,7 +285,7 @@
+ 	return NULL;
+ }
+ 
+-int ice_generate_sdp(const ice_description_t *description, char *buffer, size_t size) {
++int ice_generate_sdp(const ice_description_t *description, char *buffer, size_t size, bool relay_only) {
+ 	if (!*description->ice_ufrag || !*description->ice_pwd)
+ 		return -1;
+ 
+@@ -306,7 +306,8 @@
+ 
+ 		} else if (i < description->candidates_count + 1) {
+ 			const ice_candidate_t *candidate = description->candidates + i - 1;
+-			if (candidate->type == ICE_CANDIDATE_TYPE_UNKNOWN ||
++			if ((relay_only && candidate->type != ICE_CANDIDATE_TYPE_RELAYED) ||
++			    candidate->type == ICE_CANDIDATE_TYPE_UNKNOWN ||
+ 			    candidate->type == ICE_CANDIDATE_TYPE_PEER_REFLEXIVE)
+ 				continue;
+ 			char tmp[BUFFER_SIZE];

@@ -1,0 +1,390 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+# DesktopArc native trial
+
+This directory builds the C++20 transport, broker and client. CMake generates C++ sources from the shared [protocol](../crates/core/arc-proto/proto/desktoparc.proto). The [Mac application](../apps/macos-client/README.md) compiles the native Swift interfaces, imports the [client API](client/desktoparc.h) and links the [static client archive](cmake/AppleClient.cmake). These targets build independently of Cargo, rustc, generated Swift bindings and the historical executable. Full application validation is pending. The Windows services and deployed broker still use their original build paths.
+
+## Linux
+
+Run these commands from the repository root with Git, Bash and Docker installed.
+
+```sh
+bash native/tools/linux.sh release
+bash native/tools/linux.sh sanitize
+bash native/tools/timing.sh
+bash native/tools/path-tests.sh
+```
+
+The runner downloads Boost 1.83 and toml++ 3.4 headers using the image package index and extracts them without installation. The first invocation builds the [test image](linksim/Dockerfile) and records its local image ID. [Preparation](tools/prepare.sh) exports the pinned libdatachannel tree and its libjuice, libsrtp, plog and usrsctp submodules. It applies the relay policy, [numeric ICE address](cmake/numeric-ice.patch) and [host interface](cmake/host-candidates.patch) changes from `cmake/`. The [XML export](tools/xml.sh) fetches only the pinned pugixml 1.16 implementation, headers and MIT license for the IGD client. The build verifies the exported file hashes. The configuration, audit and build then run without a network. The build mounts the native sources and schema read-only. CTest uses a temporary internal bridge. The sanitizer build instruments the project code with AddressSanitizer and UndefinedBehaviorSanitizer.
+
+Outputs are under `target/native-linux`. Set `ARC_BUILD` to an absolute directory to choose a different build root. Use a new directory when changing the image, pins or patches. Keep the image ID and package versions with performance measurements. The base images are pinned. The package repositories can change over time.
+
+- [Audit](tools/audit.py) checks for compiler and package manager commands in the environment, installed packages, package scripts, exported files, recipes and Ninja commands. Each run also records executable hashes and dynamic linkage.
+- The [timing harness](tools/timing.sh) correlates pacer release, track submission, queue acceptance, UDP send or stream write and arrival using transport sequence numbers. Each mode sends 1,000 paced packets then an intentionally overloaded burst of 600. Only the diagnostic binary wraps the socket and TLS calls.
+- The [path harness](tools/path-tests.sh) uses disposable Linux containers with an internal network and NET_ADMIN in their network namespaces. Run the wrapper from the repository root. The inner scripts change firewall rules in those containers. They exercise retransmission, forced relay paths, candidate publication during renegotiation, invalid credentials and certificates, fresh peers after tunnel loss and consent expiry. The optional argument is an absolute path to the migration-only instrumented simulator for mixed-peer checks.
+- [Matrix analysis](tools/matrix.py) compares the full standard scene against exact reference means. All profiles have six common requirements for scrolling and six for video. Higher displayed frame rate and useful throughput are better. Lower p99 frame interval, mean age, p95 age and frozen time are better. A deficit anywhere fails the comparison, even if another metric improved. Recheck noisy results on an idle machine before drawing conclusions about the cause.
+
+Save the reference once, using a complete set of 5 LAN, 5 long-path, 20 VPN and 20 competing-download runs. Supply a separate instrumented reference only when the stock executable lacks the eligible frame byte log. Use stock for the other five common metrics. The comparison exits with status 1 for a regression, missing result or invalid run. Keep the summary and raw inputs together.
+
+```sh
+python3 native/tools/matrix.py "$STOCK" --payload-reference "$INSTRUMENTED" --freeze reference.json
+python3 native/tools/matrix.py "$CANDIDATE" --compare reference.json > comparison.json
+python3 native/tools/matrix.py --suite extended --plan
+python3 native/tools/matrix.py "$EXTRA_STOCK" --suite extended --payload-reference "$EXTRA_MEASURED" --freeze extended.json
+python3 native/tools/matrix.py "$EXTRA_CANDIDATE" --suite extended --compare extended.json > extended-result.json
+```
+
+For a controlled recovery diagnostic use `bash native/tools/linksim.sh run fixed-outages standard SEED`. The sender-side filter drops outgoing UDP for half a second at 10, 16, 28 and 34 seconds after the first original video packet. Each completed interval logs the first and last dropped packet times and the first subsequent admitted packet time in microseconds, plus total, primary video and repair counts. The queue and path delay follow this filter. Use the same filter binary with both endpoint combinations. The random downlink outages benchmark remains separate.
+
+For the burst suite use `bash native/tools/linksim.sh run burst-loss standard SEED` with seeds 1–20 for each executable. Select `--suite burst` for both freeze and comparison. Use the same native emulator for all peers. The filter drops 2, 4, 8 and 16 consecutive original video packets at 9, 12, 15 and 18 seconds of media time. It repeats at 27, 30, 33 and 36 seconds. Repairs pass through. The scorer checks all 60 drops including sequence wrap. It measures time from each first drop to the first eligible affected or newer frame in that motion phase before the next burst. The sender log must confirm frame identity, size and timestamp. Each of the four mean recovery times per phase must be at or below its instrumented reference. Missing recovery blocks the comparison. The simulator measures frame eligibility before decoding.
+
+For the [file workload](linksim/competition.cpp), run `bash native/tools/linksim.sh run file-busy standard SEED` with seeds 1–20. Select `--suite files` at freeze and comparison. All endpoints need this mode. The simulator sends generated 64 KiB chunks over the reliable files channel, verifies every byte in memory, acknowledges each MiB and cancels in order after 40 seconds. This isolates network competition from filesystem throughput. Video, file data, 800 reliable key events and 400 clock exchanges share one peer connection. Each motion phase requires file throughput at least as high as its reference. Require mean and p99 delays no higher for input from actual submission, input from scheduled time and control round trip. Input arrival is measured when the host application reads the record. The test never injects input into an OS.
+
+The Linux simulator links a [sendto wrapper](linksim/socket_trace.c). For every profile, a failed system call emits `sendto_error` with monotonic nanoseconds, errno, requested bytes, queued bytes and send-buffer capacity. An unavailable socket measurement is -1. A rejected video write emits `rtp_rejected` with monotonic nanoseconds, ICE state, track-open flag, original-packet flag, pacer backlog and estimated kb/s, then ends the attempt. Only the file workload activates successful-packet timing. It uses one monotonic clock for the instant before transport submission and for successful socket writes. It matches each primary frame's 90 kHz timestamp, excluding retransmissions, and records the first and final packet completion. The measurement includes packetization and queueing. It ends when the kernel accepts the datagram. Both mean and p99 times to each write must match or beat the reference. Failed writes and missing markers, input, replies, or file chunks invalidate the run. Cross-peer input times require the emulator's shared system clock.
+
+For the extended suite use 20 seeds each for Wi-Fi stalls, roaming, power save, uplink loss, outages and competing VPN traffic, plus five for capacity steps. Rotate build order within each seed. Use one lane on a machine free of builds and other benchmarks. Keep the timer probes outside the sessions. Save every attempt. Use `--profile NAME` with the same suite for both freeze and comparison to evaluate one profile independently. All profiles must pass. An incomplete profile blocks acceptance.
+
+The scorer checks a recorded wake after power-save initialization and continuous one-second traffic reports from both ends of a competing download, with nonzero traffic in both motion phases. For each phase it also reports the first-to-last display span and the positive difference between the nominal phase duration and that span. Late arrivals can reduce this difference. The diagnostic cannot locate an edge stall without per-frame timestamps. The frozen-time requirement still counts gaps of at least 180 ms between displayed frames.
+
+## Standalone link simulator
+
+Build from the repository root with the Linux prerequisites. Recorded profiles also require curl and shasum. Their [checksums](tools/traces.sha256) pin all ten data files. For comparisons use a fresh results directory and supply absolute paths to trusted Linux binaries.
+
+```sh
+bash native/tools/linksim.sh build
+bash native/tools/linksim.sh profiles
+bash native/tools/linksim.sh run wifi-powersave scroll 3
+bash native/tools/linksim.sh run cable-busy video 7
+bash native/tools/linksim.sh run lte-verizon-short desktop 4
+bash native/tools/linksim.sh compare standard "lan long-240" "1 2" native="$PWD/target/native-linux/release/arc-linksim"
+bash native/tools/linksim.sh summarize "$PWD/target/native-linux/linksim/results/native"
+```
+
+The runner uses the build image with an internal bridge, the TUN device, NET_ADMIN and SYS_ADMIN to create nested network namespaces. Run only trusted builds in a disposable Linux environment. The power-saving model uses the Linux netfilter queue interface directly. The harness waits for queue readiness and checks the traffic generator for busy profiles. Use `LINKSIM_WORK` and `LINKSIM_RESULTS` to change the trace cache and report roots, `LINKSIM_SENDER` and `LINKSIM_RECEIVER` for different peers, and `LINKSIM_JOBS` for independent seed lanes. Use a single lane for measurements.
+
+The [Annex B sender](core/annex_b.cpp) takes H.264 and HEVC access units with three-byte or four-byte start codes, including mixed widths within a frame. The receiver normalizes both to four bytes. Header-only end-of-sequence and end-of-stream units are preserved. It writes each NAL or fragment straight into the RTP packet and reserves space for the transport sequence extension before enqueueing. An invalid unit or a batch that exceeds queue capacity rejects the whole frame. The [packetization test](tests/packetization.cpp) compares complete packets to libdatachannel using the same SSRC, timestamp and initial sequence number, then reassembles them. AV1 continues to use the libdatachannel temporal unit packetizer.
+
+Each sender trace includes a `pacer_backlog` record before an admitted frame. Divide eight times the byte count by the rate in kb/s to obtain the pending send time in milliseconds. This measures the local pacer immediately before admission. It excludes the new frame, kernel queue and network. Capture pauses when its shared send budget exceeds 50 ms of debt and resumes when that debt clears. Idle credit is capped at 100 ms. The backlog trace is diagnostic. Charging it again would count a frame twice.
+
+The [pacer](core/pacer.cpp) checks the last second of payload per video source every 50 ms when releasing packets. If more than 15% went to retransmissions, it drops pending repairs on that source. This share excludes the two-byte original sequence number. The shared pacing budget still charges that prefix for each released repair. The `repair_totals` trace contains the frame ID, cumulative original and retransmitted payload bytes, cumulative discarded repair count and bytes, and currently queued repair payload bytes. Subtract successive cumulative values to measure activity between admissions.
+
+Both peers keep the per-frame trace in memory and write it once the scene and repair period end. The controlled-loss fixture sets ARC_LIVE_FRAME_LOG because it stops the peers before the scene finishes. Each frame_path record gives frame ID, capture stamp, enqueue completion, effective release deadline of the first original packet, first send call and last original send return, in microseconds on the capture timeline. Zero means the event has not happened. Each repair_tx record contains the original frame ID, the original RTP sequence number and the pacer release time in microseconds on the same timeline. The call boundaries measure the application handoff to libdatachannel. Kernel transmit times require a socket trace. Each rate_sample records the controller's update and idle-exit times in milliseconds, sent, acknowledged, fast and capped delivery estimates in bits per second and queue delay in milliseconds.
+
+A `delay_trigger` record identifies each delay cut by update time, scaled trend, adaptive threshold and flags for trend overuse, high queue and a severe delivery gap. The flags can overlap. Trend overuse records the crossing that triggered the decision. Otherwise the values are the latest trend and threshold.
+
+Set `ARC_LINKSIM_LOG=timing` to collect the [sender timing trace](linksim/sender_timing.hpp). It uses microseconds since scene start and writes after the repair period. Each `sender_wait` records the deadline source, entry, deadline, return, queued payload bytes, notification or timeout and next media send call. A final wait with no further send uses -1. Multiple waits can precede one send. Count waits for the pacer that entered before the deadline and ended in timeout when estimating timer overrun. Each `pacer_credit` records the application send time, payload bytes covered by credit and bytes used to shorten the following wait. Each `prepare` records the frame ID, start, payload ready, packetization complete and enqueue complete. The opt-in mode adds timing calls. Use the normal mode for acceptance.
+
+The simulator receiver wakes on packet arrival, a signaling result or the next feedback, repair or expiry deadline. It shares the session wakeup and receiver timers with the direct client. The [pacer](core/pacer.cpp) compares original media sent with the bytes a queue would have sent at 1.03 times the estimated rate. The extra 3% lets it drain the capture budget's idle credit and packetization overhead. If the sender wakes late with media waiting and behind schedule, it can enlarge a short burst up to 5 ms of pacing, then use remaining credit to shorten the next wait by at most half. Bursts already at or above 5 ms retain their size. An empty media queue discards unused credit. Repairs share the pacing clock and count only toward transmission cost. A duplicate NACK cannot add a second pending repair. Once the repair leaves the pacer, the sender ignores repeats for one current round trip, using 100 ms before the first measurement. The suppression timestamp expires with the original packet in the per-display history.
+
+The rate estimator needs at least 40 ms of arrivals. A large keyframe sent in two bursts can arrive just short of that window. The pacer limits large bursts to the greater of 63,000 bytes and 22 ms of the pacing rate, in addition to the estimator's own limit and the 40 ms ceiling. This leaves smaller bursts unchanged. The [startup tests](tests/contracts.cpp) vary link rate, initial keyframe size and timer delay.
+
+### Power-save queue lifetime
+
+The power-save profile runs the packet filter in the isolated simulator container. Keep both emulated interfaces up after the receiver completes. Once both endpoints exit, the runner requests a drain. The radio processes outstanding packets, waits for their scheduled releases, checks the queue unbind acknowledgement and exits successfully before the link shuts down. A missing filter stops delivery. Any filter error invalidates the run.
+
+The [scorer](tools/matrix.py) requires a ready line, at least one positive wake delay, and matching draining and drained packet counts. The last field on each timed line is elapsed microseconds since the radio started. The [isolated check](tests/radio.py) exercises a packet still asleep at shutdown and unexpected termination of the filter. Run it from the repository root with the Linux simulator image and executable.
+
+```sh
+docker run --rm --network none --cap-add=NET_ADMIN \
+    -v "$ARC_BUILD/release/arc-linksim:/usr/local/bin/arc-linksim:ro" \
+    -v "$PWD/native:/native:ro" "$(cat "$ARC_BUILD/image.id")" \
+    timeout 20 python3 -B /native/tests/radio.py
+```
+
+### Three displays and two-way audio
+
+[arc-media-load](linksim/media_load.cpp) exercises three simultaneous video tracks and a two-way Opus track. The host shares one pacer across H.264, HEVC and AV1. The viewer runs [the client receiver](client/media_tracks.cpp) with a sink that checks complete encoded units before decoding. It sends a generated microphone stream. No audio devices or physical monitors are opened.
+
+For a local two-second check on macOS, use the Apple build directory from the build instructions below. The Linux runner includes both checks.
+
+```sh
+ctest --test-dir target/native-apple --output-on-failure -R '^media_load(_scoring)?$'
+```
+
+The [fixture generator](linksim/media_workload.cpp) encodes unique audio packets before the session starts. Each endpoint opens the same input. The [observer](linksim/media_trace.c) uses the machine's monotonic clock, so both processes must run on the same host. Linux also records first and last UDP writes. The [scorer](tools/media_load.py) rejects missing, duplicated, reordered or mismatched samples. The workload repeats complete keyframes at 60 Hz per display with 100 Opus packets per second in each direction. It measures fixed input delivery. Use the link simulator for adaptive capture under congestion.
+
+## Network paths and bulk transfers
+
+[ICE configuration](core/ice.hpp) selects ephemeral client ports and the configured host range, which defaults to 40401–40499. Automatic mode keeps both server types. Direct-only omits TURN. Relay-only requires a TURN server and excludes STUN. For automatic interface selection, [the adapter inventory](core/interfaces.cpp) applies the port mapping eligibility rules to a fresh snapshot of active addresses. The fork uses this list during host gathering, before it creates candidate pairs. Relay-only supplies an empty list. A specific binding limits gathering to that address, including loopback in fixtures. A direct client sends its gathered candidates in its offer. The host can trickle candidates after the signed answer. The broker supports trickle in both directions. The single-session client currently includes gathered candidates in its initial offer. Each side sends the end marker once per ICE generation. Use a new candidate exchange when restarting ICE.
+
+The [loopback test](tests/ice.py) checks IPv4 and IPv6 host ports against the actual source of STUN requests and returns a synthetic mapped address. The [direct probe test](tests/probe.py) also runs a paired-device handshake, an early candidate batch and an IPv6 connection. The [numeric address change](cmake/numeric-ice.patch) allows explicit IPv6 addresses on systems with only loopback IPv6. DNS lookups still use the configured address families.
+
+A host can opt into mapping by constructing `LocalCandidates` with [default_network](core/gateway.cpp). The [mapping worker](core/portmap.cpp) resolves the gateway off the ICE thread and selects a published IPv4 UDP socket on its interface. It tries PCP, NAT-PMP and UPnP IGD, publishes successful leases, renews timed mappings halfway through their lifetime and deletes the mapping on shutdown. The [IGD adapter](core/igd.cpp) accepts only HTTP resources on the selected IPv4 gateway. The [gateway fixture](tests/portmap.py) confines discovery, HTTP and UDP to loopback. The candidate exchange suppresses duplicate STUN results and sends a single end marker after the worker reports a lease or an error. Monitor `mapping_changed()` to start a fresh ICE generation after a renewal changes the endpoint or fails. The isolated path tests check two competing routes and route removal inside a network namespace. The Windows host and live routers still need validation.
+
+The [SCTP scheduler change](cmake/sctp-message-end.patch) keeps fragments of each DATA message together and releases the stream on its final fragment. The scheduler runs before the completed message leaves the queue. Without this change a backlogged file stream can hold the scheduler across consecutive messages and starve control. The [in-memory regression test](tests/sctp_order.cpp) queues four fragmented file records and one control record before processing acknowledgments. It checks control delivery after one file record and verifies the contents and order of all records.
+
+[File and clipboard transfers](core/transfers.cpp) share a priority writer. Process one protocol transition when the pump is ready, stage its replies, call `pump` and flush the writer. Retry pending replies before consuming more input. The pump alternates sources and requests one chunk at a time. Each writer turn serves interactive traffic, then dispatches one bulk message. Return to input handling before the next turn. Both sources leave 64 KiB of a 1 MiB queue for interactive traffic. The file protocol has a separate 8 MiB unacknowledged window. The SCTP stack tracks unacknowledged data separately.
+
+### Sharing in a paired session
+
+The [client worker](client/sharing.cpp) runs the file and clipboard protocols on a separate thread. It enumerates folders, reads and writes files and checks digests. The session thread owns the channels and callbacks. Between them there is room for one incoming datagram and one batch with at most one outgoing message. The [channel writer](core/channels.cpp) still reserves capacity for interactive input. A newer clipboard change supersedes a pending directory walk. Losing control invalidates work from that grant and discards queued transfer messages. The worker joins before the session reports a disconnect.
+
+[The C API](client/arc_sharing.h) starts with sharing off. Set directions, size and sensitivity limits and the receiving folder. A one-time clipboard command still requires control and the sensitivity check. The client checks a received clipboard file list before exposing its names and verifies that the responding transfer matches the requested entries. A request number of zero means the request was refused locally. A clipboard progress event toward the host measures the local channel drain. File completion requires verification by the receiver.
+
+[Swift](client/Sharing.swift) copies callback data and forwards sharing events to the app’s [clipboard delegate](../apps/macos-client/DesktopArc/Session/ClipboardSharing.swift). A paste can block the main thread, so the session thread resolves pending format and file waits before scheduling window changes. The focused Apple target includes the actual pasteboard provider and transfers list. The [fixture](tests/SharingFixture.swift) uses a private pasteboard. The [paired peer](tests/sharing_peer.hpp) exercises a folder round trip and an interrupted receive over libdatachannel.
+
+### Paired session status
+
+The [status worker](client/session_status.cpp) tracks host activity, matches clock probes and builds per-display reception reports. The [event API](client/arc_stream_events.h) borrows strings and image buffers for one callback. [Swift](client/StreamEvents.swift) makes owned copies before returning. Relay identity is empty when ICE cannot distinguish multiple configured TURN servers.
+
+View-only pointer movement in a shared session uses the presence channel. Leaving a display hides the pointer immediately. Only an owner can request the ends of the host and agent logs. The session accepts one reply per process per request.
+
+The session_status, direct_api, direct_platform and swift_status tests cover these changes. Build and runtime verification are pending.
+
+## Broker on Linux
+
+The [native broker](broker) includes a TLS listener, account forms, device enrollment, presence, session signaling, SQLite persistence and command-line account and device management. The network test creates its own certificate and database in a temporary directory. It obtains tokens from the web form, approves a device, connects two peers and checks reconnect and revocation. Test passwords and identities are synthetic. The [password fixture](tests/fixtures/account.txt) is an Argon2id hash from a disposable account in the historical broker.
+
+Generate a fresh self-signed certificate and a matching private key in a private directory. The command prints the SHA-256 pin over the certificate DER and refuses to replace existing files.
+
+```sh
+arc-broker certificate --name broker.example.test --name 127.0.0.1 --certificate cert.pem --key key.pem
+```
+
+After the release test suite, build and test a local container with these commands.
+
+```sh
+bash native/tools/broker-image.sh
+bash native/tools/check-broker-image.sh
+```
+
+The check uses an isolated network namespace and disposable storage. The image reads `/config/broker.toml`, runs as UID and GID 10001, and needs write access to the configured data directory. The public origin must use HTTPS. Configure `[tls]` to serve TLS directly. When a reverse proxy terminates TLS, omit that section and configure `trusted_proxies` with the proxy addresses. Without that list the HTTP listener accepts only loopback connections on a loopback bind. Keep the upstream connection private. Full installer integration, operational limits and release licensing remain open. Keep live databases and keys outside these tests.
+
+## macOS
+
+Use Apple Clang and Swift, CMake 3.24 or newer, Ninja, matching Protobuf C++ and protoc, nlohmann-json, Boost headers with Beast, toml++ 3.4, SQLite, Argon2, OpenSSL 3 and Opus. The tested versions include Protobuf 3.21.12 and nlohmann-json 3.11.3. Reuse an exported dependency directory from the Linux preparation step, or prepare a separate export with Git, patch, tar and sha256sum. Prepare the [XML export](tools/xml.sh) in a sibling directory named `pugixml` or pass its location as `-DARC_XML_SOURCE=...`. Set the prefixes for the installed packages before configuring.
+
+```sh
+cmake -S native -B target/native-apple -G Ninja \
+  -DARC_RTC_SOURCE="$PWD/target/native-linux/deps" \
+  -DCMAKE_BUILD_TYPE=Release -DProtobuf_USE_STATIC_LIBS=ON \
+  -DARC_TOML_HEADERS="$TOML_PREFIX/include" -DARC_BOOST_HEADERS="$BOOST_PREFIX/include" -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" \
+  -DCMAKE_PREFIX_PATH="$PROTOBUF_PREFIX;$JSON_PREFIX;$OPUS_PREFIX;$ARGON2_PREFIX"
+cmake --build target/native-apple
+ctest --test-dir target/native-apple --output-on-failure
+```
+
+The Swift smoke test imports the C declarations and calls the native media library. It checks callbacks, playback, microphone input and teardown. For video, use full Xcode with the Metal toolchain and add `-DARC_APPLE_VIDEO=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0` to the configure command. A separate Xcode build directory can also use `-G Xcode` with `--config Release --target arc-video-check probe-host-test arc-probe arc-broker` at build time and `-C Release -R '^swift_(video|direct|broker|proxy|nearby)$'` for CTest. This test passes three compressed frames over local peers to the Swift decoder through the existing C sink. It builds the presenter and its Metal library and checks decode and handover timing and dropped frames. It does not show a window, verify hardware acceleration or launch the shipping app.
+
+## Brokered sessions
+
+The [account probe](client/probe_main.cpp) accepts a device ID or unique host name. Use HTTPS with a trusted certificate or an independently verified certificate digest appended as `#sha256=HEX`. The client signs the broker challenge with the device key. If the broker does not recognize the key, approve the user code at the printed address. Account enrollment and the host's paired sign-in are separate. A paired test requires the host to know that client key.
+
+```sh
+arc-probe HOST --broker https://broker.example.test --key PATH
+arc-probe DEVICE_ID --broker https://broker.example.test --key PATH --pin HEX --paired
+arc-probe DEVICE_ID --broker https://broker.example.test --key PATH --pin HEX --video --connection-mode relay
+bash native/tools/account-relays.sh release
+bash native/tools/account-relays.sh sanitize
+```
+
+The account supplies the host signing key. An explicit `--pin` must match its fingerprint. This is separate from the broker certificate. The default `automatic` mode allows direct and relayed ICE. The other modes are `direct` and `relay`. The latter requires a TURN server. Use `--bind IP` for local ICE binding and `--proxy http://HOST:PORT` to tunnel broker requests and TURN over TCP or TLS. UDP does not use HTTP CONNECT.
+
+[BrokerEnrollment](client/BrokerEnrollment.swift) supplies the approval code, browser URL and account details to the Swift delegate. Releasing the enrollment cancels polling. [BrokerAccount](client/BrokerAccount.swift) holds the enrolled device identity and one authenticated WebSocket. The broker replaces a previous link for the same identity, so all streams from that device must share the account. The observer receives status and complete host lists including online state, fingerprints and visible user names. [StreamSession](client/StreamSession.swift) retains its account and requires an exact device ID and confirmed fingerprint.
+
+The [account worker](client/broker_session.cpp) serializes writes and routes connection replies by request ID and signals by session ID. It installs the session queue before waking the caller. A cancelled request that later succeeds gets an explicit Bye. Closing one session leaves the others connected. The worker sends a ping every 25 seconds and uses a 60-second inactivity timeout. On link loss it retries with delays from one to 60 seconds. It verifies the device registration and sends the current session IDs before replaying queued messages. Mode changes affect subsequent sessions. Changing the proxy replaces the signaling link. After a broker restart, a missing session ID can trigger fresh media negotiation with the existing host pin and resume token. A removed device ends the account. Sign-out requests removal and waits for confirmation from the broker.
+
+The [account fixture](tests/account_probe.py) creates a disposable account, host, authenticated CONNECT proxy and client. The [shared session test](tests/account_sessions.cpp) routes two sessions through one link, changes the proxy, closes one session, restarts the broker and checks sign-out. The Swift variant exercises cancellation, refusal, approval, device lookup, presence, two media interruptions, decoding and removal. The Linux [relay wrapper](tools/account-relays.sh) runs isolated containers for TURN over UDP, TCP and TLS with loopback peers. Both selected candidates must be relayed. Use the same `ARC_BUILD` directory as the Linux build. No live accounts or keys are required. The account API is a trial. The focused target builds the app’s account model and settings view with the native account. It checks explicit proxy precedence, static settings and PAC resolution. Switching the shipping app and verifying live OS proxy changes remain open.
+
+## Direct sessions
+
+The standalone `arc-probe` on macOS and Linux checks a direct endpoint up to the sign-in screen by default. Its default port is 40400. On first contact it prints the observed fingerprint and stops before WebSocket upgrade or creation of a client key. Compare the fingerprint with the one displayed by the host. A pinned run creates or opens a device key, verifies the signed answer and lists the methods the host offers. Add `--paired` to attempt the challenge with a device key already paired to that host. Add `--video` to sign in, request the primary monitor, print metadata for the first complete keyframe and disconnect. The probe never sends input or saves the picture.
+
+```sh
+arc-probe HOST --port 40400
+arc-probe HOST --pin HEX --key PATH
+arc-probe HOST --pin HEX --key PATH --paired
+arc-probe HOST --pin HEX --key PATH --video
+```
+
+[The loopback test](tests/probe.py) starts its own disposable TLS peer and checks first use, changed keys, the host greeting, paired reconnection, rejection of a wrong signing key, mismatched codec and unavailable host displays. The HEVC fixture sends the status after the compressed frame. H.264 and AV1 send the status before the signed offer.
+
+[StreamSession](client/StreamSession.swift) owns one [native handle](client/arc_stream.h). Install a video sink on its ID, keep the callback context alive through the async run and construct a fresh session after a local stop or terminal error. On transport loss the worker reconnects within a 60-second window using the in-memory token, the same device identity and the confirmed host pin. A changed instance ID stops resumption before token submission. A rejected token ends the session. Previously queued input and sound are cleared. The worker verifies the pin and paired challenge, checks the host signature on media renegotiation and delivers complete frames through the C sink. It accepts key, pointer and button events only after the first frame and a grant of input ownership. Stop can be called from within a frame callback. The worker removes the sink before returning. The [interactive test](tests/direct_api.cpp) exercises input delivery and revocation, stereo Opus playback, cancellation and repeated connections on loopback. The [focused Swift target](tests/video.swift) also uses paired sessions with the existing decoder and Metal presenter. Build both arc-video-check and probe-host-test for the swift_direct test. The shipping Swift client and hardware host have not been tested with this path.
+
+The [paired state stream](client/StreamEvents.swift) receives a sign-in event when the initial display offer arrives. It includes the account role, wake addresses, monitor layout, virtual-display limits or absence and host capabilities. The [native callbacks](client/arc_stream_events.h) borrow the records during delivery. They never expose the resume token. Each accepted display status reports the current tracks, encoder, color format, HDR, resolution source, monitors and notice. A successful resume reports a fresh layout without repeating the sign-in event. The Swift `onState` callback runs synchronously on the stream worker so presenters can reset timing before the next connection delivers a frame. Dispatch UI updates to the main actor. A terminal event follows video sink removal and carries the error on failure. The final event is `.closed(end: SessionEnd, error: String?)`. A changed host key includes the old and new fingerprints. The [session window](../apps/macos-client/DesktopArc/Session/SessionWindowController.swift) checks the source of each event before applying it so a previous session cannot update its replacement.
+
+### Interactive sign-in and display selection
+
+The default `.paired` mode requires a pinned host. With `authentication: .interactive`, a direct connection may start with a nil fingerprint. The client closes the initial TLS connection before the WebSocket upgrade and emits `.compareHostKey`. Compare the displayed groups with the host and call `confirmHostKey` with that exact key, or disconnect. The next connection and all resumes verify the pin. The stream retains it in memory. A broker connection always requires a pin.
+
+On `.awaitingSignIn`, use one of the methods offered by the host. The [Swift interface](client/SignIn.swift) supports an account with optional pairing, a paired device or attended approval. On `.signInFailed`, observe the retry interval before making another choice. After sign-in, `removeMyAccess()` requests revocation of this device’s access.
+
+Set `chooseDisplays: true` to wait after `.signedIn` for `requestHostDisplays` or `requestVirtualDisplays`. Otherwise the client starts with host displays. The stream keeps the selected layout across reconnects and clears the request to fit the running mode on a new stream. These changes await validation.
+
+The [session profile](client/StreamOptions.swift) carries device name, speaker count, screen geometry and decoder capabilities. The focused target uses the app’s VideoToolbox decoder list by default. It offers only supported codec and color combinations, first in the requested color format and then in 4:2:0 8-bit. The codec preference travels separately. The [live settings](client/preferences.hpp) persist across reconnects. Video changes preserve sound configuration and sound changes preserve the requested bandwidth, quality and frame rate. The worker applies sync delay and low-latency playback locally. Host output IDs, names, defaults and microphone cable names arrive on the state stream.
+
+[Feedback counters](client/arc_feedback.h) on the paired stream separate accepted and rejected RTCP writes for NACKs, keyframe requests, transport-wide feedback and other reports. Read them with `arc_stream_feedback_stats` or `StreamSession.feedbackStats`. They accumulate across displays and reconnects. A successful local write cannot establish peer receipt.
+
+### Shared sessions and time limits
+
+[The service](core/participants.cpp) admits up to four signed-in devices. Context.session_joining controls whether other devices can join. A replacement must authenticate before the previous device session loses access. Later clients start without control. A handoff releases the previous controller’s input and virtual devices. The service labels shared pointers with the authenticated participant ID.
+
+The service receives an Approval action with a generation and serial number. Return its ID to DirectService::answer from the approval UI. A response expires after one minute. [Idle and total session limits](core/session_limits.cpp) are in seconds, with zero disabling a limit. The service uses the original sign-in time after resume and counts idle time only for the current controller.
+
+Create [HostChannels](core/host_channels.hpp) before sign-in. Wake the session on data, channel open, buffered-low and closure. Forward control messages through the service, process presence separately, and flush to the two channels from the session thread. The service revokes expired sessions immediately. It leaves the worker a bounded write window for the final Bye.
+
+Set ServiceEvents::log_directory to the service-owned log folder. [Log export](core/host_logs.cpp) raises a LogsRead action for auditing before reading the newest host and agent files. Only owners can request logs. The owner can still read logs after giving up input. The Swift stream reports a command failure during streaming through hostError and keeps the session open.
+
+The worker, split_direct and split_rtc fixtures cover sharing, approval, handoff, expiration, log export and replacement.
+
+### Host sound and microphone return
+
+Create one [AgentCommandQueue](core/agent_commands.hpp) per console launch. Run its [forward loop](core/agent_commands_windows.cpp) on the pipe writer with the accepted AgentLink and a per-write timeout. The queue holds up to 512 commands and 4 MiB of serialized bodies plus one write in flight. On overrun or write failure the supervisor must retire that agent. On normal shutdown release sessions, close the queue and join the writer before closing the link.
+
+Create one [ConsoleAudio](console/console_audio.cpp) with the connected AgentLink, optional configured cable ID, serialized event writer and thread-safe error reporter. Run its [endpoint monitor](console/endpoints.cpp) on the device thread, dispatch AgentCommand messages on the command reader and join both before destroying ConsoleAudio and the link. Its event writer publishes the active devices immediately and checks for changes every two seconds. A configured ID takes priority. Automatic selection needs both sides of a recognized cable. The selected render side stays out of the host sound list.
+
+The service calls DirectService::attach_console with the launch's command queue. Keep the returned ConsoleEvents on the agent event reader and dispatch each parsed AgentEvent. Its destruction withdraws the list on disconnect. The service sends the current list after sign-in and on changes. A different cable or console immediately ends the grant, including when no microphone packets arrive. Restoring a cable requires fresh consent. Reports for a previous launch cannot replace the current endpoints.
+
+The first signed-in listener chooses the output and quality. The service limits the shared capture to the lowest listener channel count. [WASAPI capture](console/sound_windows.cpp) follows the default device or waits for the selected output to become available. The [encoder](console/sound.cpp) converts speaker order and assembles 10 ms Opus packets. A full ring keeps the layout pending until it can be written before the first packet. AgentLink serializes media writers. Muting purges that listener's queued sound and preserves video. A new listener waits for a compatible layout. Peers that advertise zero channels get stereo without a layout message.
+
+Apply HostChannels::negotiate_audio after each answer. Pass audio and layout records to send_audio and flush control after a layout. Sound packets that arrive while the layout is waiting for SCTP are dropped. Drain receive_microphone on audio track availability. The worker filters the negotiated Opus source, payload type and packet order. The service checks each packet against the grant, current cable and input owner. Only a successful start raises MicrophoneStarted for audit. Mute or loss of control removes pending samples and queues a stop for that console.
+
+The [split host test](tests/split_rtc.cpp) streams encoded silence from a simulated endpoint through the ring, service, transport process and libdatachannel to the client playout callback. It exercises a stereo viewer joining a 7.1 session, mute and restart. It compares encoded silence byte for byte after transport and command framing, hands input to a second participant and revokes access. It decodes both owners’ packets through the [console playback module](console/microphone.cpp) into separate test outputs and verifies teardown on handoff. The [Windows pipe fixture](tests/console_commands.cpp) requires an isolated LocalSystem runner. It exchanges a device event and ordered commands and checks rejection after a console process exits. The [endpoint test](tests/endpoints.cpp) also enumerates real Windows devices without opening audio streams. Windows cable playback still needs testing on a console with a device.
+
+ConsoleAudio uses [open_cable](console/cable_windows.cpp) only for the current cable when authorized by the service. Device removal stops playback locally before notifying the service. It decodes mono Opus on its own thread, starts at 20 ms of queued sound, and limits the renderer to 60 ms. Six pending packets can wait for decoding. A full input queue evicts the oldest packet, and the reader discards packets aged 60 ms or more. An output error reports to the agent and retries the same endpoint after one second, discarding packets from the failed attempt. Mute and replacement join the playback thread before returning. The [microphone test](tests/microphone.cpp) exercises this path with an in-memory render endpoint.
+
+### Keyboard and pointing devices
+
+The [Swift keyboard API](client/Keyboard.swift) reads the [native tables](core/key_tables.cpp) for virtual key codes, names, profiles and the Send Keys menu. The focused Apple target compiles the app’s saved keyboard settings and Mac key lookup. Run the swift_keyboard test independently of the Metal presentation test.
+
+The [paired input path](client/direct_input.cpp) retains the keyboard profile across reconnects and remembers each held key’s original binding. It validates Unicode scalars, display numbers and touch contacts before queuing input. Pointer motion can replace older motion. Relative motion uses cumulative coordinates so that loss within a capture does not lose displacement. A touch frame travels as one message, including the final marker. The [service](core/worker.cpp) checks the grant, device capabilities and all contact displays before forwarding the batch.
+
+View-only mode suspends local input immediately. Reacquiring control requires a grant from the host. A pending release survives a rapid switch back to control. The worker withdraws queued input, including secure attention and Caps Lock synchronization on the control channel. Session settings remain queued. Data already submitted to SCTP remains subject to host authorization. The loopback peer checks the wire records. Windows keyboard and pointer injection and the shipping app still require integration.
+
+### Game controllers
+
+The [Swift controller interface](client/Gamepad.swift) and [input queue](client/direct_input.cpp) keep the latest sample for each of four slots. The client announces each connected controller after gaining control, repeats state every 100 ms and stops rumble after 250 ms without fresh feedback. Control loss drops pending input and stops the motors. The [loopback peer](tests/probe_host.cpp) exercises two simultaneous controllers and duplicate feedback.
+
+The [service](core/worker.cpp) checks ownership, orders samples per slot and releases devices when control ends. The [IPC test](tests/split_direct.cpp) and [split host test](tests/split_rtc.cpp) use in-memory devices. The latter exercises controller input after receiving an H.264 frame and returns rumble over the unordered channel. On Windows the [bus adapter](core/gamepad_windows.cpp) checks an installed ViGEmBus driver and creates wired Xbox 360 targets. It uses Windows APIs directly. The trial does not install a driver. The controller service requires a compatible bus and the host policy must enable controllers. See the [wire layout license](core/LICENSE-vigem-client.txt).
+
+Run `gamepad-device-test.exe` manually on an isolated Windows test machine with four free slots. It attaches four neutral controllers, releases them and repeats. Exit 77 means no compatible bus was available. Verify real input and feedback separately. The shipping service, physical hardware and end-to-end controller latency remain unverified.
+
+### Monitor selection and microphone
+
+After sign-in, pass up to four distinct monitor indexes from the latest offer or layout to `requestHostDisplays(monitorIndexes:)`. An empty list selects the primary monitor. The session repeats the current selection on resume. Pointer and button input, keyframe requests and frame callbacks use the display numbers assigned in the resulting layout. The [track receiver](client/media_tracks.cpp) drops queued packets when a display leaves the layout. If its negotiated track returns without a new offer, the receiver asks for a fresh keyframe.
+
+The UI must check capture permission before calling `setMicrophone(on: true)`. Start supplying mono samples at 48 kHz through `arc_client_write_microphone` on `microphoneSending(true)` and stop on `microphoneSending(false)`. A complete 480-sample frame wakes the session worker. Partial frames stay in the 200 ms ring until complete. The worker requires input ownership and a negotiated two-way Opus track. It drops buffered microphone samples on mute, loss of control or disconnect. A host device error clears consent and reports `microphoneUnavailable`. The user must enable capture again.
+
+The [paired test](tests/direct_api.cpp) and [fixture host](tests/probe_host.cpp) use generated samples and two display tracks. They check returned Opus audio, refusal and recovery, display changes, discarded pictures and input routing. They do not operate physical capture devices.
+
+## Windows transport and media tests
+
+From macOS, use the same CMake, Ninja, Xcode and source preparation as the Mac application. The [cross-build](tools/windows-cross.sh) fetches a pinned LLVM MinGW UCRT archive and builds static Windows Protobuf, OpenSSL and Opus for x64 and ARM64. The host supplies protoc, Boost and JSON headers. The [libdatachannel export](tools/prepare.sh) scopes the Windows min and max macro setting to C++. On ARM64 the [Opus configuration](cmake/opus/opus-neon.patch) enables compile-time NEON dispatch. Use a fresh output directory when changing the toolchain or patches. The default output is `target/native-windows`. Set `ARC_WINDOWS_BUILD` to an absolute path for another build root.
+
+```sh
+bash native/tools/windows-cross.sh
+python3 -B native/tools/windows-tests.py target/native-windows/build-x86_64 target/tests-x64.zip
+python3 -B native/tools/windows-tests.py target/native-windows/build-aarch64 target/tests-arm64.zip
+(cd target/native-windows && shasum -c x86_64.sha256 aarch64.sha256)
+```
+
+[The test packager](tools/windows-tests.py) copies registered executables, Python fixtures and data, then verifies that the extracted project registers the same commands, timeouts and skip codes. Give each new archive an unused filename. These local test archives omit the manual controller attachment program. They are separate from host installation packages.
+
+On an isolated Windows runner matching the target architecture, extract the archive to a clean directory. Install CMake 3.24 or newer, Python 3.9 or newer with SSL support and the OpenSSL command-line tools. Run the following in the extracted directory.
+
+```powershell
+cmake -S . -B runner
+ctest --test-dir runner --output-on-failure --no-tests=error
+```
+
+Record skipped checks separately. The service and agent tests that require LocalSystem need a separate isolated runner with that identity. The [certificate fixture](tests/windows_trust.cpp) creates an in-memory root and leaves the system certificate stores unchanged. The [relay tests](tests/relay_stream.py) exercise loopback TCP, HTTP CONNECT, refusal, TLS and an untrusted issuer. The Windows TLS path checks unpinned server identities through the Windows SSL chain policy using cached revocation information. Network retrieval and stapled revocation evidence still require platform validation.
+
+## Windows host identity
+
+[HostIdentity](core/host_identity.hpp) opens the service identity from a protected installation directory. The [Windows store](identity/windows_store.cpp) checks for the existing machine-scope `host-key.dpapi` first. It verifies SYSTEM-only permissions on the open file and refuses damaged or unreadable data. In the absence of that file it opens the named P-256 machine key in the Microsoft Platform Crypto Provider. A [private OpenSSL provider](identity/platform_signer.cpp) uses the platform signer for the certificate, TLS handshakes and device proofs. Only the public point and signature leave the platform key provider.
+
+Setup calls `provision` with an explicit store. It checks for both existing identities under an exclusive setup lock. Failure to determine whether a machine key exists blocks setup, including DPAPI provisioning. New keys are restricted to SYSTEM. Opening an identity never creates one or changes its permissions.
+
+Build the standalone target with C++20 and OpenSSL 3 for the runner architecture.
+
+```powershell
+cmake -S native/identity -B target/identity-x64 -A x64 -DOPENSSL_ROOT_DIR="$env:OPENSSL_ROOT_DIR"
+cmake --build target/identity-x64 --config Release
+ctest --test-dir target/identity-x64 -C Release --output-on-failure
+```
+
+Repeat with `-A ARM64` in a separate directory. The [portable test](tests/platform_signer.cpp) uses a software signer behind the same interface. It exercises TLS 1.2 and 1.3, concurrent sessions, refusal to export the private key and loss of the signer. The full native build also exercises direct sessions and reconnects with this signer.
+
+The [Windows store test](tests/host_store.cpp) requires an isolated LocalSystem runner. Other accounts skip it. The default test uses a unique machine key in the software CNG provider and a temporary DPAPI file. Run `host-store-test.exe --tpm` as LocalSystem on a disposable TPM-equipped runner to exercise the hardware provider. Both modes check permissions, proof signatures, TLS, persistence, rejection of damaged files and refusal to replace existing identities. They never use the installed service's key name or directory.
+
+## Windows agent IPC
+
+The [agent link](ipc/agent.cpp) uses a SYSTEM-only pair of local byte pipes, an auto-reset event and the [shared media ring](core/ring.hpp). The service creates these objects before launching the agent. Each process checks the other process ID. The service passes its live agent process handle to the connection wait. Each direction has one thread, one outstanding operation and a deadline for the entire framed message. An interrupted frame closes its direction. Stop using the link after any transfer error. Pipe names, frame lengths, media records and performance counter timestamps follow the existing agent protocol.
+
+Run `AgentLink::forward_media` on a dedicated reader thread with the accepted agent's process handle. Stop and join it before closing either the process handle or the link. Create a fresh [AgentMedia](ipc/agent_media.hpp) per agent generation. On an authorized display change call `attach` with that viewer's display mask and audio permission. The service rechecks these permissions on transfer. Subscribers share immutable encoded data. Each queue is limited to 4 MiB of payload and 512 records, in addition to the worker's in-flight record. Exceeding either limit ends that feed. Audio subscribers receive the most recent layout before new audio packets.
+
+After track negotiation drain `TransportSocket::media` until it returns false. That empty read subscribes to the next arrival. Resume when `HostChannels::take_media_ready()` returns true. The pipe reader only signals the session. Replacing a subscription or ending a worker generation invalidates its outstanding notifications. The [four-reader test](tests/agent_media.cpp) checks concurrent publication, layout ordering, overload and subscriber lifetime.
+
+The standalone target needs a C++20 compiler and the Windows SDK. Configure the architecture for the runner.
+
+```powershell
+cmake -S native/ipc -B target/ipc-x64 -A x64
+cmake --build target/ipc-x64 --config Release
+ctest --test-dir target/ipc-x64 -C Release --output-on-failure
+```
+
+Repeat with `-A ARM64` in a separate build directory on ARM64. The [two-process test](tests/agent_ipc.cpp) requires an isolated LocalSystem runner. An ordinary account gets a skipped test. The test exchanges payloads up to 4 MiB, wraps the media ring and exercises incorrect peers, an exited agent and connect, read and write deadlines. It launches only another copy of the test executable. The portable ring test also runs on macOS and Linux. The restricted network worker has its own protocol and never receives either console pipe or the mapping.
+
+## Local discovery
+
+The [one-shot browser](core/browse.cpp) refreshes network interfaces every five seconds. It sends a PTR question for `_desktoparc._tcp.local` from an ephemeral port per IPv4 address and IPv6 interface. After one second the [answer reader](core/mdns.cpp) asks for missing service, text or address records and collects replies for another 500 ms. A host needs a matching service pointer and a local target. Subnet matches come first. The list excludes IPv6 link-local addresses without an interface scope. Discovery records are hints. Signaling still requires host identity verification.
+
+The [Swift browser](client/NearbyBrowser.swift) copies the borrowed C event before returning and cancels pending network waits on stop. Three missed rounds remove a host. The [loopback test](tests/nearby.cpp) exercises follow-up requests, cancellation, address selection, the event sequence, and the complete UDP payload for two wake addresses. Actual wake requests validate all saved addresses before sending a packet for each to port 9 on every local broadcast interface. The Apple fixture uses the app’s list model with a scripted source. Physical LAN discovery, host advertisements and hardware wake still need validation.
+
+## Scheduling measurements
+
+The [wait probe](tools/wait_probe.cpp) uses the simulator’s `SessionWake` timeout path. Run `arc-wait-probe baseline` on each machine. On Windows also run `arc-wait-probe timer` and `arc-wait-probe stream`. Each command starts a fresh process. The timer mode requests 1 ms resolution. Stream mode adds the hidden-window timer override and above-normal process and calling-thread priorities, and checks their readback. The process releases its timer request before writing the CSV. All modes leave GPU scheduling alone. Any unsupported setting fails the measurement.
+
+Preserve stdout, stderr, exit status, build hash, OS version, CPU, power plan and background workload per run. Each row gives the request, elapsed time and lateness in microseconds. Report median, p95 and p99 separately for each of the six requested durations. Use identical load and rotate mode order between repetitions. `--smoke` exercises six waits for CTest. A full measurement has 1,000 samples per duration. These samples exclude packet wakeups and do not establish end-to-end performance. Measure capture, encode, packet processing, actual pacing deadlines, decode and display in the live comparison.
+
+## Service boundary
+
+The [worker protocol](core/worker.proto) has a dedicated protobuf schema. The [service dispatcher](core/worker.cpp) accepts a bounded subset of requests on a service-owned connection. It checks worker generation, request order, peer proof and a one-use negotiation number before signing a host fingerprint. The host state machine checks sign-in and input ownership. The dispatcher checks the selected display and outstanding media credit. The [worker test](tests/worker.cpp) runs the contract in process. The test counts signing calls on accepted and rejected requests and checks revocation if the signer fails during renegotiation. The [service bridge](core/worker_bridge.cpp) sends a connection and one-use negotiation permit over a [framed channel](ipc/worker_channel.hpp). A command may occupy at most 65 KiB including its header. The service checks that limit before allocating the body. A pipe timeout, malformed worker command or loss of the worker revokes the generation and releases its sessions before the bridge drops the channel. The next launch uses a new generation. Stale service callbacks cannot authorize a negotiation on a reused connection ID.
+
+The [Windows launcher](ipc/worker_process.cpp) takes the trusted executable path, primary service logon token and expected account SID from the service. It requires a session-zero service identity, rejects administrative, SYSTEM and NetworkService tokens, removes all privileges except directory traversal and applies a write restriction. It constructs a fresh environment and connects two local one-way pipes before launch. The child inherits only the two worker endpoints through the explicit handle list. A single-process job assigned at creation terminates the worker when the service drops its last job handle. The installer still needs to provision the dedicated service account and supply the trusted SID. The service entry point, automatic restart policy and live console integration remain open.
+
+[DirectService](core/direct_service.cpp) owns the listener, TLS keys and sessions for one worker generation. Its default limits allow 64 concurrent connections, including at most 32 awaiting a verified offer. TLS, WebSocket upgrade, identification and the first signed answer each have ten seconds. Writes have a separate ten-second deadline. For each TLS peer the worker can request at most one outstanding read and one write, each up to 16 KiB. IPC waits indefinitely between messages. The first byte starts a five-second deadline for the rest of the frame. Call stop from another thread and join the run thread before destroying the service.
+
+[Transport](core/direct_transport.cpp) runs the WebSocket parser and routes replies to the session that requested them. Each session processes its WebSocket synchronously on its own thread. The worker checks the client proof and the service verifies it independently before signing. An invalid peer or expired handshake closes that connection. A worker protocol violation stops the generation. The [split test](tests/split_direct.cpp) covers concurrent clients, changed pins, rejected proofs, idle peers, large messages and sign-in across a process boundary. In a full macOS or Linux build the [RTC test](tests/split_rtc.cpp) signs in twice through a libdatachannel control channel with a paired client and a software host signer. A third connection requests a host display, negotiates a video track and compares a complete H.264 keyframe at the native video sink with the original fixture.
+
+Only an active session can receive a service-approved media feed. The service signs a track change using its stored DTLS fingerprint and checks the peer answer against the original client fingerprint and pending negotiation number. The wire proof covers the fingerprint. The negotiation number is local to IPC. The client must answer within the configured stage deadline. A changed DTLS identity requires a new connection.
+
+The worker requests an [agent record](core/ring.hpp) in blocks of at most 64 KiB. Only one record up to 4 MiB can be in flight per feed. The service checks the display mask or audio grant before releasing any bytes. The worker passes only a complete record to the consumer and acknowledges the exact size after consumption. A feed with no available data returns immediately. The service owner must provide a nonblocking source of approved records. The [forwarding test](tests/split_media.cpp) signs in four independent viewers. It produces synthetic video at 60 Hz on each of three displays and audio at 100 Hz, with larger pictures every second. Run `split-media-test --measure` for 12 seconds of data. Each reader verifies order, timestamps and every payload byte. The JSON reports per-viewer bytes and elapsed time, delay from the start of the ring write to consumption, delay from schedule to consumption and service clock-probe round trips. Times are in microseconds. The producer and ring reader run on the same thread. The worker runs in a separate process. This excludes capture, console agent scheduling, network transport, decoding and presentation. Windows requires the same isolated runner as the other service tests.
+
+Build the service targets with C++20, OpenSSL 3, protobuf with a matching host `protoc`, Boost.Asio and Beast headers, and nlohmann JSON. Set `ARC_BOOST_HEADERS` to the include directory containing `boost/beast.hpp` if it is outside the prefix. Install the libraries for the runner architecture in the selected CMake prefix.
+
+```powershell
+cmake -S native -B target/service-x64 -A x64 -DARC_SERVICE_ONLY=ON -DCMAKE_PREFIX_PATH="$env:ARC_SERVICE_PREFIX"
+cmake --build target/service-x64 --config Release
+ctest --test-dir target/service-x64 -C Release --output-on-failure
+```
+
+Repeat on ARM64 with `-A ARM64` and a separate build directory. Use an isolated LocalSystem runner with a test binary directory readable by LocalService. The [Windows process test](tests/worker_process.cpp) uses a LocalService test logon and checks job teardown, restricted privileges, denied console resources, unrelated handle and environment exclusion, UDP binding and restart. The [bridge test](tests/worker_bridge.cpp) launches copies of its own test binary. It checks proof validation, sign-in, input, renegotiation, abrupt exit, stale generations and restart. The Windows version uses the launcher and inherited pipes. macOS and Linux use a local socket pair across process replacement and also exercise stalls inside a header and body, a truncated body, an oversized length and a silent signed-in child. Windows tests that require LocalSystem report a skip under other accounts. Skipped tests provide no isolation evidence.
+
+[Generated-input tests](tests/protocol_properties.cpp) exercise binary framing, input reports, ring records, video payloads, RTP and TWCC, direct signaling and broker messages. Run `properties-test SEED ITERATIONS` to replay a series. CTest uses seed 71527 and 2,000 iterations. A separate [libFuzzer target](tests/transport_fuzz.cpp) checks TWCC encode/decode, RTX sequence and payload restoration, duplicate requests and repair limits between fragments and fragmented video against generated reference data. Each input exercises the shared receiver across four frame boundaries, with a mix of original and retransmitted packets, out-of-order delivery and a receiver poll after each packet. In a separate build directory, use Clang with the libFuzzer runtime and add `-DARC_FUZZ=ON` to the CMake configuration. Run the following in that build directory.
+
+```sh
+cmake --build . --target transport-fuzz signals-fuzz discovery-fuzz nearby-test
+mkdir -p corpus signals-corpus discovery-corpus
+./transport-fuzz -runs=100000 -seed=71527 -max_len=4096 corpus
+./signals-fuzz -runs=100000 -seed=71527 -max_len=4096 signals-corpus
+./nearby-test --corpus discovery-corpus
+./discovery-fuzz -runs=100000 -seed=71527 -max_len=9000 discovery-corpus
+```
+
+All three targets use address and undefined behavior sanitizers without network input. [Discovery](tests/discovery_fuzz.cpp) checks record parsing and the size of follow-up queries. The [signaling target](tests/signals_fuzz.cpp) checks direct JSON round trips, broker forwarding, required fields and worker IPC framing, including separation of request and reply tags. It generates protocol objects locally and never uses an identity key.
+
+## Session fixtures
+
+On loopback the direct session test uses a self-signed P-256 device certificate and a TLS WebSocket. The client checks the host public key before the HTTP upgrade. It sends a greeting followed by the signed offer. Both parties check the DTLS fingerprint and sender role on initial exchange and renegotiation. The relay tests exchange signaling in memory to keep their network captures limited to the media and data paths. Both paths use the paired-device challenge over the control channel before exercising input. The test account never invokes an OS account API.
+
+The host state machine and its shared sign-in records run on one owner thread. Access records have an in-memory JSON import and export. The synchronous socket adapter expects its owner to arrange deadlines and cancellation. Integration with the Windows service, worker isolation and durable host account state remain open.
+
+## Fixtures and scope
+
+The historical inputs are inert data captured from DesktopArc `7c00005`. [Wire samples](tests/fixtures/wire.json) exercise the protobuf and JSON contracts. The [identity fixture](tests/fixtures/identity.txt) contains a public key, its fingerprint representations and five historical signatures for a synthetic test identity. The [keyboard trace](tests/fixtures/keyboard.trace) contains 10,000 operations and expected actions. The [controller archive](tests/fixtures/screen-input.tar.xz) contains a replay trace from str0m `6fb25085`. The translated estimator retains the [MIT notice](core/LICENSE-str0m.txt). CTest reads these files directly.
+
+The three `frame.*` fixtures are single 320 × 192 test-pattern frames encoded with FFmpeg using h264_videotoolbox, hevc_videotoolbox and libsvtav1. The AV1 sample omits the leading temporal delimiter. The build and tests need no external encoder.
+
+The trial includes shared pacing and bounded reassembly for H.264, HEVC and AV1. The simulator and the three-display session share the [video sender](core/video_source.cpp) and [receiver](core/video_receiver.cpp). Each receiver binds the negotiated primary stream and optional repair stream to one display. It acknowledges transport padding, restores the original sequence numbers of retransmissions, and groups missing packets into RTCP NACK bitmasks. It withholds dependent frames at startup and after loss, repeating the keyframe request every 500 ms until recovery. Replacing a track discards its pending repairs and decoder state. All displays contribute to one transport feedback log.
+
+The [reordering queue](core/rtp.cpp) indexes RTP marker bits and timestamp changes as packets arrive. A repair updates the boundaries on either side of the gap. This keeps frequent polling from rescanning an incomplete frame. A missing frame marker starts a grace period only when a later frame is available. If packet sequence numbers reveal a gap, the receiver waits for recovery attempts and three round trips after the last request. An intact keyframe can resume decoding after an expired gap preceding that frame. A gap within a frame always prevents delivery. The [H.264 and HEVC assembler](core/video.cpp) appends fragments directly to a private frame buffer and publishes it only after validation. The session fixture sends all three through the shared pacer and tests Opus in both directions. Its direct synthetic run withholds an interior fragment from each display plus the first HEVC repair. It verifies the returned frames byte for byte and checks for shared transport feedback. The same run transfers files exceeding the acknowledgment window and multi-megabyte clipboard contents in both directions. The channel test checks file backpressure, stale unreliable messages, ordered delivery, mid-transfer control traffic and Linux loopback retransmission after a dropped click. The POSIX file store verifies digests with OpenSSL, creates partial files exclusively and publishes without overwriting existing files. The stream relay and file store require platform adapters for Windows. The broker container is a test artifact. Product packaging and signing remain separate.

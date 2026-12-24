@@ -30,6 +30,17 @@ private enum GamepadButton {
     static let touchpad: UInt32 = 1 << 20
 }
 
+protocol GameControllerSession: AnyObject {
+    func gamepadConnected(info: GamepadInfo)
+    func gamepadDisconnected(index: UInt32)
+    func sendGamepad(input: GamepadInput)
+}
+
+@MainActor
+protocol GameControllerTarget: AnyObject {
+    var gameControllerSession: (any GameControllerSession)? { get }
+}
+
 /// Passes the Mac's game controllers to the session window the user worked
 /// in last, design document 11, and plays the host's rumble and light on
 /// them. Controllers keep their index from 0 to 3 while they stay
@@ -42,9 +53,9 @@ final class GameControllers: NSObject {
 
     private var pads: [GameControllerPad] = []
     /// The session that has the controllers.
-    private var session: ClientSession?
+    private var session: (any GameControllerSession)?
     /// The session window whose session gets the controllers.
-    weak var target: SessionWindowController? {
+    weak var target: (any GameControllerTarget)? {
         didSet { update() }
     }
 
@@ -81,7 +92,7 @@ final class GameControllers: NSObject {
 
     /// Plays a game's rumble and light on the controller, when it comes
     /// from the session that has the controllers.
-    func apply(_ feedback: GamepadFeedback, from feedbackSession: ClientSession) {
+    func apply(_ feedback: GamepadFeedback, from feedbackSession: any GameControllerSession) {
         guard feedbackSession === session, let pad = pads.first(where: { $0.index == feedback.index }) else { return }
         pad.rumble?.apply(feedback)
         if let light = feedback.light {

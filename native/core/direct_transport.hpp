@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "worker_channel.hpp"
+#include "session.hpp"
+#include "ring.hpp"
+#include <functional>
+#include <exception>
+#include <vector>
+#include <variant>
+#include <stop_token>
+
+namespace arc::direct {
+// A transport-side session never receives a TLS socket or the host key.
+// The session callback owns synchronous WebSocket operations on its thread.
+class TransportSocket {
+    struct Stream;
+    std::unique_ptr<Stream> stream;
+    explicit TransportSocket(std::unique_ptr<Stream>);
+    friend class Transport;
+    std::vector<desktoparc::v1::ControlMessage> control(const desktoparc::v1::ControlMessage &, bool forward);
+
+  public:
+    ~TransportSocket();
+    std::string_view offer() const;
+    void answer(std::string_view local_sdp);
+    // The service authorizes a track change in its control response.
+    bool offer_pending() const;
+    std::string negotiate(std::string_view local_sdp);
+    std::string receive();
+    void send(std::string_view message);
+    std::vector<desktoparc::v1::ControlMessage> control(const desktoparc::v1::ControlMessage &);
+    bool microphone(std::span<const std::byte> packet);
+    bool input(std::span<const uint8_t> bytes);
+    // The reader signals closure even while the worker is sleeping between
+    // media records. A stop callback may only wake that worker.
+    std::stop_token closed() const;
+    struct Departure {
+        std::string signal;
+    };
+    struct MediaReady {};
+    using Update =
+        std::variant<desktoparc::v1::ControlMessage, desktoparc::v1::ParticipantPointer, Departure, MediaReady>;
+    // Register before sign-in. Callbacks run on the pipe reader. Capture
+    // shared queue state only and never call back into the socket.
+    void on_session_update(std::function<void(Update)> deliver);
+    // Route the synchronous reply through the same sink as other participants'
+    // changes. This preserves service order when a handoff races a reply.
+    void forward_control(const desktoparc::v1::ControlMessage &);
+    bool presence(const desktoparc::v1::PresencePointer &);
+    void on_gamepad_feedback(std::function<void(std::string)> deliver);
+    // A device failure produces a GamepadStatus to send over control.
+    std::optional<desktoparc::v1::ControlMessage> gamepad(std::string_view packet);
+    // Deliver a single complete agent record, acknowledging only after
+    // consumption. An empty read returns false and arms a MediaReady update.
+    bool media(const std::function<void(arc::ipc::Frame)> &consume);
+};
+
+class Transport {
+  public:
+    using Session = std::function<void(TransportSocket &)>;
+    using Failure = std::function<void(std::exception_ptr)>;
+    // Own the worker pipe reader on the calling thread. Each connection
+    // runs independently. Peer errors end one session, pipe errors end all.
+    static void run(arc::ipc::WorkerChannel &, Session, Failure);
+};
+} // namespace arc::direct

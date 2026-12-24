@@ -24,7 +24,11 @@ enum SystemProxy {
     /// The HTTP proxy for `url`, or nil for a direct connection. Proxies
     /// that DesktopArc cannot use are skipped in favor of the next choice.
     static func resolve(for url: URL) async -> String? {
-        let settings = CFNetworkCopySystemProxySettings()!.takeRetainedValue()
+        await resolve(for: url, settings: CFNetworkCopySystemProxySettings()!.takeRetainedValue())
+    }
+
+    /// Resolve against one snapshot, including any PAC script in that snapshot.
+    static func resolve(for url: URL, settings: CFDictionary) async -> String? {
         let choices = Self.choices(CFNetworkCopyProxiesForURL(url as CFURL, settings).takeRetainedValue())
         return await resolve(choices, for: url)
     }

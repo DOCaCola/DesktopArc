@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
 # Runs arc-linksim over emulated network links in a Linux container.
 #
 #   linksim.sh build                       builds the image and the binary
@@ -16,6 +17,8 @@
 # feedback crosses the uplink. Results go to $LINKSIM_RESULTS, and those of
 # compare to a folder per binary name in it.
 #
+# LINKSIM_IMAGE selects the test image. LINKSIM_SENDER and LINKSIM_RECEIVER
+# independently select executables for mixed-version runs.
 # LINKSIM_STR0M names a local checkout of str0m that the build uses in place
 # of the pinned revision, for trying changes to it before they are pushed.
 # LINKSIM_BINARY runs a saved binary in place of the last build, for
@@ -34,152 +37,12 @@ set -euo pipefail
 
 tool_dir="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$tool_dir/../../.." && pwd)"
-image=arc-linksim
+image="${LINKSIM_IMAGE:-arc-linksim}"
 work="${LINKSIM_WORK:-/tmp/arc-linksim}"
 results="${LINKSIM_RESULTS:-$work/results}"
 traces="$work/traces"
 built_binary="$repo/target/linux/release/arc-linksim"
-recorded_traces=(ATT-LTE-driving TMobile-LTE-driving TMobile-UMTS-driving Verizon-LTE-driving Verizon-LTE-short)
-
-# name|one-way delay ms|downlink|uplink|downlink queue|downlink loss|uplink loss|on/off|cross traffic|power save
-# Links are a rate in Mbps, jitter-RATE or jitter-RATE-STALL for a link of
-# that mean rate with Wi-Fi-like delivery and stalls of up to STALL ms (80
-# by default), radio-RATE-STALL for such a link whose radio also stops in
-# both directions at once for half to all of STALL ms every 6 to 10 s, as
-# on a scan or a roam, or a recorded trace. The queue is drop-tail in bytes,
-# or "infinite". The on/off column takes mean on and off times in seconds
-# for random outages of the downlink. Cross traffic "tcp" runs a TCP
-# download over the same downlink during the whole scene. Power save takes
-# SLEEP,BEACON in ms for a receiving radio that sleeps after SLEEP ms
-# without packets, while the access point holds the sender's packets until
-# the next beacon every BEACON ms.
-profiles=(
-  "lan|0|500|500|1000000|0|0||"
-  "wifi|1|40|33|250000|0|0||"
-  "wifi-jitter|1|jitter-40|jitter-33|250000|0|0||"
-  "wifi-stalls|2|jitter-20-400|jitter-20-400|64000|0|0||"
-  "wifi-roam|1|radio-40-1000|radio-33-1000|250000|0|0||"
-  "wifi-ac|1|250|100|1500000|0|0||"
-  "wifi-ac-holds|1|jitter-250-120|jitter-100-120|1500000|0|0||"
-  "wifi-powersave|1|250|100|1500000|0|0|||40,204.8"
-  "wifi-busy|1|jitter-60-120|jitter-33-120|1000000|0|0||tcp"
-  "cable|2|6|1|60000|0.00017|0.0001||"
-  "cable-busy|2|6|1|60000|0.00017|0.0001||tcp"
-  "dsl|5|2|0.256|25000|0.0005|0.00039||"
-  "lte|50|50|10|infinite|0|0||"
-  "3g-good|90|0.85|0.42|infinite|0.00008|0.00014||"
-  "very-bad|500|1|1|infinite|0.1|0.1||"
-  "vpn-uplink|9|8|50|16000|0.005|0||"
-  "vpn-lossy|9|8|50|16000|0.03|0||"
-  "vpn-busy|9|8|50|16000|0.005|0||tcp"
-  "long-240|120|50|50|1500000|0|0||"
-  "capacity-steps|10|steps|50|150000|0|0||"
-  "outages|20|20|20|250000|0|0|10,0.5|"
-  "lte-verizon|20|Verizon-LTE-driving|Verizon-LTE-driving|infinite|0|0||"
-  "lte-verizon-short|20|Verizon-LTE-short|Verizon-LTE-short|infinite|0|0||"
-  "lte-tmobile|20|TMobile-LTE-driving|TMobile-LTE-driving|infinite|0|0||"
-  "lte-att|20|ATT-LTE-driving|ATT-LTE-driving|infinite|0|0||"
-  "umts-tmobile|20|TMobile-UMTS-driving|TMobile-UMTS-driving|infinite|0|0||"
-)
-
-profile_line() {
-  local line
-  for line in "${profiles[@]}"; do
-    [[ "${line%%|*}" == "$1" ]] && { echo "$line"; return; }
-  done
-  echo "unknown profile $1" >&2
-  exit 1
-}
-
-# A trace of a fixed rate: one line per 1500-byte delivery opportunity,
-# over one second, which Mahimahi repeats.
-fixed_trace() {
-  awk -v rate="$1" 'BEGIN { for (ms = 1; ms <= 1000; ms++) { n = int(ms * rate / 12) - int((ms - 1) * rate / 12); for (i = 0; i < n; i++) print ms } }'
-}
-
-# 30 Mbps for 15 s, 5 Mbps for 10 s, 30 Mbps for 10 s, 2 Mbps for 5 s.
-steps_trace() {
-  awk 'BEGIN {
-    split("15 10 10 5", lengths, " "); split("30 5 30 2", rates, " "); start = 0
-    for (s = 1; s <= 4; s++) {
-      for (ms = 1; ms <= lengths[s] * 1000; ms++) {
-        n = int(ms * rates[s] / 12) - int((ms - 1) * rates[s] / 12)
-        for (i = 0; i < n; i++) print start + ms
-      }
-      start += lengths[s] * 1000
-    }
-  }'
-}
-
-# A link of a mean rate in Mbps that delivers in batches after random gaps
-# of 3 ms on average, as Wi-Fi does with frame aggregation, and stalls for
-# 20 ms up to the longest stall after one batch in a thousand, as during a
-# channel scan or contention. Capacity during a stall is lost. The seed
-# picks the gaps, over 60 seconds that Mahimahi repeats.
-jitter_trace() {
-  awk -v rate="$1" -v longest="$2" -v seed="$3" -v radio_stall="${4:-0}" -v radio_seed="${5:-0}" 'BEGIN {
-    # Stops of the whole radio, from a seed that both directions share.
-    srand(radio_seed); stops = 0
-    for (at = 6000 + 4000 * rand(); radio_stall > 0 && at < 60000; at += 6000 + 4000 * rand()) {
-      stops++; stop_at[stops] = at; stop_for[stops] = radio_stall * (0.5 + 0.5 * rand())
-    }
-    srand(seed); t = 0; carry = 0; next_stop = 1
-    while (t < 60000) {
-      gap = -3 * log(1 - rand())
-      carry += gap * rate / 12
-      t += gap
-      if (rand() < 0.001) t += 20 + (longest - 20) * rand()
-      if (next_stop <= stops && t >= stop_at[next_stop]) t += stop_for[next_stop++]
-      n = int(carry); carry -= n
-      for (i = 0; i < n; i++) print int(t) + 1
-    }
-  }'
-}
-
-# Writes a trace from standard input under its name, through a temporary
-# file, so runs in parallel lanes never read a half-written trace.
-save_trace() {
-  local temporary
-  temporary="$(mktemp "$traces/partial.XXXXXX")"
-  cat > "$temporary"
-  mv "$temporary" "$traces/$1"
-}
-
-trace_file() {
-  local link="$1" direction="$2" seed="$3"
-  case "$link" in
-    steps) steps_trace | save_trace "steps.$direction"; echo "steps.$direction" ;;
-    jitter-*)
-      # The uplink gets other gaps than the downlink.
-      local stream=1 rate stall
-      [[ "$direction" == up ]] && stream=2
-      IFS=- read -r _ rate stall <<< "$link"
-      jitter_trace "$rate" "${stall:-80}" "$((seed * 2 + stream))" | save_trace "$link-$seed.$direction"
-      echo "$link-$seed.$direction"
-      ;;
-    radio-*)
-      # Both directions stop together, and only the gaps between batches differ.
-      local stream=1 rate stall
-      [[ "$direction" == up ]] && stream=2
-      IFS=- read -r _ rate stall <<< "$link"
-      jitter_trace "$rate" 80 "$((seed * 2 + stream))" "$stall" "$seed" | save_trace "$link-$seed.$direction"
-      echo "$link-$seed.$direction"
-      ;;
-    [0-9]*) fixed_trace "$link" | save_trace "fixed-$link.$direction"; echo "fixed-$link.$direction" ;;
-    *) echo "$link.$direction" ;;
-  esac
-}
-
-fetch_traces() {
-  mkdir -p "$traces"
-  local name direction
-  for name in "${recorded_traces[@]}"; do
-    for direction in up down; do
-      [[ -s "$traces/$name.$direction" ]] && continue
-      curl -sSf -o "$traces/$name.$direction" "https://raw.githubusercontent.com/ravinet/mahimahi/master/traces/$name.$direction"
-    done
-  done
-}
+source "$repo/native/tools/profiles.sh"
 
 build() {
   docker build -q -t "$image" -f "$tool_dir/Dockerfile" "$tool_dir" > /dev/null
@@ -200,8 +63,9 @@ build() {
 run_profile() {
   local name="$1" scene="${2:-standard}" seed="${3:-1}"
   IFS='|' read -r _ delay down up queue down_loss up_loss onoff cross power_save <<< "$(profile_line "$name")"
-  fetch_traces
-  mkdir -p "$results"
+  [[ "$seed" =~ ^[0-9]+$ && "$scene" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+  mkdir -p "$traces" "$results"
+  case "$down" in *-driving|*-short) fetch_traces ;; esac
   local down_trace up_trace
   down_trace="$(trace_file "$down" down "$seed")"
   up_trace="$(trace_file "$up" up "$seed")"
@@ -214,6 +78,10 @@ run_profile() {
   [[ "$queue" != infinite ]] && chain+=(--downlink-queue=droptail "--downlink-queue-args=bytes=$queue")
   local run="$name-$scene-$seed"
   local binary="${LINKSIM_BINARY:-$built_binary}"
+  local sender="${LINKSIM_SENDER:-$binary}" receiver="${LINKSIM_RECEIVER:-$binary}"
+  [[ -x "$sender" && -x "$receiver" ]] || { echo "missing endpoint executable" >&2; return 1; }
+  local network=()
+  if [[ -n "${LINKSIM_NETWORK:-}" ]]; then network=(--network "$LINKSIM_NETWORK"); fi
   chain+=("--downlink-log=/results/$run.downlink.log" "--uplink-log=/results/$run.uplink.log")
   # The TCP download's server runs next to the sender, and its client next
   # to the receiver, until the receiver is done.
@@ -230,7 +98,7 @@ run_profile() {
     power_save_start="iptables -A OUTPUT -p udp -j NFQUEUE --queue-num 0 --queue-bypass
       arc-linksim powersave --sleep-ms ${power_save%,*} --beacon-ms ${power_save#*,} > /results/$run.powersave.log 2>&1 &"
   fi
-  docker run --rm --privileged -v "$binary:/usr/local/bin/arc-linksim:ro" -v "$traces:/traces:ro" -v "$results:/results" \
+  docker run --rm --privileged ${network[@]+"${network[@]}"} -v "$sender:/usr/local/bin/arc-linksim:ro" -v "$receiver:/usr/local/bin/arc-receiver:ro" -v "$traces:/traces:ro" -v "$results:/results" \
     -e ARC_LINKSIM_LOG="${ARC_LINKSIM_LOG:-info,str0m::bwe=debug}" "$image" bash -c "
       set -e
       sysctl -q -w net.ipv4.ip_forward=1
@@ -240,10 +108,11 @@ run_profile() {
       grep Udp: /proc/net/snmp > /results/$run.udp-send.before
       $cross_server
       $power_save_start
-      arc-linksim send --listen 0.0.0.0:7000 --scene $scene --seed $seed > /results/$run.send.log 2>&1 &
+      timeout 130 arc-linksim send --listen 0.0.0.0:7000 --scene $scene --seed $seed > /results/$run.send.log 2>&1 &
       sender=\$!
-      runuser -u linksim -- ${chain[*]} -- sh -c \"$cross_start grep Udp: /proc/net/snmp > /results/$run.udp-receive.before; arc-linksim receive --connect \$address:7000 --profile $name --out /results/$run.json 2> /results/$run.receive.log; $cross_stop grep Udp: /proc/net/snmp > /results/$run.udp-receive.after; cat /proc/net/dev > /results/$run.dev-receive.after\"
+      timeout 125 runuser -u linksim -- ${chain[*]} -- sh -ec \"$cross_start grep Udp: /proc/net/snmp > /results/$run.udp-receive.before; arc-receiver receive --connect \$address:7000 --profile $name --out /results/$run.json 2> /results/$run.receive.log; $cross_stop grep Udp: /proc/net/snmp > /results/$run.udp-receive.after; cat /proc/net/dev > /results/$run.dev-receive.after\"
       wait \$sender
+      test -s /results/$run.json
       grep Udp: /proc/net/snmp > /results/$run.udp-send.after
       cat /proc/net/dev > /results/$run.dev-send.after
     "

@@ -61,3 +61,24 @@ struct CursorShape: Sendable {
         return inversionMask[y * bytesPerRow + x / 8] & (0x80 >> (x % 8)) != 0
     }
 }
+
+/// The host can reuse the last 64 shapes on this connection by hash.
+/// Only a fresh copy of the pixels moves a shape to the end of the list.
+struct CursorShapeCache {
+    private var shapes: [UInt64: CursorShape] = [:]
+    private var order: [UInt64] = []
+
+    var hashes: [UInt64] { order }
+
+    subscript(hash: UInt64) -> CursorShape? { shapes[hash] }
+
+    mutating func insert(_ shape: CursorShape) -> UInt64? {
+        order.removeAll { $0 == shape.hash }
+        order.append(shape.hash)
+        shapes[shape.hash] = shape
+        guard order.count > 64 else { return nil }
+        let evicted = order.removeFirst()
+        shapes[evicted] = nil
+        return evicted
+    }
+}

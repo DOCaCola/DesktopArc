@@ -1,0 +1,44 @@
+--- a/usrsctplib/netinet/sctp_ss_functions.c
++++ b/usrsctplib/netinet/sctp_ss_functions.c
+@@ -231,9 +231,12 @@
+ 
+ 	asoc->ss_data.last_out_stream = strq;
+ 	if (asoc->idata_supported == 0) {
+ 		sp = TAILQ_FIRST(&strq->outqueue);
+-		if ((sp != NULL) && (sp->some_taken == 1)) {
++		/* The scheduler runs before the completed message is removed.
++		 * Only an unfinished fragmented DATA message owns the stream.
++		 */
++		if ((sp != NULL) && sp->some_taken && !sp->put_last_out) {
+ 			asoc->ss_data.locked_on_sending = strq;
+ 		} else {
+ 			asoc->ss_data.locked_on_sending = NULL;
+ 		}
+@@ -730,9 +733,12 @@
+ 	SCTP_TCB_LOCK_ASSERT(stcb);
+ 
+ 	if (asoc->idata_supported == 0) {
+ 		sp = TAILQ_FIRST(&strq->outqueue);
+-		if ((sp != NULL) && (sp->some_taken == 1)) {
++		/* The scheduler runs before the completed message is removed.
++		 * Only an unfinished fragmented DATA message owns the stream.
++		 */
++		if ((sp != NULL) && sp->some_taken && !sp->put_last_out) {
+ 			asoc->ss_data.locked_on_sending = strq;
+ 		} else {
+ 			asoc->ss_data.locked_on_sending = NULL;
+ 		}
+@@ -925,9 +931,12 @@
+ 	KASSERT(strq != NULL, ("strq is NULL"));
+ 	asoc->ss_data.last_out_stream = strq;
+ 	if (asoc->idata_supported == 0) {
+ 		sp = TAILQ_FIRST(&strq->outqueue);
+-		if ((sp != NULL) && (sp->some_taken == 1)) {
++		/* The scheduler runs before the completed message is removed.
++		 * Only an unfinished fragmented DATA message owns the stream.
++		 */
++		if ((sp != NULL) && sp->some_taken && !sp->put_last_out) {
+ 			asoc->ss_data.locked_on_sending = strq;
+ 		} else {
+ 			asoc->ss_data.locked_on_sending = NULL;
+ 		}

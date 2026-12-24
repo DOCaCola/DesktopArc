@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "media.hpp"
+#include "session_status.hpp"
+#include "session_wake.hpp"
+#include "video_receiver.hpp"
+
+namespace arc::client {
+// Display status and the signed offer arrive on independent channels.
+// Apply both on the session worker. RTC callbacks only enqueue datagrams.
+class MediaTracks {
+    struct Inbox;
+    struct Display;
+    struct Sound;
+    std::unique_ptr<Sound> sound;
+    bool blocked = false;
+    void resume_writes();
+    void poll_audio();
+    EncodedSink &media;
+    std::shared_ptr<SessionWake> session;
+    std::shared_ptr<Inbox> inbox;
+    rtp::ArrivalLog arrivals;
+    std::map<std::string, std::unique_ptr<Display>> displays;
+    std::bitset<max_displays> paused;
+    rtp::Time next_report{};
+    uint64_t frames = 0, overruns = 0;
+    void send_feedback(Display &, rtc::binary packet);
+    void bind(Display &, const rtc::Description::Media &, std::shared_ptr<rtc::Track>);
+
+  public:
+    Reception reception;
+    Clock::time_point last_media{};
+    MediaTracks(EncodedSink &media, rtc::PeerConnection &connection, std::shared_ptr<SessionWake> wake);
+    ~MediaTracks();
+    MediaTracks(const MediaTracks &) = delete;
+    MediaTracks &operator=(const MediaTracks &) = delete;
+    uint64_t queue_overruns() const { return overruns; }
+    uint64_t delivered() const { return frames; }
+    void update(const desktoparc::v1::DisplayStatus &status);
+    // Called on the signaling thread between installing the signed offer
+    // and generating the answer. Publish the exact routes to the worker.
+    void negotiate(rtc::Description offer);
+    rtp::Time poll();
+    bool microphone_ready() const;
+    void service_microphone(bool enabled);
+    void send_microphone(std::span<const uint8_t> packet);
+    void pause(uint32_t display, bool value);
+    void request_keyframe(uint32_t display);
+};
+} // namespace arc::client

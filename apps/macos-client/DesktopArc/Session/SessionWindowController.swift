@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import AppKit
-import arc_clientFFI
 import AVFoundation
 import os
 import SwiftUI
@@ -116,12 +115,6 @@ final class SessionMenuState {
     }
 }
 
-/// A sign-in the window started without the sign-in sheet.
-private enum AutomaticSignIn {
-    case pairedDevice
-    case savedPassword
-}
-
 /// A message over the video that leaves all mouse events to the video.
 final class OverlayView: NSVisualEffectView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -221,7 +214,7 @@ extension LockKeyState {
 /// signs in, and shows one host display at a time.
 @MainActor
 final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation,
-    NSMenuDelegate, VideoWindowController
+    NSMenuDelegate, VideoWindowController, GameControllerTarget, SharingTarget
 {
     /// Where a connection attempt goes.
     private enum Route: Equatable {
@@ -236,8 +229,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private static let logger = Logger(subsystem: "org.desktoparc.client", category: "session")
     /// The host streams up to four displays to a session.
     static let maxDisplays = 4
-    /// The host sends a shape's pixels once on a connection, so the session keeps the last 64 shapes.
-    private static let cursorCacheSize = 64
 
     var onClose: (() -> Void)?
     /// Called when `activity` changes.
@@ -287,7 +278,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var congestedSeconds = 0
     private let displayPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let sendKeysToolbarMenu = NSMenu(title: "Send Keys")
-    private var session: ClientSession?
+    private var session: StreamSession?
+    fileprivate weak var sessionEvents: SessionEvents?
     private var clipboard: ClipboardSharing?
     private let fileTransfers: FileTransferList
     private let gameControllers: GameControllers
@@ -299,7 +291,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var speakers = SpeakerLayout.stereo
     private var signInSheet: NSWindow?
     private var signInModel: SignInModel?
-    private var automaticSignIn: AutomaticSignIn?
     /// The sign-in methods the host's hello offers.
     private var signInOptions: [SignInOption] = []
     /// Keeps the Mac's display awake while video runs.
@@ -334,10 +325,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var displayWindows: [DisplayWindowController] = []
     /// The banner that counts down to the end the host announced, and its countdown.
     private var endWarning: (banner: OverlayView, countdown: Task<Void, Never>)?
-    /// Host cursor shapes by hash.
-    private var cursorShapes: [UInt64: CursorShape] = [:]
-    /// Hashes of the cached shapes, oldest first, in the order the host sent their pixels.
-    private var cursorHashes: [UInt64] = []
+    private var cursorShapes = CursorShapeCache()
 
     init(
         computer: Computer,
@@ -520,56 +508,58 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         virtualDisplays = []
         hostAppSetsResolution = false
         stopClipboard()
-        let keyPath: String
-        do {
-            keyPath = try DeviceIdentity.keyPath()
-        } catch {
-            showStatus(error.localizedDescription)
-            return
-        }
-        let host: String
+        let destination: StreamSession.Destination
         switch route {
-        case .address(let address):
-            host = address
-        case .account:
-            guard account.account != nil else {
-                showStatus("This Mac is no longer signed in to the account that lists \(computer.name).")
+        case .address(let host):
+            do {
+                destination = .direct(host: host, port: computer.port, fingerprint: computer.pinnedFingerprint,
+                                      keyPath: try DeviceIdentity.keyPath())
+            } catch {
+                showStatus(error.localizedDescription)
+                reconnectButton.isHidden = false
                 return
             }
-            host = computer.name
+        case .account(let deviceID):
+            guard let connection = account.account, let host = account.hosts.first(where: { $0.deviceId == deviceID }) else {
+                showStatus("The account no longer lists \(computer.name).")
+                reconnectButton.isHidden = false
+                return
+            }
+            // A stored pin always takes precedence over a fresh directory listing.
+            destination = .brokered(account: connection, deviceID: deviceID,
+                                    fingerprint: computer.pinnedFingerprint ?? host.fingerprint)
         }
         speakers = SessionAudio.speakers()
-        let config = ClientConfig(
-            host: host,
-            port: computer.port,
-            keyPath: keyPath,
-            deviceName: Host.current().localizedName ?? "Mac",
-            pinnedFingerprint: computer.pinnedFingerprint,
-            codec: Self.codec(menuState.stream.codec ?? .automatic).preference,
-            colorFormat: (menuState.stream.colorFormat ?? .yuv420).format,
-            decoders: DecoderFormats.supported,
-            speakers: speakers,
-            clipboard: menuState.clipboard.options,
-            files: menuState.fileTransfer.options,
-            startObserving: menuState.isObserving,
-            screens: Self.clientScreens(first: window?.screen ?? NSScreen.main)
-        )
         let hostClipboard = HostClipboard()
         let transfers = SessionTransfers(computerName: computer.name, list: fileTransfers)
         transfers.onUpdate = { [weak self] item, update in
             self?.showFileTransfer(item, update)
         }
         let events = SessionEvents(controller: self, decoders: decoders, hostClipboard: hostClipboard, transfers: transfers)
-        let session = switch route {
-        case .address:
-            ClientSession.connect(config: config, delegate: events)
-        case .account(let deviceID):
-            ClientSession.connectBrokered(config: config, account: account.account!, hostDeviceId: deviceID, delegate: events)
+        let session: StreamSession
+        do {
+            session = try StreamSession(
+                deviceName: Host.current().localizedName ?? "Mac",
+                codec: Self.codec(menuState.stream.codec ?? .automatic).preference,
+                colorFormat: (menuState.stream.colorFormat ?? .yuv420).format,
+                decoders: DecoderFormats.supported, speakers: speakers,
+                screens: Self.clientScreens(first: window?.screen ?? NSScreen.main),
+                sharing: events, authentication: .interactive, chooseDisplays: true,
+                onState: events.onState
+            )
+        } catch {
+            showStatus("The session could not be initialized. \(error.localizedDescription)")
+            reconnectButton.isHidden = false
+            return
         }
-        Self.logger.notice("Session \(session.id()) connecting")
+        Self.logger.notice("Session \(session.id) connecting")
+        sessionEvents = events
+        session.setClipboardOptions(options: menuState.clipboard.options)
+        session.setFileOptions(options: menuState.fileTransfer.options)
+        if menuState.isObserving { session.setObserving(observing: true) }
         // The decoders live as long as this controller, which removes the
         // sink before it lets go of the session.
-        arc_client_set_video_sink(session.id(), receiveAccessUnit, Unmanaged.passUnretained(decoders).toOpaque())
+        arc_client_set_video_sink(session.id, receiveAccessUnit, Unmanaged.passUnretained(decoders).toOpaque())
         self.session = session
         activity = .connecting
         transfers.session = session
@@ -590,6 +580,14 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         applyVideoSettings()
         session.setAudioSettings(settings: menuState.sound.audioSettings)
         applyMicrophone()
+        // The session worker delivers .closed once, after detaching the sink.
+        Task {
+            do {
+                try await session.run(destination)
+            } catch {
+                Self.logger.error("Session \(session.id) ended with \(String(describing: error), privacy: .private)")
+            }
+        }
     }
 
     /// A saved computer that also advertises on the local network keeps its
@@ -603,7 +601,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         Self.logger.notice("Trying the address the host advertises on the local network")
         // The failed session sends no more frames.
-        arc_client_set_video_sink(session.id(), nil, nil)
+        arc_client_set_video_sink(session.id, nil, nil)
         connect(.address(advertised))
         return true
     }
@@ -616,7 +614,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         Self.logger.notice("Connecting through the account")
         // The failed session sends no more frames.
-        arc_client_set_video_sink(session.id(), nil, nil)
+        arc_client_set_video_sink(session.id, nil, nil)
         connect(.account(deviceID: host.deviceId))
         return true
     }
@@ -637,7 +635,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func connectWhileWaking() -> Bool {
         guard let session, let wakeDeadline, ContinuousClock.now < wakeDeadline else { return false }
         // The failed session sends no more frames.
-        arc_client_set_video_sink(session.id(), nil, nil)
+        arc_client_set_video_sink(session.id, nil, nil)
         wakeRetry = Task { [weak self] in
             do {
                 try await Task.sleep(for: Self.wakeRetryDelay)
@@ -652,8 +650,50 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     // MARK: - Session events
 
-    fileprivate func apply(_ state: SessionState) {
+    fileprivate func apply(_ state: StreamEvent) {
         switch state {
+        case .compareHostKey(let key):
+            confirmHost(key)
+        case .audioEndpoints(let endpoints, let cable):
+            showHostAudioEndpoints(endpoints, microphoneCable: cable)
+        case .inputOwnership(let granted):
+            showInputOwnership(granted)
+        case .gamepadStatus(let index, let attached, let emulated, let message):
+            showGamepadStatus(index: index, attached: attached, emulated: emulated, message: message)
+        case .gamepadFeedback(let feedback):
+            applyGamepadFeedback(feedback)
+        case .lockKeys(let keys):
+            showLockKeys(keys)
+        case .captureHint(let hint):
+            applyCaptureHint(hint)
+        case .microphoneSending(let sending):
+            showMicrophoneSending(sending)
+        case .microphoneUnavailable(let message):
+            showMicrophoneUnavailable(message)
+        case .participants(let people):
+            showParticipants(people)
+        case .partnerPointer(let pointer):
+            showPartnerPointer(pointer)
+        case .cursor(let image):
+            addCursorShape(image)
+        case .cursorHash(let hash):
+            showCachedCursorShape(hash: hash)
+        case .cursorPosition(let position):
+            setCursorPosition(position)
+        case .hostLog(let name, let size, let text):
+            saveHostLog(name: name, size: size, text: text)
+        case .endWarning(let reason, let secondsLeft, let withdrawn):
+            showSessionEndWarning(reason, secondsLeft: secondsLeft, withdrawn: withdrawn)
+        case .statistics(let stats):
+            showStatistics(stats)
+        case .interrupted(let silent):
+            showConnectionInterrupted(silent)
+        case .hostError(let message):
+            showMessage(message)
+        case .consoleSignInResult(let signedIn, let message):
+            showConsoleSignInResult(signedIn: signedIn, message: message)
+        case .sharing:
+            preconditionFailure("Clipboard and file events must be delivered on the session worker")
         case .connecting:
             Self.logger.notice("Connecting")
             showStatus(connectingStatus)
@@ -661,7 +701,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             Self.logger.notice("Host answered, awaiting sign-in")
             awaitSignIn(host: host, options: options)
         case .signInFailed(let failure, let message, let retryAfterSeconds):
-            Self.logger.notice("Sign-in failed, \(String(describing: failure), privacy: .public): \(message, privacy: .public)")
+            Self.logger.notice("Sign-in failed, \(String(describing: failure), privacy: .public): \(message, privacy: .private)")
             if failure == .notPaired {
                 // The host no longer knows this Mac as a paired device.
                 computer.isPaired = false
@@ -672,7 +712,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 signInModel.isSigningIn = false
                 signInModel.isAwaitingAnswer = false
             } else {
-                automaticSignIn = nil
                 presentSignIn(message: text)
             }
         case .awaitingApproval:
@@ -687,7 +726,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             if let signInModel, menuState.isSaved, !signInModel.isAsking {
                 storePassword(from: signInModel)
             }
-            automaticSignIn = nil
             wakeDeadline = nil
             dismissSignIn()
             computer.lastConnected = .now
@@ -723,7 +761,13 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                     reason: "Showing a remote session"
                 )
             }
+            let previousDisplays = streamedDisplays
             streamedDisplays = displays.map(\.display)
+            if isVideoPaused {
+                for display in streamedDisplays where !previousDisplays.contains(display) {
+                    session?.setVideoPaused(display: display, paused: true)
+                }
+            }
             streamFormats = Dictionary(uniqueKeysWithValues: displays.map { ($0.display, Self.formatTitle($0)) })
             placeDisplays(count: displays.count)
             updateSessionAudio()
@@ -752,7 +796,14 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 selectDisplays(menuState.allMonitorIndexes)
             }
         case .reconnecting(let attempt, let reason):
-            Self.logger.notice("Reconnecting, attempt \(attempt): \(reason, privacy: .public)")
+            Self.logger.notice("Reconnecting, attempt \(attempt): \(reason, privacy: .private)")
+            for hash in cursorShapes.hashes {
+                for view in arrangementView.videoViews {
+                    view.forgetCursor(hash: hash)
+                }
+            }
+            cursorShapes = CursorShapeCache()
+            showCursorShape(nil)
             activity = .reconnecting
             // The last frame stays visible under the message. The core
             // resets the host's input when it reconnects.
@@ -762,8 +813,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
                 view.session = nil
             }
             showStatus("Reconnecting to \(computer.name)…")
-        case .closed(let end, let reason):
-            Self.logger.notice("Closed: \(reason, privacy: .public)")
+        case .closed(let end, let error):
+            sessionEvents = nil
+            let reason = error ?? ""
+            Self.logger.notice("Closed: \(reason, privacy: .private)")
             // A retry on another route below marks the window as connecting again.
             activity = nil
             if end == .hostUnreachable, connectToAdvertisedAddress() || connectThroughAccount() || connectWhileWaking() {
@@ -784,7 +837,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             menuState.showsVirtualDisplay = false
             updateStatisticsOverlay()
             menuState.monitors = []
+            pendingPause?.cancel()
+            pendingPause = nil
             isVideoPaused = false
+            streamedDisplays = []
             endDisplaySleepActivity()
             stopClipboard()
             menuState.isMicrophoneSending = false
@@ -1006,14 +1062,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     fileprivate func saveHostLog(name: String, size: UInt64, text: String) {
         guard let hostLogFolder else { return }
-        // The name comes from the host, so it may only name a file in the folder.
-        let fileName = URL(fileURLWithPath: name).lastPathComponent
         do {
-            try text.write(to: hostLogFolder.appending(path: fileName), atomically: true, encoding: .utf8)
+            try HostLogExport.save(name: name, text: text, in: hostLogFolder)
             let part = UInt64(text.utf8.count) < size ? "the end of " : ""
-            showMessage("Saved \(part)\(fileName) from \(computer.name).")
+            showMessage("Saved \(part)\(name) from \(computer.name).")
         } catch {
-            showMessage("\(fileName) was not saved: \(error.localizedDescription)")
+            showMessage("\(name) was not saved: \(error.localizedDescription)")
         }
     }
 
@@ -1093,7 +1147,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             stopSessionAudio()
             return
         }
-        let audio = sessionAudio ?? SessionAudio(sessionID: session.id(), role: role, speakers: speakers)
+        let audio = sessionAudio ?? SessionAudio(sessionID: session.id, role: role, speakers: speakers)
         audio.setRole(role)
         audio.setVolume(menuState.sound.volume, muted: menuState.sound.isMuted)
         sessionAudio = audio
@@ -1156,8 +1210,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         displaySleepActivity = nil
     }
 
-    fileprivate func showMessage(_ message: String) {
-        Self.logger.notice("Message: \(message, privacy: .public)")
+    func showMessage(_ message: String) {
+        Self.logger.notice("Message: \(message, privacy: .private)")
         let label = NSTextField(wrappingLabelWithString: message)
         label.font = .systemFont(ofSize: NSFont.systemFontSize)
         let banner = addBanner(with: label)
@@ -1175,7 +1229,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// The session that gets the Mac's game controllers while this window
     /// is the last session window the user worked in, nil while the
     /// computer's settings keep them on the Mac.
-    var gameControllerSession: ClientSession? {
+    var gameControllerSession: (any GameControllerSession)? {
         let keyboard = menuState.keyboard ?? computer.keyboard
         return keyboard?.sendsGameControllers == false ? nil : session
     }
@@ -1198,12 +1252,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// shape in the cache make it the newest, as the host counts it.
     fileprivate func addCursorShape(_ shape: CursorShape) {
         Self.logger.debug("Host cursor shape \(shape.hash, format: .hex) arrived, \(shape.width)×\(shape.height) pixels")
-        cursorHashes.removeAll { $0 == shape.hash }
-        cursorHashes.append(shape.hash)
-        cursorShapes[shape.hash] = shape
-        if cursorHashes.count > Self.cursorCacheSize {
-            let evicted = cursorHashes.removeFirst()
-            cursorShapes[evicted] = nil
+        if let evicted = cursorShapes.insert(shape) {
             for view in arrangementView.videoViews {
                 view.forgetCursor(hash: evicted)
             }
@@ -1380,7 +1429,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         if let route = statistics.route {
             var line = "\(route.localAddress) to \(route.remoteAddress) over \(route.protocol)"
             if let relay = route.relay {
-                line += " through \(relay.server) over \(relay.protocol)"
+                line += relay.server.isEmpty ? " through a relay" : " through \(relay.server) over \(relay.protocol)"
             }
             lines.append(line)
         }
@@ -1523,7 +1572,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
-    fileprivate func placeHostClipboard(_ offer: HostOffer) {
+    func placeHostClipboard(_ offer: HostOffer) {
         clipboard?.place(offer)
     }
 
@@ -1533,7 +1582,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Shows a clipboard transfer with an image or a large size in a banner,
     /// which stays for a moment after the transfer finished. A newer
     /// transfer takes over the banner while it shows.
-    fileprivate func showClipboardTransfer(direction: TransferDirection, sequence: UInt64, update: ClipboardTransferUpdate) {
+    func showClipboardTransfer(direction: TransferDirection, sequence: UInt64, update: ClipboardTransferUpdate) {
         let shown = clipboardBanner.flatMap { $0.direction == direction && $0.sequence == sequence ? $0 : nil }
         switch update {
         case .progress(let mimes, let bytes, let totalBytes):
@@ -1561,11 +1610,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         return finished ? "\(content.capitalized) copied \(place)" : "Copying \(content) \(place)…"
     }
 
-    fileprivate func placeHostFiles(of offer: HostOffer, list: HostFileList) {
+    func placeHostFiles(of offer: HostOffer, list: HostFileList) {
         clipboard?.placeFiles(of: offer, list: list)
     }
 
-    fileprivate func hostPastes(sequence: UInt64, mimes: [String]) {
+    func hostPastes(sequence: UInt64, mimes: [String]) {
         clipboard?.hostPastes(sequence: sequence, mimes: mimes)
     }
 
@@ -1574,14 +1623,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         session?.sendFocusCapsLock(capsLock: NSEvent.modifierFlags.contains(.capsLock))
     }
 
-    /// Paired Macs sign in without a password, and saved computers with the
-    /// password from the keychain. Otherwise the user compares the
-    /// fingerprint of a new host before entering a password, because signing
-    /// in accepts the host and pins its key.
+    /// A first-use comparison has already completed before this event.
+    /// Save a new pin only when sign-in succeeds.
     private func awaitSignIn(host: HostIdentity, options: [SignInOption]) {
         signInOptions = options
-        computer.pinnedFingerprint = host.fingerprint
-        computer.hostID = host.shortId
+        computer.pinnedFingerprint = host.key.fingerprint
+        computer.hostID = host.key.shortId
         computer.platform = Platform(host.platform)
         if !menuState.isSaved {
             // A computer reached by an address takes the name the host gives itself.
@@ -1597,11 +1644,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menuState.sendKeys = sendKeysMenu(host: host.platform)
         fillSendKeysMenu()
         if computer.isPaired, options.contains(.pairedDevice) {
-            automaticSignIn = .pairedDevice
             showStatus("Signing in…")
-            session?.signInPairedDevice()
-        } else if host.firstUse {
-            confirmHost(host)
+            if session?.signInPairedDevice() != true {
+                presentSignIn(message: "The paired sign-in request could not be sent.")
+            }
         } else if menuState.isSaved, options.contains(.hostAccount), !computer.userName.isEmpty {
             signInWithSavedPassword()
         } else {
@@ -1621,9 +1667,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             presentSignIn(message: nil)
             return
         }
-        automaticSignIn = .savedPassword
         showStatus("Signing in…")
-        session?.signIn(userName: computer.userName, password: password, pairDevice: false)
+        if session?.signIn(userName: computer.userName, password: password, pairDevice: false) != true {
+            presentSignIn(message: "The saved sign-in request could not be sent.")
+        }
     }
 
     /// Saves the password of a successful sign-in, or deletes the saved one
@@ -1649,22 +1696,25 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
-    private func confirmHost(_ host: HostIdentity) {
-        guard let window else { return }
+    private func confirmHost(_ key: HostKey) {
+        guard let window, let session else { return }
         let alert = NSAlert()
-        alert.messageText = "Verify \(host.name)"
+        alert.messageText = "Verify \(computer.name)"
         alert.informativeText = """
             This is the first connection to this computer. Continue only if this fingerprint matches the one the host shows:
 
-            \(host.fingerprintDisplay)
+            \(key.fingerprintDisplay)
             """
         alert.addButton(withTitle: "Continue")
         alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: window) { [weak self] response in
+        alert.beginSheetModal(for: window) { [weak self, weak session] response in
+            guard let self, let session, self.session === session else { return }
             if response == .alertFirstButtonReturn {
-                self?.presentSignIn(message: nil)
+                if !session.confirmHostKey(key) {
+                    showStatus("The host verification request expired.")
+                }
             } else {
-                self?.close()
+                close()
             }
         }
     }
@@ -1695,22 +1745,29 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     private func signIn() {
         guard let signInModel, let session else { return }
+        guard session.signIn(userName: signInModel.userName, password: signInModel.password,
+                             pairDevice: signInModel.pairDevice) else {
+            signInModel.message = signInModel.message ?? "The host is not ready for a sign-in attempt."
+            return
+        }
         signInModel.isSigningIn = true
         signInModel.isAsking = false
         signInModel.message = nil
         computer.userName = signInModel.userName
         computer.isPaired = signInModel.pairDevice
-        session.signIn(userName: signInModel.userName, password: signInModel.password, pairDevice: signInModel.pairDevice)
     }
 
     /// Asks the person signed in at the host to allow the session, in the
     /// name of this Mac's user. The host may allow watching only.
     private func askToShareScreen() {
         guard let signInModel, let session else { return }
+        guard session.signInAttended(requesterName: NSFullUserName(), control: !signInModel.asksViewOnly) else {
+            signInModel.message = signInModel.message ?? "The host is not ready for an approval request."
+            return
+        }
         signInModel.isSigningIn = true
         signInModel.isAsking = true
         signInModel.message = nil
-        session.signInAttended(requesterName: NSFullUserName(), control: !signInModel.asksViewOnly)
     }
 
     private func dismissSignIn() {
@@ -1763,12 +1820,27 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private static let virtualDisplayTag = -2
 
     /// Streams these host monitors, each in its own part of the window.
-    func selectDisplays(_ monitorIndexes: [UInt32]) {
+    @discardableResult
+    private func selectDisplays(_ monitorIndexes: [UInt32]) -> Bool {
+        guard let first = monitorIndexes.first,
+              session?.requestHostDisplays(monitorIndexes: monitorIndexes) == true else {
+            displayRequestFailed()
+            return false
+        }
         menuState.shownMonitors = monitorIndexes
         menuState.showsVirtualDisplay = false
         virtualDisplays = []
-        displayPopUp.selectItem(withTag: monitorIndexes.count > 1 ? Self.allDisplaysTag : Int(monitorIndexes[0]))
-        session?.requestHostDisplays(monitorIndexes: monitorIndexes)
+        displayPopUp.selectItem(withTag: monitorIndexes.count > 1 ? Self.allDisplaysTag : Int(first))
+        return true
+    }
+
+    private func displayRequestFailed() {
+        let message = "The selected displays are unavailable. Choose a different display in the Session menu."
+        if menuState.isStreaming {
+            showMessage(message)
+        } else {
+            showStatus(message)
+        }
     }
 
     /// Shows the host monitors that the host streams, which can differ from
@@ -1793,11 +1865,24 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// ends or streams them again. With `fitsRunningModes` the host may
     /// pick a smaller size it already runs, and the video scales to the window.
     private func requestVirtualDisplay(fitsRunningModes: Bool = false) {
-        guard let displays = currentVirtualDisplays(), displays != virtualDisplays else { return }
+        guard let displays = currentVirtualDisplays(), !displays.isEmpty else {
+            displayRequestFailed()
+            return
+        }
+        guard displays != virtualDisplays else { return }
         showVirtualDisplays(displays, fitsRunningModes: fitsRunningModes)
     }
 
     private func showVirtualDisplays(_ displays: [PlacedVirtualDisplay], fitsRunningModes: Bool) {
+        guard session?.requestVirtualDisplays(
+            displays: displays,
+            anticipatedSizes: fullScreenDisplaySizes(),
+            keepAfterDisconnect: menuState.display.keepsVirtualDisplay ?? false,
+            fitRunningModes: fitsRunningModes && displays.count == 1
+        ) == true else {
+            displayRequestFailed()
+            return
+        }
         for display in displays {
             let size = display.size
             Self.logger.notice(
@@ -1809,12 +1894,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         menuState.showsAllDisplays = false
         virtualDisplays = displays
         displayPopUp.selectItem(withTag: Self.virtualDisplayTag)
-        session?.requestVirtualDisplays(
-            displays: displays,
-            anticipatedSizes: fullScreenDisplaySizes(),
-            keepAfterDisconnect: menuState.display.keepsVirtualDisplay ?? false,
-            fitRunningModes: fitsRunningModes
-        )
     }
 
     /// The displays a full-screen window asks for on each Mac screen while
@@ -2095,6 +2174,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Streams host monitors, which also ends a virtual display and keeps
     /// host displays as the computer's mode.
     func useHostDisplays(_ monitorIndexes: [UInt32]) {
+        guard selectDisplays(monitorIndexes) else { return }
         if menuState.display.mode == .virtualDisplay {
             var display = menuState.display
             display.mode = .hostDisplays
@@ -2105,7 +2185,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             }
         }
         menuState.showsAllDisplays = monitorIndexes.count > 1
-        selectDisplays(monitorIndexes)
     }
 
     /// Sends a Send keys entry, which bypasses the keyboard profile.
@@ -2181,7 +2260,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         alert.window.initialFirstResponder = userField.stringValue.isEmpty ? userField : passwordField
         alert.beginSheetModal(for: window) { [weak self] response in
             guard response == .alertFirstButtonReturn, !userField.stringValue.isEmpty else { return }
-            self?.session?.consoleSignIn(userName: userField.stringValue, password: passwordField.stringValue)
+            if self?.session?.consoleSignIn(userName: userField.stringValue, password: passwordField.stringValue) == false {
+                self?.showMessage("Console sign-in requires control of the remote computer.")
+            }
         }
     }
 
@@ -2579,10 +2660,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         hideSessionEndWarning()
         if let session {
             // No frame reaches the decoder once this returns.
-            arc_client_set_video_sink(session.id(), nil, nil)
+            arc_client_set_video_sink(session.id, nil, nil)
             session.disconnect()
         }
-        // The session's last state change finds no session to retry.
+        // Ignore queued callbacks from this attempt after the window closes.
+        sessionEvents = nil
         session = nil
         gameControllers.update()
         stopClipboard()
@@ -2821,11 +2903,11 @@ private func receiveAccessUnit(
 /// main thread in order. It holds the window controller weakly, because the
 /// session it belongs to holds it strongly. Clipboard data stays on the
 /// session's thread, because a paste waits for it on the main thread.
-private final class SessionEvents: SessionDelegate {
+fileprivate final class SessionEvents: SharingDelegate {
     private weak let controller: SessionWindowController?
     private let decoders: DisplayDecoders
-    private let hostClipboard: HostClipboard
-    private let transfers: SessionTransfers
+    let hostClipboard: HostClipboard
+    let transfers: SessionTransfers
 
     init(controller: SessionWindowController, decoders: DisplayDecoders, hostClipboard: HostClipboard, transfers: SessionTransfers) {
         self.controller = controller
@@ -2834,7 +2916,7 @@ private final class SessionEvents: SessionDelegate {
         self.transfers = transfers
     }
 
-    func onState(state: SessionState) {
+    func onState(_ state: StreamEvent) {
         // The core reports these states on this thread before it opens the
         // connection whose frames follow, so the presenters forget the old
         // connection's timing before the first new frame. The main thread
@@ -2848,141 +2930,14 @@ private final class SessionEvents: SessionDelegate {
         deliver { $0.apply(state) }
     }
 
-    func onCursorImage(image: CursorImage) {
-        let shape = CursorShape(
-            hash: image.hash,
-            width: Int(image.width),
-            height: Int(image.height),
-            hotspot: CGPoint(x: Int(image.hotspotX), y: Int(image.hotspotY)),
-            scalePercent: Int(image.scalePercent),
-            argb: Array(image.argb),
-            inversionMask: Array(image.inversionMask)
-        )
-        deliver { $0.addCursorShape(shape) }
-    }
-
-    func onCursorCached(hash: UInt64) {
-        deliver { $0.showCachedCursorShape(hash: hash) }
-    }
-
-    func onCursorPosition(position: CursorPlacement) {
-        deliver { $0.setCursorPosition(position) }
-    }
-
-    func onLockKeys(state: LockKeyState) {
-        deliver { $0.showLockKeys(state) }
-    }
-
-    func onInputOwnership(ownsInput: Bool) {
-        deliver { $0.showInputOwnership(ownsInput) }
-    }
-
-    func onConnectionInterrupted(interrupted: Bool) {
-        deliver { $0.showConnectionInterrupted(interrupted) }
-    }
-
-    func onCaptureHint(hint: CaptureHint) {
-        deliver { $0.applyCaptureHint(hint) }
-    }
-
-    func onHostAudioEndpoints(endpoints: [HostAudioEndpoint], microphoneCable: HostMicrophoneCable?) {
-        deliver { $0.showHostAudioEndpoints(endpoints, microphoneCable: microphoneCable) }
-    }
-
-    func onMicrophoneSending(sending: Bool) {
-        deliver { $0.showMicrophoneSending(sending) }
-    }
-
-    func onMicrophoneUnavailable(message: String) {
-        deliver { $0.showMicrophoneUnavailable(message) }
-    }
-
-    func onHostLog(name: String, size: UInt64, text: String) {
-        deliver { $0.saveHostLog(name: name, size: size, text: text) }
-    }
-
-    func onError(message: String) {
-        deliver { $0.showMessage(message) }
-    }
-
-    func onStatistics(statistics: StreamStatistics) {
-        deliver { $0.showStatistics(statistics) }
-    }
-
-    func onClipboardOffer(sequence: UInt64, mimes: [String], sensitive: Bool) {
-        let offer = hostClipboard.offer(sequence: sequence, mimes: mimes, isSensitive: sensitive)
-        deliver { $0.placeHostClipboard(offer) }
-    }
-
-    func onClipboardData(sequence: UInt64, mime: String, data: Data) {
-        hostClipboard.received(data, mime: mime, sequence: sequence)
-    }
-
-    func onClipboardCancelled(sequence: UInt64) {
-        hostClipboard.cancelled(sequence: sequence)
-    }
-
-    func onClipboardFiles(sequence: UInt64, files: HostFileList) {
-        guard let offer = hostClipboard.receivedFiles(files, sequence: sequence) else { return }
-        deliver { $0.placeHostFiles(of: offer, list: files) }
-    }
-
-    func onHostFilesUnavailable(request: UInt64, message: String) {
-        hostClipboard.unavailable(request: request)
-        deliver { $0.showMessage("The files from the host's clipboard did not arrive, because \(message).") }
-    }
-
-    func onClipboardRead(sequence: UInt64, mimes: [String]) {
-        deliver { $0.hostPastes(sequence: sequence, mimes: mimes) }
-    }
-
-    func onClipboardTransfer(direction: TransferDirection, sequence: UInt64, update: ClipboardTransferUpdate) {
-        deliver { $0.showClipboardTransfer(direction: direction, sequence: sequence, update: update) }
-    }
-
-    /// Transfers reach the app's list also after the window closed, since
-    /// the end of the session ends them. Fetches of the host's clipboard
-    /// files learn of their transfer at once, since a paste may be waiting for it.
-    func onFileTransfer(transfer: FileTransferId, update: FileTransferUpdate) {
-        hostClipboard.update(update, of: transfer)
-        DispatchQueue.main.async { [transfers] in
-            MainActor.assumeIsolated {
-                transfers.apply(update, to: transfer)
-            }
-        }
-    }
-
-    func onSessionEndWarning(reason: SessionEndWarningReason, secondsLeft: UInt32, withdrawn: Bool) {
-        deliver { $0.showSessionEndWarning(reason, secondsLeft: secondsLeft, withdrawn: withdrawn) }
-    }
-
-    func onGamepadStatus(index: UInt32, attached: Bool, emulated: GamepadKind, message: String) {
-        deliver { $0.showGamepadStatus(index: index, attached: attached, emulated: emulated, message: message) }
-    }
-
-    func onConsoleSignInResult(signedIn: Bool, message: String) {
-        deliver { $0.showConsoleSignInResult(signedIn: signedIn, message: message) }
-    }
-
-    func onGamepadFeedback(feedback: GamepadFeedback) {
-        deliver { $0.applyGamepadFeedback(feedback) }
-    }
-
-    func onParticipants(participants: [SessionParticipant]) {
-        deliver { $0.showParticipants(participants) }
-    }
-
-    func onParticipantPointer(pointer: ParticipantPlacement) {
-        deliver { $0.showPartnerPointer(pointer) }
+    func deliverSharing(_ action: @escaping @MainActor (any SharingTarget) -> Void) {
+        deliver { action($0) }
     }
 
     private func deliver(_ action: @escaping @MainActor (SessionWindowController) -> Void) {
-        DispatchQueue.main.async { [controller] in
-            MainActor.assumeIsolated {
-                if let controller {
-                    action(controller)
-                }
-            }
+        DispatchQueue.main.async { [self] in
+            guard let controller, controller.sessionEvents === self else { return }
+            action(controller)
         }
     }
 }

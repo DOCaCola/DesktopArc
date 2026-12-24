@@ -1,0 +1,98 @@
+--- a/include/rtc/configuration.hpp
++++ b/include/rtc/configuration.hpp
+@@ -12,8 +12,16 @@
+ #include "common.hpp"
+ 
+ #include <vector>
++#include <functional>
+ 
+ namespace rtc {
++
++// One nonblocking transport instance per TURN allocation. Calls are serialized by ICE.
++struct RTC_CPP_EXPORT TurnStream {
++    virtual ~TurnStream() = default;
++    virtual int enqueue(const char *data, size_t size) noexcept = 0;
++    virtual int receive(char *data, size_t capacity) noexcept = 0;
++};
+ 
+ struct RTC_CPP_EXPORT IceServer {
+ 	enum class Type { Stun, Turn };
+@@ -38,6 +46,7 @@
+ 	string username;
+ 	string password;
+ 	RelayType relayType;
++	std::function<shared_ptr<TurnStream>()> openStream;
+ };
+ 
+ struct RTC_CPP_EXPORT ProxyServer {
+--- a/src/impl/icetransport.hpp
++++ b/src/impl/icetransport.hpp
+@@ -94,6 +94,7 @@
+ 	gathering_state_callback mGatheringStateChangeCallback;
+ 
+ #if !USE_NICE
++	std::vector<shared_ptr<TurnStream>> mStreams;
+ 	unique_ptr<juice_agent_t, void (*)(juice_agent_t *)> mAgent;
+ 	int mTurnServersAdded = 0;
+ 
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -90,6 +90,7 @@
+ 	jconfig.cb_gathering_done = IceTransport::GatheringDoneCallback;
+ 	jconfig.cb_recv = IceTransport::RecvCallback;
+ 	jconfig.user_ptr = this;
++	jconfig.relay_only = config.iceTransportPolicy == TransportPolicy::Relay;
+ 
+ 	if (config.enableIceUdpMux) {
+ 		PLOG_DEBUG << "Enabling ICE UDP mux";
+@@ -104,7 +105,7 @@
+ 
+ 	// Pick a STUN server
+ 	for (auto &server : servers) {
+-		if (!server.hostname.empty() && server.type == IceServer::Type::Stun) {
++		if (!jconfig.relay_only && !server.hostname.empty() && server.type == IceServer::Type::Stun) {
+ 			if (server.port == 0)
+ 				server.port = 3478; // STUN UDP port
+ 			PLOG_INFO << "Using STUN server \"" << server.hostname << ":" << server.port << "\"";
+@@ -132,7 +133,7 @@
+ 		throw std::runtime_error("Failed to create the ICE agent");
+ 
+ 	// ICE-TCP
+-	juice_set_ice_tcp_mode(mAgent.get(), config.enableIceTcp ? JUICE_ICE_TCP_MODE_ACTIVE
++	juice_set_ice_tcp_mode(mAgent.get(), config.enableIceTcp && !jconfig.relay_only ? JUICE_ICE_TCP_MODE_ACTIVE
+ 	                                                         : JUICE_ICE_TCP_MODE_NONE);
+ 
+ 	// Add TURN servers
+@@ -156,10 +157,8 @@
+ 		return;
+ 	}
+ 
+-	if (server.relayType != IceServer::RelayType::TurnUdp) {
+-		PLOG_WARNING << "TURN transports TCP and TLS are not supported with libjuice";
+-		return;
+-	}
++	if (server.relayType != IceServer::RelayType::TurnUdp && !server.openStream)
++		throw std::invalid_argument("TURN stream requires an allocation factory");
+ 
+ 	if (mTurnServersAdded >= MAX_TURN_SERVERS_COUNT)
+ 		return;
+@@ -173,6 +172,19 @@
+ 	turn_server.username = server.username.c_str();
+ 	turn_server.password = server.password.c_str();
+ 	turn_server.port = server.port;
++	if (server.relayType != IceServer::RelayType::TurnUdp) {
++		auto stream = server.openStream();
++		if (!stream)
++			throw std::runtime_error("Cannot initialize TURN stream");
++		mStreams.push_back(stream);
++		turn_server.stream.context = stream.get();
++		turn_server.stream.write = [](void *ctx, const char *data, size_t size) {
++			return static_cast<TurnStream *>(ctx)->enqueue(data, size);
++		};
++		turn_server.stream.read = [](void *ctx, char *data, size_t capacity) {
++			return static_cast<TurnStream *>(ctx)->receive(data, capacity);
++		};
++	}
+ 
+ 	if (juice_add_turn_server(mAgent.get(), &turn_server) != 0)
+ 		throw std::runtime_error("Failed to add TURN server");

@@ -1,0 +1,1124 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "worker.hpp"
+#include "worker_channel.hpp"
+#include "test_signer.hpp"
+#include <iostream>
+#include <source_location>
+#include <utility>
+#include <set>
+using namespace arc::host;
+using namespace arc::identity;
+namespace {
+void check(bool valid, std::source_location where = std::source_location::current()) {
+    if (!valid)
+        throw std::runtime_error("worker contract assertion at line " + std::to_string(where.line()));
+}
+struct Service : ServiceEvents {
+    std::shared_ptr<arc::test::TestKey> signer = std::make_shared<arc::test::TestKey>();
+    Device key = platform_device(signer), client = Device::generate();
+    Access access{[](auto name, auto password) -> Account {
+        check(password == "fixture");
+        return {std::string(name), name == "owner" ? pb::ROLE_OWNER : pb::ROLE_VIEWER};
+    }};
+    pb::Hello policy;
+    Context context{arc::Clock::now(), 100};
+    std::vector<ConnectionId> released, revoked;
+    std::vector<ApprovalId> prompts;
+    std::vector<MicrophoneStarted> microphones;
+    std::vector<arc::Input> inputs;
+    unsigned authenticated = 0;
+    uint64_t request = 0;
+    Service() { policy.add_sign_in_methods(pb::SIGN_IN_METHOD_HOST_ACCOUNT); }
+    std::shared_ptr<const arc::ipc::Frame> sample;
+    MediaWake pending_media;
+    std::optional<MediaEnd> media_end;
+    ServiceResponse dispatch(ConnectionId, pb::ControlMessage command) override {
+        if (command.has_stream_settings())
+            return {};
+        check(command.has_display_request());
+        pb::ControlMessage response;
+        response.mutable_display_status()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+        MediaFeed feed{1, false, [this](MediaWake wake) -> MediaRead {
+            if (media_end)
+                return *media_end;
+            if (!sample)
+                pending_media = std::move(wake);
+            return std::exchange(sample, {});
+        }};
+        return {{std::move(response)}, std::move(feed)};
+    }
+    void action(ConnectionId id, Action value) override {
+        if (auto start = std::get_if<MicrophoneStarted>(&value))
+            microphones.push_back(*start);
+        if (auto prompt = std::get_if<Approval>(&value))
+            prompts.push_back(prompt->id);
+        if (std::holds_alternative<InputReleased>(value))
+            revoked.push_back(id);
+        if (std::holds_alternative<SignedIn>(value))
+            ++authenticated;
+    }
+    void input(ConnectionId, std::span<const arc::Input> record) override {
+        inputs.insert(inputs.end(), record.begin(), record.end());
+    }
+    void release(ConnectionId id) noexcept override { released.push_back(id); }
+    ipc::Request next(ConnectionId id, uint64_t generation = 7) {
+        ipc::Request command;
+        auto header = command.mutable_header();
+        header->set_version(1);
+        header->set_generation(generation);
+        header->set_connection(id);
+        header->set_request(++request);
+        return command;
+    }
+    ipc::Reply send(Worker &worker, const ipc::Request &command) {
+        auto result = arc::unframe<ipc::Reply>(worker.receive(arc::frame(command), context).value());
+        check(result.header().SerializeAsString() == command.header().SerializeAsString());
+        return result;
+    }
+    ipc::Request proof(Worker &worker, ConnectionId id) { return proof(id, worker.permit_answer(id)); }
+    ipc::Request proof(ConnectionId id, uint64_t negotiation) { return proof(id, negotiation, client); }
+    ipc::Request proof(ConnectionId id, uint64_t negotiation, const Device &device) {
+        auto command = next(id);
+        auto answer = command.mutable_answer();
+        answer->set_negotiation(negotiation);
+        std::string fp = "sha-256 01";
+        for (unsigned n = 1; n < 32; ++n)
+            fp += ":AB";
+        answer->set_peer_fingerprint(fp);
+        answer->set_peer_signature(device.sign(Proof::description(Role::Client, "a=fingerprint:" + fp)));
+        fp.back() = 'D';
+        answer->set_local_fingerprint(fp);
+        return command;
+    }
+    void verify(Worker &worker, ConnectionId id) { verify(worker, id, client); }
+    void verify(Worker &worker, ConnectionId id, const Device &device) {
+        auto command = proof(id, worker.permit_answer(id), device);
+        auto calls = signer->calls.load();
+        auto reply = send(worker, command);
+        check(signer->calls == calls + 1);
+        check(key.public_key().verify(
+            Proof::description(Role::Host, "a=fingerprint:" + command.answer().local_fingerprint()),
+            reply.answer_signature()));
+    }
+    bool click(Worker &worker, ConnectionId id, uint8_t display) {
+        auto command = next(id);
+        auto value = arc::Input{4, display, 1, 1, 20, 30, 1, 0, 42}.encode();
+        command.set_input(value.data(), value.size());
+        return send(worker, command).accepted();
+    }
+    void login(Worker &worker, ConnectionId id, std::string name) {
+        auto command = next(id);
+        pb::ControlMessage hello;
+        hello.mutable_hello()->set_protocol_major(arc::protocol_major);
+        command.set_control(hello.SerializeAsString());
+        check(send(worker, command).control().messages_size() == 2);
+        pb::ControlMessage login;
+        auto creds = login.mutable_sign_in()->mutable_host_account();
+        creds->set_user_name(name);
+        creds->set_password("fixture");
+        command = next(id);
+        command.set_control(login.SerializeAsString());
+        pb::ControlMessage result;
+        check(result.ParseFromString(send(worker, command).control().messages(0)) &&
+              result.sign_in_result().success());
+    }
+};
+template <class Op> void refused(Op op) {
+    try {
+        op();
+    } catch (const std::invalid_argument &) {
+        return;
+    }
+    throw std::runtime_error("unexpected acceptance");
+}
+void lifecycle() {
+    Service s;
+    Worker worker(7, s.key, s.access, s);
+    auto owner = worker.open(s.client.public_key(), s.policy, {});
+    auto second = Device::generate();
+    auto viewer = worker.open(second.public_key(), s.policy, {});
+    s.verify(worker, owner);
+    s.verify(worker, viewer, second);
+    worker.select_displays(owner, std::array<uint8_t, 1>{1});
+    worker.select_displays(viewer, std::array<uint8_t, 1>{1});
+    check(!s.click(worker, owner, 1) && !worker.reserve_media(owner, 100));
+    s.login(worker, owner, "owner");
+    s.login(worker, viewer, "viewer");
+    check(s.authenticated == 2 && !s.click(worker, viewer, 1) && !s.click(worker, owner, 2));
+    check(s.click(worker, owner, 1) && s.inputs.size() == 1);
+    check(worker.reserve_media(viewer, Worker::media_window) && !worker.reserve_media(viewer, 1));
+    auto receipt = s.next(viewer);
+    receipt.set_media_consumed(20);
+    check(s.send(worker, receipt).accepted() && worker.reserve_media(viewer, 20));
+    s.verify(worker, owner);
+    auto close = s.next(viewer);
+    close.mutable_close();
+    check(s.send(worker, close).has_closed());
+    check(s.released == std::vector{viewer});
+    worker.stop();
+    check(!worker.running() && s.released == std::vector{viewer, owner});
+    Worker restarted(8, s.key, s.access, s);
+    auto fresh = restarted.open(s.client.public_key(), s.policy, {});
+    check(fresh == owner && !restarted.reserve_media(fresh, 1));
+    refused([&] { s.click(restarted, fresh, 1); });
+    check(!restarted.running() && s.inputs.size() == 1);
+}
+struct Shared {
+    Service service;
+    Worker worker{7, service.key, service.access, service};
+    Shared() { service.policy.add_sign_in_methods(pb::SIGN_IN_METHOD_ATTENDED_APPROVAL); }
+    std::vector<pb::ControlMessage> control(ConnectionId id, const pb::ControlMessage &message) {
+        auto command = service.next(id);
+        command.set_control(message.SerializeAsString());
+        auto reply = service.send(worker, command);
+        check(reply.has_control());
+        std::vector<pb::ControlMessage> values;
+        for (auto &data : reply.control().messages())
+            check(values.emplace_back().ParseFromString(data));
+        return values;
+    }
+    ConnectionId connect(const Device &key, uint32_t speakers = 0) {
+        auto id = worker.open(key.public_key(), service.policy, {});
+        service.verify(worker, id, key);
+        pb::ControlMessage hello;
+        hello.mutable_hello()->set_protocol_major(arc::protocol_major);
+        hello.mutable_hello()->set_audio_channels(speakers);
+        hello.mutable_hello()->set_device_name("Panel " + std::to_string(id));
+        check(control(id, hello).size() == 2);
+        worker.select_displays(id, std::array<uint8_t, 1>{0});
+        return id;
+    }
+    std::vector<pb::ControlMessage> login(ConnectionId id, std::string name) {
+        pb::ControlMessage message;
+        auto account = message.mutable_sign_in()->mutable_host_account();
+        account->set_user_name(name);
+        account->set_password("fixture");
+        return control(id, message);
+    }
+    bool click(ConnectionId id) { return service.click(worker, id, 0); }
+    bool take(ConnectionId id, bool wanted) {
+        pb::ControlMessage acquire;
+        acquire.mutable_input_ownership()->set_owns_input(wanted);
+        return control(id, acquire).at(0).input_ownership().owns_input();
+    }
+    bool point(ConnectionId id, uint32_t x) {
+        auto command = service.next(id);
+        pb::PresencePointer cursor;
+        cursor.set_x(x);
+        cursor.set_visible(x != 0);
+        command.set_presence(cursor.SerializeAsString());
+        return service.send(worker, command).accepted();
+    }
+    void roster(ConnectionId requester, unsigned count, ConnectionId controller) {
+        auto notices = worker.take_notices();
+        std::set<ConnectionId> informed;
+        for (auto &event : notices) {
+            auto &header = event.header();
+            check(header.generation() == 7 && !header.request() && header.connection() != requester);
+            if (event.has_closed())
+                continue;
+            pb::ControlMessage result;
+            check(event.control().messages_size() == 1 &&
+                  result.ParseFromString(event.control().messages(0)));
+            if (result.has_input_ownership()) {
+                check(!result.input_ownership().owns_input());
+                continue;
+            }
+            const auto &list = result.participants();
+            check(list.your_id() == header.connection() && unsigned(list.participants_size()) == count);
+            check(informed.insert(header.connection()).second);
+            for (auto &participant : list.participants()) {
+                check(participant.owns_input() == (participant.id() == controller));
+                check(participant.device_name() == "Panel " + std::to_string(participant.id()));
+            }
+        }
+        check(informed.size() == count - (requester ? 1u : 0u));
+    }
+};
+
+void shared_session() {
+    Shared f;
+    auto first = f.connect(f.service.client);
+    auto initial = f.login(first, "owner");
+    check(initial.at(1).input_ownership().owns_input() && f.click(first));
+    auto second_key = Device::generate();
+    auto second = f.connect(second_key);
+    f.service.context.session_joining = false;
+    check(f.login(second, "owner").at(0).sign_in_result().failure() == pb::SIGN_IN_FAILURE_BUSY);
+    f.service.context.session_joining = true;
+    auto joined = f.login(second, "owner");
+    auto token = joined.at(0).sign_in_result().resume_token();
+    check(!joined.at(1).input_ownership().owns_input() && !f.click(second));
+    f.roster(second, 2, first);
+    check(!f.point(first, 20) && !f.point(second, 65536));
+    for (auto x : {15, 0}) {
+        check(f.point(second, x));
+        auto notices = f.worker.take_notices();
+        check(notices.size() == 1 && notices[0].header().connection() == first);
+        pb::ParticipantPointer pointer;
+        check(pointer.ParseFromString(notices[0].participant_pointer()));
+        check(pointer.participant() == second && pointer.visible() == bool(x) && pointer.x() == unsigned(x));
+    }
+    check(f.take(second, true) && f.click(second) && !f.click(first));
+    check(f.service.revoked == std::vector{first});
+    f.roster(second, 2, second);
+    check(!f.take(second, false));
+    f.roster(second, 2, 0);
+    auto third = f.connect(Device::generate());
+    check(!f.login(third, "owner").at(1).input_ownership().owns_input());
+    f.roster(third, 3, 0);
+    auto viewer = f.connect(Device::generate());
+    check(f.login(viewer, "viewer").at(2).participants().participants_size() == 4);
+    check(!f.take(viewer, true) && !f.click(viewer));
+    f.roster(viewer, 4, 0);
+    check(f.take(second, true));
+    f.roster(second, 4, second);
+    auto fifth = f.connect(Device::generate());
+    check(f.login(fifth, "owner").at(0).sign_in_result().failure() == pb::SIGN_IN_FAILURE_BUSY);
+    check(f.worker.take_notices().empty() && !f.click(fifth));
+    // A verified offer alone cannot disconnect the previous session.
+    auto replacement = f.connect(second_key);
+    check(f.click(second));
+    pb::ControlMessage resume;
+    resume.mutable_sign_in()->set_resume_token(token);
+    auto resumed = f.control(replacement, resume);
+    check(resumed.at(0).sign_in_result().success() && !resumed.at(1).input_ownership().owns_input());
+    check(resumed.at(2).participants().participants_size() == 4);
+    check(f.service.released == std::vector{second});
+    f.roster(replacement, 4, 0);
+    check(f.service.send(f.worker, f.service.next(second)).has_closed());
+    check(f.take(replacement, true));
+    f.roster(replacement, 4, replacement);
+    f.worker.disconnect(replacement, f.service.context.now);
+    f.roster(0, 3, 0);
+    check(f.login(fifth, "owner").at(0).sign_in_result().success());
+    f.roster(fifth, 4, 0);
+    auto replay = f.connect(second_key);
+    f.worker.disconnect(fifth, f.service.context.now);
+    f.roster(0, 3, 0);
+    check(f.control(replay, resume).at(0).sign_in_result().failure() == pb::SIGN_IN_FAILURE_RESUME_EXPIRED);
+}
+
+void approvals() {
+    Shared f;
+    auto requester = Device::generate();
+    auto a = f.connect(Device::generate()), b = f.connect(requester);
+    pb::ControlMessage request;
+    auto guest = request.mutable_sign_in()->mutable_attended();
+    guest->set_requester_name("Guest");
+    guest->set_control(true);
+    check(f.control(a, request).empty());
+    auto first = f.service.prompts.at(0);
+    auto context = f.service.context;
+    check(!f.worker.answer({8, first.serial}, Allow{"Guest", true}, context));
+    check(f.control(b, request).at(0).sign_in_result().failure() == pb::SIGN_IN_FAILURE_BUSY);
+    check(f.service.prompts.size() == 1);
+    context.now += std::chrono::seconds(60);
+    check(f.worker.deadline() == context.now);
+    f.worker.expire(context);
+    auto notices = f.worker.take_notices();
+    pb::ControlMessage failed;
+    check(notices.size() == 1 && notices[0].header().connection() == a);
+    check(failed.ParseFromString(notices[0].control().messages(0)) &&
+          failed.sign_in_result().failure() == pb::SIGN_IN_FAILURE_NOT_ANSWERED);
+    f.service.context = context;
+    check(f.control(a, request).empty());
+    check(!f.worker.answer(first, Allow{"Guest", true}, context));
+    auto second = f.service.prompts.at(1);
+    f.worker.disconnect(a, context.now);
+    check(!f.worker.answer(second, Allow{"Guest", true}, context));
+    guest->set_control(false);
+    check(f.control(b, request).empty());
+    auto last = f.service.prompts.at(2);
+    check(f.worker.answer(last, Allow{"Console account", true}, context));
+    check(!f.worker.answer(last, Allow{"Guest", true}, context));
+    notices = f.worker.take_notices();
+    check(notices.size() == 1 && notices[0].header().connection() == b);
+    pb::ControlMessage result;
+    check(result.ParseFromString(notices[0].control().messages(0)) && result.sign_in_result().success() &&
+          result.sign_in_result().role() == pb::ROLE_VIEWER && !f.click(b));
+    check(f.worker.deadline() == Time::max());
+    check(result.sign_in_result().account_name() == "Console account");
+    pb::ControlMessage resume;
+    resume.mutable_sign_in()->set_resume_token(result.sign_in_result().resume_token());
+    check(result.ParseFromString(notices[0].control().messages(2)) &&
+          result.participants().participants(0).name() == "Guest");
+    f.worker.disconnect(b, context.now);
+    auto restored = f.control(f.connect(requester), resume);
+    check(restored.at(0).sign_in_result().account_name() == "Console account" &&
+          restored.at(2).participants().participants(0).name() == "Guest");
+}
+void remove_access() {
+    Shared f;
+    auto &key = f.service.client;
+    auto first = f.connect(key);
+    auto fingerprint = key.public_key().fingerprint();
+    f.service.access.pair(fingerprint, {{"owner", pb::ROLE_OWNER}, "Fixture", 100});
+    auto login = f.login(first, "owner");
+    pb::ControlMessage resume, remove;
+    resume.mutable_sign_in()->set_resume_token(login.at(0).sign_in_result().resume_token());
+    remove.mutable_remove_access();
+    check(f.control(first, remove).empty());
+    auto notices = f.worker.take_notices();
+    check(notices.size() == 1 && notices[0].has_closed() && !f.service.access.paired(fingerprint));
+    check(f.service.released == std::vector{first} && f.service.revoked == std::vector{first});
+    auto again = f.connect(key);
+    check(f.control(again, resume).at(0).sign_in_result().failure() == pb::SIGN_IN_FAILURE_RESUME_EXPIRED);
+}
+void session_limits() {
+    using namespace std::chrono_literals;
+    Shared f;
+    auto &ctx = f.service.context;
+    auto start = ctx.now;
+    ctx.idle_seconds = 120;
+    ctx.session_seconds = 200;
+    auto id = f.connect(f.service.client);
+    auto sign_in = f.login(id, "owner");
+    auto token = sign_in.at(0).sign_in_result().resume_token();
+    auto warning = [&](ConnectionId recipient, pb::SessionEndReason reason, unsigned seconds,
+                       bool withdrawn) {
+        auto notices = f.worker.take_notices();
+        check(notices.size() == 1 && notices[0].header().connection() == recipient);
+        pb::ControlMessage message;
+        check(message.ParseFromString(notices[0].control().messages(0)) && message.has_session_end_warning());
+        auto &value = message.session_end_warning();
+        check(value.reason() == reason && value.seconds_left() == seconds && value.withdrawn() == withdrawn);
+    };
+    check(f.worker.deadline() == start + 60s);
+    ctx.now = start + 60s + 1ms;
+    f.worker.expire(ctx);
+    warning(id, pb::SESSION_END_REASON_IDLE_TIMEOUT, 60, false);
+    ctx.now = start + 81s;
+    f.worker.expire(ctx);
+    check(f.worker.take_notices().empty());
+    check(f.click(id));
+    warning(id, pb::SESSION_END_REASON_IDLE_TIMEOUT, 0, true);
+    check(f.worker.deadline() == start + 140s);
+    ctx.now = start + 100s;
+    f.worker.disconnect(id, ctx.now);
+    ctx.now = start + 120s;
+    auto resumed = f.connect(f.service.client);
+    pb::ControlMessage resume;
+    resume.mutable_sign_in()->set_resume_token(token);
+    auto restored = f.control(resumed, resume);
+    check(restored.at(0).sign_in_result().success() && f.worker.deadline() == start + 140s);
+    resume.mutable_sign_in()->set_resume_token(restored.at(0).sign_in_result().resume_token());
+    ctx.now = start + 141s + 10ms;
+    f.worker.expire(ctx);
+    warning(resumed, pb::SESSION_END_REASON_TIME_LIMIT, 59, false);
+    check(f.click(resumed) && f.worker.take_notices().empty());
+    check(f.worker.deadline() == start + 200s);
+    ctx.now = start + 200s;
+    auto denied = f.service.next(resumed);
+    auto input = arc::Input{4, 0, 1, 1, 20, 30, 1, 0, 42}.encode();
+    denied.set_input(input.data(), input.size());
+    check(f.service.send(f.worker, denied).has_closed());
+    check(f.service.inputs.size() == 2 && f.worker.deadline() == Time::max());
+    check(f.worker.take_notices().at(0).has_closed());
+    auto again = f.connect(f.service.client);
+    check(f.control(again, resume).at(0).sign_in_result().failure() == pb::SIGN_IN_FAILURE_RESUME_EXPIRED);
+
+    ctx.session_seconds = 0;
+    auto viewer = f.connect(Device::generate());
+    check(f.login(viewer, "viewer").at(0).sign_in_result().success());
+    check(f.worker.deadline() == Time::max());
+    auto other = f.connect(Device::generate());
+    check(f.login(other, "owner").at(0).sign_in_result().success());
+    f.roster(other, 2, 0);
+    ctx.now += 300s;
+    check(f.take(other, true));
+    f.roster(other, 2, other);
+    check(f.worker.deadline() == ctx.now + 60s);
+    ctx.now += 60s;
+    f.worker.expire(ctx);
+    warning(other, pb::SESSION_END_REASON_IDLE_TIMEOUT, 60, false);
+    // View-only pointers and host clock probes do not count as input.
+    check(f.point(viewer, 1));
+    check(f.worker.take_notices().size() == 1);
+    pb::ControlMessage clock;
+    clock.mutable_clock_probe()->set_client_send_us(44);
+    check(f.control(other, clock).at(0).clock_reply().client_send_us() == 44);
+    ctx.now += 60s;
+    f.worker.expire(ctx);
+    f.roster(0, 1, 0);
+    check(f.service.released.back() == other && f.worker.deadline() == Time::max());
+}
+void agent_commands() {
+    AgentCommandQueue queue;
+    pb::AgentCommand start, packet, stop, input;
+    start.mutable_start_microphone()->set_endpoint_id("console");
+    packet.set_microphone_packet("sample");
+    input.set_release_all_input(true);
+    stop.set_stop_microphone(true);
+    check(queue.enqueue(start) && queue.enqueue(packet) && queue.enqueue(input) && queue.enqueue(packet));
+    check(queue.enqueue(stop) && queue.enqueue(start) && queue.enqueue(packet));
+    queue.close();
+    check(!queue.enqueue(input));
+    std::vector<std::string> frames;
+    queue.forward([&](auto frame) { frames.emplace_back(frame); });
+    check(frames == std::vector{arc::frame(start), arc::frame(input), arc::frame(stop), arc::frame(start),
+                                arc::frame(packet)});
+    for (bool byte_limit : {true, false}) {
+        AgentCommandQueue blocked;
+        if (byte_limit) {
+            pb::AgentCommand large;
+            large.mutable_input()->set_records(std::string(arc::max_frame / 2, 'x'));
+            check(blocked.enqueue(large) && !blocked.enqueue(large));
+        } else {
+            for (size_t i = 0; i < AgentCommandQueue::capacity; ++i)
+                check(blocked.enqueue(input));
+            check(!blocked.enqueue(stop));
+        }
+        check(!blocked.enqueue(input));
+        bool overflow = false;
+        try {
+            blocked.forward([](auto) { check(false); });
+        } catch (const std::length_error &) {
+            overflow = true;
+        }
+        check(overflow);
+    }
+    AgentCommandQueue failed;
+    check(failed.enqueue(input));
+    refused([&] {
+        failed.forward([&](auto) {
+            check(failed.enqueue(stop));
+            throw std::invalid_argument("pipe lost");
+        });
+    });
+    check(!failed.enqueue(packet));
+}
+struct Console final : AgentCommands {
+    std::vector<pb::AgentCommand> commands;
+    bool closed = false;
+    bool enqueue(pb::AgentCommand command) noexcept override {
+        if (closed)
+            return false;
+        commands.push_back(std::move(command));
+        return true;
+    }
+};
+void shared_sound() {
+    Shared f;
+    auto first = f.connect(f.service.client, 8);
+    auto second = f.connect(Device::generate(), 6);
+    auto legacy = f.connect(Device::generate());
+    auto set = [&](ConnectionId id, bool enabled, const std::string &name, bool quality) {
+        pb::ControlMessage message;
+        auto settings = message.mutable_stream_settings();
+        settings->set_audio_enabled(enabled);
+        settings->set_audio_endpoint_id(name);
+        settings->set_high_audio_quality(quality);
+        return f.control(id, message);
+    };
+    auto console = std::make_shared<Console>();
+    f.worker.attach_console(console);
+    auto check_start = [&](unsigned count, std::string name, bool quality, unsigned limit) {
+        check(console->commands.size() == count);
+        auto &command = console->commands.back();
+        auto &start = command.start_audio();
+        check(command.has_start_audio() && start.endpoint_id() == name && start.high_quality() == quality &&
+              start.max_channels() == limit);
+    };
+    check(set(first, true, "one", true).at(0).has_error() && console->commands.empty());
+    f.login(first, "owner");
+    f.login(second, "viewer");
+    f.login(legacy, "viewer");
+    check(set(first, true, "one", true).empty());
+    check_start(1, "one", true, 8);
+    set(second, true, "two", false);
+    check_start(2, "one", true, 6);
+    set(legacy, true, "", false);
+    set(second, true, "changed", false);
+    check_start(3, "one", true, 2);
+    f.worker.disconnect(legacy, f.service.context.now);
+    check_start(4, "one", true, 6);
+    set(first, false, "", false);
+    check_start(5, "changed", false, 6);
+    auto prior = std::exchange(console, std::make_shared<Console>());
+    f.worker.attach_console(console);
+    check(prior->commands.size() == 6 && prior->commands.back().stop_audio());
+    check_start(1, "changed", false, 6);
+    f.worker.audio_endpoints(*prior, std::nullopt);
+    set(second, false, "", false);
+    check(console->commands.size() == 2 && console->commands.back().stop_audio());
+    set(first, true, "", false);
+    check_start(3, "", false, 8);
+    pb::ControlMessage remove;
+    remove.mutable_remove_access();
+    f.control(first, remove);
+    check(console->commands.size() == 4 && console->commands.back().stop_audio());
+    set(second, true, "last", true);
+    check_start(5, "last", true, 6);
+    f.worker.stop();
+    check(console->commands.size() == 6 && console->commands.back().stop_audio());
+}
+void microphone_permissions() {
+    Shared f;
+    auto first = f.connect(f.service.client), second = f.connect(Device::generate());
+    auto enable = [&](ConnectionId id, bool on) {
+        pb::ControlMessage message;
+        message.mutable_microphone()->set_on(on);
+        return f.control(id, message);
+    };
+    auto packet = [&](ConnectionId id, std::string bytes = std::string("o\0p", 3)) {
+        auto request = f.service.next(id);
+        request.set_microphone_packet(std::move(bytes));
+        auto reply = f.service.send(f.worker, request);
+        check(reply.has_accepted());
+        return reply.accepted();
+    };
+    check(!packet(first));
+    f.login(first, "owner");
+    f.login(second, "owner");
+    check(enable(first, true).at(0).error().code() == pb::ERROR_CODE_DEVICE_UNAVAILABLE);
+    check(!packet(first) && f.service.microphones.empty());
+    auto console = std::make_shared<Console>();
+    auto devices = [](std::string id) {
+        pb::AudioEndpoints list;
+        list.mutable_microphone_cable()->set_render_id(std::move(id));
+        list.add_endpoints()->set_id("speaker");
+        return list;
+    };
+    refused([&] { AudioReport invalid(devices("speaker")); });
+    refused([&] { AudioReport invalid(devices(std::string("cable\0display", 13))); });
+    refused([&] {
+        auto list = devices("cable");
+        list.add_endpoints()->set_id("speaker");
+        AudioReport invalid(std::move(list));
+    });
+    try {
+        auto list = devices("cable");
+        list.mutable_endpoints(0)->set_name(std::string(arc::max_channel_message, 'n'));
+        AudioReport invalid(std::move(list));
+        check(false);
+    } catch (const std::length_error &) {
+    }
+    f.worker.take_notices();
+    auto pending = f.connect(Device::generate());
+    f.worker.attach_console(console);
+    f.worker.audio_endpoints(*console, AudioReport(devices("trusted")));
+    auto updates = f.worker.take_notices();
+    check(updates.size() == 2);
+    for (auto &notice : updates) {
+        pb::ControlMessage message;
+        check(notice.header().connection() != pending && notice.control().messages_size() == 1 &&
+              message.ParseFromString(notice.control().messages(0)) &&
+              message.audio_endpoints().microphone_cable().render_id() == "trusted");
+    }
+    f.worker.audio_endpoints(*console, AudioReport(devices("trusted")));
+    check(f.worker.take_notices().empty());
+    f.worker.disconnect(pending, f.service.context.now);
+    check(enable(second, true).at(0).error().code() == pb::ERROR_CODE_NOT_PERMITTED);
+    check(enable(first, true).empty() && enable(first, true).empty());
+    check(console->commands.size() == 1 && console->commands[0].start_microphone().endpoint_id() == "trusted");
+    auto &audit = f.service.microphones.at(0);
+    check(f.service.microphones.size() == 1 && audit.endpoint == "trusted" && audit.account == "owner" &&
+          audit.device == f.service.client.public_key().fingerprint());
+    check(enable(second, false).empty() && !packet(second) && packet(first));
+    check(console->commands.at(1).microphone_packet() == std::string("o\0p", 3));
+    check(f.take(second, true) && console->commands.at(2).stop_microphone());
+    check(!packet(first) && !packet(second));
+    check(enable(second, true).empty() && packet(second, std::string(arc::ipc::microphone_packet_limit, 'x')));
+    check(enable(second, false).empty() && enable(second, false).empty() && !packet(second));
+    check(console->commands.size() == 6 && console->commands.back().stop_microphone());
+    check(enable(second, true).empty());
+    f.worker.take_notices();
+    auto replacement = std::make_shared<Console>();
+    f.worker.attach_console(replacement);
+    // Loss of the agent stops playback even if the microphone is silent.
+    check(console->commands.size() == 8 && console->commands.back().stop_microphone());
+    auto notices = f.worker.take_notices();
+    check(notices.size() == 2);
+    for (auto &notice : notices) {
+        pb::ControlMessage message;
+        auto &messages = notice.control().messages();
+        bool owner = notice.header().connection() == second;
+        check(messages.size() == (owner ? 2 : 1));
+        if (owner)
+            check(message.ParseFromString(messages[0]) &&
+                  message.error().code() == pb::ERROR_CODE_DEVICE_UNAVAILABLE);
+        check(message.ParseFromString(messages[messages.size() - 1]) &&
+              message.has_audio_endpoints() && !message.audio_endpoints().has_microphone_cable());
+    }
+    f.worker.audio_endpoints(*replacement, AudioReport(devices("replacement")));
+    check(f.worker.take_notices().size() == 2);
+    f.worker.audio_endpoints(*console, AudioReport(devices("trusted")));
+    f.worker.audio_endpoints(*console, std::nullopt);
+    check(f.worker.take_notices().empty());
+    check(!packet(second) && !packet(second) && replacement->commands.empty());
+    replacement->closed = true;
+    check(enable(second, true).at(0).error().code() == pb::ERROR_CODE_DEVICE_UNAVAILABLE);
+    replacement = std::make_shared<Console>();
+    f.worker.attach_console(replacement);
+    f.worker.audio_endpoints(*replacement, AudioReport(devices("replacement")));
+    check(enable(second, true).empty() && packet(second));
+    f.worker.disconnect(second, f.service.context.now);
+    check(replacement->commands.size() == 3 && replacement->commands.back().stop_microphone());
+    check(f.take(first, true) && !packet(first) && enable(first, true).empty());
+    f.worker.stop();
+    check(replacement->commands.size() == 5 && replacement->commands.back().stop_microphone());
+    for (auto size : {size_t(0), arc::ipc::microphone_packet_limit + 1}) {
+        Shared broken;
+        auto id = broken.connect(broken.service.client);
+        auto request = broken.service.next(id);
+        request.set_microphone_packet(std::string(size, 'x'));
+        refused([&] { broken.service.send(broken.worker, request); });
+        check(!broken.worker.running());
+    }
+}
+void gamepad_permissions() {
+    Service s;
+    s.policy.set_gamepad_input(true);
+    struct Controller final : VirtualGamepad {
+        unsigned &active;
+        explicit Controller(unsigned &count) : active(count) { ++active; }
+        ~Controller() override { --active; }
+        void submit(const XboxReport &) override {}
+    };
+    unsigned active = 0, wakes = 0;
+    Motors motors;
+    s.gamepad_factory = [&](Motors notify) {
+        motors = std::move(notify);
+        return std::make_unique<Controller>(active);
+    };
+    Worker worker(7, s.key, s.access, s);
+    worker.on_motors([&] { ++wakes; });
+    auto open = [&](const char *name) {
+        auto device = Device::generate();
+        auto id = worker.open(device.public_key(), s.policy, {});
+        s.verify(worker, id, device);
+        s.login(worker, id, name);
+        return id;
+    };
+    auto owner = open("owner"), viewer = open("viewer");
+    auto control = [&](ConnectionId id, const pb::ControlMessage &message) {
+        auto request = s.next(id);
+        request.set_control(message.SerializeAsString());
+        pb::ControlMessage reply;
+        check(reply.ParseFromString(s.send(worker, request).control().messages(0)));
+        return reply;
+    };
+    auto report = [&](ConnectionId id) {
+        auto request = s.next(id);
+        pb::GamepadMessage msg;
+        msg.mutable_state()->set_buttons(1);
+        request.set_gamepad_state(msg.SerializeAsString());
+        return s.send(worker, request).accepted();
+    };
+    pb::ControlMessage arrive, grant;
+    arrive.mutable_gamepad_arrived()->set_index(0);
+    check(control(viewer, arrive).error().code() == pb::ERROR_CODE_NOT_PERMITTED && !active);
+    check(!report(viewer) && !report(owner));
+    check(control(owner, arrive).gamepad_status().attached() && active == 1 && report(owner));
+    motors(1, 2);
+    check(wakes == 1);
+    grant.mutable_input_ownership()->set_owns_input(false);
+    check(!control(owner, grant).input_ownership().owns_input() && !active);
+    motors(3, 4);
+    check(wakes == 1 && !report(owner));
+    check(worker.feedback(arc::Clock::now(), [](auto, const auto &) { check(false); }) == Time::max());
+    check(control(owner, arrive).error().code() == pb::ERROR_CODE_NOT_PERMITTED);
+    grant.mutable_input_ownership()->set_owns_input(true);
+    check(control(owner, grant).input_ownership().owns_input() && !report(owner));
+    check(control(owner, arrive).gamepad_status().attached() && active == 1);
+    worker.stop();
+    motors(5, 6);
+    check(!active && wakes == 1);
+}
+void input_batches() {
+    Service s;
+    Worker worker(7, s.key, s.access, s);
+    auto open = [&](bool touch) {
+        s.policy.set_touch_input(touch);
+        auto id = worker.open(s.client.public_key(), s.policy, {});
+        s.verify(worker, id);
+        s.login(worker, id, "owner");
+        worker.select_displays(id, std::array<uint8_t, 1>{1});
+        return id;
+    };
+    auto send = [&](ConnectionId id, std::initializer_list<arc::Input> inputs) {
+        auto command = s.next(id);
+        for (auto record : inputs) {
+            auto bytes = record.encode();
+            command.mutable_input()->append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+        }
+        return s.send(worker, command).accepted();
+    };
+    arc::Input a{12, 1, 2, 0, 100, 200, 0, 0, 10};
+    arc::Input b{12, 2, 3, 0, 300, 400, 0, 0, 11};
+    arc::Input end{13, 0, 0, 0, 0, 0, 0, 0, 12};
+    auto unsupported = open(false);
+    check(!send(unsupported, {a, end}));
+    worker.disconnect(unsupported, s.context.now);
+    auto id = open(true);
+    check(!send(id, {a, b, end}) && s.inputs.empty());
+    check(send(id, {a, end}) && s.inputs == std::vector{a, end});
+    worker.select_displays(id, std::array<uint8_t, 2>{1, 2});
+    check(send(id, {a, b, end}) && send(id, {end}));
+    check(s.inputs == std::vector{a, end, a, b, end, end});
+    refused([&] { send(id, {a, b}); });
+    check(!worker.running() && s.inputs.size() == 6);
+}
+struct Endpoint : DirectEndpoint {
+    unsigned reads = 0, writes = 0, upgrades = 0, identities = 0, proofs = 0, cancellations = 0;
+    uint64_t reading = 0;
+    unsigned endings = 0;
+    void read(ipc::Header header) override {
+        reading = header.request();
+        ++reads;
+    }
+    void write(ipc::Header, std::string) override { ++writes; }
+    void upgraded() override { ++upgrades; }
+    void identified() override { ++identities; }
+    void verified() override { ++proofs; }
+    void negotiating() override { throw std::runtime_error("unexpected negotiation"); }
+    uint64_t ending() override {
+        ++endings;
+        return std::exchange(reading, 0);
+    }
+    void confirmed() override { throw std::runtime_error("unexpected confirmation"); }
+    void cancel() noexcept override { ++cancellations; }
+};
+void departure_at_deadline() {
+    using namespace std::chrono_literals;
+    for (bool blocked_read : {false, true}) {
+        Service s;
+        Worker worker(7, s.key, s.access, s);
+        auto link = std::make_shared<Endpoint>();
+        auto id = worker.attach(link, s.policy, "127.0.0.1");
+        auto command = s.next(id);
+        command.mutable_upgraded();
+        check(s.send(worker, command).accepted());
+        command = s.next(id);
+        command.mutable_identify()->set_public_key(s.client.public_key().encode());
+        auto permit = s.send(worker, command).permit().negotiation();
+        check(s.send(worker, s.proof(id, permit)).has_answer_signature());
+        s.context.session_seconds = 120;
+        s.login(worker, id, "owner");
+        uint64_t pending = 0;
+        if (blocked_read) {
+            command = s.next(id);
+            pending = command.header().request();
+            command.mutable_direct_read();
+            check(!worker.receive(arc::frame(command), s.context));
+        }
+        s.context.now += 120s;
+        if (blocked_read)
+            worker.expire(s.context);
+        else {
+            command = s.next(id);
+            command.mutable_read_media();
+            check(s.send(worker, command).departure() == ipc::TIME_LIMIT);
+        }
+        auto notices = worker.take_notices();
+        check(notices.size() == 1 && notices[0].departure() == ipc::TIME_LIMIT &&
+              notices[0].header().request() == pending);
+        check(link->endings == 1 && !link->cancellations && s.released == std::vector{id});
+        command = s.next(id);
+        command.set_input("denied");
+        check(s.send(worker, command).departure() == ipc::TIME_LIMIT && s.inputs.empty());
+        command = s.next(id);
+        command.set_direct_write(std::string(512, 'x'));
+        check(!worker.receive(arc::frame(command), s.context) && link->writes == 1);
+        command = s.next(id);
+        command.set_direct_write("x");
+        check(s.send(worker, command).has_closed() && link->cancellations == 1 && link->writes == 1);
+        check(worker.running() && s.released == std::vector{id});
+    }
+}
+void direct_contract() {
+    for (unsigned test = 0; test < 10; ++test) {
+        Service s;
+        Worker worker(7, s.key, s.access, s);
+        auto link = std::make_shared<Endpoint>();
+        auto id = worker.attach(link, s.policy, "127.0.0.1");
+        auto command = s.next(id);
+        command.mutable_direct_read();
+        check(!worker.receive(arc::frame(command), s.context) && link->reads == 1);
+        command = s.next(id);
+        command.set_direct_write(std::string(arc::ipc::plaintext_limit, 'x'));
+        check(!worker.receive(arc::frame(command), s.context) && link->writes == 1);
+        auto identify = [&] {
+            auto request = s.next(id);
+            request.mutable_identify()->set_public_key(s.client.public_key().encode());
+            return request;
+        };
+        auto upgrade = [&] {
+            auto request = s.next(id);
+            request.mutable_upgraded();
+            return request;
+        };
+        if (test >= 4)
+            check(s.send(worker, upgrade()).accepted() && link->upgrades == 1);
+        if (test >= 6)
+            check(s.send(worker, identify()).permit().negotiation() == 1 && link->identities == 1);
+        auto calls = s.signer->calls.load();
+        command = s.next(id);
+        switch (test) {
+        case 0:
+            command.set_direct_write("");
+            break;
+        case 1:
+            command.set_direct_write(std::string(arc::ipc::plaintext_limit + 1, 'x'));
+            break;
+        case 2:
+            command = identify();
+            break;
+        case 3:
+            command = s.proof(id, 1);
+            break;
+        case 4:
+            command = upgrade();
+            break;
+        case 5:
+            command.mutable_identify()->set_public_key(std::string(129, 'x'));
+            break;
+        case 6:
+            command = identify();
+            break;
+        case 7:
+            command = s.proof(id, 2);
+            break;
+        case 8:
+            command = s.proof(id, 1);
+            command.mutable_answer()->set_peer_signature("invalid");
+            break;
+        case 9: {
+            check(s.send(worker, s.proof(id, 1)).has_answer_signature());
+            s.verify(worker, id);
+            check(s.signer->calls == calls + 2 && link->proofs == 1);
+            pb::ControlMessage wrong_version;
+            wrong_version.mutable_hello()->set_protocol_major(arc::protocol_major + 1);
+            command = s.next(id);
+            command.set_control(wrong_version.SerializeAsString());
+            check(s.send(worker, command).has_control());
+            for (int i = 0; i < 2; ++i) {
+                command = s.next(id);
+                command.mutable_direct_read();
+                check(s.send(worker, command).has_closed());
+            }
+            check(worker.running() && link->reads == 1 && link->cancellations == 1 &&
+                  s.released == std::vector{id});
+            continue;
+        }
+        }
+        refused([&] { s.send(worker, command); });
+        check(!worker.running() && s.signer->calls == calls && !link->proofs && link->cancellations == 1 &&
+              link->writes == 1 && s.released.size() == (test >= 6 ? 1u : 0u));
+    }
+}
+void media_negotiation() {
+    for (int test = 0; test < 13; ++test) {
+        Service s;
+        Worker worker(7, s.key, s.access, s);
+        auto id = worker.open(s.client.public_key(), s.policy, {});
+        auto first = s.proof(worker, id);
+        check(s.send(worker, first).has_answer_signature());
+        const auto &prior = first.answer();
+        auto calls = s.signer->calls.load();
+        auto display = [&] {
+            auto request = s.next(id);
+            pb::ControlMessage message;
+            message.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+            request.set_control(message.SerializeAsString());
+            return s.send(worker, request).control();
+        };
+        check(!display().has_offer() && s.signer->calls == calls);
+        s.login(worker, id, "viewer");
+        auto reply = display();
+        check(reply.has_offer() && reply.offer().negotiation() == 2 && s.signer->calls == calls + 1);
+        check(s.key.public_key().verify(
+            Proof::description(Role::Host, "a=fingerprint:" + prior.local_fingerprint()),
+            reply.offer().signature()));
+        check(!worker.reserve_media(id, 1));
+        auto command = s.next(id);
+        auto proof = command.mutable_confirm();
+        proof->set_negotiation(reply.offer().negotiation());
+        proof->set_peer_fingerprint(prior.peer_fingerprint());
+        proof->set_peer_signature(prior.peer_signature());
+        switch (test) {
+        case 0:
+            check(s.send(worker, command).accepted() && worker.reserve_media(id, 1));
+            command.mutable_header()->set_request(++s.request);
+            break;
+        case 1:
+            proof->set_negotiation(1);
+            break;
+        case 2:
+            proof->set_peer_fingerprint(prior.local_fingerprint());
+            proof->set_peer_signature(s.client.sign(
+                Proof::description(Role::Client, "a=fingerprint:" + prior.local_fingerprint())));
+            break;
+        case 3:
+            proof->set_peer_signature("invalid");
+            break;
+        case 4:
+            *command.mutable_answer() = prior;
+            command.mutable_answer()->set_negotiation(reply.offer().negotiation());
+            break;
+        case 5:
+            s.send(worker, command);
+            check(display().offer().negotiation() == 3);
+            ++calls;
+            command.mutable_header()->set_request(++s.request);
+            break;
+        case 6:
+            command.mutable_read_media();
+            break;
+        case 12: {
+            check(s.send(worker, command).accepted());
+            worker.take_notices();
+            worker.on_media([&](ConnectionId source, uint64_t request) { worker.media_ready(source, request); });
+            auto read = [&] {
+                auto request = s.next(id);
+                request.mutable_read_media();
+                return s.send(worker, request);
+            };
+            check(read().has_media());
+            auto prior_wake = std::move(s.pending_media);
+            check(read().has_media());
+            prior_wake();
+            check(worker.take_notices().empty());
+            s.pending_media();
+            s.pending_media();
+            auto events = worker.take_notices();
+            check(events.size() == 1 && events[0].has_media_ready() &&
+                  events[0].header().connection() == id && !events[0].header().request());
+            s.media_end = MediaEnd::Overrun;
+            check(read().media_failure() == ipc::MEDIA_OVERRUN && worker.running());
+            s.media_end.reset();
+            check(read().has_media());
+            check(display().offer().negotiation() == 3);
+            s.pending_media();
+            check(worker.take_notices().empty());
+            worker.disconnect(id, s.context.now);
+            s.pending_media();
+            check(worker.take_notices().empty());
+            continue;
+        }
+        default: {
+            check(s.send(worker, command).accepted());
+            auto frame = std::make_shared<arc::ipc::Frame>();
+            frame->kind = test == 8 ? arc::ipc::Kind::Audio : arc::ipc::Kind::Video;
+            frame->display = test == 7 ? 1 : 0;
+            frame->data.resize(test == 9 ? Worker::media_window + 1 : arc::ipc::media_chunk_limit + 5);
+            s.sample = frame;
+            command = s.next(id);
+            command.mutable_read_media();
+            if (test >= 10) {
+                auto first = s.send(worker, command);
+                check(first.media().payload().size() == arc::ipc::media_chunk_limit);
+                if (test == 11) {
+                    command = s.next(id);
+                    command.mutable_read_media();
+                    auto last = s.send(worker, command);
+                    check(last.media().payload().size() == 5 &&
+                          last.media().offset() == arc::ipc::media_chunk_limit);
+                }
+                command = s.next(id);
+                command.set_media_consumed(test == 10 ? frame->data.size() : 1);
+            }
+            break;
+        }
+        }
+        refused([&] { s.send(worker, command); });
+        check(!worker.running() && s.signer->calls == calls + 1 && s.released == std::vector{id});
+    }
+}
+void signer_loss() {
+    Service s;
+    Worker worker(7, s.key, s.access, s);
+    auto id = worker.open(s.client.public_key(), s.policy, {});
+    s.verify(worker, id);
+    s.login(worker, id, "owner");
+    auto command = s.proof(worker, id);
+    auto calls = s.signer->calls.load();
+    s.signer->fail = true;
+    try {
+        s.send(worker, command);
+    } catch (const std::runtime_error &) {
+        check(s.signer->calls == calls + 1);
+        check(!worker.running() && s.released == std::vector{id});
+        return;
+    }
+    throw std::runtime_error("renegotiation accepted with unavailable signer");
+}
+void faults() {
+    for (int test = 0; test < 10; ++test) {
+        Service s;
+        Worker worker(7, s.key, s.access, s);
+        auto id = worker.open(s.client.public_key(), s.policy, {});
+        auto command = s.proof(worker, id);
+        switch (test) {
+        case 0:
+            command.mutable_header()->set_version(2);
+            break;
+        case 1:
+            command.mutable_header()->set_connection(id + 1);
+            break;
+        case 2:
+            command.mutable_answer()->set_negotiation(0);
+            break;
+        case 3:
+            command.mutable_answer()->set_peer_signature(Device::generate().sign(
+                Proof::description(Role::Client, "a=fingerprint:" + command.answer().peer_fingerprint())));
+            break;
+        case 4:
+            command.mutable_answer()->set_local_fingerprint("sha-256 01\r\na=fingerprint:bad");
+            break;
+        case 5:
+            s.send(worker, command);
+            break;
+        case 6:
+            s.send(worker, command);
+            command.mutable_header()->set_request(++s.request);
+            break;
+        case 7:
+            command.set_input("unauthorized");
+            break;
+        case 8:
+            s.send(worker, command);
+            command = s.next(id);
+            command.set_media_consumed(1);
+            break;
+        case 9:
+            command.clear_operation();
+            break;
+        }
+        auto calls = s.signer->calls.load();
+        refused([&] { s.send(worker, command); });
+        check(s.signer->calls == calls);
+        check(!worker.running() && s.released == std::vector{id} && s.inputs.empty());
+    }
+    Service s;
+    Worker worker(7, s.key, s.access, s);
+    auto id = worker.open(s.client.public_key(), s.policy, {});
+    auto command = s.proof(worker, id);
+    auto result = s.send(worker, command);
+    *result.mutable_header() = s.next(id).header();
+    refused([&] { worker.receive(arc::frame(result), s.context); });
+    check(!worker.running());
+}
+} // namespace
+int main() try {
+    lifecycle();
+    shared_session();
+    approvals();
+    remove_access();
+    session_limits();
+    agent_commands();
+    shared_sound();
+    microphone_permissions();
+    gamepad_permissions();
+    input_batches();
+    direct_contract();
+    departure_at_deadline();
+    media_negotiation();
+    faults();
+    signer_loss();
+    std::cout << "Service proof, input ownership, credits and worker restart passed\n";
+} catch (const std::exception &error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

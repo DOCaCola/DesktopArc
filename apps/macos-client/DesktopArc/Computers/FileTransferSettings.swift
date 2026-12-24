@@ -2,6 +2,14 @@
 
 import SwiftUI
 
+extension AppSettings {
+    /// The folder that receives files from remote computers.
+    static var fileReceiveFolderURL: URL {
+        let path = UserDefaults.standard.string(forKey: fileReceiveFolder)!
+        return path.isEmpty ? URL.downloadsDirectory : URL(fileURLWithPath: path, isDirectory: true)
+    }
+}
+
 /// The file transfer settings of a computer, design document 16. The host
 /// owner's settings can restrict them further.
 struct FileTransferSettings: Codable, Hashable {

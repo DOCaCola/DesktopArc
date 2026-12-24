@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import AVFoundation
-import arc_clientFFI
 import CoreAudio
 import os
 

@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "direct_transport.hpp"
+#include "identity.hpp"
+#include "signals.hpp"
+#include "worker.pb.h"
+#include <boost/asio/io_context.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/websocket.hpp>
+#include <future>
+#include <limits>
+#include <map>
+#include <set>
+#include <utility>
+#include <mutex>
+
+namespace arc::direct {
+namespace {
+namespace rpc = desktoparc::worker::v1;
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+using namespace std::chrono_literals;
+using Error = boost::system::error_code;
+using Header = rpc::Header;
+using Request = rpc::Request;
+using Reply = rpc::Reply;
+using Id = uint64_t;
+struct Terminated : std::runtime_error {
+    Terminated() : std::runtime_error("direct connection ended") {}
+};
+void check(bool valid) {
+    if (!valid)
+        throw std::invalid_argument("invalid direct worker exchange");
+}
+TransportSocket::Departure departure(rpc::Departure reason) {
+    auto signal = [](const char *name, const char *text) {
+        return TransportSocket::Departure{
+            wire::Json{{"type", "bye"}, {"reason", name}, {"message", text}}.dump()};
+    };
+    switch (reason) {
+    case rpc::REPLACED:
+        return signal("replaced", "Replaced by another connection from this device");
+    case rpc::IDLE_TIMEOUT:
+        return signal("idle_timeout", "The session was idle for too long");
+    case rpc::ACCESS_REMOVED:
+        return signal("access_removed", "This device removed its access");
+    case rpc::TIME_LIMIT:
+        return signal("time_limit", "The session reached the time limit");
+    default:
+        throw std::invalid_argument("invalid session end reason");
+    }
+}
+struct Pending {
+    Id connection;
+    std::promise<Reply> response;
+    std::function<void(TransportSocket::Update)> sink;
+};
+// The read loop is the only consumer of replies. A slow TLS read leaves
+// room for other connections to submit commands and receive decisions.
+class Router {
+    arc::ipc::WorkerChannel &channel;
+    std::mutex mutex, writer;
+    Id generation = 0, serial = 0, latest = 0;
+    std::map<Id, Pending> waiting;
+    std::map<Id, std::stop_source> live;
+    std::map<Id, std::function<void(std::string)>> feedback;
+    using Sink = std::function<void(TransportSocket::Update)>;
+    std::map<Id, Sink> updates;
+    void closed(Id id) {
+        updates.erase(id);
+        feedback.erase(id);
+        live.at(id).request_stop();
+        live.erase(id);
+        for (auto it = waiting.begin(); it != waiting.end();) {
+            if (it->second.connection == id) {
+                it->second.response.set_exception(std::make_exception_ptr(Terminated{}));
+                it = waiting.erase(it);
+            } else
+                ++it;
+        }
+    }
+
+  public:
+    explicit Router(arc::ipc::WorkerChannel &channel) : channel(channel) {}
+    void stop() {
+        std::lock_guard lock(mutex);
+        while (!live.empty())
+            closed(live.begin()->first);
+    }
+    Reply call(Id id, Request request, bool forward = false) {
+        std::future<Reply> result;
+        {
+            std::lock_guard serialize(writer);
+            std::unique_lock lock(mutex);
+            if (!live.contains(id))
+                throw Terminated{};
+            check(serial != std::numeric_limits<Id>::max());
+            auto header = request.mutable_header();
+            header->set_version(1);
+            header->set_generation(generation);
+            header->set_connection(id);
+            header->set_request(++serial);
+            auto packet = frame(request);
+            if (packet.size() > arc::ipc::worker_request_limit)
+                throw std::length_error("worker command too large");
+            auto sink = forward ? updates.at(id) : Sink{};
+            result =
+                waiting.emplace(serial, Pending{id, {}, std::move(sink)}).first->second.response.get_future();
+            lock.unlock();
+            try {
+                channel.send(packet, Clock::now() + 5s);
+            } catch (...) {
+                channel.interrupt();
+                throw;
+            }
+        }
+        return result.get();
+    }
+    void close(Id id) {
+        Request request;
+        request.mutable_close();
+        try {
+            check(call(id, std::move(request)).has_closed());
+        } catch (const Terminated &) {
+        }
+    }
+    void subscribe(Id id, std::function<void(std::string)> deliver) {
+        std::lock_guard lock(mutex);
+        if (!live.contains(id))
+            throw Terminated{};
+        if (deliver)
+            feedback[id] = std::move(deliver);
+        else
+            feedback.erase(id);
+    }
+    std::stop_token close_token(Id id) {
+        std::lock_guard lock(mutex);
+        if (!live.contains(id))
+            throw Terminated{};
+        return live.at(id).get_token();
+    }
+    void subscribe_session(Id id, Sink deliver) {
+        std::lock_guard lock(mutex);
+        if (!live.contains(id))
+            throw Terminated{};
+        if (deliver)
+            updates[id] = std::move(deliver);
+        else
+            updates.erase(id);
+    }
+    std::optional<Id> receive() {
+        auto reply = unframe<Reply>(channel.receive_next(5s));
+        auto &h = reply.header();
+        std::unique_lock lock(mutex);
+        auto id = h.connection();
+        check(h.version() == 1 && h.generation() && id);
+        if (!generation)
+            generation = h.generation();
+        check(generation == h.generation());
+        if (!h.request() && reply.has_direct_open()) {
+            check(id > latest);
+            latest = id;
+            live.try_emplace(id);
+            return id;
+        }
+        check(id <= latest);
+        if (!live.contains(id)) {
+            // A service-side close can cross the final write or close request.
+            check(reply.has_closed());
+            return {};
+        }
+        if (!h.request() &&
+            (reply.has_control() || reply.has_participant_pointer() || reply.has_departure() ||
+             reply.has_media_ready())) {
+            auto sink = updates.find(id);
+            if (sink == updates.end())
+                return {};
+            auto deliver = sink->second;
+            lock.unlock();
+            if (reply.has_media_ready()) {
+                deliver(TransportSocket::MediaReady{});
+            } else if (reply.has_departure()) {
+                deliver(departure(reply.departure()));
+            } else if (reply.has_control()) {
+                check(!reply.control().has_offer());
+                for (auto &bytes : reply.control().messages()) {
+                    desktoparc::v1::ControlMessage message;
+                    check(message.ParseFromString(bytes));
+                    deliver(std::move(message));
+                }
+            } else {
+                desktoparc::v1::ParticipantPointer pointer;
+                check(pointer.ParseFromString(reply.participant_pointer()));
+                deliver(std::move(pointer));
+            }
+            return {};
+        }
+        if (!h.request() && reply.has_gamepad_feedback()) {
+            auto sink = feedback.find(id);
+            if (sink != feedback.end()) {
+                auto deliver = sink->second;
+                lock.unlock();
+                deliver(std::move(*reply.mutable_gamepad_feedback()));
+            }
+            return {};
+        }
+        if (!h.request()) {
+            check(reply.has_closed());
+            closed(id);
+            return {};
+        }
+        auto item = waiting.extract(h.request());
+        check(!item.empty() && item.mapped().connection == id);
+        if (reply.has_closed())
+            closed(id);
+        auto &pending = item.mapped();
+        if (pending.sink && reply.has_control()) {
+            lock.unlock();
+            for (auto &bytes : reply.control().messages()) {
+                desktoparc::v1::ControlMessage message;
+                check(message.ParseFromString(bytes));
+                pending.sink(std::move(message));
+            }
+            reply.mutable_control()->clear_messages();
+        }
+        pending.response.set_value(std::move(reply));
+        return {};
+    }
+};
+
+// Boost.Beast sync stream backed by bounded plaintext requests. Preserve
+// any bytes read ahead during the HTTP upgrade for the WebSocket parser.
+struct Plaintext {
+    using executor_type = asio::io_context::executor_type;
+    asio::io_context &io;
+    Router &router;
+    Id id;
+    std::string data;
+    size_t cursor = 0;
+    executor_type get_executor() noexcept { return io.get_executor(); }
+    Reply call(Request request, bool forward = false) {
+        auto reply = router.call(id, std::move(request), forward);
+        if (reply.has_departure())
+            throw departure(reply.departure());
+        return reply;
+    }
+    template <class Buffers> size_t read_some(const Buffers &buffers, Error &ec) {
+        ec.clear();
+        if (!asio::buffer_size(buffers))
+            return 0;
+        if (cursor == data.size()) {
+            Request request;
+            request.mutable_direct_read();
+            auto reply = call(std::move(request));
+            check(reply.has_direct_data() && !reply.direct_data().empty() &&
+                  reply.direct_data().size() <= arc::ipc::plaintext_limit);
+            data = std::move(*reply.mutable_direct_data());
+            cursor = 0;
+        }
+        auto count = asio::buffer_copy(buffers, asio::buffer(data) + cursor);
+        cursor += count;
+        return count;
+    }
+    template <class Buffers> size_t read_some(const Buffers &buffers) {
+        Error ec;
+        return read_some(buffers, ec);
+    }
+    template <class Buffers> size_t write_some(const Buffers &buffers, Error &ec) {
+        ec.clear();
+        auto count = std::min(asio::buffer_size(buffers), arc::ipc::plaintext_limit);
+        if (!count)
+            return 0;
+        Request request;
+        auto out = request.mutable_direct_write();
+        out->resize(count);
+        asio::buffer_copy(asio::buffer(*out), buffers);
+        check(call(std::move(request)).accepted());
+        return count;
+    }
+    template <class Buffers> size_t write_some(const Buffers &buffers) {
+        Error ec;
+        return write_some(buffers, ec);
+    }
+};
+void teardown(beast::role_type, Plaintext &stream, Error &ec) {
+    stream.router.close(stream.id);
+    ec.clear();
+}
+} // namespace
+
+struct TransportSocket::Stream {
+    asio::io_context io;
+    beast::websocket::stream<Plaintext, false> ws;
+    std::string remote_sdp, signature, local_fingerprint;
+    std::optional<identity::PublicKey> peer;
+    std::optional<rpc::Offer> pending;
+    uint64_t negotiation;
+    bool answered = false, media_ready = false;
+    // Finish signaling on the session thread, before the callback unwinds
+    // and destroys its RTC connection. A read and a command can both be
+    // interrupted by a service decision.
+    [[noreturn]] void finish(const Departure &end) {
+        ws.write(asio::buffer(end.signal));
+        auto &pipe = ws.next_layer();
+        pipe.router.close(pipe.id);
+        throw Terminated{};
+    }
+    std::string receive() try {
+        beast::flat_buffer data;
+        ws.read(data);
+        check(ws.got_text());
+        return beast::buffers_to_string(data.data());
+    } catch (const Departure &end) {
+        finish(end);
+    }
+    Reply call(Request request, bool forward = false) try {
+        return ws.next_layer().call(std::move(request), forward);
+    } catch (const Departure &end) {
+        finish(end);
+    }
+    Stream(Router &router, Id id) : ws(Plaintext{io, router, id, {}}) {
+        ws.read_message_max(max_frame);
+        ws.text(true);
+        ws.accept();
+        Request upgraded;
+        upgraded.mutable_upgraded();
+        check(call(std::move(upgraded)).accepted());
+        auto greeting = wire::parse(wire::Link::Direct, receive());
+        check(greeting.at("type") == "hello" && greeting.at("protocol_major") == protocol_major);
+        auto key = greeting.at("device_key").get<std::string>();
+        check(key.size() <= 128);
+        peer = identity::PublicKey::parse(key);
+        Request who;
+        who.mutable_identify()->set_public_key(key);
+        auto permit = call(std::move(who));
+        check(permit.has_permit() && permit.permit().negotiation());
+        negotiation = permit.permit().negotiation();
+        auto offer = wire::parse(wire::Link::Direct, receive());
+        check(offer.at("type") == "offer");
+        remote_sdp = offer.at("sdp").get<std::string>();
+        signature = offer.at("signature").get<std::string>();
+        identity::validate_dtls_fingerprint(identity::dtls_fingerprint(remote_sdp));
+        // Reject untrusted network input here. The service independently
+        // checks the same proof before it signs anything.
+        check(signature.size() <= 128 &&
+              peer->verify(identity::Proof::description(identity::Role::Client, remote_sdp), signature));
+    }
+};
+TransportSocket::TransportSocket(std::unique_ptr<Stream> stream) : stream(std::move(stream)) {
+}
+TransportSocket::~TransportSocket() = default;
+std::string_view TransportSocket::offer() const {
+    return stream->remote_sdp;
+}
+void TransportSocket::answer(std::string_view sdp) {
+    check(stream->negotiation != 0 && sdp.size() <= max_frame);
+    Request request;
+    auto answer = request.mutable_answer();
+    answer->set_negotiation(std::exchange(stream->negotiation, 0));
+    answer->set_peer_fingerprint(std::string(identity::dtls_fingerprint(stream->remote_sdp)));
+    answer->set_peer_signature(stream->signature);
+    stream->local_fingerprint = identity::dtls_fingerprint(sdp);
+    answer->set_local_fingerprint(stream->local_fingerprint);
+    identity::validate_dtls_fingerprint(answer->local_fingerprint());
+    auto decision = stream->call(std::move(request));
+    check(decision.has_answer_signature());
+    send(wire::Json{{"type", "answer"}, {"sdp", sdp}, {"signature", decision.answer_signature()}}.dump());
+    stream->answered = true;
+}
+bool TransportSocket::offer_pending() const {
+    return stream->pending.has_value();
+}
+std::string TransportSocket::negotiate(std::string_view sdp) {
+    check(offer_pending() && sdp.size() <= max_frame &&
+          identity::dtls_fingerprint(sdp) == stream->local_fingerprint);
+    auto permit = std::move(stream->pending.value());
+    stream->pending.reset();
+    send(wire::Json{{"type", "offer"}, {"sdp", sdp}, {"signature", permit.signature()}}.dump());
+    auto answer = wire::parse(wire::Link::Direct, receive());
+    check(answer.at("type") == "answer");
+    auto remote = answer.at("sdp").get<std::string>();
+    auto fingerprint = identity::dtls_fingerprint(remote);
+    auto signature = answer.at("signature").get<std::string>();
+    check(fingerprint == identity::dtls_fingerprint(stream->remote_sdp) && signature.size() <= 128 &&
+          stream->peer->verify(identity::Proof::description(identity::Role::Client, remote), signature));
+    Request request;
+    auto proof = request.mutable_confirm();
+    proof->set_negotiation(permit.negotiation());
+    proof->set_peer_fingerprint(std::string(fingerprint));
+    proof->set_peer_signature(std::move(signature));
+    check(stream->call(std::move(request)).accepted());
+    stream->media_ready = true;
+    return remote;
+}
+std::string TransportSocket::receive() {
+    return stream->receive();
+}
+void TransportSocket::send(std::string_view message) {
+    if (message.size() > max_frame)
+        throw std::length_error("direct signal too large");
+    stream->ws.write(asio::buffer(message.data(), message.size()));
+}
+std::vector<desktoparc::v1::ControlMessage>
+TransportSocket::control(const desktoparc::v1::ControlMessage &message) {
+    return control(message, false);
+}
+void TransportSocket::forward_control(const desktoparc::v1::ControlMessage &message) {
+    control(message, true);
+}
+std::vector<desktoparc::v1::ControlMessage>
+TransportSocket::control(const desktoparc::v1::ControlMessage &message, bool forward) {
+    Request request;
+    auto size = message.ByteSizeLong();
+    check(stream->answered && !offer_pending() && size && size <= 64 * 1024);
+    request.set_control(message.SerializeAsString());
+    auto reply = stream->call(std::move(request), forward);
+    check(reply.has_control());
+    if (reply.control().has_offer()) {
+        check(!offer_pending() && reply.control().offer().negotiation());
+        stream->pending = std::move(*reply.mutable_control()->mutable_offer());
+    }
+    std::vector<desktoparc::v1::ControlMessage> result;
+    for (auto &bytes : reply.control().messages())
+        check(result.emplace_back().ParseFromString(bytes));
+    return result;
+}
+bool TransportSocket::microphone(std::span<const std::byte> packet) {
+    check(stream->answered && !packet.empty() && packet.size() <= arc::ipc::microphone_packet_limit);
+    Request request;
+    request.set_microphone_packet(packet.data(), packet.size());
+    auto reply = stream->call(std::move(request));
+    check(reply.has_accepted());
+    return reply.accepted();
+}
+bool TransportSocket::input(std::span<const uint8_t> bytes) {
+    Request request;
+    check(stream->answered && bytes.size() <= 64 * 1024);
+    InputBatch::decode(bytes);
+    request.set_input(bytes.data(), bytes.size());
+    auto reply = stream->call(std::move(request));
+    check(reply.has_accepted());
+    return reply.accepted();
+}
+std::stop_token TransportSocket::closed() const {
+    auto &pipe = stream->ws.next_layer();
+    return pipe.router.close_token(pipe.id);
+}
+void TransportSocket::on_session_update(std::function<void(Update)> deliver) {
+    auto &pipe = stream->ws.next_layer();
+    pipe.router.subscribe_session(pipe.id, std::move(deliver));
+}
+bool TransportSocket::presence(const desktoparc::v1::PresencePointer &pointer) {
+    check(stream->answered);
+    Request request;
+    request.set_presence(pointer.SerializeAsString());
+    auto reply = stream->call(std::move(request));
+    check(reply.has_accepted());
+    return reply.accepted();
+}
+void TransportSocket::on_gamepad_feedback(std::function<void(std::string)> deliver) {
+    auto &pipe = stream->ws.next_layer();
+    pipe.router.subscribe(pipe.id, std::move(deliver));
+}
+std::optional<desktoparc::v1::ControlMessage> TransportSocket::gamepad(std::string_view packet) {
+    desktoparc::v1::GamepadMessage message;
+    check(stream->answered && packet.size() <= 64 * 1024 &&
+          message.ParseFromArray(packet.data(), int(packet.size())) && message.has_state());
+    Request request;
+    request.set_gamepad_state(packet.data(), packet.size());
+    auto reply = stream->call(std::move(request));
+    if (reply.has_accepted())
+        return {};
+    desktoparc::v1::ControlMessage result;
+    check(reply.has_control() && reply.control().messages_size() == 1 &&
+          result.ParseFromString(reply.control().messages(0)) && result.has_gamepad_status());
+    return result;
+}
+bool TransportSocket::media(const std::function<void(arc::ipc::Frame)> &consume) {
+    using namespace arc::ipc;
+    check(stream->media_ready && !offer_pending());
+    Frame record{};
+    size_t total = 0;
+    do {
+        Request request;
+        request.mutable_read_media();
+        auto reply = stream->call(std::move(request));
+        if (reply.has_media_failure()) {
+            check(!total);
+            if (reply.media_failure() == rpc::MEDIA_OVERRUN)
+                throw std::runtime_error("viewer media queue full");
+            check(reply.media_failure() == rpc::AGENT_STOPPED);
+            throw std::runtime_error("console agent stopped");
+        }
+        check(reply.has_media());
+        auto &chunk = reply.media();
+        check(chunk.offset() == record.data.size());
+        if (!total) {
+            total = chunk.total();
+            if (!total) {
+                check(chunk.payload().empty());
+                return false;
+            }
+            check(total <= media_window && chunk.kind() >= unsigned(arc::ipc::Kind::Video) &&
+                  chunk.kind() <= unsigned(arc::ipc::Kind::AudioFormat) && chunk.display() <= 255 &&
+                  chunk.codec() <= 255);
+            record.kind = static_cast<arc::ipc::Kind>(chunk.kind());
+            record.display = uint8_t(chunk.display());
+            record.codec = uint8_t(chunk.codec());
+            record.keyframe = chunk.keyframe();
+            record.capture_us = chunk.capture_us();
+            record.encode_start_us = chunk.encode_start_us();
+            record.encode_end_us = chunk.encode_end_us();
+            record.data.reserve(total);
+        }
+        check(chunk.total() == total && !chunk.payload().empty() &&
+              chunk.payload().size() <= std::min(media_chunk_limit, total - record.data.size()));
+        auto &bytes = chunk.payload();
+        record.data.insert(record.data.end(), bytes.begin(), bytes.end());
+    } while (record.data.size() < total);
+    consume(std::move(record));
+    Request receipt;
+    receipt.set_media_consumed(static_cast<uint32_t>(total));
+    check(stream->call(std::move(receipt)).accepted());
+    return true;
+}
+void Transport::run(arc::ipc::WorkerChannel &channel, Session session, Failure fail) {
+    Router router(channel);
+    std::vector<std::future<void>> handlers;
+    try {
+        for (;;) {
+            auto id = router.receive();
+            if (!id)
+                continue;
+            std::erase_if(handlers, [](auto &handler) {
+                if (handler.wait_for(0s) != std::future_status::ready)
+                    return false;
+                handler.get();
+                return true;
+            });
+            handlers.push_back(std::async(std::launch::async, [&, key = *id] {
+                try {
+                    TransportSocket socket(std::make_unique<TransportSocket::Stream>(router, key));
+                    session(socket);
+                } catch (const Terminated &) {
+                    return;
+                } catch (...) {
+                    fail(std::current_exception());
+                }
+                router.close(key);
+            }));
+        }
+    } catch (...) {
+        router.stop();
+        throw;
+    }
+}
+} // namespace arc::direct

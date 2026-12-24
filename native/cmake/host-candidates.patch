@@ -1,0 +1,87 @@
+--- a/include/rtc/configuration.hpp
++++ b/include/rtc/configuration.hpp
+@@ -81,6 +81,9 @@
+ 	// Options
+ 	CertificateType certificateType = CertificateType::Default;
+ 	TransportPolicy iceTransportPolicy = TransportPolicy::All;
++	// Explicit allowlist for local host gathering. An empty list denies all
++	// host candidates. It has no effect on the STUN or TURN server lists.
++	optional<std::vector<string>> hostAddresses;
+ 	bool enableIceTcp = false;
+ 	bool enableIceUdpMux = false; // libjuice only
+ 	bool disableAutoNegotiation = false;
+--- a/src/impl/icetransport.hpp
++++ b/src/impl/icetransport.hpp
+@@ -95,6 +95,7 @@
+ 
+ #if !USE_NICE
+ 	std::vector<shared_ptr<TurnStream>> mStreams;
++	optional<std::vector<string>> mHostAddresses;
+ 	unique_ptr<juice_agent_t, void (*)(juice_agent_t *)> mAgent;
+ 	int mTurnServersAdded = 0;
+ 
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -54,7 +54,7 @@
+       mMid("0"), mGatheringState(GatheringState::New),
+       mCandidateCallback(std::move(candidateCallback)),
+       mGatheringStateChangeCallback(std::move(gatheringStateChangeCallback)),
+-      mAgent(nullptr, nullptr) {
++      mHostAddresses(config.hostAddresses), mAgent(nullptr, nullptr) {
+ 
+ 	PLOG_DEBUG << "Initializing ICE transport (libjuice)";
+ 
+@@ -91,6 +91,12 @@
+ 	jconfig.cb_recv = IceTransport::RecvCallback;
+ 	jconfig.user_ptr = this;
+ 	jconfig.relay_only = config.iceTransportPolicy == TransportPolicy::Relay;
++	if (mHostAddresses) {
++		jconfig.allow_host = [](const char *address, void *user) -> int {
++			const auto &hosts = *static_cast<IceTransport *>(user)->mHostAddresses;
++			return std::find(hosts.begin(), hosts.end(), address) != hosts.end();
++		};
++	}
+ 
+ 	if (config.enableIceUdpMux) {
+ 		PLOG_DEBUG << "Enabling ICE UDP mux";
+--- a/deps/libjuice/include/juice/juice.h
++++ b/deps/libjuice/include/juice/juice.h
+@@ -123,6 +123,7 @@
+ 
+ 	void *user_ptr;
+ 	int relay_only;
++	int (*allow_host)(const char *address, void *user_ptr);
+ 
+ } juice_config_t;
+ 
+--- a/deps/libjuice/src/agent.c
++++ b/deps/libjuice/src/agent.c
+@@ -109,6 +109,7 @@
+ 	agent->config.cb_gathering_done = config->cb_gathering_done;
+ 	agent->config.cb_recv = config->cb_recv;
+ 	agent->config.relay_only = config->relay_only;
++	agent->config.allow_host = config->allow_host;
+ 	agent->config.user_ptr = config->user_ptr;
+ 	if (alloc_failed) {
+ 		JLOG_FATAL("Memory allocation for configuration copy failed");
+@@ -252,6 +253,20 @@
+ 		JLOG_WARN("No local host candidates gathered");
+ 	} else if (records_count > ICE_MAX_CANDIDATES_COUNT - 1)
+ 		records_count = ICE_MAX_CANDIDATES_COUNT - 1;
++
++	// Apply the same interface policy to UDP and active TCP candidates
++	// before publishing the local description or constructing pairs.
++	if (agent->config.allow_host) {
++		int accepted = 0;
++		for (int i = 0; i < records_count; ++i) {
++			char address[128];
++			if (getnameinfo((struct sockaddr *)&records[i].addr, records[i].len,
++			                address, sizeof(address), NULL, 0, NI_NUMERICHOST) == 0 &&
++			    agent->config.allow_host(address, agent->config.user_ptr))
++				records[accepted++] = records[i];
++		}
++		records_count = accepted;
++	}
+ 
+ 	conn_lock(agent);
+ 

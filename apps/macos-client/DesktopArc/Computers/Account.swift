@@ -13,8 +13,8 @@ enum AccountConnectionMode: String, CaseIterable {
     /// Only the broker's relays, which hides this Mac's addresses from the host.
     case relay
 
-    static var current: AccountConnectionMode {
-        AccountConnectionMode(rawValue: UserDefaults.standard.string(forKey: AppSettings.accountConnectionMode)!)!
+    static func current(in defaults: UserDefaults) -> AccountConnectionMode {
+        AccountConnectionMode(rawValue: defaults.string(forKey: AppSettings.accountConnectionMode)!)!
     }
 
     var title: String {
@@ -82,6 +82,20 @@ final class AccountModel {
     /// Counts proxy lookups, so only the latest one sets `systemProxy`.
     @ObservationIgnored private var proxyLookups = 0
 
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let keyPath: () throws -> String
+    @ObservationIgnored private let resolveProxy: @MainActor (URL) async -> String?
+
+    init(
+        defaults: UserDefaults = .standard,
+        keyPath: @escaping () throws -> String = DeviceIdentity.keyPath,
+        resolveProxy: @escaping @MainActor (URL) async -> String? = SystemProxy.resolve(for:)
+    ) {
+        self.defaults = defaults
+        self.keyPath = keyPath
+        self.resolveProxy = resolveProxy
+    }
+
     /// Looks up the system's proxy, follows its changes, and connects to the
     /// account this Mac signed in to before.
     func start() {
@@ -93,7 +107,7 @@ final class AccountModel {
         }
         Task {
             await lookUpSystemProxy()
-            if UserDefaults.standard.bool(forKey: AppSettings.isSignedInToAccount) {
+            if defaults.bool(forKey: AppSettings.isSignedInToAccount) {
                 connect()
             }
         }
@@ -145,18 +159,12 @@ final class AccountModel {
 
     /// Applies the Settings > Network choices to the account's link.
     func applyNetworkSettings() {
-        account?.setNetwork(connectionMode: AccountConnectionMode.current.core, proxy: proxy)
-    }
-
-    /// The account's host with the key of a computer, by the fingerprint
-    /// pinned at a sign-in or by the short ID from the local network.
-    func host(matching computer: Computer) -> AccountHost? {
-        hosts.first { $0.fingerprint == computer.pinnedFingerprint || $0.shortId == computer.hostID }
+        account?.setNetwork(connectionMode: AccountConnectionMode.current(in: defaults).core, proxy: proxy)
     }
 
     /// The proxy from Settings > Network, or else the system's proxy for the broker.
     private var proxy: String? {
-        let typed = UserDefaults.standard.string(forKey: AppSettings.accountProxy)!.trimmingCharacters(in: .whitespaces)
+        let typed = defaults.string(forKey: AppSettings.accountProxy)!.trimmingCharacters(in: .whitespaces)
         return typed.isEmpty ? systemProxy : typed
     }
 
@@ -165,8 +173,8 @@ final class AccountModel {
     private func lookUpSystemProxy() async {
         proxyLookups += 1
         let lookup = proxyLookups
-        let proxy = if let url = URL(string: UserDefaults.standard.string(forKey: AppSettings.brokerURL)!) {
-            await SystemProxy.resolve(for: url)
+        let proxy = if let url = URL(string: defaults.string(forKey: AppSettings.brokerURL)!) {
+            await resolveProxy(url)
         } else {
             nil as String?
         }
@@ -177,11 +185,11 @@ final class AccountModel {
 
     private func settings() throws -> BrokerSettings {
         BrokerSettings(
-            brokerUrl: UserDefaults.standard.string(forKey: AppSettings.brokerURL)!,
+            brokerUrl: defaults.string(forKey: AppSettings.brokerURL)!,
             proxy: proxy,
-            keyPath: try DeviceIdentity.keyPath(),
+            keyPath: try keyPath(),
             deviceName: Host.current().localizedName ?? "Mac",
-            connectionMode: AccountConnectionMode.current.core
+            connectionMode: AccountConnectionMode.current(in: defaults).core
         )
     }
 
@@ -206,7 +214,7 @@ final class AccountModel {
         hosts = []
         status = .signedOut
         self.problem = problem
-        UserDefaults.standard.set(false, forKey: AppSettings.isSignedInToAccount)
+        defaults.set(false, forKey: AppSettings.isSignedInToAccount)
     }
 
     private static func message(of error: Error) -> String {
@@ -225,16 +233,14 @@ final class AccountModel {
         guard sender === events else { return }
         Self.logger.notice("Enrolled in the account as device \(info.deviceId, privacy: .public)")
         enrollment = nil
-        UserDefaults.standard.set(true, forKey: AppSettings.isSignedInToAccount)
+        defaults.set(true, forKey: AppSettings.isSignedInToAccount)
         connect()
     }
 
-    fileprivate func enrollmentFailed(_ message: String, from sender: AccountEvents) {
+    fileprivate func failed(_ message: String, from sender: AccountEvents) {
         guard sender === events else { return }
         enrollment = nil
-        events = nil
-        status = .signedOut
-        problem = message
+        forget(problem: message)
     }
 
     fileprivate func changed(_ change: AccountStatus, from sender: AccountEvents) {
@@ -259,18 +265,6 @@ final class AccountModel {
     fileprivate func changed(_ hosts: [AccountHost], from sender: AccountEvents) {
         guard sender === events else { return }
         self.hosts = hosts.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-}
-
-extension AccountHost {
-    /// A computer for a session or for the computer list, which connects
-    /// through the account until the user gives it an address.
-    var computer: Computer {
-        var computer = Computer(name: name, address: "", port: HostAddress.defaultPort)
-        computer.pinnedFingerprint = fingerprint
-        computer.hostID = shortId
-        computer.platform = platform.map(Platform.init)
-        return computer
     }
 }
 
@@ -299,7 +293,7 @@ private final class AccountEvents: AccountDelegate, EnrollmentDelegate {
     }
 
     func onFailed(message: String) {
-        deliver { $0.enrollmentFailed(message, from: self) }
+        deliver { $0.failed(message, from: self) }
     }
 
     private func deliver(_ action: @escaping @MainActor (AccountModel) -> Void) {

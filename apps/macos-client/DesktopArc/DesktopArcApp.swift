@@ -78,7 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let computerList = ComputerListState()
 
     override init() {
-        startLogging()
+        arc_client_start_logging()
         AppSettings.registerDefaults()
         CrashReports.shared.start()
         HostClipboard.removeCachedFiles()
