@@ -1,0 +1,351 @@
+--- a/usrsctplib/netinet/sctputil.c
++++ b/usrsctplib/netinet/sctputil.c
+@@ -1749,6 +1749,43 @@
+ 	}
+ }
+ 
++/*
++ * A callout is dequeued before the callback locks the association. A
++ * concurrent DATA write can rearm it in that interval, in which case the
++ * old callback sees the pending callout and exits without servicing it.
++ * Counting starts and completed callbacks therefore overcounts T3 timers.
++ * Inspect the paths at recovery time, with the timer queue locked while
++ * reading the flags. A dequeued callback is active until it is serviced.
++ */
++void
++sctp_ensure_send_timer(struct sctp_tcb *stcb)
++{
++	struct sctp_nets *net;
++	struct sctp_tmit_chunk *chk;
++
++	SCTP_TCB_LOCK_ASSERT(stcb);
++	if (TAILQ_EMPTY(&stcb->asoc.sent_queue)) {
++		return;
++	}
++	SCTP_TIMERQ_LOCK();
++	TAILQ_FOREACH(net, &stcb->asoc.nets, sctp_next) {
++		if ((net->rxt_timer.type == SCTP_TIMER_TYPE_SEND) &&
++		    SCTP_OS_TIMER_ACTIVE(&net->rxt_timer.timer)) {
++			break;
++		}
++	}
++	SCTP_TIMERQ_UNLOCK();
++	if (net != NULL) {
++		return;
++	}
++	TAILQ_FOREACH(chk, &stcb->asoc.sent_queue, sctp_next) {
++		if (chk->whoTo != NULL) {
++			sctp_timer_start(SCTP_TIMER_TYPE_SEND, stcb->sctp_ep, stcb, chk->whoTo);
++			break;
++		}
++	}
++}
++
+ /*-
+  * The following table shows which pointers for the inp, stcb, or net are
+  * stored for each timer after it was started.
+@@ -1897,10 +1934,6 @@
+ 		         type, inp, stcb, net));
+ 		SCTP_STAT_INCR(sctps_timodata);
+ 		stcb->asoc.timodata++;
+-		stcb->asoc.num_send_timers_up--;
+-		if (stcb->asoc.num_send_timers_up < 0) {
+-			stcb->asoc.num_send_timers_up = 0;
+-		}
+ 		SCTP_TCB_LOCK_ASSERT(stcb);
+ 		if (sctp_t3rxt_timer(inp, stcb, net)) {
+ 			/* no need to unlock on tcb its gone */
+@@ -1913,25 +1946,7 @@
+ #endif
+ 		sctp_chunk_output(inp, stcb, SCTP_OUTPUT_FROM_T3, SCTP_SO_NOT_LOCKED);
+ 		did_output = true;
+-		if ((stcb->asoc.num_send_timers_up == 0) &&
+-		    (stcb->asoc.sent_queue_cnt > 0)) {
+-			struct sctp_tmit_chunk *chk;
+-
+-			/*
+-			 * Safeguard. If there on some on the sent queue
+-			 * somewhere but no timers running something is
+-			 * wrong... so we start a timer on the first chunk
+-			 * on the send queue on whatever net it is sent to.
+-			 */
+-			TAILQ_FOREACH(chk, &stcb->asoc.sent_queue, sctp_next) {
+-				if (chk->whoTo != NULL) {
+-					break;
+-				}
+-			}
+-			if (chk != NULL) {
+-				sctp_timer_start(SCTP_TIMER_TYPE_SEND, stcb->sctp_ep, stcb, chk->whoTo);
+-			}
+-		}
++		sctp_ensure_send_timer(stcb);
+ 		break;
+ 	case SCTP_TIMER_TYPE_INIT:
+ 		KASSERT(inp != NULL && stcb != NULL && net != NULL,
+@@ -2312,6 +2327,15 @@
+ 		} else {
+ 			to_ticks = sctp_msecs_to_ticks(net->RTO);
+ 		}
++#if defined(__Userspace__)
++		/*
++		 * T3 expiry only marks chunks older than the RTT estimate. An
++		 * early expiry marks nothing and doubles the RTO, so measure
++		 * the timeout from now. Add a tick for truncated milliseconds
++		 * and one because the chunk is stamped after this call.
++		 */
++		to_ticks += sctp_ticks_since_update() + 2;
++#endif
+ 		break;
+ 	case SCTP_TIMER_TYPE_INIT:
+ 		/*
+@@ -2644,9 +2668,6 @@
+ 		return;
+ 	}
+ 	/* At this point we can proceed. */
+-	if (t_type == SCTP_TIMER_TYPE_SEND) {
+-		stcb->asoc.num_send_timers_up++;
+-	}
+ 	tmr->stopped_from = 0;
+ 	tmr->type = t_type;
+ 	tmr->ep = (void *)inp;
+@@ -2947,12 +2968,6 @@
+ 		        "Shared timer type %d not running: inp=%p, stcb=%p, net=%p.\n",
+ 		         t_type, inp, stcb, net);
+ 		return;
+-	}
+-	if ((t_type == SCTP_TIMER_TYPE_SEND) && (stcb != NULL)) {
+-		stcb->asoc.num_send_timers_up--;
+-		if (stcb->asoc.num_send_timers_up < 0) {
+-			stcb->asoc.num_send_timers_up = 0;
+-		}
+ 	}
+ 	tmr->self = NULL;
+ 	tmr->stopped_from = from;
+--- a/usrsctplib/netinet/sctputil.h
++++ b/usrsctplib/netinet/sctputil.h
+@@ -81,6 +81,8 @@
+ int sctp_init_asoc(struct sctp_inpcb *, struct sctp_tcb *, uint32_t, uint32_t, uint32_t, uint16_t);
+ 
+ void sctp_fill_random_store(struct sctp_pcb *);
++
++void sctp_ensure_send_timer(struct sctp_tcb *);
+ 
+ /*
+  * NOTE: sctp_timer_start() will increment the reference count of any relevant
+--- a/usrsctplib/netinet/sctp_asconf.c
++++ b/usrsctplib/netinet/sctp_asconf.c
+@@ -1022,10 +1022,6 @@
+ 		sctp_timer_stop(SCTP_TIMER_TYPE_SEND, stcb->sctp_ep, stcb,
+ 				stcb->asoc.deleted_primary,
+ 				SCTP_FROM_SCTP_ASCONF + SCTP_LOC_3);
+-		stcb->asoc.num_send_timers_up--;
+-		if (stcb->asoc.num_send_timers_up < 0) {
+-			stcb->asoc.num_send_timers_up = 0;
+-		}
+ 		SCTP_TCB_LOCK_ASSERT(stcb);
+ 		error = sctp_t3rxt_timer(stcb->sctp_ep, stcb,
+ 					stcb->asoc.deleted_primary);
+@@ -1038,19 +1034,7 @@
+ 		sctp_auditing(4, stcb->sctp_ep, stcb, stcb->asoc.deleted_primary);
+ #endif
+ 		sctp_chunk_output(stcb->sctp_ep, stcb, SCTP_OUTPUT_FROM_T3, SCTP_SO_NOT_LOCKED);
+-		if ((stcb->asoc.num_send_timers_up == 0) &&
+-		    (stcb->asoc.sent_queue_cnt > 0)) {
+-			struct sctp_tmit_chunk *chk;
+-
+-			TAILQ_FOREACH(chk, &stcb->asoc.sent_queue, sctp_next) {
+-				if (chk->whoTo != NULL) {
+-					break;
+-				}
+-			}
+-			if (chk != NULL) {
+-				sctp_timer_start(SCTP_TIMER_TYPE_SEND, stcb->sctp_ep, stcb, chk->whoTo);
+-			}
+-		}
++		sctp_ensure_send_timer(stcb);
+ 	}
+ 	return;
+ }
+--- a/usrsctplib/netinet/sctp_structs.h
++++ b/usrsctplib/netinet/sctp_structs.h
+@@ -1171,7 +1171,6 @@
+ 	uint16_t last_strm_no_delivered;
+ 
+ 	uint16_t last_revoke_count;
+-	int16_t num_send_timers_up;
+ 
+ 	uint16_t stream_locked_on;
+ 	uint16_t ecn_echo_cnt_onq;
+--- a/usrsctplib/netinet/sctp_callout.c
++++ b/usrsctplib/netinet/sctp_callout.c
+@@ -64,6 +64,61 @@
+ static uint32_t ticks = 0;
+ #else
+ extern int ticks;
++#endif
++
++#if defined(__Userspace__)
++/*
++ * Milliseconds from a monotonic clock, truncated to 32 bits. The value wraps
++ * every 49.7 days. Windows uses the performance counter because
++ * GetTickCount() only advances every 10 to 16 ms. Wrapping is safe because callers
++ * only use the unsigned difference of two readings, which is the correct
++ * elapsed time across a wrap as long as the readings are less than 49.7 days
++ * apart.
++ */
++static uint32_t
++sctp_monotonic_msecs(void)
++{
++#if defined(_WIN32)
++	LARGE_INTEGER count, frequency;
++
++	QueryPerformanceFrequency(&frequency);
++	QueryPerformanceCounter(&count);
++	return ((uint32_t)(count.QuadPart / frequency.QuadPart * 1000 +
++	                   count.QuadPart % frequency.QuadPart * 1000 / frequency.QuadPart));
++#else
++	struct timespec now;
++
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return ((uint32_t)now.tv_sec * 1000 + (uint32_t)(now.tv_nsec / 1000000));
++#endif
++}
++
++/* Monotonic time of the last tick update, protected by SCTP_TIMERQ_LOCK. */
++static uint32_t ticks_updated = 0;
++
++void
++sctp_init_tick_clock(void)
++{
++	ticks_updated = sctp_monotonic_msecs();
++}
++
++/*
++ * The tick count only advances when the timer queue is polled. A deadline
++ * computed from it alone is early by the time elapsed since that poll.
++ */
++uint32_t
++sctp_ticks_since_update(void)
++{
++	uint32_t elapsed;
++
++	SCTP_TIMERQ_LOCK();
++	elapsed = sctp_monotonic_msecs() - ticks_updated;
++	SCTP_TIMERQ_UNLOCK();
++	if (elapsed > SCTP_RTO_UPPER_BOUND) {
++		elapsed = SCTP_RTO_UPPER_BOUND;
++	}
++	return (sctp_msecs_to_ticks(elapsed));
++}
+ #endif
+ 
+ uint32_t sctp_get_tick_count(void) {
+@@ -151,8 +206,8 @@
+ 	return (1);
+ }
+ 
+-void
+-sctp_handle_tick(uint32_t elapsed_ticks)
++static void
++sctp_advance_ticks(uint32_t elapsed_ticks, uint32_t now SCTP_UNUSED)
+ {
+ 	sctp_os_timer_t *c;
+ 	void (*c_func)(void *);
+@@ -161,6 +216,9 @@
+ 	SCTP_TIMERQ_LOCK();
+ 	/* update our tick count */
+ 	ticks += elapsed_ticks;
++#if defined(__Userspace__)
++	ticks_updated = now;
++#endif
+ 	c = TAILQ_FIRST(&SCTP_BASE_INFO(callqueue));
+ 	while (c) {
+ 		if (SCTP_UINT32_GE(ticks, c->c_time)) {
+@@ -181,6 +239,16 @@
+ 	SCTP_TIMERQ_UNLOCK();
+ }
+ 
++void
++sctp_handle_tick(uint32_t elapsed_ticks)
++{
++#if defined(__Userspace__)
++	sctp_advance_ticks(elapsed_ticks, sctp_monotonic_msecs());
++#else
++	sctp_advance_ticks(elapsed_ticks, 0);
++#endif
++}
++
+ #if defined(__APPLE__) && !defined(__Userspace__)
+ void
+ sctp_timeout(void *arg SCTP_UNUSED)
+@@ -192,27 +260,6 @@
+ 
+ #if defined(__Userspace__)
+ #define TIMEOUT_INTERVAL 10
+-
+-/*
+- * Milliseconds from a monotonic clock, truncated to 32 bits. The value wraps
+- * every 49.7 days: GetTickCount() is a 32-bit count on Windows, and the
+- * clock_gettime() reading is truncated elsewhere. That is safe because callers
+- * only use the unsigned difference of two readings, which is the correct
+- * elapsed time across a wrap as long as the readings are less than 49.7 days
+- * apart.
+- */
+-static uint32_t
+-sctp_monotonic_msecs(void)
+-{
+-#if defined(_WIN32)
+-	return ((uint32_t)GetTickCount());
+-#else
+-	struct timespec now;
+-
+-	clock_gettime(CLOCK_MONOTONIC, &now);
+-	return ((uint32_t)now.tv_sec * 1000 + (uint32_t)(now.tv_nsec / 1000000));
+-#endif
+-}
+ 
+ void *
+ user_sctp_timer_iterate(void *arg)
+@@ -249,7 +296,7 @@
+ 		if (elapsed > SCTP_RTO_UPPER_BOUND) {
+ 			elapsed = SCTP_RTO_UPPER_BOUND;
+ 		}
+-		sctp_handle_tick(sctp_msecs_to_ticks(elapsed));
++		sctp_advance_ticks(sctp_msecs_to_ticks(elapsed), now);
+ 	}
+ 	return (NULL);
+ }
+--- a/usrsctplib/netinet/sctp_callout.h
++++ b/usrsctplib/netinet/sctp_callout.h
+@@ -104,6 +104,8 @@
+ #define	SCTP_OS_TIMER_DEACTIVATE(tmr) ((tmr)->c_flags &= ~SCTP_CALLOUT_ACTIVE)
+ 
+ #if defined(__Userspace__)
++void sctp_init_tick_clock(void);
++uint32_t sctp_ticks_since_update(void);
+ void sctp_start_timer_thread(void);
+ void sctp_stop_timer_thread(void);
+ #endif
+--- a/usrsctplib/netinet/sctp_usrreq.c
++++ b/usrsctplib/netinet/sctp_usrreq.c
+@@ -141,6 +141,7 @@
+ 	SCTP_BASE_VAR(timer_thread_started) = 0;
+ #endif
+ #if defined(__Userspace__)
++	sctp_init_tick_clock();
+ 	sctp_pcb_init(start_threads);
+ 	if (start_threads) {
+ 		sctp_start_timer_thread();
+--- a/usrsctplib/netinet/sctp_userspace.c
++++ b/usrsctplib/netinet/sctp_userspace.c
+@@ -205,7 +205,9 @@
+ 	FILETIME filetime;
+ 	ULARGE_INTEGER ularge;
+ 
+-	GetSystemTimeAsFileTime(&filetime);
++	/* Chunk ages are compared with timer deadlines. The ordinary system
++	 * time only advances every 10 to 16 ms. */
++	GetSystemTimePreciseAsFileTime(&filetime);
+ 	ularge.LowPart = filetime.dwLowDateTime;
+ 	ularge.HighPart = filetime.dwHighDateTime;
+ 	/* Change base from Jan 1 1601 00:00:00 to Jan 1 1970 00:00:00 */

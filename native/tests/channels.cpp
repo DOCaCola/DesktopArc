@@ -6,14 +6,25 @@
 #include <thread>
 #ifdef __linux__
 #include <sys/socket.h>
-// Only this test binary discards a single loopback application datagram.
-// All other packets, including STUN checks, go through normally.
-static std::atomic_bool drop_next;
+// Identify the sender socket from the isolated click. The subsequent
+// outage affects only its DTLS application data, leaving ICE and reverse
+// traffic on the other peer's socket intact.
+static std::atomic_bool drop_next, outage;
+static std::atomic_int sender_fd{-1};
+static std::atomic_uint dropped;
 extern "C" ssize_t __real_sendto(int, const void *, size_t, int, const sockaddr *, socklen_t);
 extern "C" ssize_t __wrap_sendto(int fd, const void *data, size_t size, int flags, const sockaddr *address,
                                  socklen_t length) {
-    if (size >= 13 && static_cast<const uint8_t *>(data)[0] == 23 && drop_next.exchange(false))
-        return ssize_t(size);
+    if (size >= 13 && static_cast<const uint8_t *>(data)[0] == 23) {
+        if (drop_next.exchange(false)) {
+            sender_fd = fd;
+            return ssize_t(size);
+        }
+        if (outage && fd == sender_fd) {
+            ++dropped;
+            return ssize_t(size);
+        }
+    }
     return __real_sendto(fd, data, size, flags, address, length);
 }
 #endif
@@ -45,16 +56,19 @@ void run() {
     rtc::PeerConnection sender(config), receiver(config);
     auto inbox = std::make_shared<Inbox>();
     auto accepted = std::make_shared<std::vector<std::shared_ptr<rtc::DataChannel>>>();
-    receiver.onDataChannel([inbox, accepted](auto stream) {
-        std::lock_guard guard(inbox->mutex);
-        accepted->push_back(stream);
-        stream->onMessage([inbox, label = stream->label()](rtc::message_variant message) {
+    auto listen = [inbox](const auto &stream, std::string label) {
+        stream->onMessage([inbox, label](rtc::message_variant message) {
             auto &bytes = std::get<rtc::binary>(message);
             std::lock_guard guard(inbox->mutex);
             if (label == "control")
                 inbox->files_before_control.push_back(inbox->data["files"].size());
             inbox->data[label].emplace_back(reinterpret_cast<const char *>(bytes.data()), bytes.size());
         });
+    };
+    receiver.onDataChannel([inbox, accepted, listen](auto stream) {
+        listen(stream, stream->label());
+        std::lock_guard guard(inbox->mutex);
+        accepted->push_back(stream);
     });
     auto streams = open_channels(sender);
     auto negotiate = [](auto &from, auto &to, rtc::Description::Type type) {
@@ -168,11 +182,63 @@ void run() {
     check(out.flush(start) == 1, "click blocked");
     wait([&] { return received("input", 2); });
     auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
-    std::lock_guard guard(inbox->mutex);
-    check(inbox->data["input"].at(1) == click, "click content");
+    {
+        std::lock_guard guard(inbox->mutex);
+        check(inbox->data["input"].at(1) == click, "click content");
+    }
 #ifdef __linux__
     std::cout << "Isolated click recovered after " << delay.count() << " ms" << std::endl;
     check(!drop_next && delay >= 280ms && delay < 1500ms, "isolated click retransmission");
+
+    auto input = [](const auto &peer) {
+        auto it = std::ranges::find_if(peer, [](const auto &stream) { return stream->label() == "input"; });
+        check(it != peer.end(), "missing input stream");
+        return *it;
+    };
+    listen(input(streams), "reverse");
+    std::shared_ptr<rtc::DataChannel> remote;
+    {
+        std::lock_guard guard(inbox->mutex);
+        remote = input(*accepted);
+    }
+
+    // Fill SCTP until a complete record is waiting in libdatachannel.
+    // Keep the application queue full while that write is blocked.
+    outage = true;
+    auto pump = [&] {
+        while (next < 128 && out.submit("files", file(next), Clock::now()) == Admission::Accepted)
+            ++next;
+        out.flush(Clock::now());
+        check(out.backlog() <= ChannelWriter::capacity, "recovery queue overflow");
+    };
+    wait([&] {
+        pump();
+        return std::ranges::any_of(streams, [](const auto &stream) {
+            return stream->label() == "files" && stream->bufferedAmount() > 0;
+        });
+    });
+    check(next < 128 && out.pending_transfer("files"), "expected queued file records");
+    submit("control", "resume");
+    remote->send(reinterpret_cast<const std::byte *>(click.data()), click.size());
+    wait([&] { return received("reverse", 1); });
+    // Stay disconnected through the first retransmission timeout.
+    std::this_thread::sleep_for(400ms);
+    check(dropped > 1 && received("files", 64) && received("control", 2), "one-way loss injection");
+    outage = false;
+    auto restored = Clock::now();
+    wait([&] {
+        pump();
+        return received("files", 128) && received("control", 3);
+    });
+    auto recovery = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - restored);
+    std::lock_guard guard(inbox->mutex);
+    check(!out.backlog() && inbox->data["control"].at(2) == "resume", "control recovery");
+    check(inbox->files_before_control.at(2) < 128, "control starved during recovery");
+    check(inbox->data["reverse"] == std::vector<std::string>{click}, "reverse input lost or duplicated");
+    for (size_t n = 64; n < 128; ++n)
+        check(inbox->data["files"].at(n) == file(n), "recovery file order or duplication");
+    std::cout << "Recovered 4 MiB and control in " << recovery.count() << " ms after losing "
+              << dropped.load() << " datagrams" << std::endl;
 #endif
 }
 } // namespace
