@@ -439,6 +439,11 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME channels COMMAND channel-test)
   set_tests_properties(channels PROPERTIES TIMEOUT 35)
+  add_executable(ice-test tests/ice.cpp)
+  target_link_libraries(ice-test PRIVATE arc-transport)
+  add_test(NAME ice COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/ice.py"
+           $<TARGET_FILE:ice-test>)
+  set_tests_properties(ice PROPERTIES TIMEOUT 20)
   add_executable(display-test tests/displays.cpp)
   target_link_libraries(display-test PRIVATE arc-media)
   add_test(NAME displays COMMAND display-test)
@@ -487,11 +492,6 @@ if(BUILD_TESTING)
     add_test(NAME direct_platform COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/probe.py"
              $<TARGET_FILE:probe-host-test> $<TARGET_FILE:direct-api-test> --api --platform)
     set_tests_properties(direct_api direct_probe direct_platform PROPERTIES TIMEOUT 65)
-    add_executable(ice-test tests/ice.cpp)
-    target_link_libraries(ice-test PRIVATE arc-transport)
-    add_test(NAME ice COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/ice.py"
-             $<TARGET_FILE:ice-test>)
-    set_tests_properties(ice PROPERTIES TIMEOUT 20)
     add_executable(portmap-test tests/portmap.cpp)
     target_link_libraries(portmap-test PRIVATE arc-transport)
     add_test(NAME portmap COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/portmap.py"

@@ -3,6 +3,8 @@
 #include "portmap.hpp"
 #include <chrono>
 #include <iostream>
+#include <set>
+#include <sstream>
 #include <thread>
 
 namespace {
@@ -20,6 +22,75 @@ template <typename F> void reject(F attempt) {
     }
     throw std::runtime_error("invalid ICE input accepted");
 }
+using Hosts = std::set<std::string>;
+
+Hosts gather(const rtc::Configuration &config) {
+    rtc::PeerConnection connection(config);
+    auto channel = connection.createDataChannel("control");
+    connection.setLocalDescription(rtc::Description::Type::Offer);
+    auto deadline = std::chrono::steady_clock::now() + 5s;
+    LocalCandidates local;
+    Hosts trickled;
+    unsigned ended = 0;
+    std::optional<uint16_t> port;
+    auto record = [&](Hosts &hosts, rtc::Candidate candidate) {
+        check(candidate.type() == rtc::Candidate::Type::Host &&
+                  candidate.transportType() == rtc::Candidate::TransportType::Udp && candidate.resolve(),
+              "expected numeric UDP host");
+        if (!port)
+            port = candidate.port();
+        check(port.value() && candidate.port() == port, "inconsistent host socket port");
+        check(hosts.insert(candidate.address().value()).second, "duplicate host candidate");
+    };
+    auto publish = [&](std::optional<std::string> line) {
+        check(!ended, "candidate after end");
+        if (line)
+            record(trickled, rtc::Candidate(*line));
+        else
+            ++ended;
+    };
+    while (!local.poll(connection, publish)) {
+        check(std::chrono::steady_clock::now() < deadline, "interface filter timeout");
+        std::this_thread::sleep_for(2ms);
+    }
+    check(ended == 1 && local.poll(connection, publish), "missing end of candidates");
+    Hosts described;
+    auto description = connection.localDescription().value();
+    for (auto &candidate : description.candidates())
+        record(described, candidate);
+    check(trickled == described, "different trickle and SDP hosts");
+    connection.close();
+    return described;
+}
+
+// The Linux path harness changes isolated interfaces between generations.
+void interfaces() {
+    Options automatic{Policy::Automatic, host_ports, {}, {}};
+    std::string request;
+    while (std::getline(std::cin, request)) {
+        std::istringstream input(request);
+        std::string mode, address;
+        input >> mode;
+        Hosts expected;
+        while (input >> address)
+            expected.insert(address);
+        auto config = automatic.configuration();
+        auto &snapshot = config.hostAddresses.value();
+        if (mode == "select")
+            snapshot.assign(expected.begin(), expected.end());
+        else
+            check(mode == "automatic" && Hosts(snapshot.begin(), snapshot.end()) == expected,
+                  "unexpected interface snapshot");
+        auto published = gather(config);
+        if (published != expected) {
+            for (auto &host : published)
+                std::cerr << "gathered " << host << '\n';
+            throw std::runtime_error("unexpected ICE hosts for " + request);
+        }
+        std::cout << "ok" << std::endl;
+    }
+}
+
 void filter(const std::string &address) {
     Options automatic{Policy::Automatic, ephemeral, {}, {}};
     auto snapshot = automatic.configuration();
@@ -34,20 +105,7 @@ void filter(const std::string &address) {
         config.hostAddresses.emplace();
         if (allowed)
             config.hostAddresses->push_back(address);
-        rtc::PeerConnection connection(config);
-        auto channel = connection.createDataChannel("control");
-        connection.setLocalDescription(rtc::Description::Type::Offer);
-        auto deadline = std::chrono::steady_clock::now() + 5s;
-        LocalCandidates local;
-        unsigned count = 0;
-        auto publish = [&](std::optional<std::string> line) { count += line.has_value(); };
-        while (!local.poll(connection, publish)) {
-            check(std::chrono::steady_clock::now() < deadline, "interface filter timeout");
-            std::this_thread::sleep_for(2ms);
-        }
-        check(count == unsigned(allowed) && connection.localDescription()->candidates().size() == count,
-              "ICE interface filter");
-        connection.close();
+        check(gather(config) == (allowed ? Hosts{address} : Hosts{}), "ICE interface filter");
     }
 }
 void exercise(const std::string &address, uint16_t server, uint16_t port, const std::string &external) {
@@ -112,9 +170,13 @@ void exercise(const std::string &address, uint16_t server, uint16_t port, const 
 }
 } // namespace
 int main(int argc, char **argv) try {
-    check(argc == 5, "expected address, server port, host port, mapped address");
-    filter(argv[1]);
-    exercise(argv[1], std::stoi(argv[2]), std::stoi(argv[3]), argv[4]);
+    if (argc == 2 && std::string_view(argv[1]) == "interfaces") {
+        interfaces();
+    } else {
+        check(argc == 5, "expected address, server port, host port, mapped address");
+        filter(argv[1]);
+        exercise(argv[1], std::stoi(argv[2]), std::stoi(argv[3]), argv[4]);
+    }
     rtc::Cleanup().get();
 } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

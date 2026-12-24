@@ -64,24 +64,154 @@
  	agent->config.user_ptr = config->user_ptr;
  	if (alloc_failed) {
  		JLOG_FATAL("Memory allocation for configuration copy failed");
-@@ -252,6 +253,20 @@
- 		JLOG_WARN("No local host candidates gathered");
- 	} else if (records_count > ICE_MAX_CANDIDATES_COUNT - 1)
- 		records_count = ICE_MAX_CANDIDATES_COUNT - 1;
+--- a/deps/libjuice/src/conn_mux.c
++++ b/deps/libjuice/src/conn_mux.c
+@@ -654,7 +654,8 @@
+ 	conn_impl_t *conn_impl = agent->conn_impl;
+ 	registry_impl_t *registry_impl = conn_impl->registry->impl;
+ 
+-	return udp_get_addrs(registry_impl->sock, records, size);
++	return udp_get_addrs(registry_impl->sock, records, size, agent->config.allow_host,
++	                     agent->config.user_ptr);
+ }
+ 
+ int conn_mux_stop_listen(conn_registry_t *registry) {
+--- a/deps/libjuice/src/conn_poll.c
++++ b/deps/libjuice/src/conn_poll.c
+@@ -680,5 +680,6 @@
+ int conn_poll_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size) {
+ 	conn_impl_t *conn_impl = agent->conn_impl;
+ 
+-	return udp_get_addrs(conn_impl->udp_sock, records, size);
++	return udp_get_addrs(conn_impl->udp_sock, records, size, agent->config.allow_host,
++	                     agent->config.user_ptr);
+ }
+--- a/deps/libjuice/src/conn_thread.c
++++ b/deps/libjuice/src/conn_thread.c
+@@ -278,5 +278,6 @@
+ int conn_thread_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size) {
+ 	conn_impl_t *conn_impl = agent->conn_impl;
+ 
+-	return udp_get_addrs(conn_impl->sock, records, size);
++	return udp_get_addrs(conn_impl->sock, records, size, agent->config.allow_host,
++	                     agent->config.user_ptr);
+ }
+--- a/deps/libjuice/src/server.c
++++ b/deps/libjuice/src/server.c
+@@ -932,7 +932,7 @@
+ 				goto error;
+ 			}
+ 		} else {
+-			count = udp_get_addrs(alloc->sock, records, MAX_RELAYED_RECORDS_COUNT);
++			count = udp_get_addrs(alloc->sock, records, MAX_RELAYED_RECORDS_COUNT, NULL, NULL);
+ 			if (count <= 0) {
+ 				JLOG_ERROR("No local address found");
+ 				goto error;
+--- a/deps/libjuice/src/udp.c
++++ b/deps/libjuice/src/udp.c
+@@ -448,7 +448,24 @@
+ }
+ #endif
+ 
+-int udp_get_addrs(socket_t sock, addr_record_t *records, size_t count) {
++// Only eligible addresses may occupy a record or suppress another address
++// in the same IPv6 prefix. Windows may return IPv4-mapped addresses here.
++static bool host_allowed(udp_host_filter_t allow_host, void *user_ptr,
++                         const struct sockaddr *sa, socklen_t len) {
++	if (!allow_host)
++		return true;
 +
-+	// Apply the same interface policy to UDP and active TCP candidates
-+	// before publishing the local description or constructing pairs.
-+	if (agent->config.allow_host) {
-+		int accepted = 0;
-+		for (int i = 0; i < records_count; ++i) {
-+			char address[128];
-+			if (getnameinfo((struct sockaddr *)&records[i].addr, records[i].len,
-+			                address, sizeof(address), NULL, 0, NI_NUMERICHOST) == 0 &&
-+			    agent->config.allow_host(address, agent->config.user_ptr))
-+				records[accepted++] = records[i];
-+		}
-+		records_count = accepted;
-+	}
++	struct sockaddr_storage address;
++	memcpy(&address, sa, len);
++	struct sockaddr *host = (struct sockaddr *)&address;
++	addr_unmap_inet6_v4mapped(host, &len);
++	char numeric[ADDR_MAX_NUMERICHOST_LEN];
++	return getnameinfo(host, len, numeric, sizeof(numeric), NULL, 0, NI_NUMERICHOST) == 0 &&
++	       allow_host(numeric, user_ptr);
++}
++
++int udp_get_addrs(socket_t sock, addr_record_t *records, size_t count,
++                  udp_host_filter_t allow_host, void *user_ptr) {
+ 	addr_record_t bound;
+ 	if (udp_get_bound_addr(sock, &bound) < 0) {
+ 		JLOG_ERROR("Getting UDP bound address failed");
+@@ -456,6 +473,8 @@
+ 	}
  
- 	conn_lock(agent);
+ 	if (!addr_is_any((struct sockaddr *)&bound.addr)) {
++		if (!host_allowed(allow_host, user_ptr, (struct sockaddr *)&bound.addr, bound.len))
++			return 0;
+ 		if (count > 0)
+ 			records[0] = bound;
  
+@@ -488,14 +507,16 @@
+ #if defined(JUICE_ENABLE_LOCALHOST_ADDRESS) && JUICE_ENABLE_LOCALHOST_ADDRESS
+ 	// Add localhost for test purposes
+ 	addr_record_t local;
+-	if (bound.addr.ss_family == AF_INET6 && udp_get_local_addr(sock, AF_INET6, &local) == 0) {
++	if (bound.addr.ss_family == AF_INET6 && udp_get_local_addr(sock, AF_INET6, &local) == 0 &&
++	    host_allowed(allow_host, user_ptr, (struct sockaddr *)&local.addr, local.len)) {
+ 		++ret;
+ 		if (current != end) {
+ 			*current = local;
+ 			++current;
+ 		}
+ 	}
+-	if (udp_get_local_addr(sock, AF_INET, &local) == 0) {
++	if (udp_get_local_addr(sock, AF_INET, &local) == 0 &&
++	    host_allowed(allow_host, user_ptr, (struct sockaddr *)&local.addr, local.len)) {
+ 		++ret;
+ 		if (current != end) {
+ 			*current = local;
+@@ -519,7 +540,8 @@
+ 		if ((sa->sa_family == AF_INET ||
+ 		     (sa->sa_family == AF_INET6 && bound.addr.ss_family == AF_INET6)) &&
+ 		    !addr_is_local(sa)) {
+-			if (!has_duplicate_addr(sa, records, current - records)) {
++			if (host_allowed(allow_host, user_ptr, sa, len) &&
++			    !has_duplicate_addr(sa, records, current - records)) {
+ 				++ret;
+ 				if (current != end) {
+ 					memcpy(&current->addr, sa, len);
+@@ -553,7 +575,8 @@
+ 		    (sa->sa_family == AF_INET ||
+ 		     (sa->sa_family == AF_INET6 && bound.addr.ss_family == AF_INET6)) &&
+ 		    !addr_is_local(sa) && (len = addr_get_len(sa)) > 0) {
+-			if (!has_duplicate_addr(sa, records, current - records)) {
++			if (host_allowed(allow_host, user_ptr, sa, len) &&
++			    !has_duplicate_addr(sa, records, current - records)) {
+ 				++ret;
+ 				if (current != end) {
+ 					memcpy(&current->addr, sa, len);
+@@ -592,7 +615,8 @@
+ 		if ((sa->sa_family == AF_INET ||
+ 		     (sa->sa_family == AF_INET6 && bound.addr.ss_family == AF_INET6)) &&
+ 		    !addr_is_local(sa) && (len = addr_get_len(sa)) > 0) {
+-			if (!has_duplicate_addr(sa, records, current - records)) {
++			if (host_allowed(allow_host, user_ptr, sa, len) &&
++			    !has_duplicate_addr(sa, records, current - records)) {
+ 				++ret;
+ 				if (current != end) {
+ 					memcpy(&current->addr, sa, len);
+@@ -608,7 +632,8 @@
+ 	if (!ifconf_has_inet6 && bound.addr.ss_family == AF_INET6) {
+ 		struct sockaddr_in6 sin6;
+ 		if (get_local_default_inet6(port, &sin6) == 0) {
+-			if (!addr_is_local((const struct sockaddr *)&sin6)) {
++			if (!addr_is_local((const struct sockaddr *)&sin6) &&
++			    host_allowed(allow_host, user_ptr, (struct sockaddr *)&sin6, sizeof(sin6))) {
+ 				++ret;
+ 				if (current != end) {
+ 					memcpy(&current->addr, &sin6, sizeof(sin6));
+--- a/deps/libjuice/src/udp.h
++++ b/deps/libjuice/src/udp.h
+@@ -32,6 +32,8 @@
+ int udp_get_family(socket_t sock); // AF_UNSPEC on failure
+ int udp_get_bound_addr(socket_t sock, addr_record_t *record);
+ int udp_get_local_addr(socket_t sock, int family, addr_record_t *record); // family may be AF_UNSPEC
+-int udp_get_addrs(socket_t sock, addr_record_t *records, size_t count);
++typedef int (*udp_host_filter_t)(const char *address, void *user_ptr);
++int udp_get_addrs(socket_t sock, addr_record_t *records, size_t count,
++                  udp_host_filter_t allow_host, void *user_ptr);
+ 
+ #endif // JUICE_UDP_H

@@ -12,6 +12,9 @@ echo "Writing $results"
 run=(docker run --rm --network "$network" --cap-add=NET_ADMIN
     -v "$repo/native/tests:/tests:ro" -v "$out/release/arc-linksim:/cpp:ro"
     -v "$out/release/session-test:/session-test:ro")
+docker run --network=none --rm --cap-add=NET_ADMIN \
+    -v "$out/release/ice-test:/ice-test:ro" -v "$repo/native/tests:/tests:ro" "$image" \
+    timeout 60 python3 /tests/interfaces.py /ice-test
 # Test route selection entirely inside a disposable namespace. These
 # two TEST-NET gateways have no path to the host or any physical router.
 docker run --network=none --rm --cap-add=NET_ADMIN -v "$out/release/portmap-test:/portmap:ro" "$image" \

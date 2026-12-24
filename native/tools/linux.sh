@@ -57,7 +57,10 @@ offline cmake --build "$config" --parallel "${ARC_JOBS:-4}"
 # ICE requires a non-loopback interface. The temporary bridge has no external route.
 network=$(docker network create --internal "arc-session-$$")
 trap 'docker network rm "$network" >/dev/null' EXIT
-docker run --network="$network" --rm "${volumes[@]}" "$image" \
+# The entire suite shares one namespace. Keep ephemeral client ports (including
+# TCP sockets in TIME_WAIT) out of the TURN, proxy, probe and host fixtures.
+docker run --network="$network" --rm --sysctl net.ipv4.ip_local_reserved_ports=39478-39480,39500,40401-40499,45400-45499 \
+    "${volumes[@]}" "$image" \
     ctest --test-dir "$config" --output-on-failure | tee "$out/$config.ctest"
 offline bash -ec '
     for binary in "$1"/arc-linksim "$1"/arc-probe "$1"/arc-broker "$1"/*-test; do
