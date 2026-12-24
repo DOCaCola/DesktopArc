@@ -26,6 +26,12 @@ struct RateSample {
 struct RateCuts {
     uint64_t loss = 0, delay = 0;
 };
+// The estimate in bits per second, and totals since the start in bytes
+struct VideoProgress {
+    double estimate = 0;
+    uint64_t sent = 0, delivered = 0;
+    uint64_t cuts = 0;
+};
 struct Pace {
     double bps;
     size_t burst_bytes;
@@ -43,6 +49,7 @@ class Screen {
     void round_trip(double rtt_ms, double now_ms);
     void update(std::span<const Delivery> records, double now_ms);
     double estimate() const;
+    VideoProgress progress() const;
     Pace pacing() const;
     RateCuts cuts() const;
     RateSample sample(double now_ms) const;

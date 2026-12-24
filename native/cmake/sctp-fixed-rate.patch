@@ -1,0 +1,311 @@
+--- a/deps/usrsctp/usrsctplib/netinet/sctp.h
++++ b/deps/usrsctp/usrsctplib/netinet/sctp.h
+@@ -135,6 +135,7 @@
+ #define SCTP_PKTDROP_SUPPORTED          0x00000031
+ #define SCTP_MAX_CWND                   0x00000032
+ #define SCTP_ACCEPT_ZERO_CHECKSUM       0x00000033
++#define SCTP_FIXED_RATE                 0x00000034
+ 
+ /*
+  * read-only options
+@@ -149,6 +150,7 @@
+ #define SCTP_TIMEOUTS                   0x00000106
+ #define SCTP_PR_STREAM_STATUS           0x00000107
+ #define SCTP_PR_ASSOC_STATUS            0x00000108
++#define SCTP_PROGRESS                   0x00000109 /* ro */
+ 
+ /*
+  * user socket options: BSD implementation specific
+--- a/deps/usrsctp/usrsctplib/usrsctp.h
++++ b/deps/usrsctp/usrsctplib/usrsctp.h
+@@ -561,6 +561,7 @@
+ #define SCTP_PKTDROP_SUPPORTED          0x00000031
+ #define SCTP_MAX_CWND                   0x00000032
+ #define SCTP_ACCEPT_ZERO_CHECKSUM       0x00000033
++#define SCTP_FIXED_RATE                 0x00000034
+ 
+ #define SCTP_ENABLE_STREAM_RESET        0x00000900 /* struct sctp_assoc_value */
+ 
+@@ -584,6 +585,7 @@
+ #define SCTP_TIMEOUTS                   0x00000106
+ #define SCTP_PR_STREAM_STATUS           0x00000107
+ #define SCTP_PR_ASSOC_STATUS            0x00000108
++#define SCTP_PROGRESS                   0x00000109 /* ro */
+ 
+ /*
+  * write-only options
+@@ -856,6 +858,12 @@
+ 	uint16_t sprstat_policy;
+ 	uint64_t sprstat_abandoned_unsent;
+ 	uint64_t sprstat_abandoned_sent;
++};
++
++struct sctp_progress {
++	sctp_assoc_t sprog_assoc_id;
++	uint32_t sprog_queue;		/* last RTT above the lowest, in us */
++	uint64_t sprog_acked_bytes;	/* data chunks that the peer received */
+ };
+ 
+ /* Standard TCP Congestion Control */
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_uio.h
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_uio.h
+@@ -754,6 +754,12 @@
+ 	uint16_t sprstat_policy;
+ 	uint64_t sprstat_abandoned_unsent;
+ 	uint64_t sprstat_abandoned_sent;
++};
++
++struct sctp_progress {
++	sctp_assoc_t sprog_assoc_id;
++	uint32_t sprog_queue;		/* last RTT above the lowest, in us */
++	uint64_t sprog_acked_bytes;	/* data chunks that the peer received */
+ };
+ 
+ struct sctp_cwnd_args {
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_structs.h
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_structs.h
+@@ -332,6 +332,9 @@
+ 	int lastsa;
+ 	int lastsv;
+ 	uint64_t rtt; /* last measured rtt value in us */
++	uint64_t srtt; /* smoothed rtt in us */
++	uint64_t low_rtt[2]; /* lowest in us, in this and the previous period */
++	time_t low_rtt_start;
+ 	uint32_t RTO;
+ 
+ 	/* This is used for SHUTDOWN/SHUTDOWN-ACK/SEND or INIT timers */
+@@ -1256,6 +1259,8 @@
+ 	uint8_t use_precise_time;
+ 	uint64_t sctp_features;
+ 	uint32_t max_cwnd;
++	uint32_t fixed_rate;	/* bytes per second, or 0 */
++	uint64_t acked_bytes;	/* data chunks the peer received */
+ 	uint16_t port; /* remote UDP encapsulation port */
+ 	/*
+ 	 * The mapping array is used to track out of order sequences above
+--- a/deps/usrsctp/usrsctplib/netinet/sctputil.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctputil.c
+@@ -3046,6 +3046,7 @@
+ 	struct timeval now;
+ 	uint64_t rtt_us;	/* RTT in us */
+ 	int32_t rtt;		/* RTT in ms */
++	time_t measured;
+ 	uint32_t new_rto;
+ 	int first_measure = 0;
+ 
+@@ -3063,6 +3064,7 @@
+ 		/* The starting point is in the future. */
+ 		return (0);
+ 	}
++	measured = now.tv_sec;
+ 	timevalsub(&now, old);
+ 	rtt_us = (uint64_t)1000000 * (uint64_t)now.tv_sec + (uint64_t)now.tv_usec;
+ 	if (rtt_us > SCTP_RTO_UPPER_BOUND * 1000) {
+@@ -3071,6 +3073,14 @@
+ 	}
+ 	/* store the current RTT in us */
+ 	net->rtt = rtt_us;
++	net->srtt = net->RTO_measured ? (7 * net->srtt + rtt_us) / 8 : rtt_us;
++	if (!net->RTO_measured || (measured - net->low_rtt_start >= 5)) {
++		net->low_rtt[1] = net->RTO_measured ? net->low_rtt[0] : rtt_us;
++		net->low_rtt[0] = rtt_us;
++		net->low_rtt_start = measured;
++	} else if (rtt_us < net->low_rtt[0]) {
++		net->low_rtt[0] = rtt_us;
++	}
+ 	/* compute rtt in ms */
+ 	rtt = (int32_t)(net->rtt / 1000);
+ 	if ((asoc->cc_functions.sctp_rtt_calculated) && (rtt_from_sack == SCTP_RTT_FROM_DATA)) {
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_cc_functions.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_cc_functions.c
+@@ -66,6 +66,16 @@
+ static void
+ sctp_enforce_cwnd_limit(struct sctp_association *assoc, struct sctp_nets *net)
+ {
++	if (assoc->fixed_rate > 0) {
++		/*
++		 * The application controls congestion. A queue that is longer
++		 * than 10 ms does not widen the window, so it drains. The peer
++		 * acknowledges every second packet, which allows one more.
++		 */
++		uint64_t rtt = min(net->srtt, min(net->low_rtt[0], net->low_rtt[1]) + 10000);
++
++		net->cwnd = max((uint32_t)(assoc->fixed_rate * rtt / 1000000), net->mtu) + net->mtu;
++	}
+ 	if ((assoc->max_cwnd > 0) &&
+ 	    (net->cwnd > assoc->max_cwnd) &&
+ 	    (net->cwnd > (net->mtu - sizeof(struct sctphdr)))) {
+@@ -829,6 +839,12 @@
+ 			}
+ 		}
+ #endif
++		asoc->acked_bytes += net->net_ack;
++		if (asoc->fixed_rate > 0) {
++			/* A new rate applies during loss recovery too. */
++			sctp_enforce_cwnd_limit(asoc, net);
++			continue;
++		}
+ 		/* if nothing was acked on this destination skip it */
+ 		if (net->net_ack == 0) {
+ 			if (SCTP_BASE_SYSCTL(sctp_logging_level) & SCTP_CWND_LOGGING_ENABLE) {
+@@ -1362,8 +1378,8 @@
+ 	if (net->ssthresh < net->cwnd)
+ 		net->ssthresh = net->cwnd;
+ 	if (burst_limit) {
++		/* This only lowers the window. It applies at a fixed rate too. */
+ 		net->cwnd = (net->flight_size + (burst_limit * net->mtu));
+-		sctp_enforce_cwnd_limit(&stcb->asoc, net);
+ #if defined(__FreeBSD__) && !defined(__Userspace__)
+ 		SDT_PROBE5(sctp, cwnd, net, bl,
+ 		           stcb->asoc.my_vtag,
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_usrreq.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_usrreq.c
+@@ -2669,6 +2669,26 @@
+ 		}
+ 		break;
+ 	}
++	case SCTP_PROGRESS:
++	{
++		struct sctp_progress *sprog;
++		struct sctp_nets *net;
++
++		SCTP_CHECK_AND_CAST(sprog, optval, struct sctp_progress, *optsize);
++		SCTP_FIND_STCB(inp, stcb, sprog->sprog_assoc_id);
++
++		if (stcb) {
++			net = stcb->asoc.primary_destination;
++			sprog->sprog_queue = (uint32_t)(net->rtt - min(net->low_rtt[0], net->low_rtt[1]));
++			sprog->sprog_acked_bytes = stcb->asoc.acked_bytes;
++			SCTP_TCB_UNLOCK(stcb);
++			*optsize = sizeof(struct sctp_progress);
++		} else {
++			SCTP_LTRACE_ERR_RET(inp, NULL, NULL, SCTP_FROM_SCTP_USRREQ, EINVAL);
++			error = EINVAL;
++		}
++		break;
++	}
+ 	case SCTP_GET_SNDBUF_USE:
+ 	{
+ 		struct sctp_sockstat *ss;
+@@ -7788,6 +7808,22 @@
+ 				SCTP_LTRACE_ERR_RET(inp, NULL, NULL, SCTP_FROM_SCTP_USRREQ, EINVAL);
+ 				error = EINVAL;
+ 			}
++		}
++		break;
++	}
++	case SCTP_FIXED_RATE:
++	{
++		struct sctp_assoc_value *av;
++
++		SCTP_CHECK_AND_CAST(av, optval, struct sctp_assoc_value, optsize);
++		SCTP_FIND_STCB(inp, stcb, av->assoc_id);
++
++		if (stcb) {
++			stcb->asoc.fixed_rate = av->assoc_value;
++			SCTP_TCB_UNLOCK(stcb);
++		} else {
++			SCTP_LTRACE_ERR_RET(inp, NULL, NULL, SCTP_FROM_SCTP_USRREQ, EINVAL);
++			error = EINVAL;
+ 		}
+ 		break;
+ 	}
+--- a/src/impl/sctptransport.hpp
++++ b/src/impl/sctptransport.hpp
+@@ -59,6 +59,9 @@
+ 	size_t bytesSent();
+ 	size_t bytesReceived();
+ 	optional<std::chrono::milliseconds> rtt();
++
++	void setRate(uint32_t bytesPerSecond);
++	SctpProgress progress();
+ 
+ private:
+ 	// Order seems wrong but these are the actual values
+--- a/src/impl/sctptransport.cpp
++++ b/src/impl/sctptransport.cpp
+@@ -964,6 +964,22 @@
+ 	return milliseconds(status.sstat_primary.spinfo_srtt);
+ }
+ 
++void SctpTransport::setRate(uint32_t bytesPerSecond) {
++	struct sctp_assoc_value av = {};
++	av.assoc_value = bytesPerSecond;
++	if (usrsctp_setsockopt(mSock, IPPROTO_SCTP, SCTP_FIXED_RATE, &av, sizeof(av)))
++		throw std::runtime_error("Could not set SCTP rate, errno=" + std::to_string(errno));
++}
++
++SctpProgress SctpTransport::progress() {
++	struct sctp_progress value = {};
++	socklen_t len = sizeof(value);
++	if (usrsctp_getsockopt(mSock, IPPROTO_SCTP, SCTP_PROGRESS, &value, &len))
++		throw std::runtime_error("Could not get SCTP progress, errno=" + std::to_string(errno));
++
++	return {value.sprog_acked_bytes, std::chrono::microseconds(value.sprog_queue)};
++}
++
+ void SctpTransport::UpcallCallback(struct socket *, void *arg, int /* flags */) {
+ 	auto *transport = static_cast<SctpTransport *>(arg);
+ 
+--- a/include/rtc/peerconnection.hpp
++++ b/include/rtc/peerconnection.hpp
+@@ -14,6 +14,7 @@
+ #include "configuration.hpp"
+ #include "datachannel.hpp"
+ #include "description.hpp"
++#include "global.hpp"
+ #include "reliability.hpp"
+ #include "track.hpp"
+ 
+@@ -130,6 +131,12 @@
+ 	size_t bytesSent();
+ 	size_t bytesReceived();
+ 	optional<std::chrono::milliseconds> rtt();
++
++	// Replace SCTP's congestion window with this rate times the round-trip time. The caller must
++	// follow congestion. A retransmission timeout still sends a single packet first. Zero returns
++	// to SCTP's own congestion control.
++	void setSctpRate(uint32_t bytesPerSecond);
++	SctpProgress sctpProgress();
+ };
+ 
+ RTC_CPP_EXPORT std::ostream &operator<<(std::ostream &out, PeerConnection::State state);
+--- a/include/rtc/global.hpp
++++ b/include/rtc/global.hpp
+@@ -55,6 +55,11 @@
+ 
+ RTC_CPP_EXPORT void SetSctpSettings(SctpSettings s);
+ 
++struct SctpProgress {
++	uint64_t bytesAcknowledged;              // data chunks that the remote received
++	std::chrono::microseconds queueingDelay; // last round-trip time above the lowest one
++};
++
+ // Optional global preload and cleanup
+ RTC_CPP_EXPORT bool Preload();
+ RTC_CPP_EXPORT std::shared_future<void> Cleanup();
+--- a/src/peerconnection.cpp
++++ b/src/peerconnection.cpp
+@@ -414,6 +414,22 @@
+ 	return sctpTransport ? sctpTransport->rtt() : nullopt;
+ }
+ 
++void PeerConnection::setSctpRate(uint32_t bytesPerSecond) {
++	auto sctpTransport = impl()->getSctpTransport();
++	if (!sctpTransport)
++		throw std::logic_error("SCTP transport is not open");
++
++	sctpTransport->setRate(bytesPerSecond);
++}
++
++SctpProgress PeerConnection::sctpProgress() {
++	auto sctpTransport = impl()->getSctpTransport();
++	if (!sctpTransport)
++		throw std::logic_error("SCTP transport is not open");
++
++	return sctpTransport->progress();
++}
++
+ CertificateFingerprint PeerConnection::remoteFingerprint() {
+ 	return impl()->remoteFingerprint();
+ }

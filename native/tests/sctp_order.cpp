@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // Hold the simulated network until the SCTP congestion window is full.
 // Several complete file records and one control record must then compete.
+// The control record waits for the first file, unless both sides support
+// RFC 8260 and its stream has a higher priority.
 #include "sctp_pair.hpp"
 
 namespace {
-void run(struct socket *sender, struct socket *receiver) {
+void run(struct socket *sender, struct socket *receiver, unsigned expected) {
     for (unsigned id = 1; id <= 4; ++id)
         send_record(sender, 2, uint8_t(id), chunk);
     send_record(sender, 0, 99, 32);
@@ -35,11 +37,28 @@ void run(struct socket *sender, struct socket *receiver) {
     }
     require(files == 4 && controls == 1, "incomplete delivery");
     std::cout << "Control delivered after " << preceding << " of 4 files\n";
-    require(preceding == 1, "control waited beyond the fragmented message");
+    require(preceding == expected, "control waited too long");
+}
+void set(struct socket *sock, int option, uint32_t value) {
+    sctp_assoc_value setting{SCTP_FUTURE_ASSOC, value};
+    require(!usrsctp_setsockopt(sock, IPPROTO_SCTP, option, &setting, sizeof(setting)), "socket option");
 }
 } // namespace
 int main() try {
-    with_pair(run);
+    with_pair([](auto sender, auto receiver) { run(sender, receiver, 1); });
+    with_pair(
+        [](auto sender, auto receiver) {
+            sctp_stream_value file{SCTP_FUTURE_ASSOC, 2, 1};
+            require(!usrsctp_setsockopt(sender, IPPROTO_SCTP, SCTP_SS_VALUE, &file, sizeof(file)), "priority");
+            run(sender, receiver, 0);
+        },
+        [](auto sock) {
+            int level = 2;
+            require(!usrsctp_setsockopt(sock, IPPROTO_SCTP, SCTP_FRAGMENT_INTERLEAVE, &level, sizeof(level)),
+                    "interleaving level");
+            set(sock, SCTP_INTERLEAVING_SUPPORTED, 1);
+            set(sock, SCTP_PLUGGABLE_SS, SCTP_SS_PRIORITY);
+        });
 } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

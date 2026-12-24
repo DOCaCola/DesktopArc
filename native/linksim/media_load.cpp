@@ -279,7 +279,7 @@ class Host {
         }
         if (pacer.waiting_for_socket())
             pacer.writable(now);
-        while (!pacer.empty() && (now = Clock::now()) < until && pacer.due() <= now) {
+        while ((now = Clock::now()) < until && pacer.ready(now)) {
             auto item = pacer.send(now, [&](uint32_t source) -> rtc::Track & {
                 return *video.at(source - 100);
             });

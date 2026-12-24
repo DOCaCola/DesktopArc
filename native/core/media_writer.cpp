@@ -12,7 +12,7 @@ std::optional<Pacer::Transmission> Pacer::send(Time now, const Resolve &resolve,
         bool original = get32(packet, 8) == id;
         Transmission info{id, get32(packet, 4), packet.size() - 20, original,
                           original && bool(unsigned(packet[1]) & 128),
-                          uint16_t(original ? 0 : get16(packet, 20)), release, Clock::now(), {}};
+                          uint16_t(original ? 0 : get16(packet, 20)), std::min(release, now), Clock::now(), {}};
         pending.emplace(Pending{info, rtc::PendingRtp(std::move(packet))});
     } else if (now < release) {
         throw std::logic_error("retry is not due");

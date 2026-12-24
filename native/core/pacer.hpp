@@ -89,6 +89,10 @@ class Pacer {
     size_t queued_bytes() const { return queued_payload; }
     RepairTotals repair_totals() const { return totals; }
     bool empty() const { return media.empty() && repairs.empty(); }
+    // Check again after every wake. Media may continue once enough debt has
+    // drained, even while a timer is still set for the rest of it.
+    bool ready(Time now) const;
+    // When to wake if nothing else happens. All debt has drained by then.
     Time due() const { return release; }
     void writable(Time now) {
         if (pending)

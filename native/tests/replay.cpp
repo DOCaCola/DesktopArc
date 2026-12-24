@@ -67,6 +67,32 @@ struct ScreenTest {
             require(!cap.provisional_since);
         }
     }
+    // Just after a pause the long window still includes it. A cut then uses
+    // the short window, which already covers the new burst.
+    static void cut_after_idle() {
+        for (auto [exit, delivered] : {std::pair{700., 2100000.}, {600., 1000000.}}) {
+            for (auto lossy : {false, true}) {
+                Screen screen(3e6, 50e6);
+                auto &state = *screen.state;
+                state.idle_exit = exit;
+                state.sent = 2800000;
+                state.acked = 1000000;
+                state.fast = 2100000;
+                if (lossy) {
+                    state.queue.delay = 54;
+                    state.received = 75;
+                    state.missing = 25;
+                    state.loss_control(1000);
+                    require(state.loss_target == .875 * delivered && state.shallow->delivered == delivered);
+                } else {
+                    state.queue.delay = 100;
+                    state.queue.change = 1000;
+                    state.delay_control(1000);
+                    require(state.delay_target == .8 * delivered);
+                }
+            }
+        }
+    }
     static void prepare(Screen &screen, const std::string &scenario, size_t updates) {
         auto &state = *screen.state;
         if (scenario == "a_deep_cut_climbs_back_while_delivery_keeps_up" && updates == 260) {
@@ -129,6 +155,7 @@ int main(int argc, char **argv) {
         return 2;
     arc::ScreenTest::delay_triggers();
     arc::ScreenTest::recovery_after_idle();
+    arc::ScreenTest::cut_after_idle();
     std::ifstream input(argv[1]);
     std::unique_ptr<arc::Screen> screen;
     std::string name;

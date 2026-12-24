@@ -279,6 +279,7 @@ struct Screen::State {
     double limit, delay_target, loss_target, target;
     RateWindow outgoing, incoming;
     double sent = 0, acked = 0, fast = 0, newest = -infinity, wake = -infinity, held = 0;
+    uint64_t sent_bytes = 0, delivered_bytes = 0;
     Trend trend;
     Queue queue;
     Foreign foreign;
@@ -299,6 +300,9 @@ struct Screen::State {
           target(delay_target) {}
     double bound(double x) const { return clamp(x, minimum, limit); }
     bool idle() const { return sent > 0 && sent < 500000 && sent < .5 * delay_target && sent < .5 * target; }
+    // Just after a pause the longer window still includes it. The short one
+    // already shows how much of the new burst got through.
+    double delivered(double now) const { return now - idle_exit < 350 ? max(acked, fast) : acked; }
     bool quiet(double now) const {
         return sent > 0 && sent < 2.5e6 && sent < .2 * delay_target && acked >= .5 * sent && loss < .02 &&
                !(queue.changing(now) && now - queue.high >= 1000);

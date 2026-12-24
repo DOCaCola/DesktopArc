@@ -61,13 +61,16 @@ void send_record(struct socket *sock, uint16_t stream, uint8_t value, size_t byt
                               SCTP_SENDV_SNDINFO, 0);
     require(sent == ssize_t(bytes), "send");
 }
-template <class Test> void with_pair(Test test) {
+// The setup runs on both sockets before they connect.
+template <class Test, class Setup> void with_pair(Test test, Setup setup) {
     usrsctp_init_nothreads(0, output, nullptr);
     usrsctp_sysctl_set_sctp_recvspace(1024 * 1024);
     usrsctp_sysctl_set_sctp_sendspace(1024 * 1024);
     Route sender{}, listener{};
     sender.bind(listener);
     listener.bind(sender);
+    setup(sender.sock);
+    setup(listener.sock);
     require(!usrsctp_listen(listener.sock, 1), "listen");
     int rc = usrsctp_connect(sender.sock, reinterpret_cast<sockaddr *>(&sender.address),
                              sizeof(sender.address));
@@ -94,5 +97,8 @@ template <class Test> void with_pair(Test test) {
         deliver();
     }
     throw std::runtime_error("SCTP cleanup");
+}
+template <class Test> void with_pair(Test test) {
+    with_pair(test, [](struct socket *) {});
 }
 } // namespace

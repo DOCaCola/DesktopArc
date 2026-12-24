@@ -85,7 +85,7 @@ struct Endpoint {
             }
     }
     void send() {
-        while (!pacer.empty() && pacer.due() <= Clock::now()) {
+        while (pacer.ready(Clock::now())) {
             auto item = pacer.take(Clock::now());
             if (!item)
                 continue;

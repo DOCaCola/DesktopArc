@@ -642,7 +642,7 @@ void exercise_session(std::string mode, VideoSamples *samples, const BrokerSigna
             } else
                 pacer.nack(datagram.packet, datagram.arrival, 100ms);
         }
-        while (!pacer.empty() && pacer.due() <= arc::Clock::now()) {
+        while (pacer.ready(arc::Clock::now())) {
             auto item = pacer.take(arc::Clock::now());
             if (!item)
                 continue;

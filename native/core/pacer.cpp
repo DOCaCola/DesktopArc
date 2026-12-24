@@ -17,7 +17,20 @@ constexpr double service_rate = 1.03;
 // pacing rate lets two waits cover 40 ms. Smaller trains keep their size.
 constexpr double large_train_seconds = .022;
 constexpr double large_train_bytes = 63000;
+double train_limit(Pace pace) {
+    const auto rate = pace.bps / 8.;
+    return std::min({double(pace.burst_bytes), rate * .040,
+                     std::max(large_train_bytes, rate * large_train_seconds)});
+}
 } // namespace
+bool Pacer::ready(Time now) const {
+    if (empty() || waiting_for_socket())
+        return false;
+    if (now >= release)
+        return true;
+    const auto elapsed = std::chrono::duration<double>(now - last).count();
+    return debt_bytes - elapsed * prior_bytes_per_second < train_limit(feedback_log.pacing());
+}
 void Pacer::add(uint32_t primary, uint32_t repair, unsigned repair_pt) {
     if (primary == repair || repair_pt > 127)
         throw std::invalid_argument("invalid repair parameters");
@@ -133,7 +146,7 @@ void Pacer::discard_pending() {
 }
 
 std::optional<std::pair<uint32_t, binary>> Pacer::prepare(Time now) {
-    if (empty() || now < release)
+    if (!ready(now))
         throw std::logic_error("packet is not due");
     while (!repairs.empty()) {
         auto request = repairs.front();
@@ -192,9 +205,9 @@ void Pacer::commit(uint32_t id, bool original, size_t payload, Time now, Credit 
         totals.retransmitted += request.bytes;
     }
     auto pace = feedback_log.pacing();
-    // The estimator specifies the largest packet train, followed by
-    // enough quiet time to drain its *whole* debt. Continuous one-packet
-    // refills after a train would keep shallow link queues occupied.
+    // The estimator specifies the largest packet train. The timer after it
+    // waits for the *whole* debt to drain. A timer for each packet that fits
+    // would keep shallow link queues occupied.
     const auto elapsed = std::chrono::duration<double>(now - last).count();
     // Repairs share the pacing rate but do not bring media up to date.
     behind_bytes += elapsed * prior_service;
@@ -220,8 +233,7 @@ void Pacer::commit(uint32_t id, bool original, size_t payload, Time now, Credit 
     prior_bytes_per_second = pace.bps / 8.;
     prior_service = service_rate * feedback_log.kbps * 125;
     debt_bytes = std::min(debt_bytes + payload, prior_bytes_per_second * .500);
-    const auto burst = std::min({double(pace.burst_bytes), prior_bytes_per_second * .040,
-                                 std::max(large_train_bytes, prior_bytes_per_second * large_train_seconds)});
+    const auto burst = train_limit(pace);
     // Use the same whole-byte rounding as the estimator's burst limit.
     const auto allowance = size_t(prior_bytes_per_second * late_train_seconds);
     late_bytes = std::max(0., allowance - burst);

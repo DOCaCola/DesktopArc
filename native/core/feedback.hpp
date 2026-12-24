@@ -40,9 +40,12 @@ class Feedback {
     unsigned kbps = 5000;
     std::optional<double> loss;
     void round_trip(std::chrono::milliseconds rtt, Time now);
+    // The highest rate that video can use, in bits per second.
+    void desired(double bps);
     RateCuts cuts() const { return screen.cuts(); }
     RateSample sample(Time now) const { return screen.sample(ms(now)); }
     Pace pacing() const { return screen.pacing(); }
+    VideoProgress progress() const { return screen.progress(); }
     uint16_t next_sequence() const { return uint16_t(serial); }
     void sent(Time time, size_t size);
     void update(Bytes packet, Time now);

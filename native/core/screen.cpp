@@ -104,7 +104,7 @@ void Screen::State::delay_control(double now) {
     overused = true;
     ramp = -infinity;
     bool high = !semi && signal && q > 75;
-    double ref = acked > 0 ? acked : delay_target;
+    double ref = acked > 0 ? delivered(now) : delay_target;
     if (fast > 0 && fast < ref) {
         if (severe)
             ref = fast;
@@ -174,14 +174,14 @@ void Screen::State::loss_control(double now) {
         if (now - loss_cut < 350 || now - cut < 250)
             return;
         bool filled = sent >= .9 * target;
-        double base = (q > 100 || filled) && acked > 0 && acked < target ? acked : target;
+        double through = delivered(now);
+        double base = (q > 100 || filled) && through > 0 && through < target ? through : target;
         loss_target = bound(base * max(.72, 1. - .5 * ratio));
         delay_target = min(delay_target, loss_target);
         overused = true;
         if (q < 100) {
             auto burst = pacing().burst_bytes;
-            double delivered = now - idle_exit < 350 ? max(acked, fast) : filled ? acked : 0;
-            shallow = Shallow{max(burst / 2., 2400.), delivered, now};
+            shallow = Shallow{max(burst / 2., 2400.), filled || now - idle_exit < 350 ? through : 0, now};
             if (now - idle_exit < 350 && !incoming.measured(newest, 120))
                 shallow->provisional_since = newest;
         }
@@ -198,7 +198,7 @@ void Screen::State::combine(double now) {
     double q = queue.delay;
     if (!idle() && !quiet(now) && overused && queue.changing(now) && (q > 130 || gap()) &&
         !foreign.explains(q)) {
-        double ref = acked > 0 ? acked : combined;
+        double ref = acked > 0 ? delivered(now) : combined;
         if (fast > 0 && fast < ref && sent >= 2.5e6 && fast < .38 * sent)
             ref = fast;
         combined = min(combined, max(bound(ref * (q > 150 ? .35 : .55)), bound(.55 * delay_target)));
@@ -206,7 +206,8 @@ void Screen::State::combine(double now) {
     auto before = target;
     target = bound(combined);
     if (target < .66 * before && acked > 0) {
-        deep_rate = now - deep_at <= 5000 ? max(acked, deep_rate) : acked;
+        auto through = delivered(now);
+        deep_rate = now - deep_at <= 5000 ? max(through, deep_rate) : through;
         deep_at = now;
     }
 }
@@ -233,11 +234,16 @@ Pace Screen::pacing() const {
 double Screen::estimate() const {
     return state->target;
 }
+VideoProgress Screen::progress() const {
+    auto &s = *state;
+    return {s.target, s.sent_bytes, s.delivered_bytes, s.cuts.loss + s.cuts.delay};
+}
 double Screen::loss_rate() const {
     return state->loss;
 }
 void Screen::sent(size_t bytes, double now) {
     auto &s = *state;
+    s.sent_bytes += bytes;
     if (s.outgoing.add(now, now, bytes, 20)) {
         auto bps = s.outgoing.rate(now, 350, false);
         if (bps > 0)
@@ -277,6 +283,7 @@ void Screen::update(std::span<const Delivery> records, double now) {
             continue;
         }
         double arrival = *d.arrival_ms, delay = arrival - d.sent_ms;
+        s.delivered_bytes += d.bytes;
         s.incoming.add(arrival, d.sent_ms, d.bytes, 10);
         if (s.queue.start != -infinity) {
             double queued = max(0., delay - s.queue.base());

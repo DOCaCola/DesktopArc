@@ -37,8 +37,19 @@ class Sender {
     Encoder encoder;
     Capture capture{5000, Clock::now()};
     Time next_rtt = Clock::now() + 1s;
+    Time next_share = Time::max();
+    double video_limit = 0;
     unsigned frame_id = 0;
     unsigned requests = 0;
+    // Video and the file transfer divide a full path.
+    void share_path(Time now) {
+        auto limit = capture.desired() * 1000.;
+        if (auto shared = peer.share_path(feedback_log.progress(), now))
+            limit = std::min(limit, *shared);
+        if (limit != video_limit)
+            feedback_log.desired(video_limit = limit);
+        next_share = now + 100ms;
+    }
     void control() {
         for (auto &datagram : peer.media()) {
             Bytes p = *datagram.packet;
@@ -57,7 +68,10 @@ class Sender {
                         trace.cut(true, feedback_log.sample(now));
                     if (cuts.delay != prior.delay)
                         trace.cut(false, feedback_log.sample(now));
-                    capture.set_rate(feedback_log.kbps, Clock::now());
+                    now = Clock::now();
+                    if (peer.has_traffic())
+                        share_path(now);
+                    capture.set_rate(feedback_log.kbps, now);
                 } else if (rtcp_kind(part) == 0x81cd) {
                     pacer.nack(part, datagram.arrival, reports.rtt.value_or(100ms));
                 } else if (keyframes.accept(part)) {
@@ -87,6 +101,10 @@ class Sender {
                 }
                 next_rtt = now + 500ms;
             }
+            if (now >= next_share) {
+                share_path(now);
+                capture.set_rate(feedback_log.kbps, now);
+            }
             bool retry = report_blocked;
             report_blocked = !reports.flush(*peer.video, now);
             if (report_blocked || retry)
@@ -95,10 +113,10 @@ class Sender {
                 continue;
             if (pacer.waiting_for_socket())
                 pacer.writable(now);
-            if (pacer.empty() || now < pacer.due()) {
+            if (!pacer.ready(now)) {
                 // One wait to the next deadline. Splitting it would add the
                 // timer's wake delay once per piece. Feedback ends it early.
-                auto wake = peer.next_event(std::min(until, next_rtt));
+                auto wake = peer.next_event(std::min({until, next_rtt, next_share}));
                 bool pacing = !pacer.empty() && pacer.due() <= wake;
                 auto deadline = pacing ? pacer.due() : wake;
                 if (timing) {
@@ -180,6 +198,8 @@ class Sender {
         if (peer.has_traffic())
             arc_sim_enqueue(frame_id, index, tick * 1500);
 #endif
+        if (peer.has_traffic())
+            peer.picture(f.bytes, Clock::now());
         display.enqueue(std::move(data), tick * 1500, timing ? &packetized : nullptr);
         auto queued = Clock::now();
         if (timing)

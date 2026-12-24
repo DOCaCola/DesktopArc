@@ -1,17 +1,29 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "channels.hpp"
 #include <atomic>
+#include <cstring>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <thread>
+#include <utility>
 #ifdef __linux__
 #include <sys/socket.h>
 // Identify the sender socket from the isolated click. The subsequent
 // outage affects only its DTLS application data, leaving ICE and reverse
 // traffic on the other peer's socket intact.
 static std::atomic_bool drop_next, outage;
-static std::atomic_int sender_fd{-1};
+static std::atomic_int sender_fd{-1}, receiver_fd{-1};
 static std::atomic_uint dropped;
+// The application data of one socket can also wait here.
+struct Held {
+    std::vector<std::byte> data;
+    sockaddr_storage address{};
+    socklen_t length = 0;
+};
+static std::mutex held_mutex;
+static std::vector<Held> held;
+static int held_fd = -1;
 extern "C" ssize_t __real_sendto(int, const void *, size_t, int, const sockaddr *, socklen_t);
 extern "C" ssize_t __wrap_sendto(int fd, const void *data, size_t size, int flags, const sockaddr *address,
                                  socklen_t length) {
@@ -24,8 +36,30 @@ extern "C" ssize_t __wrap_sendto(int fd, const void *data, size_t size, int flag
             ++dropped;
             return ssize_t(size);
         }
+        if (sender_fd >= 0 && fd != sender_fd)
+            receiver_fd = fd;
+        std::lock_guard guard(held_mutex);
+        if (fd == held_fd) {
+            auto &packet = held.emplace_back();
+            auto first = static_cast<const std::byte *>(data);
+            packet.data.assign(first, first + size);
+            std::memcpy(&packet.address, address, length);
+            packet.length = length;
+            return ssize_t(size);
+        }
     }
     return __real_sendto(fd, data, size, flags, address, length);
+}
+static void hold(int fd) {
+    std::lock_guard guard(held_mutex);
+    held_fd = fd;
+}
+static void release() {
+    std::lock_guard guard(held_mutex);
+    auto fd = std::exchange(held_fd, -1);
+    for (const auto &packet : std::exchange(held, {}))
+        __real_sendto(fd, packet.data.data(), packet.data.size(), 0,
+                      reinterpret_cast<const sockaddr *>(&packet.address), packet.length);
 }
 #endif
 namespace {
@@ -42,11 +76,156 @@ template <typename F> void wait(F condition) {
         std::this_thread::sleep_for(1ms);
     }
 }
+// Video and a file transfer on a path with a queue of 40 ms. SCTP fills that
+// queue while it has no fixed rate.
+class SharedPath {
+    struct Part {
+        bool video;
+        double bytes;
+    };
+    std::deque<Part> queue;
+    Clock::time_point now = Clock::time_point{} + 100s, cut{};
+    // Bits per second. The desired rate is the most that video uses.
+    double capacity, desired, estimate;
+    double queued = 0, video = 0, files = 0;
+    VideoProgress progress{};
+
+    double delay() const { return queued * 8 / capacity; }
+    void add(bool video, double bytes) {
+        bytes = std::min(bytes, capacity / 8 * .04 - queued);
+        queue.push_back({video, bytes});
+        queued += bytes;
+    }
+    void deliver(double room) {
+        while (room > 0 && !queue.empty()) {
+            auto &part = queue.front();
+            auto bytes = std::min(room, part.bytes);
+            (part.video ? video : files) += bytes;
+            part.bytes -= bytes;
+            queued -= bytes;
+            room -= bytes;
+            if (part.bytes <= 0)
+                queue.pop_front();
+        }
+    }
+    void report() {
+        if (delay() > .025 && now - cut >= 300ms) {
+            estimate *= .85;
+            cut = now;
+            ++progress.cuts;
+        } else
+            estimate = std::min({estimate * 1.004, desired, share.video_limit().value_or(desired)});
+        progress.estimate = estimate;
+        progress.delivered = uint64_t(video);
+        share.update(progress, uint64_t(files),
+                     std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(delay())), now);
+    }
+
+  public:
+    BulkShare share;
+    // Mb/s, and the part of the time with a queue of at least 15 ms
+    struct Result {
+        double video, files, queue;
+    };
+    explicit SharedPath(double mbps) : capacity(mbps * 1e6), desired(mbps * .8e6), estimate(mbps * .4e6) {}
+    void change_capacity(double factor) { capacity *= factor; }
+    Result run(int seconds, bool motion) {
+        double video_before = video, files_before = files, waiting = 0;
+        for (int ms = 0; ms < 1000 * seconds; ++ms, now += 1ms) {
+            if (motion && ms % 17 == 0) {
+                auto picture = size_t(.9 * estimate / 8 * .017);
+                share.picture(picture, now);
+                add(true, double(picture));
+                progress.sent += picture;
+            }
+            auto rate = share.rate(now);
+            add(false, rate ? rate * .001 : capacity);
+            waiting += delay() >= .015;
+            deliver(capacity / 8 * .001);
+            if (ms % 50 == 0)
+                report();
+        }
+        auto mbps = [&](double bytes) { return bytes * 8 / 1e6 / seconds; };
+        return {mbps(video - video_before), mbps(files - files_before), waiting / (1000 * seconds)};
+    }
+};
+void bulk_share() {
+    auto expect = [](const char *stage, SharedPath::Result result, double video, double files) {
+        std::cout << stage << " video " << result.video << " files " << result.files << " Mb/s, queue "
+                  << result.queue << '\n';
+        check(result.video >= video && result.files >= files && result.queue <= .25, stage);
+    };
+    for (double mbps : {10., 50., 200.}) {
+        SharedPath path(mbps);
+        path.run(15, true);
+        // Video gets half of a slow path and .6 of a fast one.
+        double video = mbps > 10 ? .48 : .41, files = mbps > 10 ? .42 : .48;
+        expect("motion", path.run(10, true), video * mbps, files * mbps);
+        path.run(3, false);
+        expect("still picture", path.run(5, false), 0, .95 * mbps);
+        path.run(3, true);
+        expect("motion again", path.run(10, true), video * mbps, files * mbps);
+
+        path.change_capacity(.5);
+        path.run(5, true);
+        expect("slower path", path.run(10, true), .4 * mbps / 2, .42 * mbps / 2);
+        path.change_capacity(2);
+        path.run(20, true);
+        expect("restored path", path.run(10, true), video * mbps, files * mbps);
+
+        path.share.finish();
+        check(!path.share.video_limit(), "limit after the transfer");
+    }
+}
 struct Inbox {
     std::mutex mutex;
     std::map<std::string, std::vector<std::string>> data;
     std::vector<size_t> files_before_control;
 };
+#ifdef __linux__
+// Fill SCTP with files while its first two packets wait. Control messages that
+// follow must still arrive before the first file is complete.
+void pass_files(rtc::PeerConnection &peer, const Channels &streams, Inbox &inbox, int fd) {
+    auto count = [&](const char *label) {
+        std::lock_guard guard(inbox.mutex);
+        return inbox.data[label].size();
+    };
+    ChannelWriter out(streams);
+    auto submit = [&](const char *label, const std::string &value) {
+        check(out.submit(label, value, Clock::now()) == Admission::Accepted, "admission failed");
+        out.flush(Clock::now());
+    };
+    // A minimal window applies from the next acknowledgment.
+    peer.setSctpRate(1);
+    auto controls = count("control") + 1, files = count("files");
+    submit("control", "window");
+    wait([&] { return count("control") == controls; });
+    std::this_thread::sleep_for(150ms);
+
+    hold(fd);
+    // The receiver reads a message of this size in two parts.
+    auto file = [](size_t n) { return std::string(100000, char(n)); };
+    size_t sent = 0;
+    while (!out.pending_transfer("files"))
+        submit("files", file(sent++));
+    for (int n = 0; n < 8; ++n)
+        submit("control", std::to_string(n));
+    check(sent > 10 && out.dispatched("control") == 9, "control waits for files to leave");
+    release();
+    wait([&] {
+        out.flush(Clock::now());
+        return count("files") == files + sent && count("control") == controls + 8;
+    });
+    peer.setSctpRate(0);
+    std::lock_guard guard(inbox.mutex);
+    for (size_t n = 0; n < 8; ++n) {
+        check(inbox.data["control"].at(controls + n) == std::to_string(n), "control order");
+        check(inbox.files_before_control.at(controls + n) == files, "control behind a file");
+    }
+    for (size_t n = 0; n < sent; ++n)
+        check(inbox.data["files"].at(files + n) == file(n), "file content or order");
+}
+#endif
 void run() {
     configure_sctp();
     rtc::Configuration config;
@@ -54,10 +233,10 @@ void run() {
     config.disableAutoNegotiation = true;
     config.maxMessageSize = 256 * 1024;
     rtc::PeerConnection sender(config), receiver(config);
-    auto inbox = std::make_shared<Inbox>();
+    auto inbox = std::make_shared<Inbox>(), reverse = std::make_shared<Inbox>();
     auto accepted = std::make_shared<std::vector<std::shared_ptr<rtc::DataChannel>>>();
-    auto listen = [inbox](const auto &stream, std::string label) {
-        stream->onMessage([inbox, label](rtc::message_variant message) {
+    auto listen = [](const auto &stream, std::shared_ptr<Inbox> inbox) {
+        stream->onMessage([inbox, label = stream->label()](rtc::message_variant message) {
             auto &bytes = std::get<rtc::binary>(message);
             std::lock_guard guard(inbox->mutex);
             if (label == "control")
@@ -66,11 +245,13 @@ void run() {
         });
     };
     receiver.onDataChannel([inbox, accepted, listen](auto stream) {
-        listen(stream, stream->label());
+        listen(stream, inbox);
         std::lock_guard guard(inbox->mutex);
         accepted->push_back(stream);
     });
     auto streams = open_channels(sender);
+    for (const auto &stream : streams)
+        listen(stream, reverse);
     auto negotiate = [](auto &from, auto &to, rtc::Description::Type type) {
         from.setLocalDescription(type);
         wait([&] { return from.gatheringState() == rtc::PeerConnection::GatheringState::Complete; });
@@ -190,16 +371,24 @@ void run() {
     std::cout << "Isolated click recovered after " << delay.count() << " ms" << std::endl;
     check(!drop_next && delay >= 280ms && delay < 1500ms, "isolated click retransmission");
 
-    auto input = [](const auto &peer) {
-        auto it = std::ranges::find_if(peer, [](const auto &stream) { return stream->label() == "input"; });
-        check(it != peer.end(), "missing input stream");
-        return *it;
-    };
-    listen(input(streams), "reverse");
-    std::shared_ptr<rtc::DataChannel> remote;
+    // The peer that opened the channels gave them their priorities.
+    Channels remote;
     {
         std::lock_guard guard(inbox->mutex);
-        remote = input(*accepted);
+        for (size_t i = 0; i < channels.size(); ++i) {
+            auto stream = std::ranges::find(*accepted, channels[i].label, &rtc::DataChannel::label);
+            check(stream != accepted->end(), "missing stream");
+            remote[i] = *stream;
+        }
+    }
+    pass_files(sender, streams, *inbox, sender_fd);
+    pass_files(receiver, remote, *reverse, receiver_fd);
+    next = 64;
+    {
+        std::lock_guard guard(inbox->mutex);
+        inbox->data["files"].resize(next);
+        inbox->data["control"].resize(2);
+        inbox->files_before_control.resize(2);
     }
 
     // Fill SCTP until a complete record is waiting in libdatachannel.
@@ -219,8 +408,12 @@ void run() {
     });
     check(next < 128 && out.pending_transfer("files"), "expected queued file records");
     submit("control", "resume");
-    remote->send(reinterpret_cast<const std::byte *>(click.data()), click.size());
-    wait([&] { return received("reverse", 1); });
+    remote[1]->send(reinterpret_cast<const std::byte *>(click.data()), click.size());
+    auto clicks = [&] {
+        std::lock_guard guard(reverse->mutex);
+        return reverse->data["input"];
+    };
+    wait([&] { return clicks().size() == 1; });
     // Stay disconnected through the first retransmission timeout.
     std::this_thread::sleep_for(400ms);
     check(dropped > 1 && received("files", 64) && received("control", 2), "one-way loss injection");
@@ -234,7 +427,7 @@ void run() {
     std::lock_guard guard(inbox->mutex);
     check(!out.backlog() && inbox->data["control"].at(2) == "resume", "control recovery");
     check(inbox->files_before_control.at(2) < 128, "control starved during recovery");
-    check(inbox->data["reverse"] == std::vector<std::string>{click}, "reverse input lost or duplicated");
+    check(clicks() == std::vector<std::string>{click}, "reverse input lost or duplicated");
     for (size_t n = 64; n < 128; ++n)
         check(inbox->data["files"].at(n) == file(n), "recovery file order or duplication");
     std::cout << "Recovered 4 MiB and control in " << recovery.count() << " ms after losing "
@@ -243,6 +436,7 @@ void run() {
 }
 } // namespace
 int main() try {
+    bulk_share();
     run();
     rtc::Cleanup().get();
 } catch (const std::exception &error) {

@@ -16,6 +16,9 @@ Channels open_channels(rtc::PeerConnection &connection) {
     Channels result;
     for (size_t i = 0; i < channels.size(); i++) {
         rtc::DataChannelInit init;
+        // Interactive messages pass bulk data that SCTP already holds.
+        if (bulk(channels[i].label))
+            init.priority = 128;
         if (channels[i].unreliable) {
             init.reliability.unordered = true;
             init.reliability.maxRetransmits = 0;
@@ -34,6 +37,12 @@ size_t ChannelWriter::buffered() const {
     for (const auto &stream : streams)
         total += stream->bufferedAmount();
     return total;
+}
+bool ChannelWriter::bulk_waiting() const {
+    for (size_t i = 0; i < channels.size(); ++i)
+        if (bulk(channels[i].label) && !pending[i].empty())
+            return true;
+    return false;
 }
 size_t ChannelWriter::index(std::string_view label) {
     auto entry = std::ranges::find(channels, label, &Channel::label);
@@ -100,34 +109,34 @@ void ChannelWriter::discard(std::string_view label) {
     queue.clear();
 }
 size_t ChannelWriter::flush(Clock::time_point now) {
+    if (bulk_waiting())
+        bulk_active = now;
+    else if (now - bulk_active >= std::chrono::seconds(1))
+        share.finish();
     size_t submitted = 0;
-    if (buffered())
-        return submitted;
     auto dispatch = [&](size_t i) {
         auto &queue = pending[i];
         auto message = std::move(queue.front());
         queue.pop_front();
         queued -= std::max<size_t>(1, message.bytes.size());
         if (channels[i].unreliable && now - message.created >= max_age)
-            return true;
+            return;
         if (!streams[i]->isOpen())
             throw std::runtime_error("data channel closed");
         // Even a false result transfers ownership to libdatachannel.
-        bool immediate = streams[i]->send(std::move(message.bytes));
+        streams[i]->send(std::move(message.bytes));
         ++counts[i];
         ++submitted;
-        return immediate;
     };
     for (size_t i = 0; i < channels.size(); ++i) {
         if (bulk(channels[i].label))
             continue;
-        while (!pending[i].empty())
-            if (!dispatch(i))
-                return submitted;
+        while (!pending[i].empty() && !streams[i]->bufferedAmount())
+            dispatch(i);
     }
-    // Once handed to SCTP, bulk traffic cannot be reprioritized. Offer
-    // one record per turn, alternating active bulk streams to avoid starvation.
-    for (size_t n = 0; n < channels.size(); ++n) {
+    // Offer one bulk record per turn once SCTP took the last one. Alternate
+    // active bulk streams to avoid starvation.
+    for (size_t n = 0; !buffered() && n < channels.size(); ++n) {
         auto i = (bulk_cursor + n) % channels.size();
         if (bulk(channels[i].label) && !pending[i].empty()) {
             dispatch(i);

@@ -121,6 +121,37 @@
  	}
  	tmr->self = NULL;
  	tmr->stopped_from = from;
+--- a/usrsctplib/netinet/sctp_constants.h
++++ b/usrsctplib/netinet/sctp_constants.h
+@@ -803,6 +803,7 @@
+ #define SCTP_LOC_35 0x00000023
+ #define SCTP_LOC_36 0x00000024
+ #define SCTP_LOC_37 0x00000025
++#define SCTP_LOC_38 0x00000026
+ 
+ /* Free assoc codes */
+ #define SCTP_NORMAL_PROC      0
+--- a/usrsctplib/netinet/sctp_indata.c
++++ b/usrsctplib/netinet/sctp_indata.c
+@@ -4277,6 +4277,18 @@
+ 		}
+ 		asoc->cc_functions.sctp_cwnd_update_after_sack(stcb, asoc, 1, 0, 0);
+ 	}
++	if (asoc->last_acked_seq != cumack) {
++		/*
++		 * The timer below starts over when the oldest chunk was
++		 * acknowledged, as in sctp_handle_sack(). See RFC 9260
++		 * section 6.3.2, rule R3.
++		 */
++		TAILQ_FOREACH(net, &asoc->nets, sctp_next) {
++			sctp_timer_stop(SCTP_TIMER_TYPE_SEND, stcb->sctp_ep,
++			                stcb, net,
++			                SCTP_FROM_SCTP_INDATA + SCTP_LOC_38);
++		}
++	}
+ 	asoc->last_acked_seq = cumack;
+ 
+ 	if (TAILQ_EMPTY(&asoc->sent_queue)) {
 --- a/usrsctplib/netinet/sctputil.h
 +++ b/usrsctplib/netinet/sctputil.h
 @@ -81,6 +81,8 @@

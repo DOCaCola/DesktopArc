@@ -190,6 +190,16 @@ void pacing_test() {
     p[0] = byte(0x80);
     p[1] = byte(127);
     put32(p, 8, 11);
+    pacer.enqueue(p);
+    // Feedback or a data channel can wake the sender before that timer.
+    const auto room = start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(
+                                  (count * 1000. - threshold) * 8 / pace.bps));
+    require(!pacer.ready(start) && !pacer.ready(room - 1us) && pacer.ready(room + 1us) &&
+                pacer.due() == drained, "drained credit counts before the timer");
+    require(pacer.take(room + 1us).has_value(), "release after an early wake");
+    drained = pacer.due();
+    expected = std::chrono::duration<double>((count + 1) * 8000. / pace.bps);
+    require(std::chrono::abs(drained - start - expected) < 1us, "early packet is charged in full");
     pacer.enqueue(std::move(p));
     require(pacer.take(drained).has_value(), "release original packet");
     require(pacer.due() == drained, "full burst available after drain");

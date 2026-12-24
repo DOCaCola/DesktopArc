@@ -1,0 +1,418 @@
+--- a/deps/usrsctp/usrsctplib/usrsctp.h
++++ b/deps/usrsctp/usrsctplib/usrsctp.h
+@@ -586,6 +586,7 @@
+ #define SCTP_PR_STREAM_STATUS           0x00000107
+ #define SCTP_PR_ASSOC_STATUS            0x00000108
+ #define SCTP_PROGRESS                   0x00000109 /* ro */
++#define SCTP_GET_SNDBUF_USE             0x00001101
+ 
+ /*
+  * write-only options
+@@ -858,6 +859,12 @@
+ 	uint16_t sprstat_policy;
+ 	uint64_t sprstat_abandoned_unsent;
+ 	uint64_t sprstat_abandoned_sent;
++};
++
++struct sctp_sockstat {
++	sctp_assoc_t ss_assoc_id;
++	uint32_t ss_total_sndbuf;
++	uint32_t ss_total_recv_buf;
+ };
+ 
+ struct sctp_progress {
+--- a/include/rtc/peerconnection.hpp
++++ b/include/rtc/peerconnection.hpp
+@@ -34,6 +34,11 @@
+ 	bool negotiated = false;
+ 	optional<uint16_t> id = nullopt;
+ 	string protocol = "";
++
++	// Waiting messages of the channel with the highest priority always go first, in both
++	// directions. RFC 8831 suggests 128 (below normal), 256 (normal), 512 (high) and 1024 (extra
++	// high), and shares the bandwidth by these weights instead.
++	uint16_t priority = 256;
+ };
+ 
+ struct RTC_CPP_EXPORT LocalDescriptionInit {
+--- a/src/impl/datachannel.hpp
++++ b/src/impl/datachannel.hpp
+@@ -27,7 +27,7 @@
+ 	static bool IsOpenMessage(const message_ptr &message);
+ 
+ 	DataChannel(weak_ptr<PeerConnection> pc, string label, string protocol,
+-	            Reliability reliability);
++	            Reliability reliability, uint16_t priority);
+ 	virtual ~DataChannel();
+ 
+ 	void close();
+@@ -60,6 +60,7 @@
+ 	string mLabel;
+ 	string mProtocol;
+ 	shared_ptr<Reliability> mReliability;
++	uint16_t mPriority;
+ 
+ 	mutable std::shared_mutex mMutex;
+ 
+@@ -72,7 +73,7 @@
+ 
+ struct OutgoingDataChannel final : public DataChannel {
+ 	OutgoingDataChannel(weak_ptr<PeerConnection> pc, string label, string protocol,
+-	                    Reliability reliability);
++	                    Reliability reliability, uint16_t priority);
+ 	~OutgoingDataChannel();
+ 
+ 	void open(shared_ptr<SctpTransport> transport) override;
+--- a/src/impl/datachannel.cpp
++++ b/src/impl/datachannel.cpp
+@@ -75,9 +75,9 @@
+ }
+ 
+ DataChannel::DataChannel(weak_ptr<PeerConnection> pc, string label, string protocol,
+-                         Reliability reliability)
++                         Reliability reliability, uint16_t priority)
+     : mPeerConnection(std::move(pc)), mLabel(std::move(label)), mProtocol(std::move(protocol)),
+-      mRecvQueue(RECV_QUEUE_LIMIT, message_size_func) {
++      mPriority(priority), mRecvQueue(RECV_QUEUE_LIMIT, message_size_func) {
+ 
+ 	if(reliability.maxPacketLifeTime && reliability.maxRetransmits)
+ 		throw std::invalid_argument("Both maxPacketLifeTime and maxRetransmits are set");
+@@ -169,6 +169,8 @@
+ 		std::unique_lock lock(mMutex);
+ 		mSctpTransport = transport;
+ 	}
++
++	transport->setPriority(mStream.value(), mPriority);
+ 
+ 	if (!mIsClosed && !mIsOpen.exchange(true))
+ 		triggerOpen();
+@@ -243,8 +245,8 @@
+ }
+ 
+ OutgoingDataChannel::OutgoingDataChannel(weak_ptr<PeerConnection> pc, string label, string protocol,
+-                                         Reliability reliability)
+-    : DataChannel(pc, std::move(label), std::move(protocol), std::move(reliability)) {}
++                                         Reliability reliability, uint16_t priority)
++    : DataChannel(pc, std::move(label), std::move(protocol), std::move(reliability), priority) {}
+ 
+ OutgoingDataChannel::~OutgoingDataChannel() {}
+ 
+@@ -295,7 +297,7 @@
+ 	auto &open = *reinterpret_cast<OpenMessage *>(buffer.data());
+ 	open.type = MESSAGE_OPEN;
+ 	open.channelType = channelType;
+-	open.priority = htons(0);
++	open.priority = htons(mPriority);
+ 	open.reliabilityParameter = htonl(reliabilityParameter);
+ 	open.labelLength = htons(to_uint16(mLabel.size()));
+ 	open.protocolLength = htons(to_uint16(mProtocol.size()));
+@@ -306,6 +308,7 @@
+ 
+ 	lock.unlock();
+ 
++	transport->setPriority(mStream.value(), mPriority);
+ 	transport->send(make_message(buffer.begin(), buffer.end(), Message::Control, mStream.value()));
+ }
+ 
+@@ -315,7 +318,7 @@
+ 
+ IncomingDataChannel::IncomingDataChannel(weak_ptr<PeerConnection> pc,
+                                          weak_ptr<SctpTransport> transport)
+-    : DataChannel(pc, "", "", {}) {
++    : DataChannel(pc, "", "", {}, 0) {
+ 
+ 	mSctpTransport = transport;
+ }
+@@ -350,6 +353,7 @@
+ 	auto end = reinterpret_cast<const char *>(message->data() + sizeof(OpenMessage));
+ 	mLabel.assign(end, open.labelLength);
+ 	mProtocol.assign(end + open.labelLength, open.protocolLength);
++	mPriority = open.priority;
+ 
+ 	mReliability->unordered = (open.channelType & 0x80) != 0;
+ 	mReliability->maxPacketLifeTime.reset();
+@@ -382,6 +386,8 @@
+ 
+ 	lock.unlock();
+ 
++	transport->setPriority(mStream.value(), mPriority);
++
+ 	binary buffer(sizeof(AckMessage), byte(0));
+ 	auto &ack = *reinterpret_cast<AckMessage *>(buffer.data());
+ 	ack.type = MESSAGE_ACK;
+--- a/src/impl/peerconnection.cpp
++++ b/src/impl/peerconnection.cpp
+@@ -703,10 +703,11 @@
+ 	auto channel =
+ 	    init.negotiated
+ 	        ? std::make_shared<DataChannel>(weak_from_this(), std::move(label),
+-	                                        std::move(init.protocol), std::move(init.reliability))
++	                                        std::move(init.protocol), std::move(init.reliability),
++	                                        init.priority)
+ 	        : std::make_shared<OutgoingDataChannel>(weak_from_this(), std::move(label),
+ 	                                                std::move(init.protocol),
+-	                                                std::move(init.reliability));
++	                                                std::move(init.reliability), init.priority);
+ 
+ 	// If the user supplied a stream id, use it, otherwise assign it later
+ 	if (init.id) {
+--- a/src/impl/sctptransport.hpp
++++ b/src/impl/sctptransport.hpp
+@@ -13,11 +13,11 @@
+ #include "configuration.hpp"
+ #include "global.hpp"
+ #include "processor.hpp"
+-#include "queue.hpp"
+ #include "transport.hpp"
+ 
+ #include <condition_variable>
+ #include <functional>
++#include <list>
+ #include <map>
+ #include <mutex>
+ 
+@@ -49,6 +49,7 @@
+ 	void stop() override;
+ 	bool send(message_ptr message) override; // false if buffered
+ 	bool flush();
++	void setPriority(uint16_t streamId, uint16_t priority); // before the first message
+ 	void closeStream(unsigned int stream);
+ 	void close();
+ 
+@@ -87,6 +88,8 @@
+ 	void doFlush();
+ 	void enqueueRecv();
+ 	void enqueueFlush();
++	uint16_t streamPriority(unsigned int stream) const;
++	std::list<message_ptr>::iterator queuePlace(const message_ptr &message);
+ 	bool trySendQueue();
+ 	bool trySendMessage(const message_ptr &message);
+ 	void updateBufferedAmount(uint16_t streamId, ptrdiff_t delta);
+@@ -109,7 +112,10 @@
+ 	std::atomic<int> mPendingFlushCount = 0;
+ 	std::mutex mRecvMutex;
+ 	std::recursive_mutex mSendMutex; // buffered amount callback is synchronous
+-	Queue<message_ptr> mSendQueue;
++	std::list<message_ptr> mSendQueue;    // highest priority first
++	std::map<uint16_t, uint16_t> mPriorities;
++	size_t mSendLimit; // buffer space for messages below normal priority
++	std::atomic<bool> mSendStopped = false;
+ 	bool mSendShutdown = false;
+ 	std::map<uint16_t, size_t> mBufferedAmount;
+ 	amount_callback mBufferedAmountCallback;
+@@ -119,7 +125,8 @@
+ 	std::atomic<bool> mWritten = false;     // written outside lock
+ 	std::atomic<bool> mWrittenOnce = false; // same
+ 
+-	binary mPartialMessage, mPartialNotification;
++	std::map<uint16_t, binary> mPartialMessages; // by stream
++	binary mPartialNotification;
+ 	binary mPartialStringData, mPartialBinaryData;
+ 
+ 	// Stats
+--- a/src/impl/sctptransport.cpp
++++ b/src/impl/sctptransport.cpp
+@@ -56,6 +56,10 @@
+ using utils::to_uint16;
+ using utils::to_uint32;
+ 
++// Messages below normal priority leave this much of the send buffer to the others
++static const size_t SEND_BUFFER_RESERVE = 64 * 1024;
++static const uint16_t NORMAL_PRIORITY = 256;
++
+ static LogCounter COUNTER_UNKNOWN_PPID(plog::warning,
+                                        "Number of SCTP packets received with an unknown PPID");
+ 
+@@ -160,8 +164,7 @@
+                              state_callback stateChangeCallback)
+     : Transport(lower, std::move(stateChangeCallback)),
+       mMaxMessageSize(config.maxMessageSize.value_or(DEFAULT_LOCAL_MAX_MESSAGE_SIZE)),
+-      mPorts(std::move(ports)), mSendQueue(0, message_size_func),
+-      mBufferedAmountCallback(std::move(bufferedAmountCallback)) {
++      mPorts(std::move(ports)), mBufferedAmountCallback(std::move(bufferedAmountCallback)) {
+ 	onRecv(std::move(recvCallback));
+ 
+ 	PLOG_DEBUG << "Initializing SCTP transport";
+@@ -267,12 +270,24 @@
+ 		throw std::runtime_error("Could not set socket option SCTP_INITMSG, errno=" +
+ 		                         std::to_string(errno));
+ 
+-	// Prevent fragmented interleave of messages (i.e. level 0), see RFC 6458 section 8.1.20.
+-	// Unless the user has set the fragmentation interleave level to 0, notifications
+-	// may also be interleaved with partially delivered messages.
+-	int level = 0;
++	// Send the streams with the highest priority first
++	av.assoc_id = SCTP_FUTURE_ASSOC;
++	av.assoc_value = SCTP_SS_PRIORITY;
++	if (usrsctp_setsockopt(mSock, IPPROTO_SCTP, SCTP_PLUGGABLE_SS, &av, sizeof(av)))
++		throw std::runtime_error("Could not set socket option SCTP_PLUGGABLE_SS, errno=" +
++		                         std::to_string(errno));
++
++	// RFC 8260 lets a message pass between the fragments of a larger one on another stream, if the
++	// remote supports it too. It requires fragmented interleave of messages (i.e. level 2), see
++	// RFC 6458 section 8.1.20. Notifications may also be interleaved with partially delivered
++	// messages.
++	int level = 2;
+ 	if (usrsctp_setsockopt(mSock, IPPROTO_SCTP, SCTP_FRAGMENT_INTERLEAVE, &level, sizeof(level)))
+-		throw std::runtime_error("Could not disable SCTP fragmented interleave, errno=" +
++		throw std::runtime_error("Could not enable SCTP fragmented interleave, errno=" +
++		                         std::to_string(errno));
++	av.assoc_value = 1;
++	if (usrsctp_setsockopt(mSock, IPPROTO_SCTP, SCTP_INTERLEAVING_SUPPORTED, &av, sizeof(av)))
++		throw std::runtime_error("Could not set socket option SCTP_INTERLEAVING_SUPPORTED, errno=" +
+ 		                         std::to_string(errno));
+ 
+ #ifdef SCTP_ACCEPT_ZERO_CHECKSUM // not available in usrsctp v0.9.5.0
+@@ -300,6 +315,8 @@
+ 	const int minBuf = int(std::min(mMaxMessageSize, size_t(std::numeric_limits<int>::max())));
+ 	rcvBuf = std::max(rcvBuf, minBuf);
+ 	sndBuf = std::max(sndBuf, minBuf);
++	mSendLimit = size_t(sndBuf);
++	sndBuf += int(SEND_BUFFER_RESERVE);
+ 
+ 	if (usrsctp_setsockopt(mSock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf)))
+ 		throw std::runtime_error("Could not set SCTP recv buffer size, errno=" +
+@@ -384,13 +401,15 @@
+ 	if (message->size() > mMaxMessageSize)
+ 		throw std::invalid_argument("Message is too large");
+ 
+-	// Flush the queue, and if nothing is pending, try to send directly
+-	if (trySendQueue() && trySendMessage(message))
++	// Flush the queue, and if nothing in it goes before this message, try to send directly
++	trySendQueue();
++	if (queuePlace(message) == mSendQueue.begin() && trySendMessage(message))
+ 		return true;
+ 
+ 	const uint16_t streamId = to_uint16(message->stream);
+ 	const ptrdiff_t size = ptrdiff_t(message_size_func(message));
+-	mSendQueue.push(std::move(message));
++	if (!mSendStopped)
++		mSendQueue.insert(queuePlace(message), std::move(message));
+ 	updateBufferedAmount(streamId, size);
+ 	return false;
+ }
+@@ -410,20 +429,34 @@
+ 	}
+ }
+ 
++void SctpTransport::setPriority(uint16_t streamId, uint16_t priority) {
++	std::lock_guard lock(mSendMutex);
++	mPriorities[streamId] = priority;
++
++	struct sctp_stream_value sv = {};
++	sv.stream_id = streamId;
++	sv.stream_value = uint16_t(std::numeric_limits<uint16_t>::max() - priority); // lowest first
++	if (usrsctp_setsockopt(mSock, IPPROTO_SCTP, SCTP_SS_VALUE, &sv, sizeof(sv)))
++		PLOG_WARNING << "SCTP priority of stream " << streamId << " failed, errno=" << errno;
++}
++
+ void SctpTransport::closeStream(unsigned int stream) {
+ 	std::lock_guard lock(mSendMutex);
+ 
+ 	// RFC 8831 6.7. Closing a Data Channel
+ 	// Closing of a data channel MUST be signaled by resetting the corresponding outgoing streams
+ 	// See https://www.rfc-editor.org/rfc/rfc8831.html#section-6.7
+-	mSendQueue.push(make_message(0, Message::Reset, to_uint16(stream)));
++	if (!mSendStopped) {
++		auto reset = make_message(0, Message::Reset, to_uint16(stream));
++		mSendQueue.insert(queuePlace(reset), reset);
++	}
+ 
+ 	// This method must not call the buffered callback synchronously
+ 	mProcessor.enqueue(&SctpTransport::flush, shared_from_this());
+ }
+ 
+ void SctpTransport::close() {
+-	mSendQueue.stop();
++	mSendStopped = true;
+ 	if (state() == State::Connected) {
+ 		mProcessor.enqueue(&SctpTransport::flush, shared_from_this());
+ 	} else if (state() == State::Connecting) {
+@@ -517,19 +550,20 @@
+ 
+ 			} else {
+ 				// SCTP message
+-				mPartialMessage.insert(mPartialMessage.end(), buffer, buffer + len);
+-				if (mPartialMessage.size() > mMaxMessageSize) {
++				if (infotype != SCTP_RECVV_RCVINFO)
++					throw std::runtime_error("Missing SCTP recv info");
++
++				binary &partial = mPartialMessages[info.rcv_sid];
++				partial.insert(partial.end(), buffer, buffer + len);
++				if (partial.size() > mMaxMessageSize) {
+ 					PLOG_WARNING << "SCTP message is too large, truncating it";
+-					mPartialMessage.resize(mMaxMessageSize);
++					partial.resize(mMaxMessageSize);
+ 				}
+ 
+ 				if (flags & MSG_EOR) {
+ 					// Message is complete, process it
+-					binary message;
+-					mPartialMessage.swap(message);
+-					if (infotype != SCTP_RECVV_RCVINFO)
+-						throw std::runtime_error("Missing SCTP recv info");
+-
++					binary message = std::move(partial);
++					mPartialMessages.erase(info.rcv_sid);
+ 					processData(std::move(message), info.rcv_sid, PayloadId(ntohl(info.rcv_ppid)));
+ 				}
+ 			}
+@@ -571,18 +605,34 @@
+ 	}
+ }
+ 
++uint16_t SctpTransport::streamPriority(unsigned int stream) const {
++	// Requires mSendMutex to be locked
++	auto it = mPriorities.find(to_uint16(stream));
++	return it != mPriorities.end() ? it->second : NORMAL_PRIORITY;
++}
++
++std::list<message_ptr>::iterator SctpTransport::queuePlace(const message_ptr &message) {
++	// Requires mSendMutex to be locked
++	// A stream keeps its order, also if a new channel reuses it with another priority
++	auto passes = [&](const message_ptr &waiting) {
++		return waiting->stream != message->stream &&
++		       streamPriority(waiting->stream) < streamPriority(message->stream);
++	};
++	return std::find_if_not(mSendQueue.rbegin(), mSendQueue.rend(), passes).base();
++}
++
+ bool SctpTransport::trySendQueue() {
+ 	// Requires mSendMutex to be locked
+-	while (auto next = mSendQueue.peek()) {
+-		message_ptr message = std::move(*next);
++	while (!mSendQueue.empty()) {
++		message_ptr message = mSendQueue.front();
+ 		if (!trySendMessage(message))
+ 			return false;
+ 
+-		mSendQueue.pop();
++		mSendQueue.pop_front();
+ 		updateBufferedAmount(to_uint16(message->stream), -ptrdiff_t(message_size_func(message)));
+ 	}
+ 
+-	if (!mSendQueue.running() && !std::exchange(mSendShutdown, true)) {
++	if (mSendStopped && !std::exchange(mSendShutdown, true)) {
+ 		PLOG_DEBUG << "SCTP shutdown";
+ 		if (usrsctp_shutdown(mSock, SHUT_WR)) {
+ 			if (errno == ENOTCONN) {
+@@ -624,8 +674,17 @@
+ 
+ 	PLOG_VERBOSE << "SCTP try send size=" << message->size();
+ 
+-	// TODO: Implement SCTP ndata specification draft when supported everywhere
+-	// See https://datatracker.ietf.org/doc/html/draft-ietf-tsvwg-sctp-ndata-08
++	if (streamPriority(message->stream) < NORMAL_PRIORITY) {
++		struct sctp_sockstat stat = {};
++		socklen_t len = sizeof(stat);
++		if (usrsctp_getsockopt(mSock, IPPROTO_SCTP, SCTP_GET_SNDBUF_USE, &stat, &len))
++			throw std::runtime_error("Could not get SCTP send buffer use, errno=" +
++			                         std::to_string(errno));
++		if (stat.ss_total_sndbuf + message->size() > mSendLimit) {
++			PLOG_VERBOSE << "SCTP sending not possible below normal priority";
++			return false;
++		}
++	}
+ 
+ 	const Reliability reliability = message->reliability ? *message->reliability : Reliability();
+ 

@@ -104,6 +104,10 @@ void Feedback::round_trip(std::chrono::milliseconds rtt, Time now) {
     screen.round_trip(rtt.count(), ms(now));
     kbps = unsigned(screen.estimate() / 1000);
 }
+void Feedback::desired(double bps) {
+    screen.desired(bps);
+    kbps = unsigned(screen.estimate() / 1000);
+}
 void Feedback::sent(Time now, size_t size) {
     if (history.size() == 10000)
         history.pop_front();

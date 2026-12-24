@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
-#include "session.hpp"
+#include "bulk_share.hpp"
 #include <rtc/rtc.hpp>
 #include <deque>
 namespace arc {
@@ -22,6 +22,8 @@ class ChannelWriter {
     std::array<std::deque<Pending>, channels.size()> pending;
     std::array<uint64_t, channels.size()> counts{};
     size_t queued = 0, bulk_cursor = 0;
+    BulkShare share;
+    Clock::time_point bulk_active{};
     static size_t index(std::string_view label);
     size_t buffered() const;
     Admission enqueue(std::string_view label, std::string_view bytes, Clock::time_point now, bool owned,
@@ -54,6 +56,20 @@ class ChannelWriter {
         return limit - std::min(limit, backlog());
     }
     uint64_t dispatched(std::string_view label) const { return counts[index(label)]; }
+    // Files and the clipboard
+    bool bulk_waiting() const;
+    // While bulk messages wait, a host shares a full path between them and
+    // video. Call this after each feedback report, and every 100 ms without one.
+    void share_path(VideoProgress video, const rtc::SctpProgress &bulk, Clock::time_point now) {
+        share.update(video, bulk.bytesAcknowledged, bulk.queueingDelay, now);
+    }
+    // Call for each picture with its size.
+    void picture(size_t bytes, Clock::time_point now) { share.picture(bytes, now); }
+    // The highest video estimate in bits per second while bulk messages wait.
+    std::optional<double> video_limit() const { return bulk_waiting() ? share.video_limit() : std::nullopt; }
+    // The rate for SCTP in bytes per second, or zero for its own control.
+    // Pass it to the connection when it changes.
+    uint32_t bulk_rate(Clock::time_point now) const { return share.rate(now); }
     // One session-loop turn. Return to input processing between bulk messages.
     size_t flush(Clock::time_point now);
 };

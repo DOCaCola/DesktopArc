@@ -141,6 +141,8 @@ Clock::time_point Peer::service_traffic(Clock::time_point deadline) {
         }
     auto due = competition->advance(unix_us());
     auto now = Clock::now();
+    if (auto rate = writer->bulk_rate(now); rate != sctp_rate)
+        pc->setSctpRate(sctp_rate = rate);
     if (writer->flush(now) && writer->backlog())
         return now;
     if (due)
