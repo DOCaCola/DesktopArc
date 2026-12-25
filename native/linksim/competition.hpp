@@ -2,6 +2,7 @@
 #pragma once
 #include "session.hpp"
 #include <functional>
+#include <mutex>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -14,10 +15,11 @@ class Competition {
     using Submit = std::function<bool(std::string_view, std::string_view)>;
     explicit Competition(bool host, Submit submit);
     void start(int64_t origin);
+    // Input may arrive on another thread than all other calls.
     void receive(std::string_view label, std::string_view data, int64_t now);
     // Return the next scheduled event on the shared clock, or no deadline.
     std::optional<int64_t> advance(int64_t now);
-    void finish(std::ostream &out) const;
+    void finish(std::ostream &out);
 
   private:
     struct Event {
@@ -31,7 +33,9 @@ class Competition {
     unsigned inputs = 0, replies = 0;
     bool accepted = false, cancelled = false;
     std::string pending;
+    std::mutex log_mutex;
     std::vector<Event> log;
+    void add_event(std::string_view kind, int64_t id, int64_t at);
     void send(std::string_view label, std::string_view data);
     void file(const desktoparc::v1::FileMessage &message, int64_t now);
     void control(const desktoparc::v1::ControlMessage &message, int64_t now);

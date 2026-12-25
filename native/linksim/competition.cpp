@@ -26,6 +26,10 @@ template <typename Message> Message parse(std::string_view bytes) {
 Competition::Competition(bool host, Submit submit) : host(host), submit(std::move(submit)) {
     log.reserve(12500);
 }
+void Competition::add_event(std::string_view kind, int64_t id, int64_t at) {
+    std::lock_guard guard(log_mutex);
+    log.push_back({kind, id, at});
+}
 void Competition::send(std::string_view label, std::string_view data) {
     if (!submit(label, data))
         throw std::runtime_error("interactive traffic blocked by file queue");
@@ -41,7 +45,7 @@ void Competition::start(int64_t start) {
     entry->set_path("stream.bin");
     entry->set_size(size);
     send("files", message.SerializeAsString());
-    log.push_back({"offer", origin, origin});
+    add_event("offer", origin, origin);
 }
 void Competition::file(const FileMessage &m, int64_t now) {
     FileMessage reply;
@@ -63,7 +67,7 @@ void Competition::file(const FileMessage &m, int64_t now) {
               offer.entries(0).path() == "stream.bin");
         origin = int64_t(offer.transfer());
         reply.mutable_accept()->set_transfer(origin);
-        log.push_back({"accept", origin, now});
+        add_event("accept", origin, now);
         send("files", reply.SerializeAsString());
         return;
     }
@@ -71,7 +75,7 @@ void Competition::file(const FileMessage &m, int64_t now) {
     if (m.has_cancel()) {
         check(m.cancel().transfer() == uint64_t(origin) && !m.cancel().by_receiver());
         cancelled = true;
-        log.push_back({"end", int64_t(bytes), now});
+        add_event("end", int64_t(bytes), now);
         return;
     }
     const auto &chunk = m.chunk();
@@ -79,7 +83,7 @@ void Competition::file(const FileMessage &m, int64_t now) {
           chunk.offset() == bytes && chunk.data().size() == files::chunk_size &&
           chunk.data().find_first_not_of(char(bytes / files::chunk_size)) == std::string::npos);
     bytes += files::chunk_size;
-    log.push_back({"chunk", int64_t(bytes), now});
+    add_event("chunk", int64_t(bytes), now);
     if (bytes % files::ack_interval == 0) {
         auto ack = reply.mutable_ack();
         ack->set_transfer(origin);
@@ -96,11 +100,11 @@ void Competition::control(const ControlMessage &m, int64_t now) {
         clock->set_host_receive_us(now);
         clock->set_host_send_us(now);
         send("control", reply.SerializeAsString());
-        log.push_back({"reply", int64_t(clock->client_send_us()), now});
+        add_event("reply", int64_t(clock->client_send_us()), now);
     } else {
         const auto &clock = m.clock_reply();
         check(m.has_clock_reply() && clock.host_receive_us() == clock.host_send_us());
-        log.push_back({"return", int64_t(clock.client_send_us()), now});
+        add_event("return", int64_t(clock.client_send_us()), now);
     }
     ++replies;
 }
@@ -113,7 +117,7 @@ void Competition::receive(std::string_view label, std::string_view data, int64_t
         check(host && label == "input" &&
               Input::decode({reinterpret_cast<const uint8_t *>(data.data()), data.size()}) ==
                   key(inputs + 1));
-        log.push_back({"host", ++inputs, now});
+        add_event("host", ++inputs, now);
     }
 }
 std::optional<int64_t> Competition::advance(int64_t now) {
@@ -127,12 +131,12 @@ std::optional<int64_t> Competition::advance(int64_t now) {
             return due;
         auto record = key(++inputs).encode();
         send("input", {reinterpret_cast<const char *>(record.data()), record.size()});
-        log.push_back({"input", inputs, now});
+        add_event("input", inputs, now);
         if (inputs % 2) {
             ControlMessage probe;
             probe.mutable_clock_probe()->set_client_send_us(now);
             send("control", probe.SerializeAsString());
-            log.push_back({"probe", inputs, now});
+            add_event("probe", inputs, now);
         }
         return due + interval;
     }
@@ -146,7 +150,7 @@ std::optional<int64_t> Competition::advance(int64_t now) {
         message.mutable_cancel()->set_transfer(origin);
         if (submit("files", message.SerializeAsString())) {
             cancelled = true;
-            log.push_back({"cancel", int64_t(bytes), now});
+            add_event("cancel", int64_t(bytes), now);
             return {};
         }
         return refill;
@@ -170,7 +174,8 @@ std::optional<int64_t> Competition::advance(int64_t now) {
     }
     return refill;
 }
-void Competition::finish(std::ostream &out) const {
+void Competition::finish(std::ostream &out) {
+    std::lock_guard guard(log_mutex);
     for (const auto &event : log)
         out << "load_" << event.kind << ',' << event.id << ',' << event.at << '\n';
     check(origin && cancelled && bytes >= files::window && inputs == count && replies == count / 2);

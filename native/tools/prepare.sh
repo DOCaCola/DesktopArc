@@ -29,6 +29,7 @@ patch -f -F0 -d "$stage/src/deps/usrsctp" -p1 < "$root/cmake/sctp-send-timer.pat
 patch -f -F0 -d "$stage/src" -p1 < "$root/cmake/paced-udp.patch"
 patch -f -F0 -d "$stage/src" -p1 < "$root/cmake/sctp-fixed-rate.patch"
 patch -f -F0 -d "$stage/src" -p1 < "$root/cmake/sctp-priority.patch"
+patch -f -F0 -d "$stage/src" -p1 < "$root/cmake/receive-path.patch"
 (cd "$root" && cmake -E sha256sum cmake/*.patch tools/prepare.sh) > "$stage/src/.inputs"
 test ! -e "$dest"
 mv "$stage/src" "$dest"

@@ -88,6 +88,8 @@ class Sender {
     void drain(Time until) {
         while (Clock::now() < until) {
             control();
+            // Messages must not wait until the pacer has no packet left.
+            peer.receive_traffic();
             auto now = Clock::now();
             if ((pacer.waiting_for_socket() || report_blocked) && !peer.writable()) {
                 peer.wait_media(peer.next_event(until));

@@ -1,0 +1,470 @@
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_input.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_input.c
+@@ -6157,6 +6157,25 @@
+ 	} else if (fwd_tsn_seen) {
+ 		stcb->asoc.send_sack = 1;
+ 	}
++#if defined(__Userspace__)
++	/*
++	 * Let the application read first. The output below can take much
++	 * longer than the input above.
++	 */
++	if ((data_processed == 1) &&
++	    (upcall_socket != NULL) &&
++	    (upcall_socket->so_upcall != NULL) &&
++	    soreadable(upcall_socket)) {
++		atomic_add_int(&stcb->asoc.refcnt, 1);
++		SCTP_TCB_UNLOCK(stcb);
++		(*upcall_socket->so_upcall)(upcall_socket, upcall_socket->so_upcallarg, M_NOWAIT);
++		SCTP_TCB_LOCK(stcb);
++		atomic_subtract_int(&stcb->asoc.refcnt, 1);
++		if (stcb->asoc.state & SCTP_STATE_ABOUT_TO_BE_FREED) {
++			goto out;
++		}
++	}
++#endif
+ 	/* trigger send of any chunks in queue... */
+ trigger_send:
+ #ifdef SCTP_AUDITING_ENABLED
+--- a/src/impl/datachannel.hpp
++++ b/src/impl/datachannel.hpp
+@@ -17,6 +17,7 @@
+ #include "sctptransport.hpp"
+ 
+ #include <atomic>
++#include <mutex>
+ #include <shared_mutex>
+ 
+ namespace rtc::impl {
+@@ -68,7 +69,11 @@
+ 	std::atomic<bool> mIsClosed = false;
+ 
+ private:
++	void updateRecvHold();
++
+ 	Queue<message_ptr> mRecvQueue;
++	std::mutex mRecvHoldMutex;
++	std::atomic<bool> mRecvHeld = false; // SCTP keeps further messages
+ };
+ 
+ struct OutgoingDataChannel final : public DataChannel {
+--- a/src/impl/datachannel.cpp
++++ b/src/impl/datachannel.cpp
+@@ -77,7 +77,7 @@
+ DataChannel::DataChannel(weak_ptr<PeerConnection> pc, string label, string protocol,
+                          Reliability reliability, uint16_t priority)
+     : mPeerConnection(std::move(pc)), mLabel(std::move(label)), mProtocol(std::move(protocol)),
+-      mPriority(priority), mRecvQueue(RECV_QUEUE_LIMIT, message_size_func) {
++      mPriority(priority), mRecvQueue(0, message_size_func) {
+ 
+ 	if(reliability.maxPacketLifeTime && reliability.maxRetransmits)
+ 		throw std::invalid_argument("Both maxPacketLifeTime and maxRetransmits are set");
+@@ -107,6 +107,7 @@
+ 		if (transport && mStream.has_value())
+ 			transport->closeStream(mStream.value());
+ 
++		updateRecvHold();
+ 		triggerClosed();
+ 		resetCallbacks();
+ 	}	
+@@ -116,6 +117,9 @@
+ 
+ optional<message_variant> DataChannel::receive() {
+ 	auto next = mRecvQueue.pop();
++	if (mRecvHeld)
++		updateRecvHold();
++
+ 	return next ? std::make_optional(to_variant(std::move(**next))) : nullopt;
+ }
+ 
+@@ -236,11 +240,33 @@
+ 	case Message::String:
+ 	case Message::Binary:
+ 		mRecvQueue.push(std::move(message));
++		updateRecvHold();
+ 		triggerAvailable(mRecvQueue.size());
+ 		break;
+ 	default:
+ 		// Ignore
+ 		break;
++	}
++}
++
++void DataChannel::updateRecvHold() {
++	auto full = [this]() { return !mIsClosed && mRecvQueue.size() >= RECV_QUEUE_LIMIT; };
++	if (full() == mRecvHeld)
++		return;
++
++	shared_ptr<SctpTransport> transport;
++	{
++		std::shared_lock lock(mMutex);
++		transport = mSctpTransport.lock();
++	}
++	if (!transport)
++		return;
++
++	// The queue can change until the flag is set, therefore check again
++	std::lock_guard lock(mRecvHoldMutex);
++	while (full() != mRecvHeld) {
++		mRecvHeld = !mRecvHeld;
++		transport->holdRecv(mRecvHeld);
+ 	}
+ }
+ 
+--- a/src/impl/dtlstransport.hpp
++++ b/src/impl/dtlstransport.hpp
+@@ -58,7 +58,7 @@
+ 	const bool mIsClient;
+ 
+ 	Queue<message_ptr> mIncomingQueue;
+-	std::atomic<int> mPendingRecvCount = 0;
++	std::atomic<bool> mRecvPending = false; // a task will take new messages
+ 	std::mutex mRecvMutex;
+ 	std::atomic<unsigned int> mCurrentDscp = 0;
+ 	std::atomic<bool> mOutgoingResult = true;
+--- a/src/impl/dtlstransport.cpp
++++ b/src/impl/dtlstransport.cpp
+@@ -30,10 +30,8 @@
+ namespace rtc::impl {
+ 
+ void DtlsTransport::enqueueRecv() {
+-	if (mPendingRecvCount > 0)
++	if (mRecvPending.exchange(true))
+ 		return;
+-
+-	++mPendingRecvCount;
+ 
+ 	ThreadPool::Instance().enqueue([weak_this = weak_from_this()]() {
+ 		if (auto locked = weak_this.lock())
+@@ -192,7 +190,7 @@
+ 
+ void DtlsTransport::doRecv() {
+ 	std::lock_guard lock(mRecvMutex);
+-	--mPendingRecvCount;
++	mRecvPending = false;
+ 
+ 	if (state() != State::Connecting && state() != State::Connected)
+ 		return;
+@@ -237,6 +235,9 @@
+ 				ssize_t ret = gnutls_record_recv(mSession, buffer, bufferSize);
+ 
+ 				if (ret == GNUTLS_E_AGAIN) {
++					if (recvIdle())
++						continue;
++
+ 					return;
+ 				}
+ 
+@@ -529,7 +530,7 @@
+ 
+ void DtlsTransport::doRecv() {
+ 	std::lock_guard lock(mRecvMutex);
+-	--mPendingRecvCount;
++	mRecvPending = false;
+ 
+ 	if (state() != State::Connecting && state() != State::Connected)
+ 		return;
+@@ -584,6 +585,9 @@
+ 				}
+ 
+ 				if (ret == MBEDTLS_ERR_SSL_WANT_READ) {
++					if (recvIdle())
++						continue;
++
+ 					return;
+ 				}
+ 
+@@ -944,7 +948,7 @@
+ 
+ void DtlsTransport::doRecv() {
+ 	std::lock_guard lock(mRecvMutex);
+-	--mPendingRecvCount;
++	mRecvPending = false;
+ 
+ 	if (state() != State::Connecting && state() != State::Connected)
+ 		return;
+@@ -955,8 +959,16 @@
+ 
+ 		// Process pending messages
+ 		while (mIncomingQueue.running()) {
++			mRecvPending = true; // for the messages that arrive until the queue is empty
+ 			auto next = mIncomingQueue.pop();
+ 			if (!next) {
++				if (recvIdle())
++					continue;
++
++				mRecvPending = false;
++				if (!mIncomingQueue.empty() || !mIncomingQueue.running())
++					continue;
++
+ 				// No more messages pending, handle timeout if connecting
+ 				if (state() == State::Connecting)
+ 					handleTimeout();
+--- a/src/impl/sctptransport.hpp
++++ b/src/impl/sctptransport.hpp
+@@ -20,6 +20,8 @@
+ #include <list>
+ #include <map>
+ #include <mutex>
++#include <queue>
++#include <thread>
+ 
+ #include "usrsctp.h"
+ 
+@@ -53,6 +55,9 @@
+ 	void closeStream(unsigned int stream);
+ 	void close();
+ 
++	// Leave received messages to SCTP's flow control. Calls with true and false must balance.
++	void holdRecv(bool hold);
++
+ 	unsigned int maxStream() const;
+ 
+ 	// Stats
+@@ -82,9 +87,12 @@
+ 	void connect();
+ 	void shutdown();
+ 	void incoming(message_ptr message) override;
++	bool incomingIdle() override;
+ 	bool outgoing(message_ptr message) override;
+ 
++	void input(const message_ptr &message);
+ 	void doRecv();
++	void receive();
+ 	void doFlush();
+ 	void enqueueRecv();
+ 	void enqueueFlush();
+@@ -110,9 +118,14 @@
+ 	Processor mProcessor;
+ 	std::atomic<int> mPendingRecvCount = 0;
+ 	std::atomic<int> mPendingFlushCount = 0;
++	std::atomic<int> mRecvHolds = 0;
+ 	std::mutex mRecvMutex;
++	std::mutex mInputMutex;
++	std::queue<message_ptr> mAcknowledgments;  // received, not processed yet
++	std::atomic<std::thread::id> mInputThread; // while it passes a packet to usrsctp
+ 	std::recursive_mutex mSendMutex; // buffered amount callback is synchronous
+ 	std::list<message_ptr> mSendQueue;    // highest priority first
++	std::atomic<bool> mSendWaiting = false; // the queue is not empty
+ 	std::map<uint16_t, uint16_t> mPriorities;
+ 	size_t mSendLimit; // buffer space for messages below normal priority
+ 	std::atomic<bool> mSendStopped = false;
+--- a/src/impl/sctptransport.cpp
++++ b/src/impl/sctptransport.cpp
+@@ -60,8 +60,22 @@
+ static const size_t SEND_BUFFER_RESERVE = 64 * 1024;
+ static const uint16_t NORMAL_PRIORITY = 256;
+ 
++// Received acknowledgments that may wait for other packets
++static const size_t MAX_WAITING_ACKNOWLEDGMENTS = 32;
++
+ static LogCounter COUNTER_UNKNOWN_PPID(plog::warning,
+                                        "Number of SCTP packets received with an unknown PPID");
++
++// Is a selective acknowledgment the only chunk of the packet?
++static bool is_acknowledgment(const message_ptr &packet) {
++	const size_t headerSize = 12; // followed by chunk type, flags and length
++	if (packet->size() < headerSize + 4)
++		return false;
++
++	auto at = [&](size_t i) { return std::to_integer<size_t>((*packet)[headerSize + i]); };
++	return (at(0) == SCTP_SELECTIVE_ACK || at(0) == SCTP_NR_SELECTIVE_ACK) &&
++	       headerSize + (at(2) << 8 | at(3)) == packet->size();
++}
+ 
+ class SctpTransport::InstancesSet {
+ public:
+@@ -408,8 +422,11 @@
+ 
+ 	const uint16_t streamId = to_uint16(message->stream);
+ 	const ptrdiff_t size = ptrdiff_t(message_size_func(message));
+-	if (!mSendStopped)
++	if (!mSendStopped) {
+ 		mSendQueue.insert(queuePlace(message), std::move(message));
++		mSendWaiting = true;
++		enqueueFlush(); // SCTP may have made room since
++	}
+ 	updateBufferedAmount(streamId, size);
+ 	return false;
+ }
+@@ -449,6 +466,7 @@
+ 	if (!mSendStopped) {
+ 		auto reset = make_message(0, Message::Reset, to_uint16(stream));
+ 		mSendQueue.insert(queuePlace(reset), reset);
++		mSendWaiting = true;
+ 	}
+ 
+ 	// This method must not call the buffered callback synchronously
+@@ -499,7 +517,35 @@
+ 
+ 	PLOG_VERBOSE << "Incoming size=" << message->size();
+ 
++	std::lock_guard lock(mInputMutex);
++	if (!is_acknowledgment(message)) {
++		input(message);
++		return;
++	}
++
++	// An acknowledgment makes room to send, which can take longer than all other input. It waits
++	// for incomingIdle(), so that a message which arrived with it goes first.
++	mAcknowledgments.push(std::move(message));
++	if (mAcknowledgments.size() > MAX_WAITING_ACKNOWLEDGMENTS) {
++		input(mAcknowledgments.front());
++		mAcknowledgments.pop();
++	}
++}
++
++bool SctpTransport::incomingIdle() {
++	std::lock_guard lock(mInputMutex);
++	if (mAcknowledgments.empty())
++		return false;
++
++	input(mAcknowledgments.front());
++	mAcknowledgments.pop();
++	return true;
++}
++
++void SctpTransport::input(const message_ptr &message) {
++	mInputThread = std::this_thread::get_id();
+ 	usrsctp_conninput(this, message->data(), message->size(), 0);
++	mInputThread = std::thread::id();
+ }
+ 
+ bool SctpTransport::outgoing(message_ptr message) {
+@@ -509,11 +555,21 @@
+ 	return Transport::outgoing(std::move(message));
+ }
+ 
++void SctpTransport::holdRecv(bool hold) {
++	mRecvHolds += hold ? 1 : -1;
++	if (mRecvHolds == 0)
++		enqueueRecv();
++}
++
+ void SctpTransport::doRecv() {
++	--mPendingRecvCount;
++	receive();
++}
++
++void SctpTransport::receive() {
+ 	std::lock_guard lock(mRecvMutex);
+-	--mPendingRecvCount;
+ 	try {
+-		while (state() != State::Disconnected && state() != State::Failed) {
++		while (mRecvHolds == 0 && state() != State::Disconnected && state() != State::Failed) {
+ 			const size_t bufferSize = 65536;
+ 			byte buffer[bufferSize];
+ 			socklen_t fromlen = 0;
+@@ -632,6 +688,8 @@
+ 		updateBufferedAmount(to_uint16(message->stream), -ptrdiff_t(message_size_func(message)));
+ 	}
+ 
++	mSendWaiting = false;
++
+ 	if (mSendStopped && !std::exchange(mSendShutdown, true)) {
+ 		PLOG_DEBUG << "SCTP shutdown";
+ 		if (usrsctp_shutdown(mSock, SHUT_WR)) {
+@@ -810,10 +868,15 @@
+ 
+ 		int events = usrsctp_get_events(mSock);
+ 
+-		if (events & SCTP_EVENT_READ)
+-			enqueueRecv();
+-
+-		if (events & SCTP_EVENT_WRITE)
++		if (events & SCTP_EVENT_READ) {
++			// The thread that brought the packet can read at once. A timer must not.
++			if (mInputThread.load() == std::this_thread::get_id())
++				receive();
++			else
++				enqueueRecv();
++		}
++
++		if ((events & SCTP_EVENT_WRITE) && mSendWaiting)
+ 			enqueueFlush();
+ 
+ 	} catch (const std::exception &e) {
+--- a/src/impl/transport.hpp
++++ b/src/impl/transport.hpp
+@@ -35,6 +35,7 @@
+ 	State state() const;
+ 
+ 	void onRecv(message_callback callback);
++	void onRecvIdle(std::function<void(bool *more)> callback);
+ 	void onStateChange(state_callback callback);
+ 
+ 	virtual void start();
+@@ -43,8 +44,10 @@
+ 
+ protected:
+ 	void recv(message_ptr message);
++	bool recvIdle(); // call it when no message waits, and again if it returns true
+ 	void changeState(State state);
+ 	virtual void incoming(message_ptr message);
++	virtual bool incomingIdle(); // do one piece of postponed work, false if there was none
+ 	virtual bool outgoing(message_ptr message);
+ 
+ private:
+@@ -53,6 +56,7 @@
+ 	shared_ptr<Transport> mLower;
+ 	synchronized_callback<State> mStateChangeCallback;
+ 	synchronized_callback<message_ptr> mRecvCallback;
++	synchronized_callback<bool *> mRecvIdleCallback;
+ 
+ 	std::atomic<State> mState = State::Disconnected;
+ 
+--- a/src/impl/transport.cpp
++++ b/src/impl/transport.cpp
+@@ -25,6 +25,7 @@
+ void Transport::registerIncoming() {
+ 	if (mLower) {
+ 		PLOG_VERBOSE << "Registering incoming callback";
++		mLower->onRecvIdle([this](bool *more) { *more = incomingIdle(); });
+ 		mLower->onRecv(std::bind(&Transport::incoming, this, std::placeholders::_1));
+ 	}
+ }
+@@ -33,6 +34,7 @@
+ 	if (mLower) {
+ 		PLOG_VERBOSE << "Unregistering incoming callback";
+ 		mLower->onRecv(nullptr);
++		mLower->onRecvIdle(nullptr);
+ 	}
+ }
+ 
+@@ -55,6 +57,10 @@
+ 			PLOG_WARNING << e.what();
+ 		}
+ 	}
++}
++
++void Transport::onRecvIdle(std::function<void(bool *more)> callback) {
++	mRecvIdleCallback = std::move(callback);
+ }
+ 
+ void Transport::onStateChange(state_callback callback) {
+@@ -86,6 +92,16 @@
+ 	}
+ }
+ 
++bool Transport::recvIdle() {
++	bool more = false;
++	try {
++		mRecvIdleCallback(&more);
++	} catch (const std::exception &e) {
++		PLOG_WARNING << e.what();
++	}
++	return more;
++}
++
+ void Transport::changeState(State state) {
+ 	try {
+ 		if (mState.exchange(state) != state)
+@@ -97,6 +113,8 @@
+ 
+ void Transport::incoming(message_ptr message) { recv(std::move(message)); }
+ 
++bool Transport::incomingIdle() { return false; }
++
+ bool Transport::outgoing(message_ptr message) {
+ 	if (mLower)
+ 		return mLower->send(std::move(message));

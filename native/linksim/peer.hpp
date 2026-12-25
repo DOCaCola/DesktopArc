@@ -46,7 +46,7 @@ class Peer {
     Channels streams;
     std::optional<ChannelWriter> writer;
     uint32_t sctp_rate = 0;
-    std::optional<Competition> competition;
+    std::shared_ptr<Competition> competition;
     std::shared_ptr<rtc::PeerConnection> pc;
     void enable_traffic(bool sender);
     Clock::time_point service_traffic(Clock::time_point deadline);
@@ -58,7 +58,7 @@ class Peer {
     std::shared_ptr<rtc::Track> video;
     Peer(std::string address, bool sender, bool files);
     rtc::PeerConnection::IceState ice_state() const { return pc->iceState(); }
-    bool has_traffic() const { return competition.has_value(); }
+    bool has_traffic() const { return bool(competition); }
     void start_traffic(int64_t origin) {
         if (competition)
             competition->start(origin);
@@ -74,6 +74,7 @@ class Peer {
         if (competition)
             competition->finish(out);
     }
+    void receive_traffic();
     Clock::time_point next_event(Clock::time_point deadline) {
         return competition ? service_traffic(deadline) : deadline;
     }

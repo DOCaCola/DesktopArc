@@ -2,6 +2,7 @@
 #include "channels.hpp"
 #include <atomic>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -14,7 +15,7 @@
 // traffic on the other peer's socket intact.
 static std::atomic_bool drop_next, outage;
 static std::atomic_int sender_fd{-1}, receiver_fd{-1};
-static std::atomic_uint dropped;
+static std::atomic_uint dropped, departures;
 // The application data of one socket can also wait here.
 struct Held {
     std::vector<std::byte> data;
@@ -36,7 +37,9 @@ extern "C" ssize_t __wrap_sendto(int fd, const void *data, size_t size, int flag
             ++dropped;
             return ssize_t(size);
         }
-        if (sender_fd >= 0 && fd != sender_fd)
+        if (fd == sender_fd)
+            ++departures;
+        else if (sender_fd >= 0)
             receiver_fd = fd;
         std::lock_guard guard(held_mutex);
         if (fd == held_fd) {
@@ -181,8 +184,89 @@ struct Inbox {
     std::mutex mutex;
     std::map<std::string, std::vector<std::string>> data;
     std::vector<size_t> files_before_control;
+    std::vector<std::string> order;
 };
+std::shared_ptr<rtc::DataChannel> channel(const Channels &streams, std::string_view label) {
+    return *std::ranges::find(streams, label, &rtc::DataChannel::label);
+}
+// A reader that stops holds the sender back. Messages the other way still
+// arrive, and the rest follows once it reads again.
+void full_receiver(const Channels &streams, const Channels &remote, Inbox &reverse) {
+    constexpr size_t count = 6000, size = 1000;
+    auto message = [](size_t n) {
+        auto text = std::to_string(n);
+        return text + std::string(size - text.size(), '.');
+    };
+    auto out = channel(streams, "clipboard"), in = channel(remote, "clipboard");
+    in->onMessage(nullptr);
+    for (size_t n = 0; n < count; ++n) {
+        auto text = message(n);
+        out->send(reinterpret_cast<const std::byte *>(text.data()), text.size());
+    }
+    std::this_thread::sleep_for(200ms);
+    auto held = out->bufferedAmount(), waiting = in->availableAmount();
+    std::cout << "A full receive queue with " << waiting << " bytes holds back " << held << std::endl;
+    check(held >= size * count / 4 && waiting >= size * 1024 && waiting <= size * 1100, "full receive queue");
+    channel(remote, "control")->send(rtc::binary{std::byte{1}});
+    wait([&] {
+        std::lock_guard guard(reverse.mutex);
+        return reverse.data["control"].size() == 1;
+    });
+    for (size_t n = 0; n < count; ++n) {
+        std::optional<rtc::message_variant> next;
+        wait([&] { return bool(next = in->receive()); });
+        auto &bytes = std::get<rtc::binary>(*next);
+        check(std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size()) == message(n),
+              "message order after a full queue");
+    }
+    check(!in->receive() && !out->bufferedAmount(), "messages after a full queue");
+    std::lock_guard guard(reverse.mutex);
+    reverse.data.clear();
+}
 #ifdef __linux__
+// A message waits behind an acknowledgment that lets more of a file leave.
+// The application must still get the message first.
+void read_first(rtc::PeerConnection &sender, const Channels &streams, const Channels &remote, Inbox &inbox) {
+    auto count = [&](const char *label) {
+        std::lock_guard guard(inbox.mutex);
+        return inbox.data[label].size();
+    };
+    ChannelWriter out(streams);
+    auto submit = [&](const char *label, const std::string &value) {
+        check(out.submit(label, value, Clock::now()) == Admission::Accepted, "admission failed");
+        out.flush(Clock::now());
+    };
+    // Two packets fill the window from the next acknowledgment on.
+    sender.setSctpRate(1);
+    submit("control", "window");
+    std::this_thread::sleep_for(150ms);
+    auto files = count("files");
+
+    std::promise<void> busy, resume;
+    std::promise<unsigned> clicked;
+    channel(streams, "control")->onMessage([&](auto) {
+        busy.set_value();
+        resume.get_future().wait();
+    });
+    channel(streams, "input")->onMessage([&](auto) { clicked.set_value(departures); });
+    channel(remote, "control")->send(rtc::binary{std::byte{1}});
+    busy.get_future().wait();
+    while (!out.pending_transfer("files"))
+        submit("files", std::string(100000, 'f'));
+    std::this_thread::sleep_for(50ms);
+    channel(remote, "input")->send(rtc::binary{std::byte{2}});
+    std::this_thread::sleep_for(50ms);
+    unsigned before = departures;
+    resume.set_value();
+    auto passed = clicked.get_future().get() - before;
+    std::cout << passed << " file packets passed a message that waited" << std::endl;
+    check(!passed, "files passed a waiting message");
+    sender.setSctpRate(0);
+    wait([&] {
+        out.flush(Clock::now());
+        return count("files") == files + out.dispatched("files") && !out.backlog();
+    });
+}
 // Fill SCTP with files while its first two packets wait. Control messages that
 // follow must still arrive before the first file is complete.
 void pass_files(rtc::PeerConnection &peer, const Channels &streams, Inbox &inbox, int fd) {
@@ -239,6 +323,7 @@ void run() {
         stream->onMessage([inbox, label = stream->label()](rtc::message_variant message) {
             auto &bytes = std::get<rtc::binary>(message);
             std::lock_guard guard(inbox->mutex);
+            inbox->order.push_back(label);
             if (label == "control")
                 inbox->files_before_control.push_back(inbox->data["files"].size());
             inbox->data[label].emplace_back(reinterpret_cast<const char *>(bytes.data()), bytes.size());
@@ -269,6 +354,33 @@ void run() {
         return accepted->size() == channels.size() &&
                std::ranges::all_of(streams, [](auto &s) { return s->isOpen(); });
     });
+    // The peer that opened the channels gave them their priorities.
+    Channels remote;
+    {
+        std::lock_guard guard(inbox->mutex);
+        std::ranges::transform(channels, remote.begin(), [&](auto &entry) {
+            return *std::ranges::find(*accepted, entry.label, &rtc::DataChannel::label);
+        });
+    }
+    {
+        // Interactive messages leave in the order of their submission.
+        ChannelWriter writer(streams);
+        const std::vector<std::string> order{"input", "control", "pen", "control", "input"};
+        for (const auto &label : order)
+            check(writer.submit(label, label, Clock::now()) == Admission::Accepted, "admission failed");
+        check(writer.flush(Clock::now()) == order.size(), "interactive messages blocked");
+        wait([&] {
+            std::lock_guard guard(inbox->mutex);
+            return inbox->order.size() == order.size();
+        });
+        std::lock_guard guard(inbox->mutex);
+        check(inbox->order == order, "order of interactive messages");
+        inbox->data.clear();
+        inbox->files_before_control.clear();
+    }
+    full_receiver(streams, remote, *reverse);
+    listen(channel(remote, "clipboard"), inbox);
+
     ChannelWriter out(streams);
     auto submit = [&](auto label, const std::string &value) {
         check(out.submit(label, value, Clock::now()) == Admission::Accepted, "admission failed");
@@ -371,18 +483,11 @@ void run() {
     std::cout << "Isolated click recovered after " << delay.count() << " ms" << std::endl;
     check(!drop_next && delay >= 280ms && delay < 1500ms, "isolated click retransmission");
 
-    // The peer that opened the channels gave them their priorities.
-    Channels remote;
-    {
-        std::lock_guard guard(inbox->mutex);
-        for (size_t i = 0; i < channels.size(); ++i) {
-            auto stream = std::ranges::find(*accepted, channels[i].label, &rtc::DataChannel::label);
-            check(stream != accepted->end(), "missing stream");
-            remote[i] = *stream;
-        }
-    }
     pass_files(sender, streams, *inbox, sender_fd);
     pass_files(receiver, remote, *reverse, receiver_fd);
+    read_first(sender, streams, remote, *inbox);
+    listen(channel(streams, "control"), reverse);
+    listen(channel(streams, "input"), reverse);
     next = 64;
     {
         std::lock_guard guard(inbox->mutex);

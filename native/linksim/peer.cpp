@@ -104,6 +104,14 @@ Peer::Peer(std::string address, bool sender, bool files) : link(address, sender)
         enable_traffic(sender);
     trace_route();
 }
+// The thread that receives input delivers it. The session loop can be busy with a picture.
+static bool immediate(const Channel &channel) {
+    return channel.label == "input";
+}
+static void deliver(Competition &traffic, const Channel &channel, const rtc::message_variant &message) {
+    const auto &data = std::get<rtc::binary>(message);
+    traffic.receive(channel.label, {reinterpret_cast<const char *>(data.data()), data.size()}, unix_us());
+}
 void Peer::enable_traffic(bool sender) {
     wait_for("all data channels", [&] {
         if (sender) {
@@ -123,22 +131,30 @@ void Peer::enable_traffic(bool sender) {
         if (auto box = weak.lock())
             box->wakeup.notify();
     };
-    for (auto &stream : streams) {
-        stream->onAvailable(notify);
-        stream->onBufferedAmountLow(notify);
-    }
     writer.emplace(streams);
-    competition.emplace(sender, [this](std::string_view label, std::string_view bytes) {
+    competition = std::make_shared<Competition>(sender, [this](std::string_view label, std::string_view bytes) {
         return writer->submit(label, bytes, Clock::now()) == Admission::Accepted;
     });
+    for (size_t i = 0; i < streams.size(); ++i) {
+        streams[i]->onBufferedAmountLow(notify);
+        if (immediate(channels[i]))
+            streams[i]->onMessage([traffic = competition, channel = channels[i]](rtc::message_variant message) {
+                deliver(*traffic, channel, message);
+            });
+        else
+            streams[i]->onAvailable(notify);
+    }
+}
+void Peer::receive_traffic() {
+    if (!competition)
+        return;
+    for (size_t i = 0; i < streams.size(); ++i)
+        if (!immediate(channels[i]))
+            while (auto message = streams[i]->receive())
+                deliver(*competition, channels[i], *message);
 }
 Clock::time_point Peer::service_traffic(Clock::time_point deadline) {
-    for (size_t i = 0; i < streams.size(); ++i)
-        while (auto message = streams[i]->receive()) {
-            const auto &data = std::get<rtc::binary>(*message);
-            competition->receive(channels[i].label,
-                                 {reinterpret_cast<const char *>(data.data()), data.size()}, unix_us());
-        }
+    receive_traffic();
     auto due = competition->advance(unix_us());
     auto now = Clock::now();
     if (auto rate = writer->bulk_rate(now); rate != sctp_rate)

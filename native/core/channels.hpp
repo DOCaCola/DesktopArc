@@ -17,11 +17,13 @@ class ChannelWriter {
         Clock::time_point created;
         bool owned;
         uint32_t slot;
+        uint64_t order;
     };
     Channels streams;
     std::array<std::deque<Pending>, channels.size()> pending;
     std::array<uint64_t, channels.size()> counts{};
     size_t queued = 0, bulk_cursor = 0;
+    uint64_t submitted = 0;
     BulkShare share;
     Clock::time_point bulk_active{};
     static size_t index(std::string_view label);
@@ -70,7 +72,8 @@ class ChannelWriter {
     // The rate for SCTP in bytes per second, or zero for its own control.
     // Pass it to the connection when it changes.
     uint32_t bulk_rate(Clock::time_point now) const { return share.rate(now); }
-    // One session-loop turn. Return to input processing between bulk messages.
+    // One session-loop turn. Interactive messages leave in the order of their
+    // submission. Return to input processing between bulk messages.
     size_t flush(Clock::time_point now);
 };
 } // namespace arc

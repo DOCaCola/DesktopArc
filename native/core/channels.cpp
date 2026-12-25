@@ -85,7 +85,7 @@ Admission ChannelWriter::enqueue(std::string_view label, std::string_view bytes,
     if (bulk(label) ? cost > bulk_room() : backlog() + cost > capacity)
         return channels[i].unreliable ? Admission::Dropped : Admission::Backpressure;
     auto raw = std::as_bytes(std::span(bytes));
-    queue.push_back({rtc::binary(raw.begin(), raw.end()), now, owned, slot});
+    queue.push_back({rtc::binary(raw.begin(), raw.end()), now, owned, slot, submitted++});
     queued += cost;
     return Admission::Accepted;
 }
@@ -113,7 +113,7 @@ size_t ChannelWriter::flush(Clock::time_point now) {
         bulk_active = now;
     else if (now - bulk_active >= std::chrono::seconds(1))
         share.finish();
-    size_t submitted = 0;
+    size_t sent = 0;
     auto dispatch = [&](size_t i) {
         auto &queue = pending[i];
         auto message = std::move(queue.front());
@@ -126,14 +126,18 @@ size_t ChannelWriter::flush(Clock::time_point now) {
         // Even a false result transfers ownership to libdatachannel.
         streams[i]->send(std::move(message.bytes));
         ++counts[i];
-        ++submitted;
+        ++sent;
     };
-    for (size_t i = 0; i < channels.size(); ++i) {
-        if (bulk(channels[i].label))
-            continue;
-        while (!pending[i].empty() && !streams[i]->bufferedAmount())
-            dispatch(i);
-    }
+    auto oldest = [&] {
+        size_t next = channels.size();
+        for (size_t i = 0; i < channels.size(); ++i)
+            if (!bulk(channels[i].label) && !pending[i].empty() && !streams[i]->bufferedAmount() &&
+                (next == channels.size() || pending[i].front().order < pending[next].front().order))
+                next = i;
+        return next;
+    };
+    for (size_t i; (i = oldest()) != channels.size();)
+        dispatch(i);
     // Offer one bulk record per turn once SCTP took the last one. Alternate
     // active bulk streams to avoid starvation.
     for (size_t n = 0; !buffered() && n < channels.size(); ++n) {
@@ -144,6 +148,6 @@ size_t ChannelWriter::flush(Clock::time_point now) {
             break;
         }
     }
-    return submitted;
+    return sent;
 }
 } // namespace arc
