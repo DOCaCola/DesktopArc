@@ -235,6 +235,12 @@ double Screen::least_round_trip() const {
     auto rtt = min(state->min_rtt, state->prior_rtt);
     return rtt < infinity ? rtt : 0;
 }
+double Screen::queueing() const {
+    return state->queue.delay;
+}
+double Screen::standing_queue() const {
+    return state->standing;
+}
 double Screen::loss_rate() const {
     return state->loss;
 }
@@ -259,6 +265,7 @@ void Screen::round_trip(double rtt, double now) {
     if (rtt <= 0)
         return;
     auto &s = *state;
+    s.recent_rtt = s.rtt > 0 ? min(s.rtt, rtt) : rtt;
     s.rtt = rtt;
     if (now - s.rtt_start >= 5000) {
         s.prior_rtt = now - s.rtt_start >= 10000 ? rtt : s.min_rtt;
@@ -311,6 +318,8 @@ void Screen::update(std::span<const Delivery> records, double now) {
     }
     if (newest_delay) {
         s.queue.update(*newest_delay, now);
+        s.standing += (s.queue.delay - s.standing) * (1 - std::exp((s.standing_at - now) / 1000));
+        s.standing_at = now;
         s.latest_send = latest_send;
         double slow = s.incoming.rate(s.newest, 350, true);
         if (slow > 0)

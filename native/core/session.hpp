@@ -166,8 +166,10 @@ class InputBatch {
     std::span<const Input> records() const && = delete;
 };
 
-inline unsigned session_target(const desktoparc::v1::StreamSettings &settings, unsigned estimate) {
-    unsigned automatic = std::clamp(unsigned(estimate * 0.9), 300u, 50000u);
+// RESERVE is the part of the estimate that video leaves free.
+inline unsigned session_target(const desktoparc::v1::StreamSettings &settings, unsigned estimate,
+                               double reserve) {
+    unsigned automatic = std::clamp(unsigned(estimate * (1 - reserve)), 300u, 50000u);
     auto limit = std::max(settings.bandwidth_kbps(), 1000u);
     switch (settings.bandwidth_mode()) {
     case desktoparc::v1::BANDWIDTH_MODE_AUTOMATIC_WITH_LIMIT:
@@ -243,6 +245,7 @@ class SendBudget {
 class Capture {
     desktoparc::v1::StreamSettings settings;
     unsigned estimate, audio = 0, displays = 1;
+    double reserve = 0.1;
     SendBudget budget;
 
   public:
@@ -252,11 +255,14 @@ class Capture {
         audio = audio_kbps;
         displays = count;
     }
-    void set_rate(unsigned kbps, Clock::time_point now) {
+    void set_rate(unsigned kbps, double part, Clock::time_point now) {
         budget.set_rate(kbps, now);
         estimate = kbps;
+        reserve = part;
     }
-    unsigned target() const { return display_target(session_target(settings, estimate), audio, displays); }
+    unsigned target() const {
+        return display_target(session_target(settings, estimate, reserve), audio, displays);
+    }
     unsigned desired() const { return desired_kbps(settings); }
     void spend(size_t bytes, Clock::time_point now) { budget.spend(bytes, now); }
     void refund(size_t bytes, Clock::time_point now) { budget.refund(bytes, now); }

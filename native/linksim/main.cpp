@@ -41,6 +41,7 @@ class Sender {
     double video_limit = 0;
     unsigned frame_id = 0;
     unsigned requests = 0;
+    void adapt(Time now) { capture.set_rate(feedback_log.kbps, feedback_log.reserve(), now); }
     // Video and the file transfer divide a full path.
     void share_path(Time now) {
         auto limit = capture.desired() * 1000.;
@@ -79,7 +80,7 @@ class Sender {
                     now = Clock::now();
                     if (peer.has_traffic())
                         share_path(now);
-                    capture.set_rate(feedback_log.kbps, now);
+                    adapt(now);
                 } else if (rtcp_kind(part) == 0x81cd) {
                     refresh(pacer.nack(part, datagram.arrival, reports.rtt.value_or(100ms)));
                 } else if (keyframes.accept(part)) {
@@ -106,14 +107,16 @@ class Sender {
                 reports.request_report();
                 if (reports.rtt) {
                     feedback_log.round_trip(*reports.rtt, now);
-                    capture.set_rate(feedback_log.kbps, now);
+                    adapt(now);
                 }
                 next_rtt = now + 500ms;
             }
             if (now >= next_share) {
                 share_path(now);
-                capture.set_rate(feedback_log.kbps, now);
+                adapt(now);
             }
+            const bool waiting = pacer.empty() && capture.paused(now);
+            const auto next_sign = waiting ? reports.keep_awake(now, pacer.quiet_since()) : Time::max();
             bool retry = report_blocked;
             report_blocked = !reports.flush(*peer.video, now);
             if (report_blocked || retry)
@@ -126,7 +129,7 @@ class Sender {
             if (!pacer.ready(now)) {
                 // One wait to the next deadline. Splitting it would add the
                 // timer's wake delay once per piece. Feedback ends it early.
-                auto wake = peer.next_event(std::min({until, next_rtt, next_share, next_probe}));
+                auto wake = peer.next_event(std::min({until, next_rtt, next_share, next_probe, next_sign}));
                 bool pacing = !pacer.empty() && pacer.due() <= wake;
                 auto deadline = pacing ? pacer.due() : wake;
                 if (timing) {
@@ -227,7 +230,7 @@ class Sender {
             timing.emplace(start);
         if (auto rtt = peer.rtt()) {
             feedback_log.round_trip(std::max(*rtt, 1ms), start);
-            capture.set_rate(feedback_log.kbps, start);
+            adapt(start);
         }
         auto origin = unix_us();
         peer.start_traffic(origin);

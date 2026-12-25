@@ -130,12 +130,13 @@ void budget_test() {
     returned.spend(150001, t);
     require(returned.poll(t), "a refund cannot exceed the idle burst");
     desktoparc::v1::StreamSettings s;
-    require(session_target(s, 5000) == 4500 && session_target(s, 100) == 300, "automatic");
+    require(session_target(s, 5000, .1) == 4500 && session_target(s, 5000, .12) == 4400 &&
+                session_target(s, 100, .1) == 300, "automatic");
     s.set_bandwidth_mode(desktoparc::v1::BANDWIDTH_MODE_FIXED);
-    require(session_target(s, 5000) == 1000, "minimum fixed");
+    require(session_target(s, 5000, .1) == 1000, "minimum fixed");
     s.set_bandwidth_mode(desktoparc::v1::BANDWIDTH_MODE_AUTOMATIC_WITH_LIMIT);
     s.set_bandwidth_kbps(2500);
-    require(session_target(s, 5000) == 2500, "limit");
+    require(session_target(s, 5000, .1) == 2500, "limit");
     Capture monitors(8000, t);
     monitors.configure(s, 200, 2);
     require(monitors.target() == 1150 && monitors.desired() == 2500, "limited dual display");
@@ -143,11 +144,13 @@ void budget_test() {
     require(!monitors.paused(t), "first display");
     monitors.spend(20000, t);
     require(monitors.paused(t), "second display shares debt");
-    monitors.set_rate(4000, t + 30ms);
+    monitors.set_rate(4000, .1, t + 30ms);
     require(monitors.paused(t + 30ms) && monitors.resume_at() == t + 90ms, "refill at old rate");
-    monitors.set_rate(1000, t + 100ms);
+    monitors.set_rate(1000, .1, t + 100ms);
     require(monitors.resume_at() == t + 100ms && !monitors.paused(t + 100ms) && monitors.target() == 350,
             "new estimate and immediate resume");
+    monitors.set_rate(1000, .2, t + 100ms);
+    require(monitors.target() == 300, "video leaves the reserve free");
     require(display_target(5200, 200, 2) == 2500 && display_target(50, 100, 0) == 150, "display shares");
 }
 void report_test() {
@@ -171,6 +174,8 @@ void report_test() {
     receiver.process(reply, t + 510ms, 100);
     receiver.process(reply, t + 600ms, 100);
     require(receiver.rtt == 10ms, "receiver RTT and duplicate");
+    require(sender.keep_awake(t + 1s, t + 990ms) == t + 1010ms &&
+                sender.keep_awake(t + 1010ms, t + 990ms) == t + 1030ms, "an empty report after 20 ms");
 }
 void pacing_test() {
     Pacer pacer;
@@ -230,6 +235,33 @@ void pacing_test() {
     pacer.nack(nack, released + 131ms, 30ms);
     require(!pacer.empty(), "retry uses updated RTT");
 }
+void reserve_test() {
+    Pacer pacer{Time{}};
+    pacer.add(11, 12, 121);
+    auto &log = pacer.feedback_log;
+    auto now = Time{} + 1s;
+    auto run = [&](Clock::duration delay) {
+        ArrivalLog arrivals;
+        now += 1s;
+        // Every packet takes this long for five seconds, with a report every 50 ms.
+        for (int n = 0; n < 500; ++n, now += 10ms) {
+            binary packet(1012);
+            packet[0] = byte{0x80};
+            put32(packet, 8, 11);
+            pacer.enqueue(std::move(packet));
+            arrivals.add(log.next_sequence(), now + delay);
+            pacer.take(now);
+            if (n % 5 == 4)
+                log.update(arrivals.report(11), now + delay);
+        }
+        return log.reserve();
+    };
+    const auto sent = [&] { return now - 10ms; };
+    require(run(10ms) == .1 && pacer.quiet_since() == sent(), "no queue");
+    require(std::abs(run(20ms) - .11) < 1e-3 && pacer.quiet_since() == sent() + 10ms, "a queue of 10 ms");
+    require(std::abs(run(40ms) - .12) < 1e-9 && pacer.quiet_since() == sent() + 30ms, "a queue of 30 ms");
+    require(run(10ms) == .1 && pacer.quiet_since() == sent(), "the queue has drained");
+}
 binary media_packet(uint32_t source, unsigned sequence, size_t bytes) {
     binary packet(12 + bytes);
     packet[0] = byte{0x80};
@@ -284,9 +316,9 @@ void replacement_test() {
     // Both displays start with a keyframe. The first one crosses the wrap and
     // has 900 bytes.
     require(!run.keyframe(11, 65534, {300, 300, 300}) && !run.keyframe(21, 7, {90}), "nothing to replace");
+    run.send(21, 7, 90);
     for (unsigned n = 0; n < 3; ++n)
         run.send(11, uint16_t(65534 + n), 300);
-    run.send(21, 7, 90);
     for (unsigned n = 1; n < 5; ++n) {
         pacer.enqueue(media_packet(11, 900 + n, 250));
         run.send(11, n, 250);
@@ -363,6 +395,24 @@ void replacement_test() {
     refresh = run.request(21, 10);
     require(refresh && refresh->primary == 21, "packet no longer kept");
 }
+void display_order_test() {
+    Replacement run;
+    run.keyframe(11, 0, {500, 500, 500, 500});
+    run.send(11, 0, 500);
+    // A small picture passes the rest of a large one.
+    run.keyframe(21, 0, {400, 300});
+    run.send(21, 0, 400);
+    run.send(21, 1, 300);
+    run.send(11, 1, 500);
+    // A picture that is larger than the rest waits.
+    run.pacer.enqueue(media_packet(21, 0, 600));
+    run.pacer.enqueue(media_packet(21, 0, 500));
+    run.send(11, 2, 500);
+    run.send(11, 3, 500);
+    run.send(21, 2, 600);
+    run.send(21, 3, 500);
+    require(run.pacer.empty() && !run.pacer.queued_bytes(), "both pictures have left");
+}
 void stall_test() {
     Pacer pacer{Time{}};
     pacer.add(11, 12, 121);
@@ -432,9 +482,11 @@ struct LateSender {
         // Large enough that repairs never cost more.
         pacer.keyframe(11, std::array{binary(1 << 20)});
     }
-    // A round trip under 15 ms before any feedback starts at 18 Mb/s.
+    // A round trip under 15 ms before any feedback starts at 18 Mb/s. Two long
+    // ones in a row shorten the bursts.
     explicit LateSender(std::chrono::milliseconds rtt) : LateSender() {
         pacer.feedback_log.round_trip(10ms, now);
+        pacer.feedback_log.round_trip(rtt, now);
         pacer.feedback_log.round_trip(rtt, now);
     }
     void queue(size_t packets) {
@@ -1182,7 +1234,9 @@ int main(int argc, char **argv) try {
     budget_test();
     report_test();
     pacing_test();
+    reserve_test();
     replacement_test();
+    display_order_test();
     stall_test();
     late_wake_test();
     lan_start_test();

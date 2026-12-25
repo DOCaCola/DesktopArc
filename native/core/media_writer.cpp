@@ -55,6 +55,7 @@ bool Reports::flush(rtc::Track &track, Time now) {
         if (track.trySendRtp(packet) == rtc::RtpWrite::Blocked)
             return false;
         reply.clear();
+        last_report = now;
     }
     if (sender_due && sent_packets) {
         rtc::PendingRtp packet(sender_report(now));
@@ -63,8 +64,16 @@ bool Reports::flush(rtc::Track &track, Time now) {
             pending.pop_back();
         if (result == rtc::RtpWrite::Blocked)
             return false;
+        last_report = now;
     }
     sender_due = false;
+    if (empty_due) {
+        rtc::PendingRtp packet(empty_report());
+        if (track.trySendRtp(packet) == rtc::RtpWrite::Blocked)
+            return false;
+        last_report = now;
+    }
+    empty_due = false;
     return true;
 }
 

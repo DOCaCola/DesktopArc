@@ -49,11 +49,13 @@ void Pacer::enqueue(binary packet) {
         throw std::invalid_argument("expected registered primary RTP with a fixed header");
     if (!available_packets())
         throw std::length_error("pacer capacity exceeded");
-    auto source = get32(packet, 8);
-    if (auto &sequence = sources.at(source).sequence; !sequence)
-        sequence = uint16_t(get16(packet, 2));
-    media.push_back({source, std::move(packet)});
-    queued_payload += media.back().packet.size() - 12;
+    auto &source = sources.at(get32(packet, 8));
+    if (!source.sequence)
+        source.sequence = uint16_t(get16(packet, 2));
+    source.waiting_bytes += packet.size() - 12;
+    queued_payload += packet.size() - 12;
+    source.waiting.push_back(std::move(packet));
+    ++waiting_packets;
 }
 std::optional<Pacer::Refresh> Pacer::nack(Bytes p, Time now, std::chrono::milliseconds rtt) {
     p = rtcp_content(p);
@@ -128,8 +130,7 @@ size_t Pacer::keyframe(uint32_t primary, std::span<const binary> packets) {
     auto &source = sources.at(primary);
     const auto dropped = discard_waiting(primary);
     // A packet that waits for the socket still goes out first.
-    const bool blocked = pending && pending->info.original && pending->info.primary == primary;
-    source.key_first = source.history.next() + blocked;
+    source.key_first = source.history.next() + blocked(primary);
     source.key_last = source.key_first + packets.size() - 1;
     source.key_bytes = 0;
     for (const auto &packet : packets)
@@ -139,16 +140,15 @@ size_t Pacer::keyframe(uint32_t primary, std::span<const binary> packets) {
 }
 size_t Pacer::discard_waiting(uint32_t primary) {
     discard_repairs(primary);
+    auto &source = sources.at(primary);
     size_t dropped = 0;
-    const auto first = media.begin() + (pending && pending->info.original);
-    media.erase(std::remove_if(first, media.end(),
-                               [&](const Item &item) {
-                                   if (item.primary != primary)
-                                       return false;
-                                   dropped += item.packet.size() - 12;
-                                   return true;
-                               }),
-                media.end());
+    const size_t kept = blocked(primary);
+    while (source.waiting.size() > kept) {
+        dropped += source.waiting.back().size() - 12;
+        source.waiting.pop_back();
+        --waiting_packets;
+    }
+    source.waiting_bytes -= dropped;
     queued_payload -= dropped;
     return dropped;
 }
@@ -183,15 +183,30 @@ std::optional<std::pair<uint32_t, binary>> Pacer::take(Time now, Credit *credit)
     return item;
 }
 
+uint32_t Pacer::next_source() const {
+    auto next = sources.end();
+    for (auto item = sources.begin(); item != sources.end(); ++item)
+        if (!item->second.waiting.empty() &&
+            (next == sources.end() || item->second.waiting_bytes < next->second.waiting_bytes))
+            next = item;
+    return next->first;
+}
+void Pacer::release_front(Source &source, uint64_t copy) {
+    const auto bytes = source.waiting.front().size() - 12;
+    source.history.remember(std::move(source.waiting.front()), copy);
+    source.waiting.pop_front();
+    ++*source.sequence;
+    --waiting_packets;
+    source.waiting_bytes -= bytes;
+    queued_payload -= bytes;
+}
+
 void Pacer::discard_pending() {
     const auto &info = pending->info;
     auto &source = sources.at(info.primary);
     if (info.original) {
         // Preserve the RTP gap so the receiver can request this packet.
-        source.history.remember(std::move(media.front().packet), lost_copy);
-        ++*source.sequence;
-        media.pop_front();
-        queued_payload -= info.payload;
+        release_front(source, lost_copy);
     } else {
         auto request = repairs.front();
         repairs.pop_front();
@@ -221,11 +236,11 @@ std::optional<std::pair<uint32_t, binary>> Pacer::prepare(Time now) {
     if (empty())
         return {};
     const bool original = repairs.empty();
-    const auto id = original ? media.front().primary : repairs.front().primary;
+    const auto id = original ? next_source() : repairs.front().primary;
     auto &source = sources.at(id);
     binary packet;
     if (original) {
-        auto &input = media.front().packet;
+        auto &input = source.waiting.front();
         put16(input, 2, *source.sequence);
         packet.resize(input.size() + 8);
         std::copy_n(input.begin(), 12, packet.begin());
@@ -247,10 +262,7 @@ void Pacer::commit(uint32_t id, bool original, size_t payload, Time now, Credit 
     const auto copy = feedback_log.sent(now, payload);
     last_primary = id;
     if (original) {
-        source.history.remember(std::move(media.front().packet), copy);
-        ++*source.sequence;
-        media.pop_front();
-        queued_payload -= payload;
+        release_front(source, copy);
         totals.original += payload;
     } else {
         auto request = repairs.front();
@@ -292,7 +304,7 @@ void Pacer::commit(uint32_t id, bool original, size_t payload, Time now, Credit 
     // Use the same whole-byte rounding as the estimator's burst limit.
     const auto allowance = size_t(prior_bytes_per_second * late_train_seconds);
     late_bytes = std::max(0., allowance - burst);
-    media_waiting = !media.empty();
+    media_waiting = waiting_packets > 0;
     release = now;
     if (debt_bytes >= burst) {
         // Keep at least half the wait so that trains stay apart.

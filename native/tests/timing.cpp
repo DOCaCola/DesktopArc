@@ -348,6 +348,12 @@ void run(std::string mode) {
                       get32(reply, 20) == 8192);
                 check(report.size() == 28 && get32(report, 16) == 101250 && get32(report, 20) == 1);
             }
+            // The last report left at 125 ms.
+            check(sender.keep_awake(start + 144ms, start) == start + 145ms);
+            check(sender.flush(*track, start + 144ms));
+            check(sender.keep_awake(start + 145ms, start) == start + 165ms);
+            check(sender.flush(*track, start + 145ms) && sender.flush(*track, start + 146ms));
+            receive(16);
             ArrivalLog log;
             VideoReceiver video({81234, 127, {}}, VideoCodec::H264, 999, log, start, [](auto) {}, [](auto) {});
             unsigned lost = 0, accepted = 0;
@@ -359,10 +365,12 @@ void run(std::string mode) {
             pressure.reject_media = false;
             video.queue_feedback(feedback(1, 201, 81234, 32), start + 375ms);
             check(video.flush_feedback(*track, start + 500ms) && lost == 1 && accepted == 1);
-            receive(16);
+            receive(17);
             {
                 std::lock_guard guard(pressure.lock);
-                check(get32(pressure.received.at(15), 28) == 8192);
+                auto &empty = pressure.received[15];
+                check(empty.size() == 8 && rtcp_kind(empty) == 0x80c9 && get32(empty, 4) == 81234);
+                check(get32(pressure.received.at(16), 28) == 8192);
             }
             std::cout << "Audio sequence, expiry, priority markings and delayed reports passed\n";
             return;

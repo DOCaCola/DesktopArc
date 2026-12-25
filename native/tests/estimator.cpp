@@ -285,6 +285,21 @@ struct ScreenTest {
                 require(cut >= .7 * 5 && cut <= .95 * 5, "The first cut after a pause", cut);
             }
     }
+    // A radio that pauses for a moment shows up as one long round trip.
+    static void distant_path() {
+        Screen screen(20e6, 50e6);
+        double now = 0;
+        auto burst = [&](double round_trip) {
+            screen.round_trip(round_trip, now += 500);
+            return double(screen.pacing().burst_bytes);
+        };
+        for (double round_trip : {5, 60, 5, 60}) {
+            const auto bytes = burst(round_trip);
+            require(bytes == 262144, "The burst around one long round trip", bytes);
+        }
+        const auto bytes = burst(60);
+        require(bytes == 12288, "The burst after two long round trips", bytes);
+    }
 };
 } // namespace arc
 int main() {
@@ -296,4 +311,5 @@ int main() {
     T::shallow_link();
     T::long_path();
     T::cut_after_pause();
+    T::distant_path();
 }

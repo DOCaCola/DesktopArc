@@ -43,15 +43,13 @@ class Pacer {
         History history;
         // Assigned at release, so waiting packets can be dropped without a gap.
         std::optional<uint16_t> sequence;
+        std::deque<binary> waiting;
+        size_t waiting_bytes = 0;
         // The newest keyframe. The receiver needs nothing before it.
         uint64_t key_first = 0, key_last = 0;
         size_t key_bytes = 0, repair_bytes = 0;
         // Nothing helps the receiver until the next keyframe.
         bool replacing = false;
-    };
-    struct Item {
-        uint32_t primary;
-        binary packet;
     };
     struct Request {
         uint32_t primary;
@@ -59,10 +57,15 @@ class Pacer {
         size_t bytes;
     };
     std::map<uint32_t, Source> sources;
-    std::deque<Item> media;
     std::deque<Request> repairs;
     RepairTotals totals;
-    size_t queued_payload = 0;
+    size_t waiting_packets = 0, queued_payload = 0;
+    uint32_t next_source() const;
+    // Whether a packet of this source waits for the socket.
+    bool blocked(uint32_t primary) const {
+        return pending && pending->info.original && pending->info.primary == primary;
+    }
+    void release_front(Source &, uint64_t copy);
     void repeat(uint32_t primary, Source &, uint64_t position);
     void remove_request(const Request &);
     void discard_repairs(uint32_t primary);
@@ -85,6 +88,8 @@ class Pacer {
     explicit Pacer(Time start = Clock::now()) : release(start), last(start), feedback_log(start) {}
     Feedback feedback_log;
     void add(uint32_t primary, uint32_t repair, unsigned repair_pt);
+    // The source with the least waiting data goes first. A small picture then
+    // does not wait behind a large one of another display.
     void enqueue(binary packet);
     // Queues the repairs that the receiver asks for. When a keyframe costs the
     // path less, everything that waits is dropped and the source is returned.
@@ -105,12 +110,15 @@ class Pacer {
     // report about it covers everything before it, and it shows the receiver
     // what is missing. Returns when to call again if nothing else happens.
     Time probe(Time now);
-    size_t available_packets() const { return 4000 - media.size(); }
+    size_t available_packets() const { return 4000 - waiting_packets; }
     bool waiting_for_socket() const { return pending && release == Time::max(); }
     bool sending_original() const { return pending && pending->info.original; }
     size_t queued_bytes() const { return queued_payload; }
     RepairTotals repair_totals() const { return totals; }
-    bool empty() const { return media.empty() && repairs.empty(); }
+    bool empty() const { return !waiting_packets && repairs.empty(); }
+    // When the last packet reached the receiver, apart from the constant delay
+    // of the path.
+    Time quiet_since() const { return last + feedback_log.queueing(); }
     // Check again after every wake. Media may continue once enough debt has
     // drained, even while a timer is still set for the rest of it.
     bool ready(Time now) const;

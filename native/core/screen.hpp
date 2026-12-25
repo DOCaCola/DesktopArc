@@ -54,6 +54,10 @@ class Screen {
     RateCuts cuts() const;
     RateSample sample(double now_ms) const;
     double loss_rate() const;
+    // How long packets wait on the path in milliseconds, at the last report and
+    // averaged over about a second.
+    double queueing() const;
+    double standing_queue() const;
     // In milliseconds, zero before the first measurement.
     double least_round_trip() const;
 };

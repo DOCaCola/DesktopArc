@@ -458,7 +458,7 @@
 +			if (packet.owner.lock().get() != this || mGeneration != packet.generation)
 +				throw std::runtime_error("RTP track changed during send");
 +		} else {
-+			if (message->size() < 12)
++			if (message->size() < 12 && !IsRtcp(*message))
 +				throw std::invalid_argument("Expected an RTP packet or RTCP report");
 +			packet.generation = mGeneration;
 +			message->dscp = mMediaDescription.type() == "audio" ? 46 : 36;

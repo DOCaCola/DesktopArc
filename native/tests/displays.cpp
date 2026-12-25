@@ -116,7 +116,7 @@ struct Endpoint {
                 pacer.nack(p, arc::Clock::now(), 100ms); // Duplicate before release must not queue a second repair.
             } else if (rtcp_kind(p) == 0x8fcd) {
                 auto samples = decode_twcc(p);
-                require(samples.size() == 7 && !samples[2].received_ticks && samples[6].received_ticks,
+                require(samples.size() == 7 && !samples[1].received_ticks && samples[6].received_ticks,
                         "cross-display TWCC");
                 pacer.feedback_log.update(p, now);
                 auto rate = pacer.feedback_log.kbps;

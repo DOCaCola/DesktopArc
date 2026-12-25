@@ -281,6 +281,9 @@ struct Screen::State {
     Queue queue;
     Foreign foreign;
     double rtt = 0, min_rtt = infinity, prior_rtt = infinity, rtt_start = -infinity;
+    // The shorter of the last two. A single long one can come from a radio
+    // that paused.
+    double recent_rtt = 0;
     RateCuts cuts;
     DelayCut last_delay;
     Rate rate = Rate::Increase;
@@ -298,6 +301,8 @@ struct Screen::State {
     double path = 0, before = -infinity, motion = infinity, newest_send = -infinity;
     // How far the delay fell from the longest to the newest in the last report.
     double drained = 0;
+    // The queueing delay, averaged over about a second.
+    double standing = 0, standing_at = -infinity;
     State(double initial, double desired)
         : limit(ceiling(desired)), delay_target(clamp(initial, minimum, limit)), loss_target(limit),
           target(delay_target) {}
@@ -323,9 +328,10 @@ struct Screen::State {
         if (close)
             burst = max(bytes * .015, clamp(target / 8 * .06, 8192., 24576.));
         else {
-            double floor = overused ? clamp(target / 8 * .06, 12288., 65536.) : rtt >= 15 ? 8192 : 262144;
+            const bool distant = recent_rtt >= 15;
+            double floor = overused ? clamp(target / 8 * .06, 12288., 65536.) : distant ? 8192 : 262144;
             burst = max(bytes * .04, floor);
-            if (rtt >= 15)
+            if (distant)
                 burst = min(burst, 12288.);
         }
         if (shallow)

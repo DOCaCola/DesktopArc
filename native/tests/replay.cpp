@@ -50,6 +50,9 @@ struct ScreenTest {
         }
         if (updates == 0 && scenario == "a_burst_on_a_slow_path_can_drain_during_recovery")
             state.shallow = Shallow{6144, 1.5e6, 1000};
+        // The original shortens the bursts after a single long round trip.
+        if (scenario == "the_minimum_round_trip_follows_a_path_change")
+            state.recent_rtt = state.rtt;
     }
     static void direct(const std::string &name) {
         if (name == "pacing_follows_the_estimator_state") {

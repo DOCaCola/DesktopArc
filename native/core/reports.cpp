@@ -54,6 +54,22 @@ binary Reports::sender_report(Time now) {
     put32(b, 24, sent_bytes);
     return b;
 }
+binary Reports::empty_report() const {
+    binary b(8);
+    b[0] = byte{0x80};
+    b[1] = byte{201};
+    put16(b, 2, 1);
+    put32(b, 4, local);
+    return b;
+}
+Time Reports::keep_awake(Time now, Time quiet_since) {
+    constexpr auto silence = 20ms;
+    const auto next = std::max(quiet_since, last_report) + silence;
+    if (now < next)
+        return next;
+    empty_due = true;
+    return now + silence;
+}
 binary Reports::receiver_reference(Time now) {
     auto b = feedback(0, 207, 0, 20);
     put32(b, 4, local);

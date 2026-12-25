@@ -21,7 +21,8 @@ class Reports {
     double jitter = 0;
     binary reply;
     Time reference_arrival{};
-    bool sender_due = false;
+    bool sender_due = false, empty_due = false;
+    Time last_report{};
     void stamp(binary &packet, size_t offset, Time now);
     void sample(uint32_t token, uint32_t delay, Time now);
 
@@ -31,6 +32,7 @@ class Reports {
     void sent(uint32_t timestamp, size_t size, Time now);
     void arrival(uint16_t sequence, uint32_t timestamp, Time now);
     binary sender_report(Time now);
+    binary empty_report() const;
     binary receiver_reference(Time now);
     void refresh_reference(binary &packet, Time now);
     binary process(Bytes packet, Time now, uint32_t primary);
@@ -38,6 +40,11 @@ class Reports {
     // is full. Stamp reports on admission and include time spent waiting.
     bool handle_feedback(Bytes packet, Time arrival);
     void request_report() { sender_due = true; }
+    // Call while a picture waits for its turn and nothing else is left to send.
+    // A radio that hears nothing for some time may sleep, and then holds the
+    // picture until its next beacon. After 20 ms of silence the next flush sends
+    // an empty report. Returns when to call again.
+    Time keep_awake(Time now, Time quiet_since);
     bool flush(rtc::Track &track, Time now);
 };
 } // namespace arc::rtp

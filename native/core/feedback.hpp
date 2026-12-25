@@ -50,6 +50,11 @@ class Feedback {
     RateSample sample(Time now) const { return screen.sample(ms(now)); }
     Pace pacing() const { return screen.pacing(); }
     VideoProgress progress() const { return screen.progress(); }
+    // The part of the estimate that video leaves free. It grows from 10 to 12%
+    // with a queue that stays on the path, so that the queue can drain.
+    double reserve() const { return .1 + .02 * std::clamp((screen.standing_queue() - 5) / 10, 0., 1.); }
+    // How long packets waited on the path at the last report.
+    Clock::duration queueing() const;
     uint16_t next_sequence() const { return uint16_t(serial); }
     // From when the reports count as overdue, unless another one comes first.
     // They cover a packet within a round trip and the interval between them. A

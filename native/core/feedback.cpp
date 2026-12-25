@@ -115,13 +115,18 @@ uint64_t Feedback::sent(Time now, size_t size) {
     screen.sent(size, ms(now));
     return serial - 1;
 }
+static Clock::duration milliseconds(double value) {
+    return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(value));
+}
+Clock::duration Feedback::queueing() const {
+    return milliseconds(screen.queueing());
+}
 Time Feedback::overdue() const {
     if (uncovered == serial)
         return Time::max();
     const auto oldest = history.size() - std::min<uint64_t>(serial - uncovered, history.size());
-    const auto trip = std::chrono::duration_cast<Clock::duration>(
-        std::chrono::duration<double, std::milli>(screen.least_round_trip()));
-    return trip + std::max(history[oldest].sent + 500ms, progress_at + 100ms);
+    return milliseconds(screen.least_round_trip()) +
+           std::max(history[oldest].sent + 500ms, progress_at + 100ms);
 }
 Feedback::Fate Feedback::fate(uint64_t id) const {
     const auto age = serial - 1 - id; // Wraps for a packet that never left.
