@@ -18,7 +18,7 @@ struct frame {
 static struct frame frames[42 * 60];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int enabled;
-static unsigned count, current;
+static unsigned count, current, finished;
 static int invalid;
 static _Thread_local int64_t rejected_at;
 void arc_sim_begin_rtp(void) {
@@ -73,7 +73,10 @@ ssize_t __wrap_sendto(int fd, const void *data, size_t len, int flags, const str
     int64_t now = ns();
     uint32_t stamp = (uint32_t)p[4] << 24 | (uint32_t)p[5] << 16 | (uint32_t)p[6] << 8 | p[7];
     pthread_mutex_lock(&lock);
-    if (result != (ssize_t)len || current >= count || frames[current].timestamp != stamp) {
+    // A keyframe replaces older frames. They have no last write, and perhaps no first one.
+    while (current < count && frames[current].timestamp != stamp)
+        ++current;
+    if (result != (ssize_t)len || current == count) {
         invalid = 1;
     } else {
         struct frame *f = &frames[current];
@@ -82,6 +85,7 @@ ssize_t __wrap_sendto(int fd, const void *data, size_t len, int flags, const str
         if (p[1] & 128) {
             f->last = now;
             ++current;
+            ++finished;
         }
     }
     pthread_mutex_unlock(&lock);
@@ -92,13 +96,13 @@ ssize_t __wrap_sendto(int fd, const void *data, size_t len, int flags, const str
 int arc_sim_write_trace(void) {
     pthread_mutex_lock(&lock);
     atomic_store(&enabled, 0);
-    int complete = !invalid && current && current == count;
+    int complete = !invalid && finished && current == count;
     for (unsigned id = 0; id < count; ++id) {
         const struct frame *f = &frames[id];
         fprintf(stderr, "socket_frame,%u,%u,%" PRIu32 ",%" PRId64 ",%" PRId64 ",%" PRId64 "\n", id, f->phase,
                 f->timestamp, f->queued, f->first, f->last);
     }
-    fprintf(stderr, "socket_end,%u,%u,%d\n", count, current, invalid);
+    fprintf(stderr, "socket_end,%u,%u,%d\n", count, finished, invalid);
     pthread_mutex_unlock(&lock);
     return complete;
 }

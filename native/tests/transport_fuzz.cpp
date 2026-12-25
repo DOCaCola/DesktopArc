@@ -98,9 +98,11 @@ void fragment(VideoCodec codec, Bytes data, size_t cut, uint16_t sequence) {
         require(!assemble(codec, timestamp, std::span(&part, 1)));
 
     // Establish the first sequence number, then vary delivery order across
-    // frame boundaries. All gaps are filled before their retry deadline.
+    // frame boundaries. All gaps are filled before their retry deadline. A
+    // keyframe skips earlier ones once it is complete, if its start is known.
     ArrivalLog arrivals;
-    unsigned shown = 0;
+    std::vector<uint32_t> shown, expected_frames;
+    const bool skips = codec == VideoCodec::AV1 || (unsigned(data[0]) & 128);
     VideoReceiver queue(
         {100, 96, VideoRoute::Repair{200, 120}}, codec, 999, arrivals, Time{},
         [](binary report) {
@@ -108,14 +110,16 @@ void fragment(VideoCodec codec, Bytes data, size_t cut, uint16_t sequence) {
                     report.size() <= 1120);
         },
         [&](Frame frame) {
-            require(frame.timestamp == timestamp + shown * 1500 && frame.key && frame.data == expected);
-            ++shown;
+            require(frame.key && frame.data == expected);
+            shown.push_back(frame.timestamp);
         });
     queue.lost = [] { std::abort(); };
     std::array<unsigned, 8> order{0, 1, 2, 3, 4, 5, 6, 7};
     for (size_t i = order.size() - 1; i > 1; --i)
         std::swap(order[i], order[1 + unsigned(data[i % data.size()]) % i]);
     auto arrival = Time{};
+    std::array<unsigned, 4> received{};
+    unsigned next = 0;
     for (auto i : order) {
         Packet packet{uint16_t(sequence + i),
                       timestamp + (i / 2) * 1500,
@@ -137,19 +141,31 @@ void fragment(VideoCodec codec, Bytes data, size_t cut, uint16_t sequence) {
         queue.receive(packet, arrival);
         queue.poll(arrival);
         arrival += 1ms;
+        ++received[i / 2];
+        for (auto frame = next; frame < 4 && (frame == next || skips); ++frame)
+            if (received[frame] == 2) {
+                expected_frames.push_back(timestamp + frame * 1500);
+                next = frame + 1;
+            }
+        require(shown == expected_frames);
     }
-    require(shown == 4 && !queue.pending() && arrivals.size() == order.size());
+    require(next == 4 && !queue.pending() && arrivals.size() == order.size());
 
     Pacer pacer(arrival);
     pacer.add(100, 200, 120);
+    std::array<binary, 2> frame;
     for (size_t i = 0; i < parts.size(); ++i) {
-        binary media(12);
+        auto &media = frame[i];
+        media.resize(12);
         media[0] = byte{0x80};
         media[1] = byte(i == 1 ? 224 : 96);
         put16(media, 2, sequence + i);
         put32(media, 4, timestamp);
         put32(media, 8, 100);
         media.insert(media.end(), parts[i].begin(), parts[i].end());
+    }
+    pacer.keyframe(100, frame);
+    for (auto &media : frame) {
         pacer.enqueue(std::move(media));
         auto released = pacer.take(arrival).value();
         require(get32(released.second, 8) == 100);
@@ -157,8 +173,7 @@ void fragment(VideoCodec codec, Bytes data, size_t cut, uint16_t sequence) {
     auto nack = feedback(1, 205, 100, 16);
     put16(nack, 12, sequence);
     put16(nack, 14, 1);
-    pacer.nack(nack, arrival, 10ms);
-    pacer.nack(nack, arrival, 10ms);
+    require(!pacer.nack(nack, arrival, 10ms) && !pacer.nack(nack, arrival, 10ms));
     require(pacer.queued_bytes() == first.size() + last.size() + 4);
     auto check_repair = [&](Bytes repair, size_t index) {
         auto rtx = Packet::parse(repair);
@@ -167,19 +182,11 @@ void fragment(VideoCodec codec, Bytes data, size_t cut, uint16_t sequence) {
         require(rtx->payload.size() >= 2 && get16(rtx->payload, 0) == uint16_t(sequence + index) &&
                 std::ranges::equal(rtx->payload.subspan(2), parts[index]));
     };
-    check_repair(pacer.take(arrival).value().second, 0);
-    // Let the repair budget refresh between fragments on some inputs.
-    const auto gap = std::chrono::milliseconds(unsigned(data.front()) % 100);
-    auto result = pacer.take(arrival + gap);
-    const bool dropped = gap >= 50ms && 20 * first.size() > 3 * (2 * first.size() + last.size());
-    require(result.has_value() == !dropped);
-    if (result)
-        check_repair(result->second, 1);
+    for (size_t i = 0; i < parts.size(); ++i)
+        check_repair(pacer.take(arrival).value().second, i);
     const auto stats = pacer.repair_totals();
-    require(pacer.empty() && pacer.queued_bytes() == 0 && !stats.pending_bytes &&
-            stats.discarded_packets == size_t(dropped) &&
-            stats.discarded_bytes == (dropped ? last.size() : 0) &&
-            stats.retransmitted + stats.discarded_bytes == stats.original);
+    require(pacer.empty() && !pacer.queued_bytes() && !stats.pending_bytes && !stats.discarded_packets &&
+            stats.retransmitted == stats.original);
 }
 } // namespace
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *input, size_t size) {

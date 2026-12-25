@@ -21,6 +21,12 @@ class Pacer {
     struct Credit {
         double payload, discount;
     };
+    // A source that needs a keyframe now, and the payload bytes that no longer
+    // have to be sent.
+    struct Refresh {
+        uint32_t primary;
+        size_t dropped;
+    };
 
   private:
     struct Pending {
@@ -31,23 +37,17 @@ class Pacer {
     std::optional<std::pair<uint32_t, binary>> prepare(Time now);
     void discard_pending();
     void commit(uint32_t source, bool original, size_t payload, Time now, Credit *);
-    struct RepairWindow {
-        struct Sample {
-            Time at;
-            uint64_t original, repair;
-        };
-        std::deque<Sample> samples;
-        uint64_t original = 0, repair = 0;
-        Time next_check{};
-        bool limited = false;
-        bool blocked(Time now);
-        void sent(Time now, size_t bytes, bool retransmission);
-    };
     struct Source {
         uint32_t repair_ssrc;
         unsigned repair_pt;
         History history;
-        RepairWindow window;
+        // Assigned at release, so waiting packets can be dropped without a gap.
+        std::optional<uint16_t> sequence;
+        // The newest keyframe. The receiver needs nothing before it.
+        uint64_t key_first = 0, key_last = 0;
+        size_t key_bytes = 0, repair_bytes = 0;
+        // Nothing helps the receiver until the next keyframe.
+        bool replacing = false;
     };
     struct Item {
         uint32_t primary;
@@ -55,7 +55,7 @@ class Pacer {
     };
     struct Request {
         uint32_t primary;
-        uint16_t sequence;
+        uint64_t position;
         size_t bytes;
     };
     std::map<uint32_t, Source> sources;
@@ -63,10 +63,14 @@ class Pacer {
     std::deque<Request> repairs;
     RepairTotals totals;
     size_t queued_payload = 0;
+    void repeat(uint32_t primary, Source &, uint64_t position);
     void remove_request(const Request &);
     void discard_repairs(uint32_t primary);
-    std::set<std::pair<uint32_t, uint16_t>> requested;
+    size_t discard_waiting(uint32_t primary);
+    std::set<std::pair<uint32_t, uint64_t>> requested;
+    // When the last packet left, and which source it belongs to.
     Time release, last;
+    uint32_t last_primary = 0;
     double debt_bytes = 0, prior_bytes_per_second = 0;
     // Waiting media compared with a queue served at a steady rate. Positive
     // when less media has left than that queue would have sent.
@@ -82,7 +86,25 @@ class Pacer {
     Feedback feedback_log;
     void add(uint32_t primary, uint32_t repair, unsigned repair_pt);
     void enqueue(binary packet);
-    void nack(Bytes request, Time now, std::chrono::milliseconds rtt);
+    // Queues the repairs that the receiver asks for. When a keyframe costs the
+    // path less, everything that waits is dropped and the source is returned.
+    std::optional<Refresh> nack(Bytes request, Time now, std::chrono::milliseconds rtt);
+    // The receiver asks for a keyframe. Nothing is returned when one is already
+    // on its way, because the receiver wrote the request before it arrived.
+    std::optional<Refresh> keyframe_requested(uint32_t primary);
+    // Call before the packets of a keyframe are queued. Everything older that
+    // still waits is dropped. Returns its payload bytes.
+    size_t keyframe(uint32_t primary, std::span<const binary> packets);
+    // Pictures before the next keyframe cannot be shown.
+    bool replacing(uint32_t primary) const { return sources.at(primary).replacing; }
+    // Reports have stopped coming. More pictures would wait behind the packets
+    // that are stuck, and be old when they arrive. Capture pauses until the
+    // next report.
+    bool stalled(Time now) const { return now > feedback_log.overdue(); }
+    // Call before each wait. During a stall this repeats the last packet. The
+    // report about it covers everything before it, and it shows the receiver
+    // what is missing. Returns when to call again if nothing else happens.
+    Time probe(Time now);
     size_t available_packets() const { return 4000 - media.size(); }
     bool waiting_for_socket() const { return pending && release == Time::max(); }
     bool sending_original() const { return pending && pending->info.original; }

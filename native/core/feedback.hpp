@@ -33,10 +33,14 @@ class Feedback {
     Screen screen;
     Time epoch;
     std::optional<int64_t> newest;
+    // The first packet that no report covers yet, and when a report last
+    // covered new ones.
+    uint64_t uncovered = 0;
+    Time progress_at;
     double ms(Time now) const { return std::chrono::duration<double, std::milli>(now - epoch).count(); }
 
   public:
-    explicit Feedback(Time start = Clock::now()) : epoch(start) {}
+    explicit Feedback(Time start = Clock::now()) : epoch(start), progress_at(start) {}
     unsigned kbps = 5000;
     std::optional<double> loss;
     void round_trip(std::chrono::milliseconds rtt, Time now);
@@ -47,7 +51,16 @@ class Feedback {
     Pace pacing() const { return screen.pacing(); }
     VideoProgress progress() const { return screen.progress(); }
     uint16_t next_sequence() const { return uint16_t(serial); }
-    void sent(Time time, size_t size);
+    // From when the reports count as overdue, unless another one comes first.
+    // They cover a packet within a round trip and the interval between them. A
+    // full queue adds to that, so a packet gets half a second. As long as
+    // reports still cover new packets, the path only is slow.
+    Time overdue() const;
+    // Returns the number of this packet, which fate takes.
+    uint64_t sent(Time time, size_t size);
+    // What the reports say about a packet. Unknown until one covers it.
+    enum class Fate { Unknown, Arrived, Lost };
+    Fate fate(uint64_t id) const;
     void update(Bytes packet, Time now);
 };
 } // namespace arc::rtp

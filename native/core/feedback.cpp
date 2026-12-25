@@ -108,11 +108,27 @@ void Feedback::desired(double bps) {
     screen.desired(bps);
     kbps = unsigned(screen.estimate() / 1000);
 }
-void Feedback::sent(Time now, size_t size) {
+uint64_t Feedback::sent(Time now, size_t size) {
     if (history.size() == 10000)
         history.pop_front();
     history.push_back({serial++, now, size});
     screen.sent(size, ms(now));
+    return serial - 1;
+}
+Time Feedback::overdue() const {
+    if (uncovered == serial)
+        return Time::max();
+    const auto oldest = history.size() - std::min<uint64_t>(serial - uncovered, history.size());
+    const auto trip = std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double, std::milli>(screen.least_round_trip()));
+    return trip + std::max(history[oldest].sent + 500ms, progress_at + 100ms);
+}
+Feedback::Fate Feedback::fate(uint64_t id) const {
+    const auto age = serial - 1 - id; // Wraps for a packet that never left.
+    if (age >= history.size())
+        return Fate::Lost;
+    const auto &record = history[history.size() - 1 - age];
+    return record.acked ? Fate::Arrived : record.missing ? Fate::Lost : Fate::Unknown;
 }
 void Feedback::update(Bytes packet, Time now) {
     if (history.empty())
@@ -123,6 +139,10 @@ void Feedback::update(Bytes packet, Time now) {
         if (n >= history.size())
             continue;
         auto &rec = history[history.size() - 1 - n];
+        if (rec.id >= uncovered) {
+            uncovered = rec.id + 1;
+            progress_at = now;
+        }
         if (rec.acked)
             continue;
         Delivery d{rec.id, ms(rec.sent), rec.size, {}};

@@ -474,7 +474,7 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
                      std::string(controller || reconnect || prompted || mode == "status" ? "h264" : mode)));
                 auto bytes = std::as_bytes(std::span(frame));
                 auto transmit = [&](uint32_t time) {
-                    source.enqueue(rtc::binary(bytes.begin(), bytes.end()), time);
+                    source.enqueue(rtc::binary(bytes.begin(), bytes.end()), time, true);
                     while (!pacer.empty()) {
                         std::this_thread::sleep_until(pacer.due());
                         track->send(pacer.take(Clock::now()).value().second);
@@ -665,7 +665,7 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
                     rtp::VideoSource other_source(pacer, {101, 96, rtp::VideoRoute::Repair{301, 120}}, codec,
                                                   "second");
                     auto other_frame = [&](uint32_t time) {
-                        other_source.enqueue(rtc::binary(bytes.begin(), bytes.end()), time);
+                        other_source.enqueue(rtc::binary(bytes.begin(), bytes.end()), time, true);
                         while (!pacer.empty()) {
                             std::this_thread::sleep_until(pacer.due());
                             second_track->send(pacer.take(Clock::now()).value().second);

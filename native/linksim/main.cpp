@@ -50,6 +50,14 @@ class Sender {
             feedback_log.desired(video_limit = limit);
         next_share = now + 100ms;
     }
+    // The next picture has to be a keyframe. What it replaces is not sent.
+    void refresh(const std::optional<Pacer::Refresh> &source) {
+        if (!source)
+            return;
+        capture.refund(source->dropped, Clock::now());
+        encoder.key = true;
+        requests++;
+    }
     void control() {
         for (auto &datagram : peer.media()) {
             Bytes p = *datagram.packet;
@@ -73,10 +81,9 @@ class Sender {
                         share_path(now);
                     capture.set_rate(feedback_log.kbps, now);
                 } else if (rtcp_kind(part) == 0x81cd) {
-                    pacer.nack(part, datagram.arrival, reports.rtt.value_or(100ms));
+                    refresh(pacer.nack(part, datagram.arrival, reports.rtt.value_or(100ms)));
                 } else if (keyframes.accept(part)) {
-                    encoder.key = true;
-                    requests++;
+                    refresh(pacer.keyframe_requested(100));
                 }
                 p = p.subspan(size);
             }
@@ -115,10 +122,11 @@ class Sender {
                 continue;
             if (pacer.waiting_for_socket())
                 pacer.writable(now);
+            const auto next_probe = pacer.probe(now);
             if (!pacer.ready(now)) {
                 // One wait to the next deadline. Splitting it would add the
                 // timer's wake delay once per piece. Feedback ends it early.
-                auto wake = peer.next_event(std::min({until, next_rtt, next_share}));
+                auto wake = peer.next_event(std::min({until, next_rtt, next_share, next_probe}));
                 bool pacing = !pacer.empty() && pacer.due() <= wake;
                 auto deadline = pacing ? pacer.due() : wake;
                 if (timing) {
@@ -178,9 +186,9 @@ class Sender {
                 continue;
             if (item->original) {
                 reports.sent(item->timestamp, item->payload, item->accepted);
-                trace.sending(item->due, item->attempted);
+                trace.sending(item->timestamp, item->due, item->attempted);
                 if (item->last)
-                    trace.sent(item->accepted);
+                    trace.sent(item->timestamp, item->accepted);
             } else {
                 trace.repair(item->timestamp, item->repaired, item->accepted);
             }
@@ -202,8 +210,9 @@ class Sender {
 #endif
         if (peer.has_traffic())
             peer.picture(f.bytes, Clock::now());
-        display.enqueue(std::move(data), tick * 1500, timing ? &packetized : nullptr);
+        const auto dropped = display.enqueue(std::move(data), tick * 1500, f.key, timing ? &packetized : nullptr);
         auto queued = Clock::now();
+        capture.refund(dropped, queued);
         if (timing)
             timing->prepared(frame_id, start, ready, packetized, queued);
         trace.queued(frame_id++, index, sent, f, backlog, feedback_log.kbps, start, queued, tick * 1500,
@@ -233,7 +242,7 @@ class Sender {
                 for (int n = 0; n < 60; n++, tick++) {
                     drain(start + std::chrono::nanoseconds(tick * 16666667LL));
                     auto now = Clock::now();
-                    bool pause = capture.paused(now);
+                    bool pause = capture.paused(now) || pacer.stalled(now);
                     auto fits = [&](size_t nal) { return nal_packets(false, nal) <= pacer.available_packets(); };
                     auto frame = encoder.tick(part.activity, tick, capture.target(), now, pause, fits);
                     skipped += pause;

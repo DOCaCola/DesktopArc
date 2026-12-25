@@ -186,7 +186,8 @@ class Host {
                 if (rtcp_kind(packet) == 0x8fcd)
                     pacer.feedback_log.update(packet, Clock::now());
                 else if (rtcp_kind(packet) == 0x81cd)
-                    pacer.nack(packet, item.arrival, reports[0].rtt.value_or(100ms));
+                    require(!pacer.nack(packet, item.arrival, reports[0].rtt.value_or(100ms)),
+                            "repairs for more than a keyframe");
                 else {
                     for (unsigned i = 0; i < 3; ++i) {
                         if (reports[i].handle_feedback(packet, item.arrival))
@@ -255,7 +256,9 @@ class Host {
             if (!waiting)
                 sound.flush(*audio, now);
         } else
-            sources[event.track]->enqueue(std::move(data), event.capture_us * 9 / 100);
+            // Every fixture is a keyframe. Only the first is sent as one, so
+            // that no later picture replaces packets that still wait.
+            sources[event.track]->enqueue(std::move(data), event.capture_us * 9 / 100, event.id == 0);
     }
     void service(Time until) {
         incoming();

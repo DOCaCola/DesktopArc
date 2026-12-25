@@ -69,10 +69,12 @@ struct Endpoint {
         }
     }
     void enqueue() {
-        for (unsigned n = 0; n < 3; n++)
-            for (unsigned i = 0; i < 2; i++) {
+        std::array<std::array<binary, 3>, 2> frames;
+        for (unsigned i = 0; i < 2; i++) {
+            for (unsigned n = 0; n < 3; n++) {
                 // Identical timestamps and sequence numbers on both displays.
-                binary p(15);
+                auto &p = frames[i][n];
+                p.resize(15);
                 p[0] = byte{0x80};
                 p[1] = byte(n == 2 ? 255 : 127);
                 put16(p, 2, 65534 + n);
@@ -81,8 +83,12 @@ struct Endpoint {
                 p[12] = byte{0x7c};
                 p[13] = byte(n == 0 ? 0x85 : n == 1 ? 0x05 : 0x45);
                 p[14] = byte(n == 0 ? local + i : n == 1 ? 22 : 33);
-                pacer.enqueue(std::move(p));
             }
+            pacer.keyframe(local + i, frames[i]);
+        }
+        for (unsigned n = 0; n < 3; n++)
+            for (auto &packets : frames)
+                pacer.enqueue(std::move(packets[n]));
     }
     void send() {
         while (pacer.ready(Clock::now())) {

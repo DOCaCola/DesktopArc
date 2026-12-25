@@ -46,25 +46,30 @@ inline unsigned rtcp_kind(Bytes packet) {
 // the common header and excludes bytes that must never be decoded as fields.
 Bytes rtcp_content(Bytes packet);
 binary feedback(unsigned fmt, unsigned type, uint32_t source, size_t size);
+// The last packets of one source, for repairs. A position counts its packets
+// from the start and never wraps.
 class History {
+  public:
     struct Original {
         binary packet;
-        std::optional<Time> last_repair;
+        // The transport number of the last copy, and when it was repaired.
+        uint64_t copy = 0;
+        std::optional<Time> repaired;
     };
-    std::deque<Original> originals;
-    Original *find(uint16_t sequence);
-    uint16_t repair_seq = 0;
-
-  public:
-    void remember(binary p);
-    bool contains(uint16_t sequence) { return find(sequence) != nullptr; }
-    binary prepare(uint16_t sequence, uint32_t ssrc, unsigned pt);
-    void accepted(uint16_t sequence, Time now);
+    void remember(binary p, uint64_t copy);
+    uint64_t next() const { return count; }
+    std::optional<uint64_t> position(uint16_t sequence) const;
+    Original *find(uint64_t position);
+    binary prepare(uint64_t position, uint32_t ssrc, unsigned pt);
+    void repaired(uint64_t position, uint64_t copy, Time now);
     // Retire a protected repair sequence even if the transport refused
     // it. Leave the original eligible for another repair request.
     void discard_repair() { ++repair_seq; }
-    std::optional<size_t> repair_size(uint16_t sequence, Time now, std::chrono::milliseconds rtt);
-    binary release(uint16_t sequence, uint32_t ssrc, unsigned pt, Time now);
+
+  private:
+    std::deque<Original> originals;
+    uint64_t count = 0;
+    uint16_t repair_seq = 0;
 };
 struct Frame {
     uint32_t timestamp;
@@ -85,11 +90,18 @@ struct VideoRoute {
 
 enum class VideoCodec { H264, HEVC, AV1 };
 std::optional<Frame> assemble(VideoCodec, uint32_t, std::span<const Bytes>);
+// What one packet shows about a keyframe. The start of its first slice, or
+// some other part of it.
+enum class KeyPart { None, Other, Start };
+KeyPart key_part(VideoCodec, Bytes payload);
 // One instance per video SSRC. RTX is normalized before insertion.
 class Reorder {
     struct Missing {
         unsigned attempts = 0;
-        Time last{};
+        Time first{}, last{};
+        // The first requests follow each other as fast as an answer can come.
+        // Later ones back off, because nothing gets through at the moment.
+        std::chrono::milliseconds pause(std::chrono::milliseconds rtt) const;
     };
     struct Fragment {
         uint32_t timestamp;
@@ -102,6 +114,10 @@ class Reorder {
     // repair can move the latter boundary when it fills a sequence gap.
     std::set<int64_t> boundaries;
     std::map<int64_t, Missing> holes;
+    // The packets with the start of a keyframe, and the last packet that
+    // arrived from the newest keyframe.
+    std::set<int64_t> keys;
+    std::optional<int64_t> newest_key;
     std::optional<int64_t> next;
     int64_t highest = 0;
     VideoCodec codec;
@@ -109,15 +125,20 @@ class Reorder {
     std::optional<uint32_t> closed_timestamp;
     bool started = false, missing_prefix = false;
     size_t bytes = 0;
-    std::optional<Time> following_frame(int64_t through) const;
+    int64_t picture_begin(int64_t packet) const;
     void discard(int64_t through);
+    bool skip_to_keyframe();
     void flush(Time now, std::chrono::milliseconds rtt);
+    void request(Time now, std::chrono::milliseconds rtt);
 
   public:
     Reorder(VideoCodec codec = VideoCodec::H264) : codec(codec) {}
     std::function<void(Frame)> output;
     std::function<void(uint16_t)> nack;
     std::function<void()> lost;
+    // The oldest repair is overdue for so long that a keyframe has to help. It
+    // is called on every poll until the repair or a later keyframe arrives.
+    std::function<void()> stuck;
     void insert(uint16_t seq, uint32_t timestamp, bool marker, Bytes payload, Time now);
     void poll(Time now, std::chrono::milliseconds rtt);
     Time due() const { return wake; }

@@ -44,17 +44,13 @@ struct RateWindow {
         buckets.push_back({at, at, sent, bytes});
         return true;
     }
-    bool measured(double now, double window) const {
-        return std::ranges::any_of(buckets, [&](const Bucket &b) {
-            return now - b.at >= 40 && now - b.at <= window;
-        });
-    }
     // A long wait between reports should include a pause by the sender but
     // exclude a solitary receiver stall. Compare the two largest silences.
-    double rate(double now, double window, bool arrivals) const {
+    // Buckets before SINCE do not count.
+    double rate(double now, double window, bool arrivals, double since = -infinity) const {
         const Bucket *first = nullptr, *recent = nullptr;
         for (auto &b : buckets)
-            if (b.at < now) {
+            if (b.at < now && b.first >= since) {
                 if (now - b.at <= window && (!first || b.at < first->at))
                     first = &b;
                 if (now - b.at <= 1000 && (!recent || b.at > recent->at))
@@ -271,7 +267,8 @@ struct Foreign {
 enum class Rate { Increase, Hold, Decrease };
 struct Shallow {
     double burst, delivered, loaded, clean = 0;
-    std::optional<double> provisional_since{};
+    // The path was not measured yet at the cut, so its rate is still missing.
+    bool unknown = false;
 };
 } // namespace screen_detail
 using namespace screen_detail;
@@ -295,21 +292,24 @@ struct Screen::State {
     double loss_start = infinity, loss = 0;
     unsigned received = 0, missing = 0;
     std::optional<uint64_t> highest;
+    // What the path delivered during the current motion, zero while unknown.
+    // A motion starts with the first packet after a pause of the sender. When
+    // the last packet before it was sent, and when its first packet arrived.
+    double path = 0, before = -infinity, motion = infinity, newest_send = -infinity;
+    // How far the delay fell from the longest to the newest in the last report.
+    double drained = 0;
     State(double initial, double desired)
         : limit(ceiling(desired)), delay_target(clamp(initial, minimum, limit)), loss_target(limit),
           target(delay_target) {}
     double bound(double x) const { return clamp(x, minimum, limit); }
     bool idle() const { return sent > 0 && sent < 500000 && sent < .5 * delay_target && sent < .5 * target; }
-    // Just after a pause the longer window still includes it. The short one
-    // already shows how much of the new burst got through.
-    double delivered(double now) const { return now - idle_exit < 350 ? max(acked, fast) : acked; }
     bool quiet(double now) const {
         return sent > 0 && sent < 2.5e6 && sent < .2 * delay_target && acked >= .5 * sent && loss < .02 &&
                !(queue.changing(now) && now - queue.high >= 1000);
     }
     bool gap() const {
         return queue.delay > 75 && fast > 0 && sent >= 2.5e6 && fast < .55 * sent &&
-               (acked <= 0 || acked < .72 * sent);
+               (path <= 0 || path < .72 * sent);
     }
     Pace pacing() const {
         bool close = rate == Rate::Decrease || shallow;

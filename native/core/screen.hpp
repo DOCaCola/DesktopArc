@@ -54,5 +54,7 @@ class Screen {
     RateCuts cuts() const;
     RateSample sample(double now_ms) const;
     double loss_rate() const;
+    // In milliseconds, zero before the first measurement.
+    double least_round_trip() const;
 };
 } // namespace arc

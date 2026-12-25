@@ -17,6 +17,8 @@ constexpr double service_rate = 1.03;
 // pacing rate lets two waits cover 40 ms. Smaller trains keep their size.
 constexpr double large_train_seconds = .022;
 constexpr double large_train_bytes = 63000;
+// Stands for a packet that never left, which reports cannot cover.
+constexpr uint64_t lost_copy = UINT64_MAX;
 double train_limit(Pace pace) {
     const auto rate = pace.bps / 8.;
     return std::min({double(pace.burst_bytes), rate * .040,
@@ -37,34 +39,9 @@ void Pacer::add(uint32_t primary, uint32_t repair, unsigned repair_pt) {
     for (auto &[id, source] : sources)
         if (id == primary || id == repair || source.repair_ssrc == primary || source.repair_ssrc == repair)
             throw std::invalid_argument("duplicate SSRC");
-    sources.emplace(primary, Source{repair, repair_pt, {}, {}});
-}
-bool Pacer::RepairWindow::blocked(Time now) {
-    // Match str0m 6fb25085 StreamTx's per-source RTX policy. Check before
-    // release, including on original sends during a loss-free interval.
-    if (now >= next_check) {
-        next_check = now + 50ms;
-        while (!samples.empty() && now - samples.front().at > 1s) {
-            original -= samples.front().original;
-            repair -= samples.front().repair;
-            samples.pop_front();
-        }
-        // repair / (original + repair) > 15%. Equality is permitted.
-        limited = 17 * repair > 3 * original;
-    }
-    return limited;
-}
-void Pacer::RepairWindow::sent(Time now, size_t bytes, bool retransmission) {
-    if (samples.empty() || samples.back().at != now)
-        samples.push_back({now, 0, 0});
-    auto &sample = samples.back();
-    if (retransmission) {
-        repair += bytes;
-        sample.repair += bytes;
-    } else {
-        original += bytes;
-        sample.original += bytes;
-    }
+    auto &source = sources[primary];
+    source.repair_ssrc = repair;
+    source.repair_pt = repair_pt;
 }
 void Pacer::enqueue(binary packet) {
     // Extensions are assigned at release. The input is a packetizer output.
@@ -73,47 +50,127 @@ void Pacer::enqueue(binary packet) {
     if (!available_packets())
         throw std::length_error("pacer capacity exceeded");
     auto source = get32(packet, 8);
+    if (auto &sequence = sources.at(source).sequence; !sequence)
+        sequence = uint16_t(get16(packet, 2));
     media.push_back({source, std::move(packet)});
     queued_payload += media.back().packet.size() - 12;
 }
-void Pacer::nack(Bytes p, Time now, std::chrono::milliseconds rtt) {
+std::optional<Pacer::Refresh> Pacer::nack(Bytes p, Time now, std::chrono::milliseconds rtt) {
     p = rtcp_content(p);
     if (p.size() < 16 || p.size() % 4 || rtcp_kind(p) != 0x81cd)
-        return;
+        return {};
     auto id = get32(p, 8);
     auto found = sources.find(id);
-    if (found == sources.end())
-        return;
+    if (found == sources.end() || found->second.replacing)
+        return {};
     auto &source = found->second;
+    bool gone = false;
     for (size_t pos = 12; pos + 4 <= p.size(); pos += 4) {
         unsigned mask = (get16(p, pos + 2) << 1) | 1;
-        for (unsigned bit = 0; bit <= 16 && repairs.size() < 4000; bit++) {
-            uint16_t seq = get16(p, pos) + bit;
-            if (!(mask & (1u << bit)) || requested.contains({id, seq}))
+        for (unsigned bit = 0; bit <= 16; bit++) {
+            if (!(mask & (1u << bit)))
                 continue;
-            if (auto bytes = source.history.repair_size(seq, now, rtt)) {
-                requested.emplace(id, seq);
-                repairs.push_back({id, seq, *bytes});
-                totals.pending_bytes += *bytes;
-                queued_payload += *bytes + 2;
+            const auto position = source.history.position(uint16_t(get16(p, pos) + bit));
+            if (!position || *position < source.key_first || requested.contains({id, *position}))
+                continue;
+            const auto *original = source.history.find(*position);
+            if (!original) {
+                gone = true;
+                continue;
             }
+            // The request may have crossed with the packet or its last repair.
+            const auto fate = feedback_log.fate(original->copy);
+            if (fate == Feedback::Fate::Arrived ||
+                (fate == Feedback::Fate::Unknown && original->repaired && now - *original->repaired < rtt))
+                continue;
+            repeat(id, source, *position);
         }
     }
+    if (!gone && source.repair_bytes <= source.key_bytes)
+        return {};
+    source.replacing = true;
+    return Refresh{id, discard_waiting(id)};
+}
+void Pacer::repeat(uint32_t primary, Source &source, uint64_t position) {
+    const auto bytes = source.history.find(position)->packet.size() - 12;
+    requested.emplace(primary, position);
+    repairs.push_back({primary, position, bytes});
+    source.repair_bytes += bytes;
+    totals.pending_bytes += bytes;
+    queued_payload += bytes + 2;
+}
+Time Pacer::probe(Time now) {
+    if (!empty())
+        return Time::max();
+    // Longer stalls get fewer probes, because the path may keep all of them.
+    const auto overdue = feedback_log.overdue();
+    const auto next = std::max(overdue, last + std::max<Clock::duration>(50ms, (last - overdue) / 10));
+    if (now <= next)
+        return next;
+    auto &source = sources.at(last_primary);
+    repeat(last_primary, source, source.history.next() - 1);
+    return Time::max();
+}
+std::optional<Pacer::Refresh> Pacer::keyframe_requested(uint32_t primary) {
+    auto &source = sources.at(primary);
+    if (source.replacing)
+        return {};
+    if (source.key_bytes) {
+        const auto *last = source.history.find(source.key_last);
+        if (source.key_last >= source.history.next() ||
+            (last && feedback_log.fate(last->copy) == Feedback::Fate::Unknown))
+            return {};
+    }
+    source.replacing = true;
+    return Refresh{primary, discard_waiting(primary)};
+}
+size_t Pacer::keyframe(uint32_t primary, std::span<const binary> packets) {
+    auto &source = sources.at(primary);
+    const auto dropped = discard_waiting(primary);
+    // A packet that waits for the socket still goes out first.
+    const bool blocked = pending && pending->info.original && pending->info.primary == primary;
+    source.key_first = source.history.next() + blocked;
+    source.key_last = source.key_first + packets.size() - 1;
+    source.key_bytes = 0;
+    for (const auto &packet : packets)
+        source.key_bytes += packet.size() - 12;
+    source.replacing = false;
+    return dropped;
+}
+size_t Pacer::discard_waiting(uint32_t primary) {
+    discard_repairs(primary);
+    size_t dropped = 0;
+    const auto first = media.begin() + (pending && pending->info.original);
+    media.erase(std::remove_if(first, media.end(),
+                               [&](const Item &item) {
+                                   if (item.primary != primary)
+                                       return false;
+                                   dropped += item.packet.size() - 12;
+                                   return true;
+                               }),
+                media.end());
+    queued_payload -= dropped;
+    return dropped;
 }
 void Pacer::remove_request(const Request &request) {
-    requested.erase({request.primary, request.sequence});
+    requested.erase({request.primary, request.position});
+    sources.at(request.primary).repair_bytes -= request.bytes;
     totals.pending_bytes -= request.bytes;
     queued_payload -= request.bytes + 2;
 }
 void Pacer::discard_repairs(uint32_t primary) {
-    std::erase_if(repairs, [&](const Request &request) {
-        if (request.primary != primary)
-            return false;
-        remove_request(request);
-        ++totals.discarded_packets;
-        totals.discarded_bytes += request.bytes;
-        return true;
-    });
+    // A repair that waits for the socket keeps its place.
+    const auto first = repairs.begin() + (pending && !pending->info.original);
+    repairs.erase(std::remove_if(first, repairs.end(),
+                                 [&](const Request &request) {
+                                     if (request.primary != primary)
+                                         return false;
+                                     remove_request(request);
+                                     ++totals.discarded_packets;
+                                     totals.discarded_bytes += request.bytes;
+                                     return true;
+                                 }),
+                  repairs.end());
 }
 std::optional<std::pair<uint32_t, binary>> Pacer::take(Time now, Credit *credit) {
     if (pending)
@@ -131,7 +188,8 @@ void Pacer::discard_pending() {
     auto &source = sources.at(info.primary);
     if (info.original) {
         // Preserve the RTP gap so the receiver can request this packet.
-        source.history.remember(std::move(media.front().packet));
+        source.history.remember(std::move(media.front().packet), lost_copy);
+        ++*source.sequence;
         media.pop_front();
         queued_payload -= info.payload;
     } else {
@@ -151,18 +209,14 @@ std::optional<std::pair<uint32_t, binary>> Pacer::prepare(Time now) {
     while (!repairs.empty()) {
         auto request = repairs.front();
         auto &source = sources.at(request.primary);
-        if (source.window.blocked(now)) {
-            discard_repairs(request.primary);
-        } else if (!source.history.contains(request.sequence)) {
-            // A NACK processed during a blocked primary write may refer to the
-            // oldest packet, evicted by that write once it was finally admitted.
-            repairs.pop_front();
-            remove_request(request);
-            ++totals.discarded_packets;
-            totals.discarded_bytes += request.bytes;
-        } else {
+        if (source.history.find(request.position))
             break;
-        }
+        // A NACK processed during a blocked primary write may refer to the
+        // oldest packet, evicted by that write once it was finally admitted.
+        repairs.pop_front();
+        remove_request(request);
+        ++totals.discarded_packets;
+        totals.discarded_bytes += request.bytes;
     }
     if (empty())
         return {};
@@ -171,12 +225,13 @@ std::optional<std::pair<uint32_t, binary>> Pacer::prepare(Time now) {
     auto &source = sources.at(id);
     binary packet;
     if (original) {
-        const auto &input = media.front().packet;
+        auto &input = media.front().packet;
+        put16(input, 2, *source.sequence);
         packet.resize(input.size() + 8);
         std::copy_n(input.begin(), 12, packet.begin());
         std::copy(input.begin() + 12, input.end(), packet.begin() + 20);
     } else {
-        packet = source.history.prepare(repairs.front().sequence, source.repair_ssrc, source.repair_pt);
+        packet = source.history.prepare(repairs.front().position, source.repair_ssrc, source.repair_pt);
         packet.insert(packet.begin() + 12, 8, byte{0});
     }
     packet[0] |= byte{16};
@@ -189,19 +244,19 @@ std::optional<std::pair<uint32_t, binary>> Pacer::prepare(Time now) {
 
 void Pacer::commit(uint32_t id, bool original, size_t payload, Time now, Credit *credit) {
     auto &source = sources.at(id);
-    source.window.blocked(now);
+    const auto copy = feedback_log.sent(now, payload);
+    last_primary = id;
     if (original) {
-        source.history.remember(std::move(media.front().packet));
+        source.history.remember(std::move(media.front().packet), copy);
+        ++*source.sequence;
         media.pop_front();
         queued_payload -= payload;
-        source.window.sent(now, payload, false);
         totals.original += payload;
     } else {
         auto request = repairs.front();
         repairs.pop_front();
         remove_request(request);
-        source.history.accepted(request.sequence, now);
-        source.window.sent(now, request.bytes, true);
+        source.history.repaired(request.position, copy, now);
         totals.retransmitted += request.bytes;
     }
     auto pace = feedback_log.pacing();
@@ -249,6 +304,5 @@ void Pacer::commit(uint32_t id, bool original, size_t payload, Time now, Credit 
         release += std::chrono::ceil<Clock::duration>(
             std::chrono::duration<double>(debt_bytes / prior_bytes_per_second));
     }
-    feedback_log.sent(now, payload);
 }
 } // namespace arc::rtp

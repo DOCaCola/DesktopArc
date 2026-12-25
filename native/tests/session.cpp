@@ -622,7 +622,7 @@ void exercise_session(std::string mode, VideoSamples *samples, const BrokerSigna
         auto source = route_for(i);
         if (tracks[i]->description().getRtxPayloadType(source.pt) != int(source.rtx->pt))
             throw std::runtime_error("RTX missing in negotiated video");
-        sources.at(i).enqueue(sample(i), 9000u);
+        sources.at(i).enqueue(sample(i), 9000u, true);
     }
     sound->sendFrame(sample(3), rtc::FrameInfo(9000u));
     inbox->tracks.at("sound")->sendFrame(fixture(3), rtc::FrameInfo(1000u));
@@ -639,8 +639,8 @@ void exercise_session(std::string mode, VideoSamples *samples, const BrokerSigna
             if (rtcp_kind(datagram.packet) == 0x8fcd) {
                 pacer.feedback_log.update(datagram.packet, datagram.arrival);
                 ++reports;
-            } else
-                pacer.nack(datagram.packet, datagram.arrival, 100ms);
+            } else if (pacer.nack(datagram.packet, datagram.arrival, 100ms))
+                throw std::runtime_error("a repair costs more than the picture");
         }
         while (pacer.ready(arc::Clock::now())) {
             auto item = pacer.take(arc::Clock::now());

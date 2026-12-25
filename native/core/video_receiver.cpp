@@ -11,21 +11,23 @@ VideoReceiver::VideoReceiver(VideoRoute route, VideoCodec codec, uint32_t local,
                                         route.rtx->ssrc == route.primary)))
         throw std::invalid_argument("invalid video stream");
     reorder.nack = [this](uint16_t seq) { missing(seq); };
+    reorder.stuck = [this] { request(); };
     reorder.lost = [this] {
         if (lost)
             lost();
+        awaiting = true;
         request();
     };
     reorder.output = [this](Frame frame) {
-        if (frame.key) {
+        if (frame.key)
             awaiting = false;
-            retry.reset();
-        } else if (awaiting) {
+        if (awaiting) {
             request();
             if (skipped)
                 skipped(frame);
             return;
         }
+        retry.reset();
         this->output(std::move(frame));
     };
 }
@@ -91,7 +93,6 @@ void VideoReceiver::flush_requests() {
 }
 
 void VideoReceiver::request() {
-    awaiting = true;
     if (retry && now < *retry)
         return;
     auto pli = feedback(1, 206, route.primary, 12);
@@ -101,6 +102,7 @@ void VideoReceiver::request() {
 }
 void VideoReceiver::request_keyframe(Time time) {
     now = time;
+    awaiting = true;
     request();
 }
 void VideoReceiver::poll(Time time) {

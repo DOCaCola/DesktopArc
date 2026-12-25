@@ -28,9 +28,13 @@ class VideoSource {
     VideoCodec codec;
     std::shared_ptr<rtc::RtpPacketizationConfig> config;
     std::unique_ptr<rtc::AV1RtpPacketizer> av1;
+    std::vector<binary> packetize(binary data, uint32_t timestamp);
 
   public:
     VideoSource(Pacer &pacer, VideoRoute route, VideoCodec codec, const std::string &name);
-    void enqueue(binary data, uint32_t timestamp, Time *packetized = nullptr);
+    // Queues one encoded picture. A keyframe replaces everything older that
+    // still waits, and while the receiver needs one, other pictures are dropped.
+    // Returns how many bytes no longer have to be sent, for the capture budget.
+    size_t enqueue(binary data, uint32_t timestamp, bool key, Time *packetized = nullptr);
 };
 } // namespace arc::rtp

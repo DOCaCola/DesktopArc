@@ -74,7 +74,7 @@ class MatrixTest(unittest.TestCase):
                                               seconds=[{"round_trip_ms": 25}] * 42)))
             for endpoint in ["send", "receive"]:
                 report.with_suffix(f".udp-{endpoint}.after").touch()
-            drops, tx, rx = ["ready\n"], [], []
+            drops, tx, rx = ["ready\n"], ["frame_tx,0,0,0,100,1\n"], []
             for index, second in enumerate((9, 12, 15, 18, 27, 30, 33, 36)):
                 at = second * 1000000
                 phase = 1 if index < 4 else 3
@@ -153,6 +153,19 @@ class MatrixTest(unittest.TestCase):
                     self.assertEqual(result[phase, "control_"+suffix], 23)
                     self.assertEqual(result[phase, "first_write_"+suffix], 1)
                     self.assertEqual(result[phase, "last_write_"+suffix], 3)
+            # A keyframe can replace a frame, before its first write or after it.
+            phases[3]["frames_sent"] = 2
+            for writes in ("0,0", "4500100,0"):
+                replaced = host[:-3] + [
+                    f"socket_frame,1,3,2340000,4000100,{writes}",
+                    "socket_frame,2,3,2341500,4000100,5000100,7000100", "socket_end,3,2,0", host[-1]]
+                keyframe = ["frame_tx,2,3,1,1,1"]
+                self.assertEqual(measure(keyframe + replaced, client), result)
+                for bad in (replaced, ["frame_tx,1,3,1,1,1", "frame_tx,2,3,1,1,0"] + replaced,
+                            keyframe + [x.replace("socket_end,3,2,0", "socket_end,3,3,0") for x in replaced]):
+                    with self.assertRaises(ValueError):
+                        measure(bad, client)
+            phases[3]["frames_sent"] = 1
             for bad in (host[:-1], host[1:], host[:1]+host[2:], host+[host[-1]],
                         host[:-2]+host[-1:], host[:-3]+host[-2:],
                         [x.replace("socket_end,2,2,0","socket_end,2,2,1") for x in host],
@@ -180,14 +193,18 @@ class MatrixTest(unittest.TestCase):
                 path = root / f"{key}-standard-1.json"
                 phases = [{}, dict(activity="scroll"), {}, dict(activity="video")]
                 for i in [1, 3]:
-                    phases[i].update(frames_shown=2, shown_fps=2/12, seconds=12, interval_ms={"p99": 7, "mean": 7},
+                    phases[i].update(frames_shown=3, shown_fps=3/12, seconds=12, interval_ms={"p99": 7, "mean": 7},
                                      screen_age_ms={"mean": 12, "p95": 15}, frozen_ms=0)
                 path.write_text(json.dumps(dict(profile=key, scene="standard", phases=phases,
                                                seconds=[{"round_trip_ms": 25}] * 42)))
                 for endpoint in ["send", "receive"]:
                     path.with_suffix(f".udp-{endpoint}.after").touch()
+                # The picture freezes 14 ms into each phase. Late frames of a phase arrive after its end.
+                path.with_suffix(".send.log").write_text("frame_tx,0,0,5000,100,1\n")
                 path.with_suffix(".receive.log").write_text("".join(
-                    f"frame_rx,{seq},{index},0,0,1,100,0,0\n" for index in (1, 3) for seq in (1, 2)))
+                    f"frame_rx,{seq},{index},0,{second * 1000000 + 5000 + at},1,100,0,0\n"
+                    for index, _, second in matrix.MOTION
+                    for seq, at in ((1, 7000), (2, 14000), (3, 12000001))))
                 result = matrix.summarize(root, key, 1, 18)
                 self.assertEqual(result["issues"], {issue: [1]})
                 path.with_suffix(suffix).write_text(evidence)
@@ -211,8 +228,9 @@ class MatrixTest(unittest.TestCase):
                     receive.write_text(traffic)
                 report = matrix.summarize(root, key, 1, 18)
                 self.assertFalse(report["issues"])
-                self.assertEqual(report["phase_diagnostics"]["scroll"][1]["uncovered_ms"], 11993)
-                self.assertEqual(report["phases"]["scroll"]["frozen_ms"]["mean"], 0)
+                for phase in matrix.PHASES:
+                    self.assertEqual(report["phases"][phase]["frozen_ms"]["mean"], 11986)
+                    self.assertEqual(report["phases"][phase]["interval_p99_ms"]["mean"], 11986)
 
 
 if __name__ == "__main__":

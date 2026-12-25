@@ -22,14 +22,17 @@ def series(folder, instrumented):
             phases = []
             for name in ("idle", "scroll", "idle", "video", "idle"):
                 phases.append(dict(activity=name, seconds=12, frames_shown=2, shown_fps=2/12,
-                                   interval_ms=dict(p99=seed, mean=seed), screen_age_ms=dict(mean=8, p95=12),
-                                   frozen_ms=0))
+                                   screen_age_ms=dict(mean=8, p95=12)))
             path.write_text(json.dumps(dict(profile=profile, scene="standard", phases=phases,
                                             seconds=[dict(round_trip_ms=250)]*42)))
             for role in ("send", "receive"):
                 path.with_suffix(f".udp-{role}.after").write_text("ok")
-            path.with_suffix(".receive.log").write_text(
-                "".join(f"frame_rx,{i},{i//2},1,2,3,1024,1,1\n" for i in (2, 3, 6, 7))
+            # Two pictures in each motion phase. The longest wait lies between them.
+            pictures = [(index, second * 1000000 + at) for index, _, second in matrix.MOTION
+                        for at in (3000000, 9000000 + seed * 1000)]
+            path.with_suffix(".send.log").write_text("frame_tx,0,0,0,1024,1\n" if instrumented else "stock\n")
+            path.with_suffix(".receive.log").write_text("".join(
+                f"frame_rx,{seq},{index},1,{at},{at},1024,1,1\n" for seq, (index, at) in enumerate(pictures, 1))
                 if instrumented else "stock\n")
             if profile == "cable-busy":
                 for suffix in (".cross-server.log", ".cross.log"):
@@ -71,7 +74,7 @@ class Parity(unittest.TestCase):
                        stdout=subprocess.DEVNULL, check=True)
 
     def test_no_regression_allowance_or_offset(self):
-        self.assertEqual(self.reference["limits"]["lan"]["scroll"]["interval_p99_ms"], {"max": 3})
+        self.assertEqual(self.reference["limits"]["lan"]["scroll"]["interval_p99_ms"], {"max": 6003})
         for metric in matrix.METRICS:
             with self.subTest(metric=metric):
                 data = copy.deepcopy(self.candidate)

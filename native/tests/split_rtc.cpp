@@ -146,7 +146,8 @@ void peer_session(arc::direct::TransportSocket &stream) {
             require(frame.kind == arc::ipc::Kind::Video && frame.display == 0 && frame.keyframe &&
                     frame.codec == 1 && frame.capture_us == 100000);
             auto bytes = std::as_bytes(std::span(frame.data));
-            source.enqueue(rtc::binary(bytes.begin(), bytes.end()), uint32_t(frame.capture_us * 9 / 100));
+            source.enqueue(rtc::binary(bytes.begin(), bytes.end()), uint32_t(frame.capture_us * 9 / 100),
+                           frame.keyframe);
         }));
         while (stream.media(send_sound)) {
         }

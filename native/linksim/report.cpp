@@ -43,14 +43,22 @@ Json results(const Json &sender, const std::vector<Arrival> &frames) {
                     since = std::max(since, shown[j++].sent);
                 ages.push_back(double(at - since) / 1000);
             }
-            for (size_t k = 1; k < shown.size(); k++) {
-                auto gap = double(shown[k].received - shown[k - 1].received) / 1000;
+            // The waits for the first picture and after the last one count too.
+            // Otherwise a freeze until the end of the phase would go unnoticed.
+            auto previous = first;
+            auto wait = [&](int64_t until) {
+                auto gap = double(until - previous) / 1000;
                 gaps.push_back(gap);
                 if (gap >= 180) {
                     freezes++;
                     frozen += gap;
                 }
-            }
+                previous = until;
+            };
+            for (auto &frame : shown)
+                if (frame.received < end)
+                    wait(frame.received);
+            wait(end);
         }
         unsigned samples = 0;
         for (auto &sec : sender.at("seconds")) {

@@ -120,6 +120,15 @@ void budget_test() {
     require(held.resume_at() > t + 1100ms && held.resume_at() < t + 1101ms,
             "resume at the latest rate only after a successful write");
     require(held.poll(t + 1100ms) && !held.poll(t + 1101ms), "repay the entire blocked capture debt");
+    SendBudget returned(8000, t);
+    returned.spend(90000, t);
+    returned.refund(89999, t);
+    require(returned.poll(t), "only sent bytes count");
+    returned.refund(1, t);
+    require(!returned.poll(t), "resume once nothing is owed");
+    returned.refund(500000, t);
+    returned.spend(150001, t);
+    require(returned.poll(t), "a refund cannot exceed the idle burst");
     desktoparc::v1::StreamSettings s;
     require(session_target(s, 5000) == 4500 && session_target(s, 100) == 300, "automatic");
     s.set_bandwidth_mode(desktoparc::v1::BANDWIDTH_MODE_FIXED);
@@ -167,6 +176,7 @@ void pacing_test() {
     Pacer pacer;
     pacer.add(11, 12, 121);
     pacer.add(21, 22, 122);
+    pacer.keyframe(11, std::array{binary(100012)});
     auto start = pacer.due() + 1s;
     auto pace = pacer.feedback_log.pacing();
     auto threshold = std::min(double(pace.burst_bytes), pace.bps * .04 / 8.);
@@ -220,69 +230,187 @@ void pacing_test() {
     pacer.nack(nack, released + 131ms, 30ms);
     require(!pacer.empty(), "retry uses updated RTT");
 }
-void repair_budget_test() {
-    const Time start{};
-    Pacer pacer(start);
-    pacer.add(11, 12, 121);
-    pacer.add(21, 22, 122);
-    auto queue = [&](uint32_t source, unsigned seq, size_t bytes) {
-        binary packet(12 + bytes);
-        packet[0] = byte{0x80};
-        packet[1] = byte{127};
-        put16(packet, 2, seq);
-        put32(packet, 8, source);
-        pacer.enqueue(std::move(packet));
-    };
-    auto request = [&](uint32_t source, unsigned seq, Time time) {
-        auto nack = feedback(1, 205, source, 16);
-        put16(nack, 12, seq);
-        pacer.nack(nack, time, 100ms);
-    };
-    auto send = [&](Time time, uint32_t ssrc, unsigned seq) {
-        auto [primary, bytes] = pacer.take(time).value();
-        require(get32(bytes, 8) == ssrc && get16(bytes, 2) == seq &&
-                    (primary == ssrc || primary + 1 == ssrc), "repair budget released wrong packet");
-    };
-    // Six originals total 1700 bytes. Three repairs total 300, exactly
-    // 15% by payload even though they are one third of the packets.
-    for (unsigned seq = 0; seq < 6; ++seq) {
-        queue(11, seq, seq < 4 ? 100 : 650);
-        send(start, 11, seq);
+binary media_packet(uint32_t source, unsigned sequence, size_t bytes) {
+    binary packet(12 + bytes);
+    packet[0] = byte{0x80};
+    packet[1] = byte{127};
+    put16(packet, 2, sequence);
+    put32(packet, 8, source);
+    return packet;
+}
+// Drives a pacer and tells it which packets the reports show as arrived.
+struct Replacement {
+    Pacer pacer{Time{}};
+    Time now{};
+    ArrivalLog arrivals;
+    Replacement() {
+        pacer.add(11, 12, 121);
+        pacer.add(21, 22, 122);
     }
-    queue(21, 0, 90);
-    send(start, 21, 0);
-    for (unsigned seq = 0; seq < 3; ++seq) {
-        request(11, seq, start);
-        send(start, 12, seq);
+    size_t keyframe(uint32_t source, unsigned sequence, std::initializer_list<size_t> sizes) {
+        std::vector<binary> packets;
+        for (auto bytes : sizes)
+            packets.push_back(media_packet(source, sequence++, bytes));
+        const auto dropped = pacer.keyframe(source, packets);
+        for (auto &packet : packets)
+            pacer.enqueue(std::move(packet));
+        return dropped;
     }
-    request(11, 3, start + 50ms);
-    send(start + 50ms, 12, 3);
+    // Returns the transport number.
+    uint16_t send(uint32_t ssrc, unsigned sequence, size_t bytes) {
+        now = std::max(now, pacer.due());
+        const auto id = pacer.feedback_log.next_sequence();
+        auto packet = pacer.take(now).value().second;
+        require(get32(packet, 8) == ssrc && get16(packet, 2) == sequence && packet.size() == 20 + bytes,
+                "released packet");
+        return id;
+    }
+    auto request(uint32_t source, unsigned sequence, unsigned following = 0) {
+        auto message = feedback(1, 205, source, 16);
+        put16(message, 12, sequence);
+        put16(message, 14, following);
+        return pacer.nack(message, now, 100ms);
+    }
+    // Everything between the two that did not arrive before counts as lost.
+    void arrived(uint16_t first, uint16_t last) {
+        arrivals.add(first, now);
+        arrivals.add(last, now);
+        pacer.feedback_log.update(arrivals.report(11), now);
+    }
+};
+void replacement_test() {
+    Replacement run;
+    auto &pacer = run.pacer;
+    // Both displays start with a keyframe. The first one crosses the wrap and
+    // has 900 bytes.
+    require(!run.keyframe(11, 65534, {300, 300, 300}) && !run.keyframe(21, 7, {90}), "nothing to replace");
+    for (unsigned n = 0; n < 3; ++n)
+        run.send(11, uint16_t(65534 + n), 300);
+    run.send(21, 7, 90);
+    for (unsigned n = 1; n < 5; ++n) {
+        pacer.enqueue(media_packet(11, 900 + n, 250));
+        run.send(11, n, 250);
+    }
+    pacer.enqueue(media_packet(11, 905, 120));
+    pacer.enqueue(media_packet(21, 908, 60));
+    pacer.enqueue(media_packet(11, 906, 80));
 
-    const auto now = start + 100ms;
-    request(11, 4, now);
-    request(21, 0, now);
-    request(11, 5, now);
-    queue(11, 6, 100);
-    require(pacer.queued_bytes() == 1496 && pacer.repair_totals().pending_bytes == 1390,
-            "only wire accounting includes the RTX prefix");
-    send(now, 22, 0);
-    require(pacer.queued_bytes() == 100, "drop all excess repairs for one display");
-    send(now, 11, 6);
+    // Repairs are worth sending until they cost more than another keyframe.
+    require(!run.request(21, 7) && !run.request(11, 1, 3) && !pacer.replacing(11), "repairs up to a keyframe");
+    require(pacer.queued_bytes() == 260 + 92 + 3 * 252 && pacer.repair_totals().pending_bytes == 840,
+            "only the queue counts the two bytes that a repair adds");
+    auto refresh = run.request(11, 4);
+    require(refresh && refresh->primary == 11 && refresh->dropped == 200 && pacer.replacing(11) &&
+                !pacer.replacing(21), "a keyframe costs less than the repairs");
     auto totals = pacer.repair_totals();
-    require(totals.original == 1890 && totals.retransmitted == 490 && totals.pending_bytes == 0 &&
-                totals.discarded_packets == 2 && totals.discarded_bytes == 1300,
-            "released and discarded repair accounting");
+    require(totals.discarded_packets == 4 && totals.discarded_bytes == 1000 && totals.pending_bytes == 90 &&
+                pacer.queued_bytes() == 60 + 92, "drop everything that waits for one display");
+    require(!run.request(11, 1) && !pacer.keyframe_requested(11), "one refresh at a time");
+    run.send(22, 0, 92);
+    run.send(21, 8, 60);
+    require(pacer.empty() && !pacer.queued_bytes(), "the other display continues");
 
-    const auto due = pacer.due();
-    const auto twcc = pacer.feedback_log.next_sequence();
-    request(11, 4, start + 1s);
-    require(!pacer.take(start + 1s) && pacer.empty() && pacer.queued_bytes() == 0 &&
-                pacer.due() == due && pacer.feedback_log.next_sequence() == twcc,
-            "exactly one second of history retained without charging discarded work");
-    request(11, 4, start + 1051ms);
-    send(start + 1051ms, 12, 4);
-    require(pacer.feedback_log.next_sequence() == twcc + 1 && pacer.empty(),
-            "expired history restores retries without sequence gaps or spurious RTT suppression");
+    // The dropped packets leave no gap in the sequence.
+    require(!run.keyframe(11, 40, {400, 400}) && !pacer.replacing(11), "keyframe queued");
+    const auto first = run.send(11, 5, 400);
+    require(!pacer.keyframe_requested(11), "the rest of the keyframe still waits");
+    run.send(11, 6, 400);
+    require(!pacer.keyframe_requested(11), "the keyframe is on its way");
+    for (unsigned n = 1; n < 5; ++n)
+        require(!run.request(11, n), "nothing before the keyframe is needed");
+    require(pacer.empty(), "no repairs before the keyframe");
+
+    // Reports show that its end is lost and its start has arrived.
+    pacer.enqueue(media_packet(11, 0, 100));
+    const auto after = run.send(11, 7, 100);
+    run.arrived(first, after);
+    require(!run.request(11, 5, 3) && pacer.queued_bytes() == 402, "repair only what is lost");
+    refresh = pacer.keyframe_requested(11);
+    require(refresh && !refresh->dropped && pacer.empty(), "the last keyframe did not arrive");
+
+    // A keyframe replaces older pictures that still wait, and nothing else.
+    run.keyframe(11, 0, {50, 50});
+    run.send(11, 8, 50);
+    pacer.enqueue(media_packet(11, 0, 70));
+    pacer.enqueue(media_packet(21, 0, 30));
+    require(run.keyframe(11, 0, {60}) == 120, "waiting pictures are dropped");
+    run.send(21, 9, 30);
+    const auto key = run.send(11, 9, 60);
+
+    // A repair that is lost as well can be repeated at once.
+    pacer.enqueue(media_packet(11, 0, 10));
+    run.arrived(key - 1, run.send(11, 10, 10));
+    pacer.enqueue(media_packet(11, 0, 10));
+    run.send(11, 11, 10);
+    require(!run.request(11, 9) && !pacer.empty(), "first repair");
+    const auto repair = run.send(12, 0, 62);
+    require(!run.request(11, 9) && pacer.empty(), "the repair is on its way");
+    pacer.enqueue(media_packet(11, 0, 10));
+    run.arrived(repair - 1, run.send(11, 12, 10));
+    require(!run.request(11, 9) && !pacer.empty(), "the repair is lost");
+    const auto again = run.send(12, 1, 62);
+    run.arrived(again, again);
+    run.now += 1s;
+    require(!run.request(11, 9) && pacer.empty(), "the repair has arrived");
+
+    // The sender keeps 4000 packets. Only a keyframe helps after that.
+    run.keyframe(21, 0, {500});
+    run.send(21, 10, 500);
+    for (unsigned n = 0; n < 4000; ++n) {
+        pacer.enqueue(media_packet(21, 0, 1));
+        run.send(21, 11 + n, 1);
+    }
+    refresh = run.request(21, 10);
+    require(refresh && refresh->primary == 21, "packet no longer kept");
+}
+void stall_test() {
+    Pacer pacer{Time{}};
+    pacer.add(11, 12, 121);
+    pacer.keyframe(11, std::array{binary(10012)});
+    pacer.feedback_log.round_trip(40ms, Time{});
+    require(!pacer.stalled(Time{} + 1h) && pacer.probe(Time{} + 1h) == Time::max() && pacer.empty(),
+            "nothing is on its way");
+    const auto start = Time{} + 10s;
+    ArrivalLog arrivals;
+    auto send = [&](Time at) {
+        pacer.enqueue(media_packet(11, 0, 100));
+        require(pacer.probe(at) == Time::max() && get32(pacer.take(at).value().second, 8) == 11, "media first");
+    };
+    // Reports that take 700 ms still come, so the path is only slow.
+    for (int tick = 0; tick < 34; ++tick) {
+        const auto at = start + tick * 50ms;
+        if (tick >= 14) {
+            arrivals.add(uint16_t(tick - 14), at - 20ms);
+            pacer.feedback_log.update(arrivals.report(11), at);
+            require(!pacer.stalled(at + 49ms), "reports keep coming");
+        }
+        if (tick < 20)
+            send(at);
+    }
+    require(!pacer.stalled(start + 1h), "every packet is covered");
+
+    // Nothing is covered from here on. The deadline is half a second and the
+    // least round trip after the packet.
+    const auto last = start + 5s;
+    send(last);
+    require(!pacer.stalled(last + 540ms) && pacer.stalled(last + 540001us), "reports are overdue");
+    require(pacer.probe(last) == last + 540ms && pacer.probe(last + 540ms) == last + 540ms && pacer.empty(),
+            "no probe before the deadline");
+    std::vector<Time> probes;
+    auto now = last + 540001us;
+    for (; now < last + 10s; now = pacer.probe(now) + 1us) {
+        require(pacer.probe(now) == Time::max(), "a probe is due");
+        auto packet = pacer.take(now).value().second;
+        require(get32(packet, 8) == 12 && get16(packet, 20) == 20 && pacer.empty(), "repeat the last packet");
+        probes.push_back(now);
+    }
+    require(probes.size() > 25 && probes.size() < 45 && probes[1] - probes[0] == 50001us &&
+                probes.end()[-1] - probes.end()[-2] > 700ms, "a longer stall gets fewer probes");
+    // The report about a probe covers everything before it.
+    arrivals.add(uint16_t(pacer.feedback_log.next_sequence() - 1), now);
+    pacer.feedback_log.update(arrivals.report(11), now + 20ms);
+    require(!pacer.stalled(now + 1h) && pacer.probe(now + 1h) == Time::max() && pacer.empty(),
+            "the stall is over");
 }
 // Sends queued packets on a simulated clock whose timer wakes late by a fixed
 // time. Every original carries 1000 bytes that count toward the pacing rate.
@@ -299,7 +427,11 @@ struct LateSender {
     std::vector<Time> starts;
     std::vector<Clock::duration> waits;
     // Starts at the default 5 Mb/s.
-    LateSender() { pacer.add(11, 12, 121); }
+    LateSender() {
+        pacer.add(11, 12, 121);
+        // Large enough that repairs never cost more.
+        pacer.keyframe(11, std::array{binary(1 << 20)});
+    }
     // A round trip under 15 ms before any feedback starts at 18 Mb/s.
     explicit LateSender(std::chrono::milliseconds rtt) : LateSender() {
         pacer.feedback_log.round_trip(10ms, now);
@@ -629,13 +761,18 @@ void feedback_test() {
     packet[12] = byte{0x65};
     for (int n = 0; n < 4001; n++) {
         put16(packet, 2, 61536 + n);
-        history.remember(packet);
+        history.remember(packet, 9000 + n);
     }
-    require(!history.repair_size(61536, t, 100ms), "history bound");
-    require(history.repair_size(65535, t, 100ms) == 1, "RTX payload");
-    auto repair = history.release(65535, 200, 121, t);
-    require(get16(repair, 12) == 65535 && get32(repair, 8) == 200 && repair.back() == byte{0x65},
-            "RTX across wrap");
+    require(history.next() == 4001 && !history.position(61535) && !history.position(1), "never sent");
+    require(history.position(61536) == 0 && !history.find(0) && history.find(1), "history bound");
+    const auto position = history.position(65535).value();
+    require(position == 3999 && history.find(position)->copy == 12999, "position across wrap");
+    auto repair = history.prepare(position, 200, 121);
+    require(get16(repair, 2) == 0 && get16(repair, 12) == 65535 && get32(repair, 8) == 200 &&
+                repair.back() == byte{0x65}, "RTX across wrap");
+    history.repaired(position, 20000, t);
+    require(history.find(position)->copy == 20000 && history.find(position)->repaired == t &&
+                get16(history.prepare(position, 200, 121), 2) == 1, "newest copy of a packet");
     packet[0] = byte{0x90};
     require(!Packet::parse(packet), "truncated extension");
     packet[0] = byte{0xa0};
@@ -736,19 +873,22 @@ void reorder_boundaries() {
     unsigned losses = 0;
     std::vector<uint16_t> holes;
     queue.nack = [&](uint16_t seq) { holes.push_back(seq); };
+    unsigned stuck = 0;
     queue.lost = [&] { ++losses; };
+    queue.stuck = [&] { ++stuck; };
     queue.output = [&](Frame frame) { shown.push_back(frame.timestamp); };
     Time now{};
     const binary first{byte{0x7c}, byte{0x85}, byte{0x80}}, last{byte{0x7c}, byte{0x45}, byte{2}};
+    const binary start{byte{0x7c}, byte{0x81}, byte{0x80}}, end{byte{0x7c}, byte{0x41}, byte{2}};
     const binary single{byte{0x61}, byte{3}};
 
     // Two frame ends are missing at the wrap. Repair the later one first.
     queue.insert(65534, 10, false, first, now);
-    queue.insert(0, 20, false, first, now);
+    queue.insert(0, 20, false, start, now);
     queue.insert(2, 30, true, single, now);
     queue.poll(now, 10ms);
     require(holes == std::vector<uint16_t>{65535, 1} && shown.empty(), "marker gaps across wrap");
-    queue.insert(1, 20, true, last, now + 1ms);
+    queue.insert(1, 20, true, end, now + 1ms);
     queue.poll(now + 1ms, 10ms);
     require(shown.empty() && queue.pending() == 4, "hold repaired frame behind earlier gap");
     queue.insert(65535, 10, true, last, now + 2ms);
@@ -756,47 +896,66 @@ void reorder_boundaries() {
     require(!losses && shown == std::vector<uint32_t>{10, 20, 30} && !queue.pending(),
             "release repaired frames in timestamp order");
 
-    // The following frame arrived intact but its predecessor has no marker.
-    queue.insert(3, 40, false, first, now + 3ms);
-    queue.insert(4, 50, true, single, now + 4ms);
-    queue.poll(now + 33ms, 10ms);
-    require(!losses && shown.size() == 3, "wait for missing marker");
-    queue.poll(now + 34ms, 10ms);
-    require(losses == 1 && shown.size() == 4 && shown.back() == 50 && !queue.pending(),
-            "expire one incomplete frame");
-
     // On LAN a perfectly valid train can pause for more than three RTTs.
-    queue.insert(5, 60, false, first, now + 40ms);
+    queue.insert(3, 60, false, start, now + 40ms);
     queue.poll(now + 55ms, 1ms);
-    queue.insert(6, 60, true, last, now + 56ms);
+    queue.insert(4, 60, true, end, now + 56ms);
     queue.poll(now + 56ms, 1ms);
-    require(losses == 1 && shown.size() == 5 && shown.back() == 60, "slow LAN frame tail");
+    require(!losses && shown.size() == 4 && shown.back() == 60, "slow LAN frame tail");
 
     // A missing marker can be a sequence gap between two timestamps.
-    queue.insert(7, 70, false, first, now + 60ms);
-    queue.insert(9, 80, true, single, now + 70ms);
+    queue.insert(5, 70, false, start, now + 60ms);
+    queue.insert(7, 80, true, single, now + 70ms);
     queue.poll(now + 70ms, 1ms);
     queue.poll(now + 74ms, 1ms);
-    require(losses == 1 && holes.back() == 8 && shown.size() == 5, "tail repair still outstanding");
-    queue.insert(8, 70, true, last, now + 75ms);
+    require(!losses && holes.back() == 6 && shown.size() == 4, "tail repair still outstanding");
+    queue.insert(6, 70, true, end, now + 75ms);
     queue.poll(now + 75ms, 1ms);
-    require(losses == 1 && shown.size() == 7 && shown[5] == 70 && shown[6] == 80, "recovered tail");
+    require(!losses && shown.size() == 6 && shown[4] == 70 && shown[5] == 80, "recovered tail");
 
-    // Losing an entire frame leaves a hole before the next timestamp.
-    // Only a self-contained keyframe can resume decoding after that gap.
-    for (bool key : {false, true}) {
-        auto start = now + (key ? 300ms : 100ms);
-        unsigned id = key ? 14 : 11;
-        queue.insert(id, id, false, key ? first : binary{byte{0x7c}, byte{0x81}, byte{1}}, start);
-        queue.insert(id + 1, id, true, key ? last : binary{byte{0x7c}, byte{0x41}, byte{2}}, start);
-        for (int attempt = 0; attempt < 5; ++attempt)
-            queue.poll(start + attempt * 15ms, 10ms);
-        queue.poll(start + 89ms, 10ms);
-        require(holes.back() == id - 1 && shown.size() == 7, "hold next frame until repair expiry");
-        queue.poll(start + 90ms, 10ms);
-        require(losses == 2 && !queue.pending() && shown.size() == size_t(7 + key),
-                "retain intact keyframe after a missing frame");
-    }
+    // A picture after a missing one waits, however long the repair takes.
+    queue.insert(9, 90, true, single, now + 100ms);
+    queue.poll(now + 100ms, 10ms);
+    queue.poll(now + 1099ms, 10ms);
+    require(!stuck && queue.due() == now + 1100ms, "a repair has a second");
+    queue.poll(now + 3s, 10ms);
+    require(stuck == 1 && holes.back() == 8 && shown.size() == 6 && queue.pending() == 1, "hold the next frame");
+    queue.insert(8, 85, true, single, now + 3001ms);
+    queue.poll(now + 3001ms, 10ms);
+    require(!losses && shown.size() == 8 && shown[6] == 85 && shown[7] == 90, "a late repair still helps");
+
+    // A complete keyframe needs nothing before it. Pictures follow it as usual.
+    holes.clear();
+    queue.insert(11, 100, true, single, now + 4s);
+    queue.insert(13, 110, false, first, now + 4s);
+    queue.insert(15, 120, true, single, now + 4s);
+    queue.poll(now + 4s, 10ms);
+    require(holes == std::vector<uint16_t>{12, 14} && shown.size() == 8,
+            "request the keyframe and what may be its beginning");
+    queue.insert(14, 110, true, last, now + 4001ms);
+    queue.poll(now + 4001ms, 10ms);
+    require(!losses && shown.size() == 10 && shown[8] == 110 && shown[9] == 120 && !queue.pending() &&
+                queue.due() == Time::max(), "continue at the keyframe");
+
+    // The sender replaced the rest of a picture. No packet is missing.
+    queue.insert(16, 130, false, start, now + 5s);
+    queue.insert(17, 140, false, first, now + 5s);
+    queue.poll(now + 5s, 10ms);
+    require(queue.pending() == 2 && queue.due() == Time::max(), "nothing to repair");
+    queue.insert(18, 140, true, last, now + 5001ms);
+    queue.poll(now + 5001ms, 10ms);
+    require(!losses && holes.size() == 2 && shown.size() == 11 && shown.back() == 140 && !queue.pending(),
+            "drop the unfinished picture");
+
+    // The first of two complete keyframes keeps the pictures between them.
+    queue.insert(20, 150, false, first, now + 6s);
+    queue.insert(21, 150, true, last, now + 6s);
+    queue.insert(22, 160, true, single, now + 6s);
+    queue.insert(23, 170, false, first, now + 6s);
+    queue.insert(24, 170, true, last, now + 6s);
+    queue.poll(now + 6s, 10ms);
+    require(!losses && shown.size() == 14 && shown[11] == 150 && shown[12] == 160 && shown[13] == 170,
+            "drop no more than needed");
 }
 void slice_recovery() {
     // Drop a complete leading slice. The next NAL still has an intra type
@@ -807,13 +966,15 @@ void slice_recovery() {
                             : binary{byte{0x65}, byte{0x88}};
         auto later = first;
         later.back() = byte{7};
+        require(key_part(codec, first) == KeyPart::Start && key_part(codec, later) == KeyPart::Other &&
+                    key_part(codec, Bytes(first).first(first.size() - 1)) == KeyPart::None,
+                "slices of a keyframe");
         for (bool unmarked : {false, true}) {
             for (bool repair : {false, true}) {
                 Reorder queue(codec);
                 std::vector<uint32_t> shown;
-                unsigned losses = 0;
                 queue.nack = [](uint16_t seq) { require(seq == 0, "missing leading slice at wrap"); };
-                queue.lost = [&] { ++losses; };
+                queue.lost = [] { throw std::runtime_error("no damaged picture"); };
                 queue.output = [&](Frame frame) { shown.push_back(frame.timestamp); };
                 queue.insert(65535, 10, !unmarked, first, Time{});
                 queue.insert(1, 20, true, later, Time{});
@@ -823,17 +984,18 @@ void slice_recovery() {
                 for (int tick : {15, 30, 45, 60, 90, 130})
                     queue.poll(Time{} + std::chrono::milliseconds(tick), 10ms);
                 bool delivered = !shown.empty() && shown.back() == 20;
-                require(delivered == repair && !queue.pending(), "leading slice required after loss");
-                require((losses != 0) == (unmarked || !repair), "damaged picture triggers refresh");
+                require(delivered == repair && queue.pending() == (repair ? 0u : 1u + unmarked),
+                        "leading slice required after loss");
                 queue.insert(2, 30, false, first, Time{} + 140ms);
                 queue.insert(3, 30, true, later, Time{} + 140ms);
                 queue.poll(Time{} + 140ms, 10ms);
-                require(!shown.empty() && shown.back() == 30, "resume on complete multi-slice keyframe");
+                require(shown.back() == 30 && !queue.pending(), "resume on complete multi-slice keyframe");
             }
         }
         // Aggregated and fragmented slices carry the same header bit.
         for (bool complete : {false, true}) {
             auto &slice = complete ? first : later;
+            const auto part = complete ? KeyPart::Start : KeyPart::Other;
             binary aggregate = hevc ? binary{byte{96}, byte{1}} : binary{byte{24}};
             for (auto &unit : {slice, later}) {
                 aggregate.push_back(byte{});
@@ -842,16 +1004,27 @@ void slice_recovery() {
             }
             std::array<Bytes, 1> one{aggregate};
             auto key = assemble(codec, 42, one);
-            require(key && key->key && key->picture_start == complete, "aggregated intra slices");
+            require(key && key->key && key->picture_start == complete && key_part(codec, aggregate) == part,
+                    "aggregated intra slices");
             auto start = hevc ? binary{byte{98}, byte{1}, byte{0x93}, slice.back()}
                               : binary{byte{0x7c}, byte{0x85}, slice.back()};
-            auto end = hevc ? binary{byte{98}, byte{1}, byte{0x53}, byte{1}}
-                            : binary{byte{0x7c}, byte{0x45}, byte{1}};
+            auto end = hevc ? binary{byte{98}, byte{1}, byte{0x53}, byte{0x80}}
+                            : binary{byte{0x7c}, byte{0x45}, byte{0x80}};
             std::array<Bytes, 2> parts{start, end};
             key = assemble(codec, 42, parts);
-            require(key && key->key && key->picture_start == complete, "fragmented intra slice");
+            require(key && key->key && key->picture_start == complete && key_part(codec, start) == part &&
+                        key_part(codec, end) == KeyPart::Other, "fragmented intra slice");
         }
+        const binary delta = hevc ? binary{byte{2}, byte{1}, byte{0x80}} : binary{byte{0x41}, byte{0x80}};
+        const binary middle = hevc ? binary{byte{98}, byte{1}, byte{0x81}, byte{0x80}}
+                                   : binary{byte{0x7c}, byte{0x81}, byte{0x80}};
+        const binary parameters = hevc ? binary{byte{0x42}, byte{1}, byte{0x80}} : binary{byte{0x67}, byte{0x80}};
+        for (auto &other : {delta, middle, parameters})
+            require(key_part(codec, other) == KeyPart::None, "no part of a keyframe");
     }
+    require(key_part(VideoCodec::AV1, binary{byte{0x68}, byte{2}}) == KeyPart::Start &&
+                key_part(VideoCodec::AV1, binary{byte{0xd0}, byte{2}}) == KeyPart::None,
+            "start of an AV1 sequence");
 }
 void video_receiver() {
     const Time t{};
@@ -928,19 +1101,43 @@ void video_receiver() {
                 rtcp_content(control[0]).size() == control[0].size() &&
                 get16(control[0], 12) == 2 && get16(control[0], 14) == 65535 &&
                 get16(control[0], control[0].size() - 2) == 7, "bounded feedback for 3999 missing packets");
+
+    // A sender may have dropped a packet without saying so. After a second the
+    // receiver asks for a keyframe and still accepts the repair.
+    VideoReceiver patient(route, VideoCodec::H264, 44, arrivals, t, send, output);
+    auto pictures = [&] {
+        return std::ranges::count_if(control, [](const binary &message) { return rtcp_kind(message) == 0x81ce; });
+    };
+    patient.receive({1, 300, 10, 96, true, {}, key}, t);
+    patient.receive({3, 302, 10, 96, true, {}, delta}, t);
+    for (auto time = t; time < t + 1s; time = patient.due())
+        patient.poll(time);
+    require(shown.back() == 300 && !pictures(), "repairs have a second");
+    for (auto time = t + 1s; time < t + 2s; time += 10ms)
+        patient.poll(time);
+    require(pictures() == 2 && patient.pending() == 1, "ask for a keyframe twice a second");
+    patient.receive({2, 301, 10, 96, true, {}, delta}, t + 2s);
+    patient.poll(t + 2s);
+    require(pictures() == 2 && shown.back() == 302 && !patient.pending(), "no keyframe needed any more");
+    patient.poll(t + 3s);
+    require(pictures() == 2, "a picture cancels the request");
 }
 
-void recovery(bool suppress) {
-    int requests = 0, lost = 0, frames = 0;
-    Time t{};
+// The repair arrives after two requests, or only after a long outage.
+void recovery(bool outage) {
+    int frames = 0;
+    std::vector<int64_t> requests;
+    std::optional<int64_t> stuck;
+    Time t{}, now = t + 2ms;
     binary first{byte{0x7c}, byte{0x85}, byte{1}}, middle{byte{0x7c}, byte{0x05}, byte{2}},
         last{byte{0x7c}, byte{0x45}, byte{3}};
     Reorder r;
     r.nack = [&](uint16_t seq) {
         require(seq == 65535, "wrong NACK");
-        requests++;
+        requests.push_back((now - t) / 1ms);
     };
-    r.lost = [&] { lost++; };
+    r.lost = [] { throw std::runtime_error("nothing is given up"); };
+    r.stuck = [&] { stuck = stuck.value_or((now - t) / 1ms); };
     r.output = [&](Frame f) {
         frames++;
         require(f.key, "expected keyframe");
@@ -949,34 +1146,34 @@ void recovery(bool suppress) {
                     "reassembled payload");
     };
     r.insert(65534, 100, false, first, t);
-    r.insert(0, 100, true, last, t + 2ms);
-    r.poll(t + 2ms, 10ms);
-    r.poll(t + 16ms, 10ms);
-    require(requests == 1 && !frames, "wait for repair");
-    r.poll(t + 17ms, 10ms);
-    require(requests == 2 && !frames, "first repair lost");
-    if (suppress) {
-        for (int i = 2; i < 5; i++)
-            r.poll(t + 2ms + i * 15ms, 10ms);
-        r.poll(t + 91ms, 10ms);
-        require(requests == 5 && lost == 0, "expiry margin");
-        require(r.due() == t + 92ms, "wake at expiry without incoming traffic");
-        r.poll(t + 92ms, 10ms);
-        require(lost == 1 && !frames, "expiry");
-    }
-    r.insert(65535, 100, false, middle, t + 93ms);
-    r.poll(t + 94ms, 10ms);
-    r.insert(0, 100, true, last, t + 95ms);
-    r.poll(t + 96ms, 10ms);
-    require(frames == (suppress ? 0 : 1) && r.pending() == 0, "duplicate or late repair");
-    r.insert(1, 200, false, first, t + 100ms);
+    r.insert(0, 100, true, last, now);
+    r.poll(now, 10ms);
+    now = t + 16ms;
+    r.poll(now, 10ms);
+    require(requests.size() == 1 && !frames, "wait for repair");
+    for (; r.due() < t + (outage ? 1900ms : 30ms); r.poll(now, 10ms))
+        now = r.due();
+    require(requests == (outage ? std::vector<int64_t>{2, 17, 32, 47, 77, 137, 257, 497, 977, 1477}
+                                : std::vector<int64_t>{2, 17}),
+            "requests follow each other quickly and then back off");
+    require(outage ? stuck == 1002 : !stuck, "the repair is stuck after a second");
+    require(!frames && r.pending() == 2, "keep what arrived");
+    now += 1ms;
+    r.insert(65535, 100, false, middle, now);
+    r.poll(now, 10ms);
+    require(frames == 1 && !r.pending() && r.due() == Time::max(), "repaired keyframe");
+    r.insert(65535, 100, false, middle, now);
+    r.insert(0, 100, true, last, now + 1ms);
+    r.poll(now + 1ms, 10ms);
+    require(frames == 1 && !r.pending(), "duplicate repair");
+    r.insert(1, 200, false, first, now + 10ms);
     for (int n = 2; n < 10; n++) {
-        r.insert(n, 200, false, middle, t + 100ms + n * 10ms);
-        r.poll(t + 100ms + n * 10ms, 10ms);
+        r.insert(n, 200, false, middle, now + n * 10ms);
+        r.poll(now + n * 10ms, 10ms);
     }
-    r.insert(10, 200, true, last, t + 200ms);
-    r.poll(t + 201ms, 10ms);
-    require(frames == (suppress ? 1 : 2), "long progressing keyframe");
+    r.insert(10, 200, true, last, now + 100ms);
+    r.poll(now + 101ms, 10ms);
+    require(frames == 2, "long progressing keyframe");
 }
 } // namespace
 int main(int argc, char **argv) try {
@@ -985,7 +1182,8 @@ int main(int argc, char **argv) try {
     budget_test();
     report_test();
     pacing_test();
-    repair_budget_test();
+    replacement_test();
+    stall_test();
     late_wake_test();
     lan_start_test();
     late_rate_change_test();
@@ -999,7 +1197,7 @@ int main(int argc, char **argv) try {
     video_receiver();
     recovery(false);
     recovery(true);
-    std::cout << "Protocol, budget, TWCC, history, repair and expiry passed\n";
+    std::cout << "Protocol, budget, TWCC, history, repair and keyframe replacement passed\n";
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

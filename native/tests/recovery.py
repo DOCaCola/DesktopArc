@@ -42,13 +42,17 @@ def verify(base):
     require(shown and shown[0][7], "no usable keyframe")
     require(any(not f[7] for f in shown), "no subsequent inter frame")
     if mode == "expire":
-        require(not kept and not any(f[0] == 0 for f in received), "expired frame accepted")
-        require(len(nacks) == 5 and rows("pli"), "missing retries or keyframe request")
+        require(not kept and not any(f[0] == 0 for f in received), "incomplete frame accepted")
+        requests = rows("pli")
+        require(requests, "no keyframe request")
         if "-cpp-" in base.name:
-            notices = list(frames(base.with_suffix(".receive"), "frame_loss,"))
-            require(len(notices) == 1, "expected one decoder loss notification")
-            # The queue sees the outgoing packet after the receiver clocks the NACK.
-            require(notices[0][0] >= int(nacks[-1][0]) + 290000, "early expiry")
+            # The receiver keeps asking for the packet. After a second it also
+            # asks for a keyframe. The queue sees both a little later.
+            require(not list(frames(base.with_suffix(".receive"), "frame_loss,")), "gave up the frame")
+            require(len(nacks) > 5, "missing retries")
+            require(int(requests[0][0]) >= int(nacks[0][0]) + 990000, "early keyframe request")
+        else:
+            require(len(nacks) == 5, "missing retries")
     else:
         require(kept and shown[0][0] == 0, "missing repaired frame")
         require(shown[0][4] >= int(markers[0][0]), "display before marker")

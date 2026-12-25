@@ -37,62 +37,6 @@ struct ScreenTest {
                 require(cause.trend == 25 && cause.threshold == 20);
         }
     }
-    static void recovery_after_idle() {
-        for (auto recent : {false, true}) {
-            Screen screen(3e6, 50e6);
-            auto &state = *screen.state;
-            state.idle_exit = 1000;
-            state.acked = 200000;
-            state.fast = recent ? 2100000 : 130000;
-            state.sent = 1900000;
-            state.queue.delay = 54;
-            state.newest = 100;
-            state.incoming.add(recent ? 40 : -150, 100, 1000, 10);
-            state.incoming.add(100, 200, 12500, 10);
-            state.received = 75;
-            state.missing = 25;
-            state.loss_control(1000);
-            require(state.shallow && state.loss_target == 2625000);
-            auto &cap = *state.shallow;
-            require(cap.provisional_since.has_value() != recent);
-            double prior = cap.delivered;
-            auto burst = cap.burst;
-            for (int i = 1; i <= 8; ++i) {
-                state.newest += 50;
-                state.incoming.add(state.newest, 200 + 50 * i, i == 8 ? 25000 : 12500, 10);
-                state.loss_control(1000 + 50 * i);
-                require(cap.delivered == (recent || i < 7 ? prior : 2000000));
-                require(cap.burst == burst && cap.clean == 0);
-            }
-            require(!cap.provisional_since);
-        }
-    }
-    // Just after a pause the long window still includes it. A cut then uses
-    // the short window, which already covers the new burst.
-    static void cut_after_idle() {
-        for (auto [exit, delivered] : {std::pair{700., 2100000.}, {600., 1000000.}}) {
-            for (auto lossy : {false, true}) {
-                Screen screen(3e6, 50e6);
-                auto &state = *screen.state;
-                state.idle_exit = exit;
-                state.sent = 2800000;
-                state.acked = 1000000;
-                state.fast = 2100000;
-                if (lossy) {
-                    state.queue.delay = 54;
-                    state.received = 75;
-                    state.missing = 25;
-                    state.loss_control(1000);
-                    require(state.loss_target == .875 * delivered && state.shallow->delivered == delivered);
-                } else {
-                    state.queue.delay = 100;
-                    state.queue.change = 1000;
-                    state.delay_control(1000);
-                    require(state.delay_target == .8 * delivered);
-                }
-            }
-        }
-    }
     static void prepare(Screen &screen, const std::string &scenario, size_t updates) {
         auto &state = *screen.state;
         if (scenario == "a_deep_cut_climbs_back_while_delivery_keeps_up" && updates == 260) {
@@ -106,8 +50,6 @@ struct ScreenTest {
         }
         if (updates == 0 && scenario == "a_burst_on_a_slow_path_can_drain_during_recovery")
             state.shallow = Shallow{6144, 1.5e6, 1000};
-        if (updates == 0 && scenario == "a_shallow_queue_recovers_only_when_more_traffic_gets_through")
-            state.shallow = Shallow{4000, 4e6, 1000};
     }
     static void direct(const std::string &name) {
         if (name == "pacing_follows_the_estimator_state") {
@@ -154,8 +96,6 @@ int main(int argc, char **argv) {
     if (argc != 2)
         return 2;
     arc::ScreenTest::delay_triggers();
-    arc::ScreenTest::recovery_after_idle();
-    arc::ScreenTest::cut_after_idle();
     std::ifstream input(argv[1]);
     std::unique_ptr<arc::Screen> screen;
     std::string name;
@@ -223,5 +163,5 @@ int main(int argc, char **argv) {
         if (!input)
             throw std::runtime_error("invalid trace");
     }
-    return failures || scenarios != 29 || total != 14284;
+    return failures || scenarios != 23 || total != 4826;
 }

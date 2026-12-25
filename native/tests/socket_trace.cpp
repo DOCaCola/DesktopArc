@@ -47,9 +47,15 @@ int main(int argc, char **argv) {
     if (!packet(127, 1, pair[0]) || !packet(255, 1, pair[0]) || !packet(128 | 121, 1, pair[0]) ||
         !packet(127, 2, pair[0]))
         return 2;
-    if (mode != "missing" && !packet(255, mode == "timestamp" ? 1 : 2, mode == "failed" ? -1 : pair[0]))
+    if (mode == "replaced") {
+        arc_sim_enqueue(2, 1, 3);
+        arc_sim_enqueue(3, 1, 4);
+        if (!packet(127, 4, pair[0]) || !packet(255, 4, pair[0]))
+            return 2;
+    } else if (mode != "missing" &&
+               !packet(255, mode == "timestamp" ? 1 : 2, mode == "failed" ? -1 : pair[0]))
         return 2;
     close(pair[0]);
     close(pair[1]);
-    return bool(arc_sim_write_trace()) == (mode == "complete") ? 0 : 1;
+    return bool(arc_sim_write_trace()) == (mode == "complete" || mode == "replaced") ? 0 : 1;
 }

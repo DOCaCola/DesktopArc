@@ -66,37 +66,33 @@ binary feedback(unsigned fmt, unsigned type, uint32_t source, size_t size) {
     put32(data, 8, source);
     return data;
 }
-void History::remember(binary p) {
+void History::remember(binary p, uint64_t copy) {
     if (originals.size() == 4000)
         originals.pop_front();
-    originals.push_back({std::move(p), {}});
+    originals.push_back({std::move(p), copy, {}});
+    ++count;
 }
-History::Original *History::find(uint16_t sequence) {
+std::optional<uint64_t> History::position(uint16_t sequence) const {
     if (originals.empty())
-        return nullptr;
-    auto distance = uint16_t(get16(originals.back().packet, 2) - sequence);
-    if (distance >= originals.size())
-        return nullptr;
-    auto &original = originals[originals.size() - 1 - distance];
-    return get16(original.packet, 2) == sequence ? &original : nullptr;
-}
-std::optional<size_t> History::repair_size(uint16_t sequence, Time now, std::chrono::milliseconds rtt) {
-    auto *original = find(sequence);
-    if (!original || (original->last_repair && now - *original->last_repair < rtt))
         return {};
-    return Packet::parse(original->packet).value().payload.size();
+    const auto distance = uint16_t(get16(originals.back().packet, 2) - sequence);
+    if (distance >= 32768 || distance >= count)
+        return {};
+    return count - 1 - distance;
 }
-binary History::release(uint16_t sequence, uint32_t ssrc, unsigned pt, Time now) {
-    auto wire = prepare(sequence, ssrc, pt);
-    accepted(sequence, now);
-    return wire;
+History::Original *History::find(uint64_t position) {
+    const auto distance = count - 1 - position;
+    return distance < originals.size() ? &originals[originals.size() - 1 - distance] : nullptr;
 }
-void History::accepted(uint16_t sequence, Time now) {
-    find(sequence)->last_repair = now;
+void History::repaired(uint64_t position, uint64_t copy, Time now) {
+    auto *original = find(position);
+    original->copy = copy;
+    original->repaired = now;
     ++repair_seq;
 }
-binary History::prepare(uint16_t sequence, uint32_t ssrc, unsigned pt) {
-    const auto &p = find(sequence)->packet;
+binary History::prepare(uint64_t position, uint32_t ssrc, unsigned pt) {
+    const auto &p = find(position)->packet;
+    const auto sequence = get16(p, 2);
     auto packet = Packet::parse(p).value();
     binary out;
     out.reserve(14 + packet.payload.size() + 8); // Leave room for TWCC at release.
@@ -110,12 +106,20 @@ binary History::prepare(uint16_t sequence, uint32_t ssrc, unsigned pt) {
     out.insert(out.end(), packet.payload.begin(), packet.payload.end());
     return out;
 }
+int64_t Reorder::picture_begin(int64_t packet) const {
+    auto edge = boundaries.lower_bound(packet);
+    return edge == boundaries.begin() ? fragments.begin()->first
+                                      : fragments.upper_bound(*std::prev(edge))->first;
+}
 void Reorder::discard(int64_t through) {
     auto end = fragments.upper_bound(through);
     for (auto i = fragments.begin(); i != end; ++i)
         bytes -= i->second.data.size();
     fragments.erase(fragments.begin(), end);
     boundaries.erase(boundaries.begin(), boundaries.upper_bound(through));
+    keys.erase(keys.begin(), keys.upper_bound(through));
+    if (newest_key && *newest_key <= through)
+        newest_key.reset();
     // A gap after an unmarked tail may also contain the first slice of
     // the following timestamp. Preserve that ambiguity across the discard.
     auto remaining = holes.upper_bound(through);
@@ -154,6 +158,11 @@ void Reorder::insert(uint16_t seq, uint32_t timestamp, bool marker, Bytes data, 
     highest = std::max(highest, id);
     holes.erase(id);
     bytes += data.size();
+    if (auto part = key_part(codec, data); part != KeyPart::None) {
+        newest_key = std::max(newest_key.value_or(id), id);
+        if (part == KeyPart::Start)
+            keys.insert(id);
+    }
     auto packet = fragments.emplace_hint(fragments.end(), id,
                                          Fragment{timestamp, marker, binary(data.begin(), data.end()), now});
     // Only the two edges touching the inserted packet can change. Keeping
@@ -171,34 +180,22 @@ void Reorder::insert(uint16_t seq, uint32_t timestamp, bool marker, Bytes data, 
 }
 void Reorder::poll(Time now, std::chrono::milliseconds rtt) {
     wake = Time::max();
-    for (auto &[seq, hole] : holes) {
-        if (hole.attempts < 5 && (!hole.attempts || now - hole.last >= rtt + 5ms)) {
-            nack(uint16_t(seq));
-            hole.attempts++;
-            hole.last = now;
-        }
-        if (hole.attempts < 5)
-            wake = std::min(wake, hole.last + rtt + 5ms);
-    }
     flush(now, rtt);
+    request(now, rtt);
 }
-std::optional<Time> Reorder::following_frame(int64_t through) const {
-    // A later marker with no internal sequence gaps gives us a candidate
-    // to advance to. Time its grace period from the first packet received.
-    for (auto edge = boundaries.upper_bound(through); edge != boundaries.end(); ++edge) {
-        auto first = fragments.upper_bound(through);
-        auto last = fragments.find(*edge);
-        through = *edge;
-        if (!last->second.marker)
-            continue;
-        auto gap = holes.lower_bound(first->first);
-        if (gap != holes.end() && gap->first <= through)
-            continue;
-        return std::min_element(first, std::next(last), [](const auto &a, const auto &b) {
-            return a.second.arrival < b.second.arrival;
-        })->second.arrival;
+bool Reorder::skip_to_keyframe() {
+    for (auto key : keys) {
+        const auto end = boundaries.lower_bound(key);
+        if (end == boundaries.end())
+            return false;
+        const auto begin = picture_begin(key);
+        const auto gap = holes.lower_bound(begin);
+        if (fragments.at(*end).marker && (gap == holes.end() || gap->first > *end)) {
+            discard(begin - 1);
+            return true;
+        }
     }
-    return {};
+    return false;
 }
 void Reorder::flush(Time now, std::chrono::milliseconds rtt) {
     while (!fragments.empty()) {
@@ -208,40 +205,15 @@ void Reorder::flush(Time now, std::chrono::milliseconds rtt) {
             discard(end->first);
             continue;
         }
-        auto after = std::next(end);
-        // Until another timestamp arrives there is no evidence that the
-        // last train of an unmarked frame has finished. The queue's packet
-        // and byte bounds still apply during a stall.
-        if (!end->second.marker && after == fragments.end())
-            return;
-        // A missing tail may be in the gap before the next timestamp.
-        auto through = end->second.marker ? end->first : after->first - 1;
-        bool missing = !holes.empty() && holes.begin()->first <= through;
-        for (auto i = holes.begin(); i != holes.end() && i->first <= through; ++i)
-            if (i->second.attempts < 5)
+        // A picture waits for its missing packets until a later keyframe is
+        // complete. The sender leaves a picture without its end when it
+        // replaces the rest with a keyframe.
+        if (!end->second.marker || (!holes.empty() && holes.begin()->first <= end->first)) {
+            if (!skip_to_keyframe())
                 return;
-            else if (now - i->second.last < 3 * rtt) {
-                wake = std::min(wake, i->second.last + 3 * rtt);
-                return;
-            }
-        if (!end->second.marker && !missing) {
-            auto candidate = following_frame(end->first);
-            if (!candidate)
-                return;
-            if (now - *candidate < 3 * rtt) {
-                wake = std::min(wake, *candidate + 3 * rtt);
-                return;
-            }
-        }
-        // Distinguish an expired gap *before* this timestamp from loss
-        // inside it. A complete keyframe can recover the stream immediately.
-        auto within = holes.lower_bound(first->first);
-        if (!end->second.marker || (within != holes.end() && within->first <= end->first)) {
-            closed_timestamp = first->second.timestamp;
-            discard(through);
-            lost();
             continue;
         }
+        auto after = std::next(end);
         std::vector<Bytes> payloads;
         payloads.reserve(size_t(end->first - first->first + 1));
         for (auto i = first; i != after; ++i)
@@ -251,13 +223,50 @@ void Reorder::flush(Time now, std::chrono::milliseconds rtt) {
             wake = std::min(wake, end->second.arrival + 3 * rtt);
             return;
         }
-        bool interrupted = missing || missing_prefix;
+        const bool interrupted = missing_prefix;
         closed_timestamp = first->second.timestamp;
         discard(end->first);
         if (result && (!interrupted || (result->key && result->picture_start)))
             output(std::move(*result));
         else
             lost();
+    }
+}
+std::chrono::milliseconds Reorder::Missing::pause(std::chrono::milliseconds rtt) const {
+    const auto quick = rtt + 5ms;
+    if (attempts <= 3)
+        return quick;
+    return std::max(quick, std::min(quick * (1 << std::min(attempts - 3, 7u)), 500ms));
+}
+void Reorder::request(Time now, std::chrono::milliseconds rtt) {
+    auto hole = holes.begin();
+    if (newest_key) {
+        // Nothing before the newest keyframe is needed any more. The gap
+        // right before the part that arrived may hold its beginning.
+        auto begin = picture_begin(*newest_key);
+        for (hole = holes.lower_bound(begin); hole != holes.begin() && std::prev(hole)->first == begin - 1;
+             --hole)
+            --begin;
+    }
+    // A sender keeps its packets for a limited time, and it may not say when it
+    // has lost one. Most stalls of a radio end within a second. On a usable path
+    // a repair needs a few round trips at most.
+    if (hole != holes.end() && hole->second.attempts) {
+        const auto limit = hole->second.first + std::max<std::chrono::milliseconds>(1s, 8 * (rtt + 5ms));
+        if (now >= limit)
+            stuck();
+        else
+            wake = std::min(wake, limit);
+    }
+    for (; hole != holes.end(); ++hole) {
+        auto &[position, missing] = *hole;
+        if (!missing.attempts || now - missing.last >= missing.pause(rtt)) {
+            nack(uint16_t(position));
+            if (!missing.attempts++)
+                missing.first = now;
+            missing.last = now;
+        }
+        wake = std::min(wake, missing.last + missing.pause(rtt));
     }
 }
 } // namespace arc::rtp

@@ -23,7 +23,11 @@ SUITES = {"primary": PROFILES, "extended": EXTENDED, "burst": {"burst-loss": (20
           "files": {"file-busy": (20, 20)}}
 HIGHER = {"shown_fps", "useful_mbps", "file_mbps"}
 METRICS = ("shown_fps", "useful_mbps", "interval_p99_ms", "mean_age_ms", "age_p95_ms", "frozen_ms")
+# These need the log of every frame.
+LOGGED = {"useful_mbps", "interval_p99_ms", "frozen_ms"}
 PHASES = ("scroll", "video")
+# Index, name and start in seconds. Each lasts 12 seconds.
+MOTION = ((1, "scroll", 8), (3, "video", 26))
 POLICY = "match-or-exceed"
 
 
@@ -48,14 +52,19 @@ def socket_samples(sender, phases):
         raise ValueError("invalid standard scene")
     expected = [i for i, phase in enumerate(phases) for _ in range(phase["frames_sent"])]
     samples = {phase: defaultdict(list) for phase in PHASES}
-    count = 0
+    keyframes = set()
+    count = finished = 0
     last_tick = -1
     previous = 0
-    end = False
+    end = replaced = False
     for line in sender.read_text().splitlines():
+        if "frame_tx," in line:
+            seq, _, _, _, key = line.split("frame_tx,")[1].split(",")
+            if key in ("true", "1"):
+                keyframes.add(int(seq))
         if line.startswith("socket_end,"):
             _, sent, completed, invalid = line.split(",")
-            if end or int(sent) != count or int(completed) != count or int(invalid):
+            if end or int(sent) != count or int(completed) != finished or int(invalid) or replaced:
                 raise ValueError("failed socket write")
             end = True
         if not line.startswith("socket_frame,"):
@@ -64,11 +73,20 @@ def socket_samples(sender, phases):
         tick = (stamp + 750) // 1500
         if (end or count >= len(expected) or seq != count or phase != expected[count] or
                 not boundaries[phase] <= tick < boundaries[phase+1] or tick <= last_tick or
-                abs(stamp - tick*1500) > 1 or not 0 < queued <= first <= last or previous > first):
+                abs(stamp - tick*1500) > 1 or not 0 < queued or
+                (first or last) and not max(queued, previous) <= first or last and last < first):
             raise ValueError("invalid frame socket timestamps")
         count += 1
-        previous = last
         last_tick = tick
+        # Only a keyframe may replace frames that still wait.
+        if not last:
+            replaced = True
+            continue
+        if replaced and seq not in keyframes:
+            raise ValueError("dropped frame without a keyframe")
+        replaced = False
+        finished += 1
+        previous = last
         if phase in (1, 3):
             values = samples[PHASES[phase // 2]]
             values["first_write"].append((first - queued) / 1e6)
@@ -109,12 +127,11 @@ def competition_metrics(sender, receiver, phases):
     if len(client["input"]) != 800 or len(host["host"]) != 800:
         raise ValueError("incomplete input stream")
     samples = socket_samples(sender, phases)
-    windows = (("scroll", 8), ("video", 26))
     for index, ((seq, sent), (seen, arrived)) in enumerate(zip(client["input"], host["host"]), 1):
         due = start + 1_000_000 + (index - 1) * 50_000
         if seq != index or seq != seen or not due <= sent <= arrived or sent >= start + 42_000_000:
             raise ValueError("invalid input timing or ordering")
-        for phase, second in windows:
+        for _, phase, second in MOTION:
             if second * 1e6 <= due - start < (second + 12) * 1e6:
                 samples[phase]["input"].append((arrived - sent) / 1000)
                 samples[phase]["scheduled_input"].append((arrived - due) / 1000)
@@ -125,11 +142,11 @@ def competition_metrics(sender, receiver, phases):
         if sent != probe or sent != echo or not sent <= reply <= at:
             raise ValueError("unmatched control reply")
         due = 1_000_000 + (seq - 1) * 50_000
-        for phase, second in windows:
+        for _, phase, second in MOTION:
             if second * 1e6 <= due < (second + 12) * 1e6:
                 samples[phase]["control"].append((at - sent) / 1000)
     values = {}
-    for phase, second in windows:
+    for _, phase, second in MOTION:
         chunks = sum(second * 1e6 <= at - start < (second + 12) * 1e6 for _, at in client["chunk"])
         if not chunks:
             raise ValueError("no file delivery during motion")
@@ -222,6 +239,25 @@ def read_eligible(log):
     return sizes
 
 
+def picture_waits(sender, receiver):
+    """Sorted waits for the next picture in milliseconds, per motion phase.
+
+    A phase starts and ends with a wait. The reports of older simulators leave both out, so a picture that
+    stays frozen until the end of a phase looks perfect there.
+    """
+    origin = next(int(line.split("frame_tx,")[1].split(",")[2])
+                  for line in sender.read_text().splitlines() if "frame_tx," in line)
+    shown = defaultdict(list)
+    for _, phase, _, received, _, _, _ in eligible_frames(receiver):
+        shown[phase].append(received)
+    waits = {}
+    for index, name, second in MOTION:
+        first, end = origin + second * 1_000_000, origin + (second + 12) * 1_000_000
+        times = [first, *sorted(at for at in shown[index] if at < end), end]
+        waits[name] = sorted((later - at) / 1000 for at, later in zip(times, times[1:]))
+    return waits
+
+
 def radio_active(log):
     if not log.is_file():
         return False
@@ -270,7 +306,6 @@ def sustained_download(log):
 def summarize(folder, key, runs, floor):
     counts = defaultdict(list)
     values = {a: defaultdict(list) for a in PHASES}
-    spans = {name: {} for name in PHASES}
     rtts = []
     hashes = {}
     receiver_hashes = {}
@@ -305,7 +340,9 @@ def summarize(folder, key, runs, floor):
             continue
         receiver_hashes[receiver.name] = hashlib.sha256(receiver.read_bytes()).hexdigest()
         sizes = read_eligible(receiver)
-        if not sizes:
+        if sizes:
+            waits = picture_waits(path.with_suffix(".send.log"), receiver)
+        else:
             counts["no_frame_log"].append(seed)
         if key == "file-busy":
             try:
@@ -330,18 +367,11 @@ def summarize(folder, key, runs, floor):
             except (FileNotFoundError, ValueError):
                 counts["invalid_burst_evidence"].append(seed)
                 continue
-        for index, name in [(1, "scroll"), (3, "video")]:
+        for index, name, _ in MOTION:
             p = report["phases"][index]
             if p["activity"] != name or p["seconds"] != 12:
                 raise ValueError("unexpected motion phase " + str(path))
-            # Stock gives no display timestamps. Recover the first-to-last
-            # span from mean gap. Late arrivals can push it past 12 seconds.
-            # Uncovered duration is diagnostic only, never scored as a freeze.
-            n = p["frames_shown"]
-            span = (n - 1) * p["interval_ms"]["mean"] if n >= 2 else 0
-            spans[name][seed] = dict(shown_span_ms=span, uncovered_ms=max(0, 12000 - span),
-                                     frozen_ms=p["frozen_ms"])
-            if not n:
+            if not p["frames_shown"]:
                 counts["empty_" + name].append(seed)
                 continue
             dst = values[name]
@@ -349,18 +379,16 @@ def summarize(folder, key, runs, floor):
                 if len(sizes[index]) != p["frames_shown"]:
                     raise ValueError("eligible frame count " + str(path))
                 dst["useful_mbps"].append(sum(sizes[index].values()) * 8 / 1e6 / p["seconds"])
+                gaps = waits[name]
+                dst["interval_p99_ms"].append(gaps[math.floor((len(gaps) - 1) * .99 + .5)])
+                dst["frozen_ms"].append(sum(gap for gap in gaps if gap >= 180))
             dst["shown_fps"].append(p["shown_fps"])
-            if p["frames_shown"] >= 2:
-                dst["interval_p99_ms"].append(p["interval_ms"]["p99"])
-            else:
-                counts["no_interval_" + name].append(seed)
             dst["mean_age_ms"].append(p["screen_age_ms"]["mean"])
             dst["age_p95_ms"].append(p["screen_age_ms"]["p95"])
-            dst["frozen_ms"].append(p["frozen_ms"])
     return dict(expected=runs, reports=len(hashes), issues=dict(counts), median_rtt_ms=distribution(rtts),
                 phases={name: {metric: distribution(samples) for metric, samples in metrics.items()}
                         for name, metrics in values.items()}, hashes=hashes,
-                receiver_hashes=receiver_hashes, phase_diagnostics=spans, evidence_hashes=evidence)
+                receiver_hashes=receiver_hashes, evidence_hashes=evidence)
 
 
 def measure(folder, profiles=PROFILES):
@@ -372,8 +400,8 @@ def complete(info, expected):
 
 
 def limits(reference, payload_reference=None, profiles=PROFILES):
-    # Use the stock series for every observable. A separately instrumented
-    # run provides eligible bytes and recovery times when stock lacks frame logs.
+    # Use the stock series for every observable. A separately instrumented run provides
+    # eligible bytes, waits and recovery times when stock lacks frame logs.
     if (reference.keys() != profiles.keys() or
             (payload_reference is not None and payload_reference.keys() != profiles.keys())):
         raise ValueError("reference does not match the selected suite")
@@ -389,7 +417,7 @@ def limits(reference, payload_reference=None, profiles=PROFILES):
         for phase in PHASES:
             result[key][phase] = {}
             for metric in metrics(key):
-                source = payload if metric == "useful_mbps" or metric.startswith("recovery_") else stock
+                source = payload if metric in LOGGED or metric.startswith("recovery_") else stock
                 info = source["phases"][phase].get(metric)
                 if not complete(info, expected):
                     raise ValueError(f"incomplete reference for {key} {phase} {metric}")
@@ -429,7 +457,7 @@ if __name__ == "__main__":
     opt.add_argument("--plan", action="store_true", help="print profile, seed count and minimum RTT in ms")
     opt.add_argument("--freeze", type=Path, help="write the exact reference means once")
     opt.add_argument("--compare", type=Path, help="exit 1 for any regression, failed run or missing result")
-    cli.add_argument("--payload-reference", type=Path, help="instrumented folder for eligible bytes and burst recovery")
+    cli.add_argument("--payload-reference", type=Path, help="instrumented folder for eligible bytes, waits and burst recovery")
     args = cli.parse_args()
     if args.payload_reference and not args.freeze:
         cli.error("--payload-reference requires --freeze")

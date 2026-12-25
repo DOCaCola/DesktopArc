@@ -49,7 +49,9 @@ void Screen::State::grow(double now, double dt, double wan) {
     if (shallow && shallow->delivered > 0) {
         if (now - shallow->loaded > 5000)
             shallow->delivered = max(shallow->delivered, 2e6);
-        next = min(next, shallow->delivered * (.90 + .10 * shallow->clean / 1000));
+        // A longer queue has to drain, so it leaves less room than a short one.
+        const double share = (q < 20 ? 1. : .90) + .10 * shallow->clean / 1000;
+        next = min(next, shallow->delivered * share);
     }
     delay_target = bound(next);
     last_update = now;
@@ -78,7 +80,8 @@ void Screen::State::delay_control(double now) {
         grow(now, dt, wan);
         return;
     }
-    const bool high_queue = !semi && signal && q > 95;
+    // A queue that already drains needs no lower rate.
+    const bool high_queue = !semi && signal && q > 95 && drained <= 20;
     const bool trend_over = trend.usage == Usage::Over;
     bool over = !still && (high_queue || severe);
     if (!trend_over && !over) {
@@ -104,7 +107,7 @@ void Screen::State::delay_control(double now) {
     overused = true;
     ramp = -infinity;
     bool high = !semi && signal && q > 75;
-    double ref = acked > 0 ? delivered(now) : delay_target;
+    double ref = path > 0 ? path : delay_target;
     if (fast > 0 && fast < ref) {
         if (severe)
             ref = fast;
@@ -130,17 +133,10 @@ void Screen::State::delay_control(double now) {
     cut = last_update = now;
 }
 void Screen::State::loss_control(double now) {
-    // At the first motion burst both rate estimates can still describe
-    // the preceding idle period. Keep the immediate cut and burst limit.
-    // Replace a provisional delivery sample once, from a full post-cut
-    // window on the receiver clock, without granting any recovery credit.
-    if (shallow && shallow->provisional_since && newest - *shallow->provisional_since >= 350) {
-        shallow->provisional_since.reset();
-        if (incoming.measured(newest, 350)) {
-            auto sample = incoming.rate(newest, 350, true);
-            if (sample > 0)
-                shallow->delivered = sample;
-        }
+    // The first cut of a motion can come before anything is known about the path.
+    if (shallow && shallow->unknown && path > 0) {
+        shallow->delivered = path;
+        shallow->unknown = false;
     }
     loss_start = min(loss_start, now);
     auto elapsed = now - loss_start;
@@ -174,16 +170,14 @@ void Screen::State::loss_control(double now) {
         if (now - loss_cut < 350 || now - cut < 250)
             return;
         bool filled = sent >= .9 * target;
-        double through = delivered(now);
-        double base = (q > 100 || filled) && through > 0 && through < target ? through : target;
+        double base = (q > 60 || filled) && path > 0 && path < target ? path : target;
         loss_target = bound(base * max(.72, 1. - .5 * ratio));
         delay_target = min(delay_target, loss_target);
         overused = true;
         if (q < 100) {
             auto burst = pacing().burst_bytes;
-            shallow = Shallow{max(burst / 2., 2400.), filled || now - idle_exit < 350 ? through : 0, now};
-            if (now - idle_exit < 350 && !incoming.measured(newest, 120))
-                shallow->provisional_since = newest;
+            shallow = Shallow{max(burst / 2., 2400.), filled || now - idle_exit < 350 ? path : 0, now};
+            shallow->unknown = path <= 0;
         }
         rate = Rate::Decrease;
         ++cuts.loss;
@@ -198,16 +192,15 @@ void Screen::State::combine(double now) {
     double q = queue.delay;
     if (!idle() && !quiet(now) && overused && queue.changing(now) && (q > 130 || gap()) &&
         !foreign.explains(q)) {
-        double ref = acked > 0 ? delivered(now) : combined;
+        double ref = path > 0 ? path : combined;
         if (fast > 0 && fast < ref && sent >= 2.5e6 && fast < .38 * sent)
             ref = fast;
         combined = min(combined, max(bound(ref * (q > 150 ? .35 : .55)), bound(.55 * delay_target)));
     }
     auto before = target;
     target = bound(combined);
-    if (target < .66 * before && acked > 0) {
-        auto through = delivered(now);
-        deep_rate = now - deep_at <= 5000 ? max(through, deep_rate) : through;
+    if (target < .66 * before && path > 0) {
+        deep_rate = now - deep_at <= 5000 ? max(path, deep_rate) : path;
         deep_at = now;
     }
 }
@@ -238,12 +231,24 @@ VideoProgress Screen::progress() const {
     auto &s = *state;
     return {s.target, s.sent_bytes, s.delivered_bytes, s.cuts.loss + s.cuts.delay};
 }
+double Screen::least_round_trip() const {
+    auto rtt = min(state->min_rtt, state->prior_rtt);
+    return rtt < infinity ? rtt : 0;
+}
 double Screen::loss_rate() const {
     return state->loss;
 }
 void Screen::sent(size_t bytes, double now) {
     auto &s = *state;
     s.sent_bytes += bytes;
+    if (now - s.newest_send >= 150) {
+        s.before = s.newest_send;
+        s.motion = infinity;
+        s.path = s.fast = 0;
+        if (s.shallow)
+            s.shallow->unknown = false;
+    }
+    s.newest_send = now;
     if (s.outgoing.add(now, now, bytes, 20)) {
         auto bps = s.outgoing.rate(now, 350, false);
         if (bps > 0)
@@ -272,6 +277,7 @@ void Screen::round_trip(double rtt, double now) {
 void Screen::update(std::span<const Delivery> records, double now) {
     auto &s = *state;
     std::optional<double> newest_delay;
+    double longest = -infinity;
     double latest_send = -infinity;
     auto previous = s.highest;
     for (auto &d : records) {
@@ -284,6 +290,8 @@ void Screen::update(std::span<const Delivery> records, double now) {
         }
         double arrival = *d.arrival_ms, delay = arrival - d.sent_ms;
         s.delivered_bytes += d.bytes;
+        if (d.sent_ms > s.before)
+            s.motion = min(s.motion, arrival);
         s.incoming.add(arrival, d.sent_ms, d.bytes, 10);
         if (s.queue.start != -infinity) {
             double queued = max(0., delay - s.queue.base());
@@ -294,6 +302,8 @@ void Screen::update(std::span<const Delivery> records, double now) {
             s.held = arrival - s.wake < min(queued, 20.) ? min(s.held, queued) : 0;
         }
         newest_delay = delay - s.held;
+        longest = max(longest, delay);
+        s.drained = longest - delay;
         s.newest = max(s.newest, arrival);
         s.received++;
         latest_send = max(latest_send, d.sent_ms);
@@ -302,11 +312,17 @@ void Screen::update(std::span<const Delivery> records, double now) {
     if (newest_delay) {
         s.queue.update(*newest_delay, now);
         s.latest_send = latest_send;
-        double slow = s.incoming.rate(s.newest, 350, true), fast = s.incoming.rate(s.newest, 120, true);
+        double slow = s.incoming.rate(s.newest, 350, true);
         if (slow > 0)
             s.acked = smooth(s.acked, slow);
-        if (fast > 0)
-            s.fast = fast;
+        if (s.motion < infinity) {
+            double path = s.incoming.rate(s.newest, 350, true, s.motion),
+                   fast = s.incoming.rate(s.newest, 120, true, s.motion);
+            if (path > 0)
+                s.path = smooth(s.path, path);
+            if (fast > 0)
+                s.fast = fast;
+        }
     }
     if (s.queue.start != -infinity && s.acked > 0)
         s.foreign.update(s.queue.delay, s.sent, s.acked, s.loss, now);

@@ -194,6 +194,8 @@ void run(std::string mode) {
     wait_for([&] { return track->isOpen() && std::atomic_load(receiver.get())->isOpen(); });
     Pacer pacer;
     pacer.add(81234, 81235, 121);
+    // Large enough that repairs never cost more.
+    pacer.keyframe(81234, std::array{binary(1 << 20)});
     if (mode.starts_with("kernel-")) {
         const unsigned packets = mode == "kernel-small" ? 400 : total;
         std::cout << "connected" << std::endl;
@@ -472,17 +474,35 @@ void run(std::string mode) {
         auto repaired = send();
         check(repaired && !repaired->original && !repaired->dropped && pacer.empty());
         check(pacer.feedback_log.next_sequence() == 4 && pacer.repair_totals().retransmitted == 2216);
-        inject(Pressure::Mode::Permanent);
+
+        // A keyframe replaces the pictures that wait. Only the packet that the
+        // socket has refused still goes out first.
+        inject(Pressure::Mode::Block);
         enqueue(3);
+        enqueue(4);
+        check(!send() && pacer.keyframe(81234, std::array{binary(1120)}) == 1108);
+        enqueue(5);
+        inject(Pressure::Mode::Pass);
+        auto older = send(), key = send();
+        check(older && older->timestamp == 3 * 1500 && key && key->timestamp == 5 * 1500 && pacer.empty());
+        put16(repair, 12, 3);
+        check(!pacer.nack(repair, Clock::now(), 100ms) && pacer.empty());
+        put16(repair, 12, 4);
+        check(!pacer.nack(repair, Clock::now(), 100ms) && !pacer.empty());
+        auto restored = send();
+        check(restored && restored->repaired == 4 && restored->timestamp == 5 * 1500 && pacer.empty());
+        check(pacer.feedback_log.next_sequence() == 7);
+        inject(Pressure::Mode::Permanent);
+        enqueue(6);
         try {
             send();
             check(false);
         } catch (const std::length_error &) {}
-        check(pacer.empty() && pacer.feedback_log.next_sequence() == 4);
+        check(pacer.empty() && pacer.feedback_log.next_sequence() == 7);
         inject(Pressure::Mode::Pass);
-        enqueue(4);
+        enqueue(7);
         auto next = send();
-        check(next && next->original && pacer.empty() && pacer.feedback_log.next_sequence() == 5);
+        check(next && next->original && pacer.empty() && pacer.feedback_log.next_sequence() == 8);
         Pacer fixture;
         fixture.add(81234, 81235, 121);
         auto make = [&](unsigned seq) {
@@ -497,7 +517,7 @@ void run(std::string mode) {
             return rtc::PendingRtp(std::move(item.value().second));
         };
         inject(Pressure::Mode::Block);
-        auto stale = make(5);
+        auto stale = make(8);
         check(track->trySendRtp(stale) == rtc::RtpWrite::Blocked);
         track->setDescription(track->description());
         bool changed = false;
@@ -508,11 +528,11 @@ void run(std::string mode) {
         }
         check(changed && pressure.attempts == 1);
         inject(Pressure::Mode::Block);
-        enqueue(6);
+        enqueue(9);
         check(!send() && pressure.attempts == 1);
-        check(pacer.due() == Time::max() && pacer.feedback_log.next_sequence() == 5);
+        check(pacer.due() == Time::max() && pacer.feedback_log.next_sequence() == 8);
         inject(Pressure::Mode::Block);
-        auto pending = make(7);
+        auto pending = make(10);
         check(track->trySendRtp(pending) == rtc::RtpWrite::Blocked && pressure.attempts == 1);
         track->close();
         bool rejected = false;

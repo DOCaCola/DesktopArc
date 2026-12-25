@@ -86,7 +86,13 @@ class FrameTrace {
     std::ostream &output;
     std::vector<std::variant<Sent, Received, Cut, Loss, Repair>> events;
     std::vector<Path> paths;
-    size_t transmitting = 0;
+    // A scene uses strictly increasing video timestamps with no wrap.
+    Path &path(uint32_t timestamp) {
+        auto found = std::ranges::lower_bound(paths, timestamp, {}, &Path::timestamp);
+        if (found == paths.end() || found->timestamp != timestamp)
+            throw std::logic_error("packet outside recorded frames");
+        return *found;
+    }
     template <class Event> void append(Event event) {
         if (live)
             event.write(output);
@@ -104,28 +110,25 @@ class FrameTrace {
         paths.push_back({id, stamp, timestamp, start, queued});
         append(Sent{id, phase, stamp, frame.bytes, backlog, kbps, frame.key, repairs});
     }
-    // Original packets leave in frame order. Repairs are never counted
-    // as the start or end of the original train.
-    void sending(Time due, Time attempted = Clock::now()) {
-        auto &path = paths.at(transmitting);
-        if (path.first == Time{}) {
-            path.due = std::max(path.queued, due);
-            path.first = attempted;
+    // Repairs are never counted as the start or end of the original train.
+    // A frame that a keyframe replaced has no end, and perhaps no start.
+    void sending(uint32_t timestamp, Time due, Time attempted = Clock::now()) {
+        auto &frame = path(timestamp);
+        if (frame.first == Time{}) {
+            frame.due = std::max(frame.queued, due);
+            frame.first = attempted;
         }
     }
-    void sent(Time accepted = Clock::now()) {
-        auto &path = paths.at(transmitting++);
-        path.last = accepted;
+    void sent(uint32_t timestamp, Time accepted = Clock::now()) {
+        auto &frame = path(timestamp);
+        frame.last = accepted;
         if (live)
-            path.write(output);
+            frame.write(output);
     }
-    // A scene uses strictly increasing video timestamps with no wrap. A
-    // repair may be released long after another frame has started.
+    // A repair may be released long after another frame has started.
     void repair(uint32_t timestamp, uint16_t original, Time released) {
-        auto path = std::ranges::lower_bound(paths, timestamp, {}, &Path::timestamp);
-        if (path == paths.end() || path->timestamp != timestamp)
-            throw std::logic_error("repair outside recorded frames");
-        append(Repair{path->id, original, path->micros(released)});
+        const auto &frame = path(timestamp);
+        append(Repair{frame.id, original, frame.micros(released)});
     }
     void received(uint64_t id, unsigned phase, int64_t stamp, int64_t received, size_t bytes, bool shown,
                   bool key) {

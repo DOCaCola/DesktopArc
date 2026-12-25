@@ -220,6 +220,11 @@ class SendBudget {
         if (credit < -pause_threshold())
             paused = true;
     }
+    // Bytes that were spent and then dropped before they were sent.
+    void refund(size_t bytes, Clock::time_point now) {
+        refill(now);
+        credit = std::min(credit + bytes, rate * 0.1);
+    }
     bool poll(Clock::time_point now) {
         refill(now);
         if (credit >= 0)
@@ -254,6 +259,7 @@ class Capture {
     unsigned target() const { return display_target(session_target(settings, estimate), audio, displays); }
     unsigned desired() const { return desired_kbps(settings); }
     void spend(size_t bytes, Clock::time_point now) { budget.spend(bytes, now); }
+    void refund(size_t bytes, Clock::time_point now) { budget.refund(bytes, now); }
     void set_blocked(bool blocked, Clock::time_point now) { budget.set_blocked(blocked, now); }
     bool paused(Clock::time_point now) { return budget.poll(now); }
     auto resume_at() const { return budget.resume_at(); }

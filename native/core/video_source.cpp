@@ -58,27 +58,35 @@ VideoSource::VideoSource(Pacer &pacer, VideoRoute route, VideoCodec codec, const
             rtc::AV1RtpPacketizer::Packetization::TemporalUnit, config, video_payload_limit);
     pacer.add(route.primary, route.rtx->ssrc, route.rtx->pt);
 }
-void VideoSource::enqueue(binary data, uint32_t timestamp, Time *packetized) {
+std::vector<binary> VideoSource::packetize(binary data, uint32_t timestamp) {
     if (codec != VideoCodec::AV1) {
         auto packets = packetize_annex_b(codec, data, config->ssrc, config->payloadType,
                                          config->sequenceNumber, timestamp, pacer.available_packets());
-        if (packetized)
-            *packetized = Clock::now();
         config->sequenceNumber = uint16_t(config->sequenceNumber + packets.size());
-        for (auto &packet : packets)
-            pacer.enqueue(std::move(packet));
-        return;
+        return packets;
     }
     config->timestamp = timestamp;
-    rtc::message_vector packets{rtc::make_message(std::move(data))};
-    av1->outgoing(packets, [](auto) {});
+    rtc::message_vector messages{rtc::make_message(std::move(data))};
+    av1->outgoing(messages, [](auto) {});
+    if (messages.empty())
+        throw std::invalid_argument("empty video frame");
+    if (messages.size() > pacer.available_packets())
+        throw std::length_error("frame exceeds available pacer capacity");
+    std::vector<binary> packets;
+    packets.reserve(messages.size());
+    for (auto &message : messages)
+        packets.push_back(std::move(*message));
+    return packets;
+}
+size_t VideoSource::enqueue(binary data, uint32_t timestamp, bool key, Time *packetized) {
+    if (!key && pacer.replacing(config->ssrc))
+        return data.size();
+    auto packets = packetize(std::move(data), timestamp);
     if (packetized)
         *packetized = Clock::now();
-    if (packets.empty())
-        throw std::invalid_argument("empty video frame");
-    if (packets.size() > pacer.available_packets())
-        throw std::length_error("frame exceeds available pacer capacity");
+    const auto dropped = key ? pacer.keyframe(config->ssrc, packets) : 0;
     for (auto &packet : packets)
-        pacer.enqueue(std::move(*packet));
+        pacer.enqueue(std::move(packet));
+    return dropped;
 }
 } // namespace arc::rtp

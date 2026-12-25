@@ -162,6 +162,39 @@ bool av1(Frame &frame, std::span<const Bytes> packets) {
     return open.empty() && !frame.data.empty();
 }
 } // namespace
+KeyPart key_part(VideoCodec codec, Bytes payload) {
+    if (codec == VideoCodec::AV1)
+        return unsigned(payload.front()) & 8 ? KeyPart::Start : KeyPart::None;
+    const bool hevc = codec == VideoCodec::HEVC;
+    const size_t header = hevc ? 2 : 1;
+    auto slice = [&](unsigned type, Bytes body) {
+        if (hevc ? type < 16 || type > 21 : type != 5)
+            return KeyPart::None;
+        return !body.empty() && (unsigned(body.front()) & 128) ? KeyPart::Start : KeyPart::Other;
+    };
+    auto unit = [&](Bytes data) {
+        return data.size() <= header ? KeyPart::None
+                                     : slice(hevc ? (unsigned(data[0]) >> 1) & 63 : unsigned(data[0]) & 31,
+                                             data.subspan(header));
+    };
+    if (payload.size() <= header)
+        return KeyPart::None;
+    const auto type = hevc ? (unsigned(payload[0]) >> 1) & 63 : unsigned(payload[0]) & 31;
+    if (type == (hevc ? 49 : 28)) {
+        const auto bits = unsigned(payload[header]);
+        const auto part = slice(bits & (hevc ? 63 : 31), payload.subspan(header + 1));
+        return part == KeyPart::Start && !(bits & 128) ? KeyPart::Other : part;
+    }
+    if (type != (hevc ? 48 : 24))
+        return unit(payload);
+    auto part = KeyPart::None;
+    for (payload = payload.subspan(header); payload.size() > 2;) {
+        const size_t size = std::min(size_t(get16(payload, 0)), payload.size() - 2);
+        part = std::max(part, unit(payload.subspan(2, size)));
+        payload = payload.subspan(2 + size);
+    }
+    return part;
+}
 std::optional<Frame> assemble(VideoCodec codec, uint32_t timestamp, std::span<const Bytes> packets) {
     Frame frame{timestamp, false, {}};
     if (codec == VideoCodec::AV1 ? av1(frame, packets) : nals(frame, packets, codec == VideoCodec::HEVC))
