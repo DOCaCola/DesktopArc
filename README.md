@@ -1,17 +1,38 @@
 # DesktopArc
 
-DesktopArc is a low-latency remote desktop product for reaching your own computers. Hosts run Windows or macOS, and clients are native apps for macOS and Windows.
+DesktopArc is a low-latency remote desktop for reaching your own computers. It brings the screen and sound of a Windows PC to a native Mac app and sends back keyboard, mouse, microphone and game controller input. A session also shares the clipboard and transfers files.
 
-The project is in the design phase. The [design documents](design/README.md) cover scope, streaming, virtual displays, architecture, connectivity, security, the roadmap, the macOS host, languages and licensing.
+Computers connect directly where the network allows it and through a relay otherwise. A broker that you can host yourself makes your computers reachable from other networks without port forwarding.
+
+## Status
+
+DesktopArc is in development and has no release yet. The Mac app and the broker build from this repository. The Windows host is not complete yet. A Windows client and a macOS host are planned.
 
 ## Code
 
-The Phase 1 host backend for Windows is written in Rust and builds with `cargo build --workspace` on Windows. It has not run on a host with a client yet. The [worklist](worklist/README.md) tracks each crate.
+The shared core, the broker and the host are written in C++20. The Mac app uses Swift on top of the same core.
 
 | Path | Contents |
 | --- | --- |
-| `crates/core` | Platform-independent crates for the protocol, device identity, key mapping, clipboard, sound, statistics, local discovery, WebRTC transport, and session logic |
-| `crates/windows` | The `arc-host` service, the `arc-agent` session agent, and the Windows crates for IPC, VDD and display topology, capture, encoding, and input |
+| [`native/core`](native/core) | Protocol, sign-in, WebRTC transport, bandwidth control, clipboard, file transfer and local discovery |
+| [`native/client`](native/client) | Client library with its C and Swift interfaces |
+| [`native/broker`](native/broker) | Accounts, device enrollment and connection setup between networks |
+| [`native/console`](native/console), [`native/user`](native/user) | Host components for sound, microphone and file access |
+| [`native/linksim`](native/linksim) | Network simulator for performance tests |
+| [`apps/macos-client`](apps/macos-client) | Mac app |
+| [`design`](design/README.md) | Design documents |
+
+## Build
+
+The [Mac app instructions](apps/macos-client/README.md) list the requirements and the build steps for macOS 15 or later.
+
+On Linux, this command builds the core, the broker and the network simulator in Docker and runs their tests.
+
+```sh
+bash native/tools/linux.sh release
+```
+
+The [native code guide](native/README.md) covers the broker, the simulator and the Windows components.
 
 ## License
 
