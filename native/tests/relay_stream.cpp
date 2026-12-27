@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "turn.hpp"
 #include <array>
+#include <openssl/x509_vfy.h>
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
@@ -37,6 +38,9 @@ int main(int argc, char **argv) try {
     while (std::chrono::steady_clock::now() < until) {
         auto n = stream->receive(buffer.data(), buffer.size());
         if (n < 0) {
+            if (mode == "untrusted" &&
+                stats->certificate_error != X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY)
+                throw std::runtime_error("expected an untrusted issuer");
             if (failure && stats->failed && stats->written == 0 && stats->dropped == 2)
                 return 0;
             throw std::runtime_error("unexpected TURN stream failure");

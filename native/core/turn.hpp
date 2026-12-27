@@ -6,6 +6,7 @@ namespace arc {
 struct StreamStats {
     std::atomic_uint64_t enqueued{}, written{}, received{}, dropped{}, max_delay_us{};
     std::atomic_bool failed{};
+    std::atomic_long certificate_error{};
 };
 struct IceAddress {
     std::string host;

@@ -27,6 +27,12 @@ def serve(conn, port, mode, context):
     if mode in ("tls", "untrusted"):
         try:
             conn = context.wrap_socket(conn, server_side=True)
+        except ConnectionResetError as error:
+            # Winsock can reset the socket before Python reads the TLS alert.
+            # The client must still report the specific issuer error.
+            if mode != "untrusted" or getattr(error, "winerror", None) != 10054:
+                raise
+            return
         except ssl.SSLError as error:
             if mode != "untrusted" or error.reason != "TLSV1_ALERT_UNKNOWN_CA":
                 raise

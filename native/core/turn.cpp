@@ -70,6 +70,8 @@ class Stream final : public rtc::TurnStream {
 
     int fail() noexcept {
         if (state != State::Failed) {
+            if (state == State::Handshake && session)
+                stats->certificate_error = SSL_get_verify_result(session.get());
             state = State::Failed;
             stats->failed = true;
             stats->dropped += queue.size();
