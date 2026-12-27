@@ -1,0 +1,297 @@
+--- a/deps/libjuice/src/agent.c
++++ b/deps/libjuice/src/agent.c
+@@ -518,6 +518,38 @@
+ 	return 0;
+ }
+ 
++// A check can identify the remote endpoint before signaling names it.
++// Keep the candidate in place: every local route has its own check state,
++// outstanding transactions, nomination and consent deadline.
++static int add_signaled_candidate(juice_agent_t *agent, ice_candidate_t *candidate) {
++	ice_description_t *remote = &agent->remote;
++	for (int i = 0; i < remote->candidates_count; ++i) {
++		ice_candidate_t *known = remote->candidates + i;
++		if (known->component != candidate->component || known->transport != candidate->transport ||
++		    !addr_record_is_equal(&known->resolved, &candidate->resolved, true))
++			continue;
++
++		// Signaling supersedes a peer-reflexive priority, even if lower.
++		// Among signaled duplicates keep the higher priority (RFC 8445 6.1.2.4).
++		if (known->type != ICE_CANDIDATE_TYPE_PEER_REFLEXIVE &&
++		    known->priority >= candidate->priority)
++			return 0;
++
++		*known = *candidate;
++		for (int j = 0; j < agent->candidate_pairs_count; ++j) {
++			ice_candidate_pair_t *pair = agent->candidate_pairs + j;
++			if (pair->remote == known)
++				ice_update_candidate_pair(pair, agent->mode == AGENT_MODE_CONTROLLING);
++		}
++		agent_update_ordered_pairs(agent);
++		return 0;
++	}
++
++	if (ice_add_candidate(candidate, remote))
++		return -1;
++	return agent_add_candidate_pairs_for_remote(agent, remote->candidates + remote->candidates_count - 1);
++}
++
+ int agent_set_remote_description(juice_agent_t *agent, const char *sdp) {
+ 	conn_lock(agent);
+ 	JLOG_VERBOSE("Setting remote SDP description: %s", sdp);
+@@ -577,13 +609,8 @@
+ 	}
+ 	JLOG_DEBUG("Adding %d candidates from remote description", (int)remote.candidates_count);
+ 	for (int i = 0; i < remote.candidates_count; ++i) {
+-		if (ice_add_candidate(remote.candidates + i, &agent->remote)) {
+-			JLOG_WARN("Failed to add candidate from remote description");
+-			continue;
+-		}
+-		ice_candidate_t *remote = agent->remote.candidates + agent->remote.candidates_count - 1;
+-		if (agent_add_candidate_pairs_for_remote(agent, remote))
+-			JLOG_WARN("Failed to add candidate pair");
++		if (add_signaled_candidate(agent, remote.candidates + i))
++			JLOG_WARN("Failed to add remote candidate or its pairs");
+ 	}
+ 
+ 	conn_unlock(agent);
+@@ -612,14 +639,8 @@
+ 		conn_unlock(agent);
+ 		return JUICE_ERR_INVALID;
+ 	}
+-	if (ice_add_candidate(&candidate, &agent->remote)) {
+-		JLOG_ERROR("Failed to add candidate to remote description");
+-		conn_unlock(agent);
+-		return JUICE_ERR_FAILED;
+-	}
+-	ice_candidate_t *remote = agent->remote.candidates + agent->remote.candidates_count - 1;
+-	if (agent_add_candidate_pairs_for_remote(agent, remote)) {
+-		JLOG_WARN("Failed to add candidate pair");
++	if (add_signaled_candidate(agent, &candidate)) {
++		JLOG_ERROR("Failed to add remote candidate or its pairs");
+ 		conn_unlock(agent);
+ 		return JUICE_ERR_FAILED;
+ 	}
+@@ -978,10 +999,44 @@
+ #else
+ 	return entry->pair && entry->pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED &&
+ 	       (entry->pair == agent->selected_pair ||
++	        entry->state == AGENT_STUN_ENTRY_STATE_PENDING ||
+ 	        entry->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE);
+ #endif
+ }
+ 
++// The application keeps transport logs private. Log numeric routes, never SDP
++// or credentials. A generic check may not have a mapped local address yet.
++static void log_route(const ice_candidate_pair_t *pair, const char *event) {
++	if (!JLOG_INFO_ENABLED)
++		return;
++	char local[ADDR_MAX_STRING_LEN] = "unmapped";
++	char remote[ADDR_MAX_STRING_LEN];
++	if (pair->local)
++		addr_record_to_string(&pair->local->resolved, local, sizeof(local));
++	addr_record_to_string(&pair->remote->resolved, remote, sizeof(remote));
++	bool relay = (pair->local && pair->local->type == ICE_CANDIDATE_TYPE_RELAYED) ||
++	             pair->remote->type == ICE_CANDIDATE_TYPE_RELAYED;
++	JLOG_INFO("ICE %s: %s %s -> %s", event, relay ? "relay" : "direct", local, remote);
++}
++
++// Nominate the best validated path without waiting for unanswered checks.
++// Our peers support upgrading a nomination to a strictly better pair.
++// This differs from the single nomination rule in RFC 8445 section 8.1.1.
++static void nominate(juice_agent_t *agent, ice_candidate_pair_t *pair) {
++	if (pair->nomination_requested)
++		return;
++	for (int i = 0; i < agent->entries_count; ++i) {
++		agent_stun_entry_t *entry = agent->entries + i;
++		if (entry->pair == pair) {
++			pair->nomination_requested = true;
++			entry->state = AGENT_STUN_ENTRY_STATE_PENDING;
++			entry->transaction_id_expired = true;
++			agent_arm_transmission(agent, entry, 0);
++			return;
++		}
++	}
++}
++
+ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 	JLOG_VERBOSE("Bookkeeping...");
+ 
+@@ -1082,7 +1137,7 @@
+ 
+ 			default:
+ 				if (entry->pair) {
+-					JLOG_DEBUG("Candidate pair check failed");
++					log_route(entry->pair, entry->retransmissions < 0 ? "check timed out" : "check send failed");
+ 					entry->pair->state = ICE_CANDIDATE_PAIR_STATE_FAILED;
+ 				}
+ 				break;
+@@ -1153,46 +1208,20 @@
+ 
+ 	int pending_count = 0;
+ 	ice_candidate_pair_t *nominated_pair = NULL;
+-	ice_candidate_pair_t *selected_pair = NULL;
++	ice_candidate_pair_t *best = NULL;
+ 	for (int i = 0; i < agent->candidate_pairs_count; ++i) {
+ 		ice_candidate_pair_t *pair = agent->ordered_pairs[i];
+-		if (pair->nominated) {
+-			// RFC 8445 8.1.1. Nominating Pairs:
+-			// If more than one candidate pair is nominated by the controlling agent, and if the
+-			// controlled agent accepts multiple nominations requests, the agents MUST produce the
+-			// selected pairs and use the pairs with the highest priority.
+-			if (!nominated_pair) {
+-				nominated_pair = pair;
+-				selected_pair = pair;
+-			}
+-		} else if (pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED) {
+-			if (!selected_pair)
+-				selected_pair = pair;
+-		} else if (pair->state == ICE_CANDIDATE_PAIR_STATE_PENDING) {
+-			if (agent->mode == AGENT_MODE_CONTROLLING && selected_pair) {
+-				// A higher-priority pair will be used, we can stop checking.
+-				// Entries will be synchronized after the current loop.
+-				JLOG_VERBOSE("Cancelling check for lower-priority pair");
++		if (pair->nominated && !nominated_pair)
++			nominated_pair = pair;
++		if (pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED && !best)
++			best = pair;
++		if (pair->state == ICE_CANDIDATE_PAIR_STATE_PENDING) {
++			// Pairs are in descending priority order. Only lower choices can stop.
++			if (agent->mode == AGENT_MODE_CONTROLLING && best)
+ 				pair->state = ICE_CANDIDATE_PAIR_STATE_FROZEN;
+-			} else {
++			else
+ 				++pending_count;
+-			}
+-		}
+-	}
+-
+-	if (agent->mode == AGENT_MODE_CONTROLLING && nominated_pair) {
+-		// RFC 8445 8.1.1. Nominating Pairs:
+-		// Once the controlling agent has successfully nominated a candidate pair, the agent MUST
+-		// NOT nominate another pair for same component of the data stream within the ICE session.
+-		for (int i = 0; i < agent->candidate_pairs_count; ++i) {
+-			ice_candidate_pair_t *pair = agent->ordered_pairs[i];
+-			if (pair != nominated_pair && pair->state == ICE_CANDIDATE_PAIR_STATE_PENDING) {
+-				// Entries will be synchronized after the current loop.
+-				JLOG_VERBOSE("Cancelling check for non-nominated pair");
+-				pair->state = ICE_CANDIDATE_PAIR_STATE_FROZEN;
+-			}
+ 		}
+-		pending_count = 0;
+ 	}
+ 
+ 	// Cancel entries of frozen pairs
+@@ -1214,16 +1243,24 @@
+ 		return 0;
+ 	}
+ 
++	// Keep using the confirmed route until its replacement is confirmed too.
++	ice_candidate_pair_t *selected_pair = nominated_pair ? nominated_pair : best;
+ 	if (selected_pair) {
++		if (agent->mode == AGENT_MODE_CONTROLLING && best &&
++		    (!nominated_pair || best->priority > nominated_pair->priority))
++			nominate(agent, best);
++
+ 		// Change selected entry if this is a new selected pair
+ 		if (agent->selected_pair != selected_pair) {
+ 			JLOG_DEBUG(selected_pair->nominated ? "New selected and nominated pair"
+ 			                                    : "New selected pair");
+ 			agent->selected_pair = selected_pair;
+-
+-			// Start nomination timer if controlling
+-			if (agent->mode == AGENT_MODE_CONTROLLING)
+-				agent->nomination_timestamp = now + NOMINATION_TIMEOUT;
++			log_route(selected_pair, "selected");
++			for (int i = 0; i < agent->candidate_pairs_count; ++i) {
++				ice_candidate_pair_t *other = agent->ordered_pairs[i];
++				if (other->state == ICE_CANDIDATE_PAIR_STATE_PENDING)
++					log_route(other, "still checking");
++			}
+ 
+ 			for (int i = 0; i < agent->entries_count; ++i) {
+ 				agent_stun_entry_t *entry = agent->entries + i;
+@@ -1279,28 +1316,6 @@
+ 		} else {
+ 			// Connected
+ 			agent_change_state(agent, JUICE_STATE_CONNECTED);
+-
+-			if (agent->mode == AGENT_MODE_CONTROLLING && !selected_pair->nomination_requested) {
+-				if (pending_count == 0 ||
+-				    (agent->nomination_timestamp && now >= agent->nomination_timestamp)) {
+-					// Nominate selected
+-					JLOG_DEBUG("Requesting pair nomination (controlling)");
+-					selected_pair->nomination_requested = true;
+-					for (int i = 0; i < agent->entries_count; ++i) {
+-						agent_stun_entry_t *entry = agent->entries + i;
+-						if (entry->pair && entry->pair == selected_pair) {
+-							entry->state =
+-							    AGENT_STUN_ENTRY_STATE_PENDING;      // we don't want keepalives
+-							entry->transaction_id_expired = true;    // this is a new request
+-							agent_arm_transmission(agent, entry, 0); // transmit now
+-							break;
+-						}
+-					}
+-				} else if (agent->nomination_timestamp &&
+-				           *next_timestamp > agent->nomination_timestamp) {
+-					*next_timestamp = agent->nomination_timestamp;
+-				}
+-			}
+ 		}
+ 
+ 	} else if (pending_count == 0 && agent->pac_timestamp) {
+@@ -2605,10 +2620,10 @@
+ 		}
+ 	}
+ 
+-	// There is only one component, therefore we can unfreeze if no pair is nominated
++	// A trickled candidate can improve an already nominated route.
+ 	if (*agent->remote.ice_ufrag != '\0' &&
+-	    (!agent->selected_pair || !agent->selected_pair->nominated)) {
+-		JLOG_VERBOSE("Unfreezing the new candidate pair");
++	    (!agent->selected_pair || !agent->selected_pair->nominated ||
++	     pos->priority > agent->selected_pair->priority)) {
+ 		agent_unfreeze_candidate_pair(agent, pos);
+ 	}
+ 
+--- a/deps/libjuice/src/agent.h
++++ b/deps/libjuice/src/agent.h
+@@ -53,9 +53,6 @@
+ #define MIN_CONSENT_CHECK_PERIOD 4000 // msecs
+ #define MAX_CONSENT_CHECK_PERIOD 6000 // msecs
+ 
+-// Nomination timeout for the controlling agent to settle for the selected pair
+-#define NOMINATION_TIMEOUT 2000
+-
+ // TURN refresh period
+ #define TURN_LIFETIME 600000                        // msecs (10 min)
+ #define TURN_REFRESH_PERIOD (TURN_LIFETIME - 60000) // msecs (lifetime - 1 min)
+@@ -157,7 +154,6 @@
+ 
+ 	uint64_t ice_tiebreaker;
+ 	timestamp_t pac_timestamp; // Patiently Awaiting Connectivity timer
+-	timestamp_t nomination_timestamp;
+ 	bool gathering_done;
+ 
+ 	conn_registry_t *registry;
+--- a/src/peerconnection.cpp
++++ b/src/peerconnection.cpp
+@@ -24,6 +24,7 @@
+ #include "impl/dtlssrtptransport.hpp"
+ #endif
+ 
++#include <algorithm>
+ #include <iomanip>
+ #include <set>
+ #include <thread>
+@@ -266,6 +267,10 @@
+ 	impl()->changeSignalingState(newSignalingState);
+ 	signalingLock.unlock();
+ 
++	// Install the whole SDP batch in priority order. The ICE transport
++	// schedules individual checks as soon as candidates are added.
++	std::stable_sort(remoteCandidates.begin(), remoteCandidates.end(),
++	                 [](const Candidate &a, const Candidate &b) { return a.priority() > b.priority(); });
+ 	for (const auto &candidate : remoteCandidates)
+ 		addRemoteCandidate(candidate);
+ 
