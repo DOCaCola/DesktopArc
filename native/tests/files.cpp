@@ -155,7 +155,11 @@ void transfer() {
     p.submit(true, std::move(events));
     p.submit(true, p.tx.send({another}));
     require(p.wire.size() == 1, "only front offered");
+    require(p.tx.active() && !p.rx.active(), "outgoing file");
+    p.step();
+    require(p.rx.active(), "incoming file");
     p.flush();
+    require(!p.tx.active() && !p.rx.active(), "both transfers finished");
     require(p.count<Finished>() == 4 && p.count<Failed>() == 0 && p.max_bytes == window, "queue and window");
     auto output = folder / "Album (2)";
     require(read(output / "a.txt") == bytes && read(output / "a_b") == "second" &&

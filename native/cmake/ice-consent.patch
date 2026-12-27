@@ -1,0 +1,190 @@
+--- a/deps/libjuice/src/agent.h
++++ b/deps/libjuice/src/agent.h
+@@ -106,6 +106,13 @@
+ 	int auth_retries; // 401s with an unchanged nonce received after that
+ } agent_turn_state_t;
+ 
++// One outstanding transaction per minimum check interval (RFC 7675).
++#define CONSENT_SLOTS ((CONSENT_TIMEOUT + MIN_CONSENT_CHECK_PERIOD - 1) / MIN_CONSENT_CHECK_PERIOD)
++typedef struct consent_request {
++	uint8_t id[STUN_TRANSACTION_ID_SIZE];
++	timestamp_t expires;
++} consent_request_t;
++
+ typedef struct agent_stun_entry {
+ 	agent_stun_entry_type_t type;
+ 	agent_stun_entry_state_t state;
+@@ -114,6 +121,8 @@
+ 	addr_record_t record;
+ 	addr_record_t relayed;
+ 	uint8_t transaction_id[STUN_TRANSACTION_ID_SIZE];
++	consent_request_t consent[CONSENT_SLOTS];
++	unsigned int next_consent;
+ 	timestamp_t next_transmission;
+ 	timediff_t retransmission_timeout;
+ 	int retransmissions;
+--- a/deps/libjuice/src/agent.c
++++ b/deps/libjuice/src/agent.c
+@@ -967,6 +967,21 @@
+ 	return -1;
+ }
+ 
++// A successful pair can carry application traffic before nomination.
++// The nomination transaction has its own retry schedule. It must not
++// postpone consent expiry on the path that is actually in use.
++static bool consent_required(const juice_agent_t *agent, const agent_stun_entry_t *entry) {
++#if defined(JUICE_DISABLE_CONSENT_FRESHNESS) && JUICE_DISABLE_CONSENT_FRESHNESS
++	(void)agent;
++	(void)entry;
++	return false;
++#else
++	return entry->pair && entry->pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED &&
++	       (entry->pair == agent->selected_pair ||
++	        entry->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE);
++#endif
++}
++
+ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 	JLOG_VERBOSE("Bookkeeping...");
+ 
+@@ -978,6 +993,17 @@
+ 
+ 	for (int i = 0; i < agent->entries_count; ++i) {
+ 		agent_stun_entry_t *entry = agent->entries + i;
++
++		if (consent_required(agent, entry) && entry->pair->consent_expiry <= now) {
++			JLOG_INFO("STUN entry %d: Consent expired for candidate pair", i);
++			memset(entry->consent, 0, sizeof(entry->consent));
++			entry->pair->state = ICE_CANDIDATE_PAIR_STATE_FAILED;
++			entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
++			entry->next_transmission = 0;
++			if (entry->pair == agent->selected_pair)
++				return agent_conn_fail(agent);
++			continue;
++		}
+ 
+ 		if (entry->state == AGENT_STUN_ENTRY_STATE_PENDING) { // STUN transmission or retransmission
+ 			if (entry->next_transmission > now)
+@@ -1064,19 +1090,6 @@
+ 		}
+ 		// STUN keepalives
+ 		else if (entry->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE) {
+-#if defined(JUICE_DISABLE_CONSENT_FRESHNESS) && JUICE_DISABLE_CONSENT_FRESHNESS
+-			// No expiration
+-#else
+-			// Consent freshness expiration
+-			if (entry->pair && entry->pair->consent_expiry <= now) {
+-				JLOG_INFO("STUN entry %d: Consent expired for candidate pair", i);
+-				entry->pair->state = ICE_CANDIDATE_PAIR_STATE_FAILED;
+-				entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
+-				entry->next_transmission = 0;
+-				continue;
+-			}
+-#endif
+-
+ 			if (entry->next_transmission > now)
+ 				continue;
+ 
+@@ -1114,6 +1127,12 @@
+ 				// STUN Binding Indications) are not sent on candidate pairs where consent requests
+ 				// are sent, in accordance with Section 20.2.3 of [RFC5245].
+ 				ret = agent_send_stun_binding(agent, entry, STUN_CLASS_REQUEST, 0, NULL, NULL);
++				if (ret >= 0) {
++					consent_request_t *request = &entry->consent[entry->next_consent];
++					memcpy(request->id, entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
++					request->expires = now + CONSENT_TIMEOUT;
++					entry->next_consent = (entry->next_consent + 1) % CONSENT_SLOTS;
++				}
+ #endif
+ 				break;
+ 			}
+@@ -1302,13 +1321,8 @@
+ 		if (entry->next_transmission && *next_timestamp > entry->next_transmission)
+ 			*next_timestamp = entry->next_transmission;
+ 
+-#if defined(JUICE_DISABLE_CONSENT_FRESHNESS) && JUICE_DISABLE_CONSENT_FRESHNESS
+-		// No expiration
+-#else
+-		if (entry->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE && entry->pair &&
+-		    *next_timestamp > entry->pair->consent_expiry)
+-			*next_timestamp = selected_pair->consent_expiry;
+-#endif
++		if (consent_required(agent, entry) && *next_timestamp > entry->pair->consent_expiry)
++			*next_timestamp = entry->pair->consent_expiry;
+ 	}
+ 
+ 	return 0;
+@@ -1433,6 +1447,25 @@
+ 	if (STUN_IS_RESPONSE(msg->msg_class)) {
+ 		JLOG_VERBOSE("STUN message is a response, looking for transaction ID");
+ 		entry = agent_find_entry_from_transaction_id(agent, msg->transaction_id);
++		if (!entry && msg->msg_method == STUN_METHOD_BINDING && msg->has_integrity) {
++			// A later check can overtake a valid response. Match once on the same path,
++			// only while both the request and consent itself are still live.
++			agent_stun_entry_t *peer = agent_find_entry_from_record(agent, src, relayed);
++			timestamp_t now = current_timestamp();
++			if (peer && peer->type == AGENT_STUN_ENTRY_TYPE_CHECK &&
++			    peer->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE &&
++			    peer->pair->consent_expiry > now) {
++				for (int i = 0; i < CONSENT_SLOTS; ++i) {
++					consent_request_t *request = &peer->consent[i];
++					if (request->expires > now &&
++					    !memcmp(request->id, msg->transaction_id, STUN_TRANSACTION_ID_SIZE)) {
++						request->expires = 0;
++						entry = peer;
++						break;
++					}
++				}
++			}
++		}
+ 		if (!entry) {
+ 			JLOG_DEBUG("No STUN entry matching transaction ID, ignoring");
+ 			return -1;
+@@ -1594,6 +1627,10 @@
+ 
+ 		if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER)
+ 			JLOG_INFO("STUN server binding successful");
++
++		// Input can run before the due timer in the same poll cycle.
++		if (consent_required(agent, entry) && entry->pair->consent_expiry <= current_timestamp())
++			return -1;
+ 
+ 		if (entry->state != AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE) {
+ 			entry->state = AGENT_STUN_ENTRY_STATE_SUCCEEDED;
+@@ -2758,6 +2795,9 @@
+                                                          const uint8_t *transaction_id) {
+ 	for (int i = 0; i < agent->entries_count; ++i) {
+ 		agent_stun_entry_t *entry = agent->entries + i;
++		if (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK &&
++		    (entry->state != AGENT_STUN_ENTRY_STATE_PENDING || entry->transaction_id_expired))
++			continue;
+ 		if (memcmp(transaction_id, entry->transaction_id, STUN_TRANSACTION_ID_SIZE) == 0) {
+ 			JLOG_VERBOSE("STUN entry %d matching incoming transaction ID", i);
+ 			return entry;
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_timer.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_timer.c
+@@ -94,6 +94,12 @@
+ {
+ 	KASSERT(stcb != NULL, ("stcb is NULL"));
+ 	SCTP_TCB_LOCK_ASSERT(stcb);
++
++	/* In this transport an established AF_CONN association runs over a
++	 * single ICE path. Consent expiry closes it. Keep T3, retransmission
++	 * and congestion control running until then. */
++	if ((inp->sctp_flags & SCTP_PCB_FLAGS_BOUND_CONN) && SCTP_GET_STATE(stcb) == SCTP_STATE_OPEN)
++		return (0);
+ 
+ 	if (net != NULL) {
+ 		net->error_count++;
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_output.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_output.c
+@@ -10266,7 +10266,8 @@
+ 			            chk->rec.data.tsn, chk->snd_count, chk->sent);
+ 			continue;
+ 		}
+-		if ((SCTP_BASE_SYSCTL(sctp_max_retran_chunk)) &&
++		if (!((inp->sctp_flags & SCTP_PCB_FLAGS_BOUND_CONN) && SCTP_GET_STATE(stcb) == SCTP_STATE_OPEN) &&
++		    (SCTP_BASE_SYSCTL(sctp_max_retran_chunk)) &&
+ 		    (chk->snd_count >= SCTP_BASE_SYSCTL(sctp_max_retran_chunk))) {
+ 			struct mbuf *op_err;
+ 			char msg[SCTP_DIAG_INFO_LEN];

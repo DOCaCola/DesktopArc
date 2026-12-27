@@ -84,5 +84,6 @@ class Transfers {
     // Pull at most one chunk or entry terminator when the channel has room.
     // An empty batch means idle or waiting for the peer's acceptance or ACK.
     Events produce();
+    bool active() const;
 };
 } // namespace arc::files

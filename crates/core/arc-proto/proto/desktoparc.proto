@@ -406,6 +406,9 @@ message FrameTimes {
 
 message ClockProbe {
   uint64 client_send_us = 1;
+  // The last reply, by the host's clock and by the client's
+  uint64 host_send_us = 2;
+  uint64 client_receive_us = 3;
 }
 
 message ClockReply {

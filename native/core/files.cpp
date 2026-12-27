@@ -366,6 +366,9 @@ Transfers::~Transfers() = default;
 void Transfers::policy(Policy policy) {
     state->policy = std::move(policy);
 }
+bool Transfers::active() const {
+    return state->incoming || !state->outgoing.empty();
+}
 Events Transfers::produce() {
     return state->produce();
 }

@@ -1,0 +1,661 @@
+--- a/deps/usrsctp/usrsctplib/netinet/sctp.h
++++ b/deps/usrsctp/usrsctplib/netinet/sctp.h
+@@ -135,6 +135,7 @@
+ #define SCTP_PKTDROP_SUPPORTED          0x00000031
+ #define SCTP_MAX_CWND                   0x00000032
+ #define SCTP_ACCEPT_ZERO_CHECKSUM       0x00000033
++#define SCTP_WINDOW                     0x00000034
+ 
+ /*
+  * read-only options
+@@ -149,6 +150,8 @@
+ #define SCTP_TIMEOUTS                   0x00000106
+ #define SCTP_PR_STREAM_STATUS           0x00000107
+ #define SCTP_PR_ASSOC_STATUS            0x00000108
++#define SCTP_PROGRESS_PEEK              0x0000010a /* ro, retains the RTT sample */
++#define SCTP_PROGRESS                   0x00000109 /* ro */
+ 
+ /*
+  * user socket options: BSD implementation specific
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_cc_functions.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_cc_functions.c
+@@ -66,6 +66,9 @@
+ static void
+ sctp_enforce_cwnd_limit(struct sctp_association *assoc, struct sctp_nets *net)
+ {
++	if ((assoc->fixed_window > 0) && (net->cwnd > assoc->fixed_window)) {
++		net->cwnd = assoc->fixed_window;
++	}
+ 	if ((assoc->max_cwnd > 0) &&
+ 	    (net->cwnd > assoc->max_cwnd) &&
+ 	    (net->cwnd > (net->mtu - sizeof(struct sctphdr)))) {
+@@ -198,6 +201,10 @@
+ 						net->ssthresh = 2 * net->mtu;
+ 					}
+ 				}
++				if (asoc->fixed_window > 0) {
++					/* The window of the application fits on average. A burst did not. */
++					net->ssthresh = max(net->cwnd / 10 * 17 / 2, 2 * net->mtu);
++				}
+ 				net->cwnd = net->ssthresh;
+ 				sctp_enforce_cwnd_limit(asoc, net);
+ #if defined(__FreeBSD__) && !defined(__Userspace__)
+@@ -212,6 +219,7 @@
+ 				lchk = TAILQ_FIRST(&asoc->send_queue);
+ 
+ 				net->partial_bytes_acked = 0;
++				asoc->losses++;
+ 				/* Turn on fast recovery window */
+ 				asoc->fast_retran_loss_recovery = 1;
+ 				if (lchk == NULL) {
+@@ -829,6 +837,27 @@
+ 			}
+ 		}
+ #endif
++		asoc->acked_bytes += net->net_ack;
++		/* Do not accumulate growth credits from draining the pipe.
++		 * Loss and retransmission timers still update the real cwnd. */
++		if (asoc->probe_window) {
++			continue;
++		}
++		if (net->flight_size + net->net_ack >= net->cwnd) {
++			asoc->refill_window = 0;
++		}
++		if (asoc->fixed_window > 0) {
++			if (!asoc->fast_retran_loss_recovery || will_exit) {
++				/* After a loss the window returns in several round trips. */
++				net->cwnd += (net->cwnd < net->ssthresh) ? net->net_ack :
++				             net->net_ack / 32 + (uint32_t)((uint64_t)net->mtu * net->net_ack / net->cwnd);
++			}
++			if (net->cwnd >= asoc->fixed_window) {
++				net->cwnd = asoc->fixed_window;
++				net->ssthresh = UINT32_MAX;
++			}
++			continue;
++		}
+ 		/* if nothing was acked on this destination skip it */
+ 		if (net->net_ack == 0) {
+ 			if (SCTP_BASE_SYSCTL(sctp_logging_level) & SCTP_CWND_LOGGING_ENABLE) {
+@@ -1162,6 +1191,9 @@
+ 	} else {
+ 		net->ssthresh = max(net->cwnd / 2, 4 * net->mtu);
+ 	}
++	if (stcb->asoc.fixed_window > 0) {
++		net->ssthresh = UINT32_MAX;
++	}
+ 	net->cwnd = net->mtu;
+ 	net->partial_bytes_acked = 0;
+ #if defined(__FreeBSD__) && !defined(__Userspace__)
+@@ -1362,8 +1394,8 @@
+ 	if (net->ssthresh < net->cwnd)
+ 		net->ssthresh = net->cwnd;
+ 	if (burst_limit) {
++		/* The burst limit can also reduce a fixed window. */
+ 		net->cwnd = (net->flight_size + (burst_limit * net->mtu));
+-		sctp_enforce_cwnd_limit(&stcb->asoc, net);
+ #if defined(__FreeBSD__) && !defined(__Userspace__)
+ 		SDT_PROBE5(sctp, cwnd, net, bl,
+ 		           stcb->asoc.my_vtag,
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_output.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_output.c
+@@ -8272,6 +8272,43 @@
+ 	return (to_move);
+ }
+ 
++/* Bulk data has a priority below normal, see SctpTransport::setPriority(). */
++static bool
++sctp_is_urgent(struct sctp_association *asoc, struct sctp_stream_out *strq)
++{
++	return ((asoc->stream_scheduling_module == SCTP_SS_PRIORITY) &&
++	        (strq->ss_params.ss.prio.priority <= UINT16_MAX - 256));
++}
++
++/*
++ * Messages of normal or higher priority do not wait for the congestion window
++ * while few of them are in flight. They are too small to fill a path.
++ */
++static uint32_t
++sctp_admission(const struct sctp_association *asoc, const struct sctp_nets *net)
++{
++	return asoc->probe_window ? min(asoc->probe_window, net->cwnd) : net->cwnd;
++}
++
++static bool
++sctp_passes_window(struct sctp_association *asoc)
++{
++	struct sctp_stream_out *strq;
++	struct sctp_tmit_chunk *chk;
++	uint32_t in_flight = 0;
++
++	strq = TAILQ_FIRST(&asoc->ss_data.out.wheel);
++	if ((strq == NULL) || !sctp_is_urgent(asoc, strq)) {
++		return (false);
++	}
++	TAILQ_FOREACH(chk, &asoc->sent_queue, sctp_next) {
++		if (sctp_is_urgent(asoc, &asoc->strmout[chk->rec.data.sid])) {
++			in_flight += chk->book_size;
++		}
++	}
++	return (in_flight < 4 * asoc->smallest_mtu);
++}
++
+ static void
+ sctp_fill_outqueue(struct sctp_tcb *stcb, struct sctp_nets *net,
+                    uint32_t frag_point, int eeor_mode, int *quit_now,
+@@ -8281,6 +8318,7 @@
+ 	struct sctp_stream_out *strq;
+ 	uint32_t space_left, moved, total_moved;
+ 	int bail, giveup;
++	bool full;
+ 
+ 	SCTP_TCB_LOCK_ASSERT(stcb);
+ 	asoc = &stcb->asoc;
+@@ -8311,10 +8349,11 @@
+ 
+ 	/* must make even word boundary */
+ 	space_left &= 0xfffffffc;
++	full = net->flight_size >= sctp_admission(asoc, net);
+ 	strq = stcb->asoc.ss_functions.sctp_ss_select_stream(stcb, net, asoc);
+ 	giveup = 0;
+ 	bail = 0;
+-	while ((space_left > 0) && (strq != NULL)) {
++	while ((space_left > 0) && (strq != NULL) && (!full || sctp_is_urgent(asoc, strq))) {
+ 		moved = sctp_move_to_outqueue(stcb, net, strq, space_left,
+ 		                              frag_point, &giveup, eeor_mode,
+ 		                              &bail, so_locked);
+@@ -8436,7 +8475,7 @@
+ 	/* JRS 5/14/07 - Add flag for whether a heartbeat is sent to
+ 	   the destination. */
+ 	int quit_now = 0;
+-	bool use_zero_crc;
++	bool use_zero_crc, passes;
+ 
+ #if defined(__APPLE__) && !defined(__Userspace__)
+ 	if (so_locked) {
+@@ -8448,6 +8487,7 @@
+ 	*num_out = 0;
+ 	*reason_code = 0;
+ 	auth_keyid = stcb->asoc.authinfo.active_keyid;
++	passes = sctp_passes_window(asoc);
+ 	if ((asoc->state & SCTP_STATE_SHUTDOWN_PENDING) ||
+ 	    (SCTP_GET_STATE(stcb) == SCTP_STATE_SHUTDOWN_RECEIVED) ||
+ 	    (sctp_is_feature_on(inp, SCTP_PCB_FLAGS_EXPLICIT_EOR))) {
+@@ -8552,7 +8592,7 @@
+ 			    (net->flight_size == 0)) {
+ 				(*stcb->asoc.cc_functions.sctp_cwnd_new_transmission_begins)(stcb, net);
+ 			}
+-			if (net->flight_size >= net->cwnd) {
++			if ((net->flight_size >= sctp_admission(asoc, net)) && !passes) {
+ 				/* skip this network, no room - can't fill */
+ 				if (SCTP_BASE_SYSCTL(sctp_logging_level) & SCTP_CWND_LOGGING_ENABLE) {
+ 					sctp_log_cwnd(stcb, net, 3,
+@@ -8618,7 +8658,7 @@
+ 		tsns_sent = 0xa;
+ 		if (TAILQ_EMPTY(&asoc->control_send_queue) &&
+ 		    TAILQ_EMPTY(&asoc->asconf_send_queue) &&
+-		    (net->flight_size >= net->cwnd)) {
++		    (net->flight_size >= sctp_admission(asoc, net)) && !passes) {
+ 			/* Nothing on control or asconf and flight is full, we can skip
+ 			 * even in the CMT case.
+ 			 */
+@@ -9168,7 +9208,7 @@
+ 		    (net->dest_state & SCTP_ADDR_PF)) {
+ 			goto no_data_fill;
+ 		}
+-		if (net->flight_size >= net->cwnd) {
++		if ((net->flight_size >= sctp_admission(asoc, net)) && !passes) {
+ 			goto no_data_fill;
+ 		}
+ 		if ((asoc->sctp_cmt_on_off > 0) &&
+@@ -9244,7 +9284,7 @@
+ 					*reason_code = 1;
+ 					break;
+ 				}
+-				if (net->flight_size >= net->cwnd) {
++				if ((net->flight_size >= sctp_admission(asoc, net)) && !passes) {
+ 					/* skip this net, no room for data */
+ 					*reason_code = 2;
+ 					break;
+@@ -10789,7 +10829,10 @@
+ 			 * SCTP_SAT_NETWORK_BURST_INCR; }
+ 			 */
+ 			if (asoc->max_burst > 0) {
+-				if (SCTP_BASE_SYSCTL(sctp_use_cwnd_based_maxburst)) {
++				/* Count the burst directly during a check and refill.
++				 * Fewer outstanding bytes are intentional. */
++				if (!asoc->probe_window && !asoc->refill_window &&
++				    SCTP_BASE_SYSCTL(sctp_use_cwnd_based_maxburst)) {
+ 					if ((net->flight_size + (asoc->max_burst * net->mtu)) < net->cwnd) {
+ 						/* JRS - Use the congestion control given in the congestion control module */
+ 						asoc->cc_functions.sctp_cwnd_update_after_output(stcb, net, asoc->max_burst);
+@@ -10860,10 +10903,10 @@
+ 		}
+ 	} while (num_out &&
+ 	         ((asoc->max_burst == 0) ||
+-		  SCTP_BASE_SYSCTL(sctp_use_cwnd_based_maxburst) ||
++		  (!asoc->probe_window && !asoc->refill_window && SCTP_BASE_SYSCTL(sctp_use_cwnd_based_maxburst)) ||
+ 		  (burst_cnt < asoc->max_burst)));
+ 
+-	if (SCTP_BASE_SYSCTL(sctp_use_cwnd_based_maxburst) == 0) {
++	if (asoc->probe_window || asoc->refill_window || !SCTP_BASE_SYSCTL(sctp_use_cwnd_based_maxburst)) {
+ 		if ((asoc->max_burst > 0) && (burst_cnt >= asoc->max_burst)) {
+ 			SCTP_STAT_INCR(sctps_maxburstqueued);
+ 			asoc->burst_limit_applied = 1;
+@@ -14506,7 +14549,7 @@
+ 					queue_only = 1;
+ 				}
+ 			}
+-			if ((net->flight_size > net->cwnd) &&
++			if ((net->flight_size > sctp_admission(asoc, net)) &&
+ 			    (asoc->sctp_cmt_on_off == 0)) {
+ 				SCTP_STAT_INCR(sctps_send_cwnd_avoid);
+ 				queue_only = 1;
+@@ -14826,8 +14869,8 @@
+ 	KASSERT((asoc->state & SCTP_STATE_WAS_ABORTED) == 0,
+ 	        ("Association was aborted"));
+ 
+-	if ((net->flight_size > net->cwnd) &&
+-	    (asoc->sctp_cmt_on_off == 0)) {
++	if ((net->flight_size > sctp_admission(asoc, net)) &&
++	    (asoc->sctp_cmt_on_off == 0) && !sctp_passes_window(asoc)) {
+ 		SCTP_STAT_INCR(sctps_send_cwnd_avoid);
+ 		queue_only = 1;
+ 	} else if (asoc->ifp_had_enobuf) {
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_structs.h
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_structs.h
+@@ -332,6 +332,8 @@
+ 	int lastsa;
+ 	int lastsv;
+ 	uint64_t rtt; /* last measured rtt value in us */
++	uint64_t srtt; /* smoothed rtt in us */
++	uint64_t low_rtt; /* lowest in us since the application asked, or 0 */
+ 	uint32_t RTO;
+ 
+ 	/* This is used for SHUTDOWN/SHUTDOWN-ACK/SEND or INIT timers */
+@@ -1256,6 +1258,11 @@
+ 	uint8_t use_precise_time;
+ 	uint64_t sctp_features;
+ 	uint32_t max_cwnd;
++	uint32_t probe_window;   /* temporary admission limit on new data */
++	uint8_t refill_window;  /* preserve cwnd while refilling after a probe */
++	uint32_t fixed_window;	/* in bytes, or 0 for SCTP's own control */
++	uint64_t acked_bytes;	/* data chunks the peer received */
++	uint32_t losses;	/* round trips with a fast retransmission */
+ 	uint16_t port; /* remote UDP encapsulation port */
+ 	/*
+ 	 * The mapping array is used to track out of order sequences above
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_uio.h
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_uio.h
+@@ -756,6 +756,32 @@
+ 	uint64_t sprstat_abandoned_sent;
+ };
+ 
++/* A probe limits new output without changing congestion control. */
++enum sctp_window_mode {
++	SCTP_WINDOW_THRESHOLD, SCTP_WINDOW_FIXED, SCTP_WINDOW_PROBE,
++	SCTP_WINDOW_RESUME, SCTP_WINDOW_START
++};
++struct sctp_window {
++	sctp_assoc_t swin_assoc_id;
++	uint32_t swin_bytes;
++	uint32_t swin_mode;
++};
++
++struct sctp_progress {
++	sctp_assoc_t sprog_assoc_id;
++	uint32_t sprog_low_rtt;		/* lowest RTT since the last call, in us, or 0 */
++	uint32_t sprog_srtt;		/* in us */
++	uint32_t sprog_window;		/* that SCTP's own control aims for, in bytes */
++	uint32_t sprog_flight;		/* bytes on the path */
++	uint32_t sprog_losses;		/* round trips with a fast retransmission */
++	uint64_t sprog_acked_bytes;	/* data chunks that the peer received */
++	uint64_t sprog_pending_bytes;	/* accepted for sending, not yet acked */
++	uint32_t sprog_cwnd;
++	uint32_t sprog_threshold;
++	uint32_t sprog_probe;
++	uint32_t sprog_fixed;		/* fixed window in bytes, or 0 */
++};
++
+ struct sctp_cwnd_args {
+ 	struct sctp_nets *net;	/* network to */ /* FIXME: LP64 issue */
+ 	uint32_t cwnd_new_value;/* cwnd in k */
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_usrreq.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_usrreq.c
+@@ -2669,6 +2669,38 @@
+ 		}
+ 		break;
+ 	}
++	case SCTP_PROGRESS_PEEK:
++	case SCTP_PROGRESS:
++	{
++		struct sctp_progress *sprog;
++		struct sctp_nets *net;
++
++		SCTP_CHECK_AND_CAST(sprog, optval, struct sctp_progress, *optsize);
++		SCTP_FIND_STCB(inp, stcb, sprog->sprog_assoc_id);
++
++		if (stcb) {
++			net = stcb->asoc.primary_destination;
++			sprog->sprog_low_rtt = (uint32_t)net->low_rtt;
++			if (optname == SCTP_PROGRESS)
++				net->low_rtt = 0;
++			sprog->sprog_srtt = (uint32_t)net->srtt;
++			sprog->sprog_window = max(net->cwnd, net->ssthresh);
++			sprog->sprog_flight = net->flight_size;
++			sprog->sprog_losses = stcb->asoc.losses;
++			sprog->sprog_cwnd = net->cwnd;
++			sprog->sprog_threshold = net->ssthresh;
++			sprog->sprog_probe = stcb->asoc.probe_window;
++			sprog->sprog_fixed = stcb->asoc.fixed_window;
++			sprog->sprog_acked_bytes = stcb->asoc.acked_bytes;
++			sprog->sprog_pending_bytes = stcb->asoc.total_output_queue_size;
++			SCTP_TCB_UNLOCK(stcb);
++			*optsize = sizeof(struct sctp_progress);
++		} else {
++			SCTP_LTRACE_ERR_RET(inp, NULL, NULL, SCTP_FROM_SCTP_USRREQ, EINVAL);
++			error = EINVAL;
++		}
++		break;
++	}
+ 	case SCTP_GET_SNDBUF_USE:
+ 	{
+ 		struct sctp_sockstat *ss;
+@@ -7791,6 +7823,54 @@
+ 		}
+ 		break;
+ 	}
++	case SCTP_WINDOW:
++	{
++		struct sctp_window *swin;
++
++		SCTP_CHECK_AND_CAST(swin, optval, struct sctp_window, optsize);
++		SCTP_FIND_STCB(inp, stcb, swin->swin_assoc_id);
++
++		if (stcb) {
++			struct sctp_association *a = &stcb->asoc;
++			struct sctp_nets *net = a->primary_destination;
++			uint32_t bytes = swin->swin_bytes;
++
++			if (swin->swin_mode > SCTP_WINDOW_START ||
++			    (!bytes && swin->swin_mode != SCTP_WINDOW_RESUME)) {
++				error = EINVAL;
++			} else {
++				a->fixed_window = 0;
++				a->probe_window = 0;
++				a->refill_window = 0;
++				switch (swin->swin_mode) {
++				case SCTP_WINDOW_THRESHOLD:
++					net->ssthresh = bytes;
++					break;
++				case SCTP_WINDOW_FIXED:
++					a->fixed_window = bytes;
++					break;
++				case SCTP_WINDOW_PROBE:
++					a->probe_window = bytes;
++					break;
++				case SCTP_WINDOW_RESUME:
++					a->refill_window = 1;
++					break;
++				case SCTP_WINDOW_START:
++					/* A restart may narrow the window. It must
++					 * never undo loss recovery since measurement. */
++					net->cwnd = min(net->cwnd, bytes);
++					net->partial_bytes_acked = 0;
++					a->refill_window = 1;
++					break;
++				}
++			}
++			SCTP_TCB_UNLOCK(stcb);
++		} else {
++			SCTP_LTRACE_ERR_RET(inp, NULL, NULL, SCTP_FROM_SCTP_USRREQ, EINVAL);
++			error = EINVAL;
++		}
++		break;
++	}
+ 	case SCTP_ACCEPT_ZERO_CHECKSUM:
+ 	{
+ 		uint32_t *value;
+--- a/deps/usrsctp/usrsctplib/netinet/sctputil.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctputil.c
+@@ -3071,6 +3071,10 @@
+ 	}
+ 	/* store the current RTT in us */
+ 	net->rtt = rtt_us;
++	net->srtt = net->RTO_measured ? (7 * net->srtt + rtt_us) / 8 : rtt_us;
++	if ((net->low_rtt == 0) || (rtt_us < net->low_rtt)) {
++		net->low_rtt = rtt_us;
++	}
+ 	/* compute rtt in ms */
+ 	rtt = (int32_t)(net->rtt / 1000);
+ 	if ((asoc->cc_functions.sctp_rtt_calculated) && (rtt_from_sack == SCTP_RTT_FROM_DATA)) {
+--- a/deps/usrsctp/usrsctplib/usrsctp.h
++++ b/deps/usrsctp/usrsctplib/usrsctp.h
+@@ -561,6 +561,7 @@
+ #define SCTP_PKTDROP_SUPPORTED          0x00000031
+ #define SCTP_MAX_CWND                   0x00000032
+ #define SCTP_ACCEPT_ZERO_CHECKSUM       0x00000033
++#define SCTP_WINDOW                     0x00000034
+ 
+ #define SCTP_ENABLE_STREAM_RESET        0x00000900 /* struct sctp_assoc_value */
+ 
+@@ -584,6 +585,8 @@
+ #define SCTP_TIMEOUTS                   0x00000106
+ #define SCTP_PR_STREAM_STATUS           0x00000107
+ #define SCTP_PR_ASSOC_STATUS            0x00000108
++#define SCTP_PROGRESS_PEEK              0x0000010a /* ro, retains the RTT sample */
++#define SCTP_PROGRESS                   0x00000109 /* ro */
+ 
+ /*
+  * write-only options
+@@ -858,6 +861,32 @@
+ 	uint64_t sprstat_abandoned_sent;
+ };
+ 
++/* A probe limits new output without changing congestion control. */
++enum sctp_window_mode {
++	SCTP_WINDOW_THRESHOLD, SCTP_WINDOW_FIXED, SCTP_WINDOW_PROBE,
++	SCTP_WINDOW_RESUME, SCTP_WINDOW_START
++};
++struct sctp_window {
++	sctp_assoc_t swin_assoc_id;
++	uint32_t swin_bytes;
++	uint32_t swin_mode;
++};
++
++struct sctp_progress {
++	sctp_assoc_t sprog_assoc_id;
++	uint32_t sprog_low_rtt;		/* lowest RTT since the last call, in us, or 0 */
++	uint32_t sprog_srtt;		/* in us */
++	uint32_t sprog_window;		/* that SCTP's own control aims for, in bytes */
++	uint32_t sprog_flight;		/* bytes on the path */
++	uint32_t sprog_losses;		/* round trips with a fast retransmission */
++	uint64_t sprog_acked_bytes;	/* data chunks that the peer received */
++	uint64_t sprog_pending_bytes;	/* accepted for sending, not yet acked */
++	uint32_t sprog_cwnd;
++	uint32_t sprog_threshold;
++	uint32_t sprog_probe;
++	uint32_t sprog_fixed;		/* fixed window in bytes, or 0 */
++};
++
+ /* Standard TCP Congestion Control */
+ #define SCTP_CC_RFC2581         0x00000000
+ /* High Speed TCP Congestion Control (Floyd) */
+--- a/include/rtc/global.hpp
++++ b/include/rtc/global.hpp
+@@ -55,6 +55,21 @@
+ 
+ RTC_CPP_EXPORT void SetSctpSettings(SctpSettings s);
+ 
++enum class SctpWindowMode { Threshold, Fixed, Probe, Resume, Start };
++struct SctpProgress {
++	uint64_t bytesAcknowledged;              // data chunks that the remote received
++	uint64_t bytesPending;                   // accepted for sending and not yet acknowledged
++	std::chrono::microseconds lowestRoundTrip; // since the last call, or zero
++	std::chrono::microseconds roundTrip;     // smoothed
++	size_t window;                           // that SCTP's own control aims for
++	size_t flight;                           // sent and neither acknowledged nor lost
++	unsigned int losses;                     // round trips with losses
++	size_t cwnd;
++	size_t threshold;
++	size_t probe;
++	size_t fixed;                            // window that replaces SCTP's own control, or 0
++};
++
+ // Optional global preload and cleanup
+ RTC_CPP_EXPORT bool Preload();
+ RTC_CPP_EXPORT std::shared_future<void> Cleanup();
+--- a/include/rtc/peerconnection.hpp
++++ b/include/rtc/peerconnection.hpp
+@@ -14,6 +14,7 @@
+ #include "configuration.hpp"
+ #include "datachannel.hpp"
+ #include "description.hpp"
++#include "global.hpp"
+ #include "reliability.hpp"
+ #include "track.hpp"
+ 
+@@ -130,6 +131,16 @@
+ 	size_t bytesSent();
+ 	size_t bytesReceived();
+ 	optional<std::chrono::milliseconds> rtt();
++
++	// Limit the congestion window in bytes while the application follows congestion.
++	// Probe limits new data until Resume. Start also bounds the resumed cwnd.
++	// After a timeout SCTP always starts again with one packet.
++	void setSctpWindow(size_t bytes, rtc::SctpWindowMode mode);
++	SctpProgress sctpProgress();
++    // Read without consuming the RTT minimum. A nonzero threshold arms a
++    // one-shot notification if the current queue still reaches the threshold.
++    SctpProgress sctpQueue(size_t notifyBelow = 0);
++    void onSctpWritable(std::function<void()> callback);
+ };
+ 
+ RTC_CPP_EXPORT std::ostream &operator<<(std::ostream &out, PeerConnection::State state);
+--- a/src/impl/sctptransport.cpp
++++ b/src/impl/sctptransport.cpp
+@@ -540,10 +540,16 @@
+ }
+ 
+ void SctpTransport::doFlush() {
+-	std::lock_guard lock(mSendMutex);
++	std::unique_lock lock(mSendMutex);
+ 	--mPendingFlushCount;
+ 	try {
+ 		trySendQueue();
++        const auto limit = mWakeBelow.load();
++        if (limit && progress(false).bytesPending < limit) {
++            mWakeBelow = 0;
++            lock.unlock();
++            mWritable();
++        }
+ 	} catch (const std::exception &e) {
+ 		PLOG_WARNING << e.what();
+ 	}
+@@ -964,6 +970,45 @@
+ 	return milliseconds(status.sstat_primary.spinfo_srtt);
+ }
+ 
++void SctpTransport::setWindow(size_t bytes, rtc::SctpWindowMode mode) {
++	struct sctp_window value = {};
++	value.swin_bytes = uint32_t(bytes);
++	switch (mode) {
++	case rtc::SctpWindowMode::Threshold: value.swin_mode = SCTP_WINDOW_THRESHOLD; break;
++	case rtc::SctpWindowMode::Fixed: value.swin_mode = SCTP_WINDOW_FIXED; break;
++	case rtc::SctpWindowMode::Probe: value.swin_mode = SCTP_WINDOW_PROBE; break;
++	case rtc::SctpWindowMode::Resume: value.swin_mode = SCTP_WINDOW_RESUME; break;
++	case rtc::SctpWindowMode::Start: value.swin_mode = SCTP_WINDOW_START; break;
++	}
++	if (usrsctp_setsockopt(mSock, IPPROTO_SCTP, SCTP_WINDOW, &value, sizeof(value)))
++		throw std::runtime_error("Could not set SCTP window, errno=" + std::to_string(errno));
++}
++
++SctpProgress SctpTransport::queueProgress(size_t notifyBelow) {
++    if (!notifyBelow)
++        return progress(false);
++    // Arm before observing the queue. An ACK either precedes the snapshot
++    // or schedules a flush, which takes this same lock before deciding.
++    std::lock_guard lock(mSendMutex);
++    mWakeBelow = notifyBelow;
++    auto sample = progress(false);
++    if (sample.bytesPending < notifyBelow)
++        mWakeBelow = 0;
++    return sample;
++}
++
++SctpProgress SctpTransport::progress(bool consume) {
++	struct sctp_progress value = {};
++	socklen_t len = sizeof(value);
++	if (usrsctp_getsockopt(mSock, IPPROTO_SCTP, consume ? SCTP_PROGRESS : SCTP_PROGRESS_PEEK, &value, &len))
++		throw std::runtime_error("Could not get SCTP progress, errno=" + std::to_string(errno));
++
++	return {value.sprog_acked_bytes, value.sprog_pending_bytes,
++	        std::chrono::microseconds(value.sprog_low_rtt),
++	        std::chrono::microseconds(value.sprog_srtt), value.sprog_window, value.sprog_flight,
++	        value.sprog_losses, value.sprog_cwnd, value.sprog_threshold, value.sprog_probe, value.sprog_fixed};
++}
++
+ void SctpTransport::UpcallCallback(struct socket *, void *arg, int /* flags */) {
+ 	auto *transport = static_cast<SctpTransport *>(arg);
+ 
+--- a/src/impl/sctptransport.hpp
++++ b/src/impl/sctptransport.hpp
+@@ -60,6 +60,11 @@
+ 	size_t bytesReceived();
+ 	optional<std::chrono::milliseconds> rtt();
+ 
++	void setWindow(size_t bytes, rtc::SctpWindowMode mode);
++	SctpProgress progress(bool consume = true);
++    SctpProgress queueProgress(size_t notifyBelow);
++    void onWritable(std::function<void()> callback) { mWritable = std::move(callback); }
++
+ private:
+ 	// Order seems wrong but these are the actual values
+ 	// See https://datatracker.ietf.org/doc/html/draft-ietf-rtcweb-data-channel-13#section-8
+@@ -110,6 +115,8 @@
+ 	bool mSendShutdown = false;
+ 	std::map<uint16_t, size_t> mBufferedAmount;
+ 	amount_callback mBufferedAmountCallback;
++    synchronized_callback<> mWritable;
++    std::atomic<size_t> mWakeBelow = 0;
+ 
+ 	std::mutex mWriteMutex;
+ 	std::condition_variable mWrittenCondition;
+--- a/src/peerconnection.cpp
++++ b/src/peerconnection.cpp
+@@ -414,6 +414,36 @@
+ 	return sctpTransport ? sctpTransport->rtt() : nullopt;
+ }
+ 
++void PeerConnection::setSctpWindow(size_t bytes, rtc::SctpWindowMode mode) {
++	auto sctpTransport = impl()->getSctpTransport();
++	if (!sctpTransport)
++		throw std::logic_error("SCTP transport is not open");
++
++	sctpTransport->setWindow(bytes, mode);
++}
++
++SctpProgress PeerConnection::sctpQueue(size_t notifyBelow) {
++    auto sctp = impl()->getSctpTransport();
++    if (!sctp)
++        throw std::logic_error("SCTP transport is not open");
++    return sctp->queueProgress(notifyBelow);
++}
++
++void PeerConnection::onSctpWritable(std::function<void()> callback) {
++    auto sctp = impl()->getSctpTransport();
++    if (!sctp)
++        throw std::logic_error("SCTP transport is not open");
++    sctp->onWritable(std::move(callback));
++}
++
++SctpProgress PeerConnection::sctpProgress() {
++	auto sctpTransport = impl()->getSctpTransport();
++	if (!sctpTransport)
++		throw std::logic_error("SCTP transport is not open");
++
++	return sctpTransport->progress();
++}
++
+ CertificateFingerprint PeerConnection::remoteFingerprint() {
+ 	return impl()->remoteFingerprint();
+ }

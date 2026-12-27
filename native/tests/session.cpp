@@ -262,9 +262,9 @@ struct TransferPeer {
                (!large || (queued && delivered));
     }
 };
-void exchange_bulk(arc::ChannelWriter &writer, const arc::Channels &local, const arc::Channels &remote,
+void exchange_bulk(PeerConnection &host, arc::ChannelWriter &writer, const arc::Channels &local, const arc::Channels &remote,
                    bool large) {
-    arc::ChannelWriter reverse(remote);
+    arc::ChannelWriter reverse(host, remote);
     TransferPeer a(writer, local, large, 'a'), b(reverse, remote, large, 'b');
     await(
         "concurrent file and clipboard transfers",
@@ -536,7 +536,7 @@ void exercise_session(std::string mode, VideoSamples *samples, const BrokerSigna
          {encoder.key(0xe0, true), encoder.pointer({1, 100, 200}),
           encoder.pen({{2, 11, 12}, 1024, 180, -5, 9, true, false, false}), pads.update(state).value()})
         payloads.at(std::string(message.channel.label)) = std::move(message.data);
-    arc::ChannelWriter writer(channels);
+    arc::ChannelWriter writer(client, channels);
     for (auto &[label, bytes] : payloads)
         if (writer.submit(label, bytes, arc::Clock::now()) != arc::Admission::Accepted)
             throw std::runtime_error("unexpected backpressure");
@@ -566,7 +566,7 @@ void exercise_session(std::string mode, VideoSamples *samples, const BrokerSigna
     arc::Channels remote;
     for (size_t i = 0; i < channels.size(); ++i)
         remote[i] = inbox->channels.at(channels[i]->label());
-    exchange_bulk(writer, channels, remote, mode.empty() && !broker && !samples);
+    exchange_bulk(host, writer, channels, remote, mode.empty() && !broker && !samples);
     std::cout << "Bidirectional clipboard passed" << std::endl;
     std::cout << "Bidirectional file transfer passed" << std::endl;
     std::vector<std::shared_ptr<rtc::Track>> tracks;

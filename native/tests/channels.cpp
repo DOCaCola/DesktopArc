@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "channels.hpp"
+#include "session_wake.hpp"
 #include <atomic>
 #include <cstring>
 #include <future>
@@ -79,106 +80,185 @@ template <typename F> void wait(F condition) {
         std::this_thread::sleep_for(1ms);
     }
 }
-// Video and a file transfer on a path with a queue of 40 ms. SCTP fills that
-// queue while it has no fixed rate.
-class SharedPath {
-    struct Part {
-        bool video;
-        double bytes;
-    };
-    std::deque<Part> queue;
-    Clock::time_point now = Clock::time_point{} + 100s, cut{};
-    // Bits per second. The desired rate is the most that video uses.
-    double capacity, desired, estimate;
-    double queued = 0, video = 0, files = 0;
-    VideoProgress progress{};
-
-    double delay() const { return queued * 8 / capacity; }
-    void add(bool video, double bytes) {
-        bytes = std::min(bytes, capacity / 8 * .04 - queued);
-        queue.push_back({video, bytes});
-        queued += bytes;
-    }
-    void deliver(double room) {
-        while (room > 0 && !queue.empty()) {
-            auto &part = queue.front();
-            auto bytes = std::min(room, part.bytes);
-            (part.video ? video : files) += bytes;
-            part.bytes -= bytes;
-            queued -= bytes;
-            room -= bytes;
-            if (part.bytes <= 0)
-                queue.pop_front();
-        }
-    }
-    void report() {
-        if (delay() > .025 && now - cut >= 300ms) {
-            estimate *= .85;
-            cut = now;
-            ++progress.cuts;
-        } else
-            estimate = std::min({estimate * 1.004, desired, share.video_limit().value_or(desired)});
-        progress.estimate = estimate;
-        progress.delivered = uint64_t(video);
-        share.update(progress, uint64_t(files),
-                     std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(delay())), now);
-    }
-
-  public:
+// Feed 100 ms reports to the sender. The other clock runs seven seconds ahead.
+struct SharedPath {
     BulkShare share;
-    // Mb/s, and the part of the time with a queue of at least 15 ms
-    struct Result {
-        double video, files, queue;
-    };
-    explicit SharedPath(double mbps) : capacity(mbps * 1e6), desired(mbps * .8e6), estimate(mbps * .4e6) {}
-    void change_capacity(double factor) { capacity *= factor; }
-    Result run(int seconds, bool motion) {
-        double video_before = video, files_before = files, waiting = 0;
-        for (int ms = 0; ms < 1000 * seconds; ++ms, now += 1ms) {
-            if (motion && ms % 17 == 0) {
-                auto picture = size_t(.9 * estimate / 8 * .017);
-                share.picture(picture, now);
-                add(true, double(picture));
-                progress.sent += picture;
-            }
-            auto rate = share.rate(now);
-            add(false, rate ? rate * .001 : capacity);
-            waiting += delay() >= .015;
-            deliver(capacity / 8 * .001);
-            if (ms % 50 == 0)
-                report();
+    Clock::time_point now = Clock::time_point{} + 100s;
+    uint64_t acknowledged = 0;
+    VideoProgress video;
+
+    BulkWindow step(std::chrono::milliseconds wait, size_t bytes, size_t flight, bool report = true) {
+        now += 100ms;
+        acknowledged += bytes;
+        if (report) {
+            auto there = std::chrono::duration_cast<std::chrono::microseconds>(
+                now.time_since_epoch() + 7s - 20ms).count();
+            share.received(there, now);
+            share.arrived(now - 40ms - wait, there);
         }
-        auto mbps = [&](double bytes) { return bytes * 8 / 1e6 / seconds; };
-        return {mbps(video - video_before), mbps(files - files_before), waiting / (1000 * seconds)};
+        auto trip = 40ms + wait;
+        share.update(video, {acknowledged, report ? trip : 0ms, trip, 200000, flight}, now);
+        return share.window(now);
+    }
+    void clear(size_t bytes) {
+        for (int i = 0; i < 4; ++i)
+            step(0ms, bytes, 18000);
+        check(share.window(now).mode == BulkWindow::Mode::Fixed, "post-drain echo did not settle");
+    }
+    void fill(size_t bytes) {
+        for (int i = 0; i < 5; ++i)
+            check(!step(0ms, bytes, 30000).limited(), "SCTP starts the transfer");
+        for (int i = 0; i < 3; ++i)
+            step(60ms, bytes, 80000);
+        check(share.window(now).limited(), "standing queue");
     }
 };
 void bulk_share() {
-    auto expect = [](const char *stage, SharedPath::Result result, double video, double files) {
-        std::cout << stage << " video " << result.video << " files " << result.files << " Mb/s, queue "
-                  << result.queue << '\n';
-        check(result.video >= video && result.files >= files && result.queue <= .25, stage);
-    };
-    for (double mbps : {10., 50., 200.}) {
-        SharedPath path(mbps);
-        path.run(15, true);
-        // Video gets half of a slow path and .6 of a fast one.
-        double video = mbps > 10 ? .48 : .41, files = mbps > 10 ? .42 : .48;
-        expect("motion", path.run(10, true), video * mbps, files * mbps);
-        path.run(3, false);
-        expect("still picture", path.run(5, false), 0, .95 * mbps);
-        path.run(3, true);
-        expect("motion again", path.run(10, true), video * mbps, files * mbps);
-
-        path.change_capacity(.5);
-        path.run(5, true);
-        expect("slower path", path.run(10, true), .4 * mbps / 2, .42 * mbps / 2);
-        path.change_capacity(2);
-        path.run(20, true);
-        expect("restored path", path.run(10, true), video * mbps, files * mbps);
-
+    // At 10 Mb/s the video limit is 70%. Above the intersection the
+    // original division of fast links still applies.
+    for (auto [rate, limit] : {std::pair{10, 7}, {50, 29}, {200, 119}}) {
+        SharedPath path;
+        auto bytes = size_t(rate * 12500);
+        path.fill(bytes);
+        check(path.share.video_limit() == limit * 1e6, "video limit");
+        path.clear(bytes);
+        auto still = path.share.window(path.now);
+        path.video.estimate = limit * 1e6;
+        path.step(0ms, bytes, 30000);
+        path.share.picture(100000, path.now);
+        auto moving = path.share.window(path.now);
+        check(moving.limited() && moving.bytes < still.bytes && moving.bytes >= 2400, "room for a picture");
         path.share.finish();
-        check(!path.share.video_limit(), "limit after the transfer");
+        const BulkWindow restart{size_t(rate * 6250)}; // 40 ms base plus 10 ms of queue
+        check(!path.share.video_limit() && path.share.window(path.now) == restart, "transfer ended");
+        path.share.finish();
+        check(path.share.window(path.now + 2s) == restart, "idle flush changed slow start");
     }
+
+    SharedPath faster;
+    faster.fill(125000);
+    faster.clear(125000);
+    faster.share.finish();
+    BulkWindow original{62500};
+    check(faster.step(0ms, 125000, 62500) == original, "wait a round trip");
+    check(faster.step(0ms, 125000, 62500, false) == original, "wait for a fresh round trip");
+    check(faster.step(8ms, 125000, 62500) == original, "queue prevents growth");
+    check(faster.step(0ms, 125000, 62500) == original, "queue interrupted the full window");
+    check(faster.step(0ms, 125000, 62000) == original, "underfilled window");
+    check(faster.step(0ms, 125000, 62500) == original, "first full report");
+    check(faster.step(0ms, 125000, 62500) == BulkWindow{93750}, "increase by half");
+
+    SharedPath brief;
+    brief.share.finish();
+    check(brief.share.window(brief.now) == BulkWindow{}, "idle before any file");
+    brief.step(0ms, 65536, 0);
+    brief.share.finish();
+    check(brief.share.window(brief.now) == BulkWindow{UINT32_MAX}, "unknown path rate");
+
+    SharedPath starting;
+    for (int i = 0; i < 10; ++i)
+        check(!starting.step(i < 4 ? 0ms : 60ms, 0, 30000).limited(), "no initial delivery");
+    for (int i = 0; i < 5; ++i)
+        starting.step(60ms, 62500, 80000);
+    check(starting.share.window(starting.now).limited(), "delivery began");
+
+    // A report received after drain can refer to an older message.
+    SharedPath observe;
+    observe.fill(62500);
+    using Mode = BulkWindow::Mode;
+    const auto ceiling = observe.share.window(observe.now);
+    check(ceiling == BulkWindow{20000, Mode::Probe}, "deep initial test");
+    observe.step(60ms, 30000, 20000);
+    auto drained = observe.now;
+    for (int i = 0; i < 4; ++i) {
+        observe.now += 100ms;
+        auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(drained.time_since_epoch() + 7s);
+        observe.share.arrived(drained - (4 - i) * 1ms, (stamp + 20ms).count());
+        observe.share.update({}, {observe.acknowledged, 40ms, 40ms, 200000, 20000}, observe.now);
+        check(observe.share.window(observe.now).mode == Mode::Probe, "old feedback ended a test");
+    }
+    check(observe.step(80ms, 1000, 20000).mode == Mode::Resume, "standing after drainage");
+
+    SharedPath weak;
+    weak.video = {5e6, 0, 0};
+    for (int i = 0; i < 5; ++i)
+        weak.step(0ms, 62500, 30000);
+    for (int i = 0; i < 3; ++i) {
+        weak.video.sent += 40000;
+        weak.video.delivered += 40000;
+        weak.step(80ms, 22500, 80000);
+    }
+    auto request = weak.share.window(weak.now);
+    check(request == BulkWindow{16825, Mode::Probe}, "ordinary allocation beside video");
+    auto falling = weak;
+    for (auto wait : {80ms, 75ms, 70ms, 60ms, 50ms, 40ms, 30ms})
+        check(falling.step(wait, 10000, request.bytes) == request, "still draining a picture");
+    auto fixed = falling.step(20ms, 10000, request.bytes);
+    check(fixed.mode == Mode::Fixed, "picture drained");
+    for (int i = 0; i < 4; ++i)
+        check(weak.step(80ms, 10000, request.bytes) == request, "video plateau too short");
+    check(weak.step(80ms, 10000, request.bytes) == BulkWindow{0, Mode::Resume}, "resume SCTP after plateau");
+
+    // A check entered from fixed control sets a slow-start threshold
+    // beside video, leaving the live congestion window to the transport.
+    auto next = fixed;
+    BulkWindow previous;
+    for (int i = 0; i < 40 && next.mode == Mode::Fixed; ++i) {
+        previous = next;
+        falling.video.sent += 40000;
+        falling.video.delivered += 40000;
+        next = falling.step(80ms, 22500, 80000);
+    }
+    check(next.mode == Mode::Probe, "missing video return check");
+    for (int i = 0; i < 8 && next.mode == Mode::Probe; ++i)
+        next = falling.step(80ms, 10000, next.bytes);
+    check(next.mode == Mode::Threshold && next.bytes >= previous.bytes && !falling.share.video_limit(),
+          "video handover lowered the prior window");
+
+    // With a two-packet floor there may be no reduction to measure.
+    // Persistent wait then leaves SCTP in charge.
+    SharedPath floor;
+    for (int i = 0; i < 5; ++i)
+        floor.step(0ms, 1000, 2400);
+    for (int i = 0; i < 3; ++i)
+        floor.step(60ms, 1000, 2400);
+    check(floor.share.window(floor.now) == BulkWindow{2400, Mode::Probe}, "minimum flight probe");
+    for (int i = 0; i < 3; ++i)
+        floor.step(60ms, 1000, 2400);
+    check(floor.share.window(floor.now) == BulkWindow{0, Mode::Resume}, "minimum flight took ownership");
+
+    // With no video, compare the 60 kB reduction at 10 Mb/s to the
+    // observed drop. 34 ms of relief suffices, 33 ms does not.
+    for (auto relief : {33ms, 34ms}) {
+        SharedPath file;
+        file.fill(125000);
+        file.step(60ms, 30000, 20000);
+        auto action = file.step(60ms - relief, 30000, 20000);
+        check(action.mode == (relief == 34ms ? Mode::Fixed : Mode::Resume), "file drain at measured rate");
+    }
+
+    SharedPath silent;
+    silent.fill(62500);
+    for (int i = 0; i < 12; ++i)
+        check(silent.step(60ms, 0, 30000, false).limited(), "silence during a check");
+    check(silent.step(0ms, 0, 30000).limited() && silent.share.video_limit() == 3.5e6,
+          "zero delivery must retain the last rate");
+
+    SharedPath path;
+    path.fill(62500);
+    path.clear(62500);
+    auto window = path.share.window(path.now);
+    for (int i = 0; i < 40 && window.limited(); ++i)
+        window = path.step(80ms, i < 8 ? 40000 : 15000, window.mode == BulkWindow::Mode::Probe ? 5000 : 20000);
+    check(window.mode == BulkWindow::Mode::Start && window.bytes && !path.share.video_limit(), "handover");
+    for (int i = 0; i < 100; ++i)
+        check(path.step(80ms, 1000, 3000) == window, "do not remeasure a throttled file");
+    for (int i = 0; i < 60 && !window.limited(); ++i)
+        window = path.step(80ms, 62500, 60000);
+    check(window.mode == BulkWindow::Mode::Probe, "recheck at restored delivery");
+    for (int i = 0; i < 20; ++i)
+        check(path.step(0ms, 50000, 10000).limited(), "queue drained");
+    check(path.share.video_limit() >= 2.8e6, "delivery after competition");
 }
 struct Inbox {
     std::mutex mutex;
@@ -231,13 +311,13 @@ void read_first(rtc::PeerConnection &sender, const Channels &streams, const Chan
         std::lock_guard guard(inbox.mutex);
         return inbox.data[label].size();
     };
-    ChannelWriter out(streams);
+    ChannelWriter out(sender, streams);
     auto submit = [&](const char *label, const std::string &value) {
         check(out.submit(label, value, Clock::now()) == Admission::Accepted, "admission failed");
         out.flush(Clock::now());
     };
     // Two packets fill the window from the next acknowledgment on.
-    sender.setSctpRate(1);
+    sender.setSctpWindow(2560, rtc::SctpWindowMode::Fixed);
     submit("control", "window");
     std::this_thread::sleep_for(150ms);
     auto files = count("files");
@@ -261,7 +341,7 @@ void read_first(rtc::PeerConnection &sender, const Channels &streams, const Chan
     auto passed = clicked.get_future().get() - before;
     std::cout << passed << " file packets passed a message that waited" << std::endl;
     check(!passed, "files passed a waiting message");
-    sender.setSctpRate(0);
+    sender.setSctpWindow(0, rtc::SctpWindowMode::Resume);
     wait([&] {
         out.flush(Clock::now());
         return count("files") == files + out.dispatched("files") && !out.backlog();
@@ -274,18 +354,21 @@ void pass_files(rtc::PeerConnection &peer, const Channels &streams, Inbox &inbox
         std::lock_guard guard(inbox.mutex);
         return inbox.data[label].size();
     };
-    ChannelWriter out(streams);
+    ChannelWriter out(peer, streams);
     auto submit = [&](const char *label, const std::string &value) {
         check(out.submit(label, value, Clock::now()) == Admission::Accepted, "admission failed");
         out.flush(Clock::now());
     };
     // A minimal window applies from the next acknowledgment.
-    peer.setSctpRate(1);
+    peer.setSctpWindow(2560, rtc::SctpWindowMode::Fixed);
+    check(peer.sctpProgress().fixed == 2560, "fixed window applied");
     auto controls = count("control") + 1, files = count("files");
     submit("control", "window");
     wait([&] { return count("control") == controls; });
     std::this_thread::sleep_for(150ms);
 
+    auto wake = std::make_shared<SessionWake>();
+    peer.onSctpWritable([wake] { wake->notify(); });
     hold(fd);
     // The receiver reads a message of this size in two parts.
     auto file = [](size_t n) { return std::string(100000, char(n)); };
@@ -294,13 +377,24 @@ void pass_files(rtc::PeerConnection &peer, const Channels &streams, Inbox &inbox
         submit("files", file(sent++));
     for (int n = 0; n < 8; ++n)
         submit("control", std::to_string(n));
-    check(sent > 10 && out.dispatched("control") == 9, "control waits for files to leave");
+    check(sent == 2 && out.dispatched("control") == 9, "one record at each stage");
+    check(!wake->wait(Clock::now() + 10ms), "premature queue notification");
     release();
+    // Nothing polls the writer or the SCTP counters while the transfer is blocked.
+    check(wake->wait(Clock::now() + 4s), "no wake from a SACK");
+    check(out.flush(Clock::now()) == 1 && !out.pending_transfer("files"),
+          "session did not dispatch the waiting record on wake");
+    peer.onSctpWritable(nullptr);
+    auto sample = peer.sctpQueue();
+    check(sample.lowestRoundTrip.count() > 0 && peer.sctpQueue().lowestRoundTrip.count() > 0 &&
+          peer.sctpProgress().lowestRoundTrip.count() > 0, "queue read consumed the minimum RTT");
+    std::cout << "SACK woke session and dispatched pending record with RTT sample intact" << std::endl;
     wait([&] {
         out.flush(Clock::now());
         return count("files") == files + sent && count("control") == controls + 8;
     });
-    peer.setSctpRate(0);
+    peer.setSctpWindow(0, rtc::SctpWindowMode::Resume);
+    check(!peer.sctpProgress().fixed, "window released");
     std::lock_guard guard(inbox.mutex);
     for (size_t n = 0; n < 8; ++n) {
         check(inbox.data["control"].at(controls + n) == std::to_string(n), "control order");
@@ -364,7 +458,7 @@ void run() {
     }
     {
         // Interactive messages leave in the order of their submission.
-        ChannelWriter writer(streams);
+        ChannelWriter writer(sender, streams);
         const std::vector<std::string> order{"input", "control", "pen", "control", "input"};
         for (const auto &label : order)
             check(writer.submit(label, label, Clock::now()) == Admission::Accepted, "admission failed");
@@ -381,7 +475,7 @@ void run() {
     full_receiver(streams, remote, *reverse);
     listen(channel(remote, "clipboard"), inbox);
 
-    ChannelWriter out(streams);
+    ChannelWriter out(sender, streams);
     auto submit = [&](auto label, const std::string &value) {
         check(out.submit(label, value, Clock::now()) == Admission::Accepted, "admission failed");
     };
@@ -421,18 +515,27 @@ void run() {
     wait([&] { return received("pointer", 1); });
     constexpr size_t chunk = 64 * 1024;
     auto file = [](size_t n) { return std::string(chunk, char(n)); };
-    for (size_t n = 0; n < 15; ++n)
-        submit("files", file(n));
-    check(out.submit("files", file(15), Clock::now()) == Admission::Backpressure,
+    for (auto label : {"files", "clipboard"}) {
+        submit(label, std::string(max_channel_message, 'o'));
+        check(out.submit(label, "next", Clock::now()) == Admission::Backpressure, "oversize admission");
+        out.discard_transfers();
+    }
+    submit("files", file(0));
+    check(out.submit("files", file(1), Clock::now()) == Admission::Backpressure,
           "missing file backpressure");
+    // Fill the rest with reliable messages to test the global bound independently.
+    for (size_t n = 0; n < 14; ++n)
+        submit("input", file(n));
+    check(out.backlog() == 15 * chunk, "interactive room after bulk backpressure");
     submit("control", std::string(chunk, 'a'));
     check(out.backlog() == ChannelWriter::capacity, "capacity");
     check(out.submit("presence", "busy", Clock::now()) == Admission::Dropped, "unreliable overload");
     check(out.submit("input", "click", Clock::now()) == Admission::Backpressure, "reliable overload");
+    out.discard_input();
     out.flush(Clock::now());
     check(out.dispatched("control") == 1 && out.dispatched("files") <= 1, "initial dispatch priority");
     submit("input", "click");
-    size_t next = 15;
+    size_t next = 1;
     bool interrupted = false;
     wait([&] {
         while (next < 64 && out.submit("files", file(next), Clock::now()) == Admission::Accepted)
@@ -496,8 +599,7 @@ void run() {
         inbox->files_before_control.resize(2);
     }
 
-    // Fill SCTP until a complete record is waiting in libdatachannel.
-    // Keep the application queue full while that write is blocked.
+    // Block an ordered record while SCTP still has socket buffer space.
     outage = true;
     auto pump = [&] {
         while (next < 128 && out.submit("files", file(next), Clock::now()) == Admission::Accepted)
@@ -507,9 +609,7 @@ void run() {
     };
     wait([&] {
         pump();
-        return std::ranges::any_of(streams, [](const auto &stream) {
-            return stream->label() == "files" && stream->bufferedAmount() > 0;
-        });
+        return out.pending_transfer("files") && sender.sctpQueue().bytesPending > 0;
     });
     check(next < 128 && out.pending_transfer("files"), "expected queued file records");
     submit("control", "resume");

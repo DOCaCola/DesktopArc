@@ -411,11 +411,12 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
         check();
         wake->wait(deadline);
     }
-    ChannelWriter writer(channels);
+    connection.onSctpWritable(notify);
+    ChannelWriter writer(connection, channels);
     Participants participants;
     HostActivity activity(Clock::now());
     LogRequest requested_logs;
-    auto next_probe = Deadline::max();
+    auto next_share = Deadline::min();
     std::optional<SharingRun> sharing;
     auto send = [&](const pb::ControlMessage &message) {
         if (writer.submit("control", message.SerializeAsString(), Clock::now()) != Admission::Accepted)
@@ -482,12 +483,6 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
         }
         auto due = deadline;
         if (input && result.signed_in) {
-            auto now = Clock::now();
-            if (now >= next_probe) {
-                send(video->reception.probe(now));
-                next_probe = now + 1s;
-            }
-            due = std::min(due, next_probe);
             auto requests = input->drain(writer);
             for (uint32_t display = 0; display < max_displays; ++display) {
                 if (!requests.changed_pauses.test(display))
@@ -507,7 +502,7 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
                         guard->connected();
                     deadline = Deadline::max();
                 } else if (deadline == Deadline::max()) {
-                    deadline = now + config.timeout;
+                    deadline = Clock::now() + config.timeout;
                     due = std::min(due, deadline);
                 }
             }
@@ -554,8 +549,20 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
         if (pending_settings &&
             writer.submit("control", *pending_settings, Clock::now()) == Admission::Accepted)
             pending_settings.reset();
-        if (sharing)
-            sharing->poll();
+        bool transferring = sharing && sharing->poll();
+        if (input && result.signed_in) {
+            auto now = Clock::now();
+            if (now >= video->reception.next_probe(transferring))
+                send(video->reception.probe(now));
+            due = std::min(due, video->reception.next_probe(transferring));
+        }
+        if (writer.bulk_waiting()) {
+            if (auto now = Clock::now(); now >= next_share) {
+                writer.share_path({}, now);
+                next_share = now + 100ms;
+            }
+            due = std::min(due, next_share);
+        }
         auto sent = writer.flush(Clock::now());
         if (requested) {
             auto media_deadline = video->poll();
@@ -675,8 +682,7 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
                 sharing.emplace(*config.sharing, writer, channels, config.sharing_sink, wake);
             if (input) {
                 input->access(accepted.role());
-                next_probe = Clock::now();
-                activity.received(next_probe);
+                activity.received(Clock::now());
             }
             send(settings_message());
         } else if (result.signed_in && reply.has_display_offer() && !offered) {
@@ -728,7 +734,12 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
             if (config.events)
                 config.events->input_ownership(owns_input);
         } else if (result.signed_in && reply.has_clock_reply()) {
-            video->reception.reply(reply.clock_reply(), Clock::now());
+            auto now = Clock::now();
+            const auto &clock = reply.clock_reply();
+            if (auto sent = video->reception.reply(clock, now)) {
+                writer.received(clock.host_send_us(), now);
+                writer.arrived(*sent, clock.host_receive_us());
+            }
         } else if (result.signed_in && reply.has_statistics()) {
             if (config.events && reply.statistics().display() < max_displays) {
                 auto report = video->reception.report(std::move(*reply.mutable_statistics()), Clock::now());

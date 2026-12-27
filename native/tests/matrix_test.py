@@ -124,7 +124,7 @@ class MatrixTest(unittest.TestCase):
             at = origin + 1000000 + (seq-1)*50000 + 500
             client.append(f"load_input,{seq},{at}")
             host.append(f"load_host,{seq},{at+10000}")
-            if seq % 2:
+            if seq % 2 and at < origin + 40100000:
                 client.append(f"load_probe,{seq},{at}")
                 host.append(f"load_reply,{at},{at+11000}")
                 client.append(f"load_return,{at},{at+23000}")

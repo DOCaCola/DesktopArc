@@ -14,6 +14,8 @@ class Competition {
   public:
     using Submit = std::function<bool(std::string_view, std::string_view)>;
     explicit Competition(bool host, Submit submit);
+    std::function<void(uint64_t)> heard;
+    std::function<void(int64_t, uint64_t)> echoed;
     void start(int64_t origin);
     // Input may arrive on another thread than all other calls.
     void receive(std::string_view label, std::string_view data, int64_t now);
@@ -30,7 +32,8 @@ class Competition {
     Submit submit;
     int64_t origin = 0, refill = 0;
     uint64_t bytes = 0, acknowledged = 0;
-    unsigned inputs = 0, replies = 0;
+    unsigned inputs = 0, replies = 0, probes = 0, last_probe = 0;
+    ClockEcho echo;
     bool accepted = false, cancelled = false;
     std::string pending;
     std::mutex log_mutex;

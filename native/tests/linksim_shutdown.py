@@ -9,6 +9,24 @@ import sys
 import tempfile
 
 
+def local_description(sdp):
+    """Both peers use a single bundled UDP socket on this machine."""
+    lines = []
+    port = None
+    for line in sdp.split("\r\n"):
+        if line.startswith("a=candidate:"):
+            fields = line.split()
+            if port is not None or fields[2].lower() != "udp" or fields[6:8] != ["typ", "host"]:
+                continue
+            port = int(fields[5])
+            fields[4] = "127.0.0.1"
+            line = " ".join(fields)
+        lines.append(line)
+    if not port:
+        raise ValueError("no UDP host candidate in local description")
+    return "\r\n".join(lines)
+
+
 async def connect(port, sender):
     while sender.returncode is None:
         try:
@@ -27,7 +45,11 @@ async def test(binary, folder):
 
     async def forward(reader, writer, origin):
         while line := await reader.readline():
-            if origin == "sender" and json.loads(line)["kind"] == "finished":
+            message = json.loads(line)
+            if "sdp" in message:
+                message["sdp"] = local_description(message["sdp"])
+                line = (json.dumps(message) + "\n").encode()
+            if origin == "sender" and message["kind"] == "finished":
                 # The receiver's three seconds of feedback now extend beyond
                 # the five seconds allotted to the sender for repairs.
                 await asyncio.sleep(3.25)

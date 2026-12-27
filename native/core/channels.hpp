@@ -19,12 +19,23 @@ class ChannelWriter {
         uint32_t slot;
         uint64_t order;
     };
+    rtc::PeerConnection &connection;
     Channels streams;
     std::array<std::deque<Pending>, channels.size()> pending;
     std::array<uint64_t, channels.size()> counts{};
     size_t queued = 0, bulk_cursor = 0;
     uint64_t submitted = 0;
     BulkShare share;
+    BulkWindow window;
+    // Handed to SCTP since it was last found almost empty. It holds up to 1 MiB
+    // of a transfer after the last message left here.
+    size_t bulk_sent = 0;
+    // Independent of the rate controller. Keep a small supply for the
+    // producer's next turn when acknowledgments arrive in batches.
+    size_t supply = 0;
+    uint64_t acknowledged = 0;
+    std::optional<Clock::time_point> sampled;
+    bool can_dispatch_bulk(Clock::time_point now);
     Clock::time_point bulk_active{};
     static size_t index(std::string_view label);
     size_t buffered() const;
@@ -37,7 +48,7 @@ class ChannelWriter {
     static constexpr size_t capacity = 1024 * 1024;
     static constexpr size_t interactive_reserve = 64 * 1024;
     static constexpr std::chrono::milliseconds max_age{50};
-    explicit ChannelWriter(Channels streams);
+    ChannelWriter(rtc::PeerConnection &connection, Channels streams);
     Admission submit(std::string_view label, std::string_view bytes, Clock::time_point now);
     // Controller states share a channel. Replacing an old sample must
     // preserve pending samples for other controllers.
@@ -54,24 +65,35 @@ class ChannelWriter {
     bool pending_transfer(std::string_view label) const { return !pending[index(label)].empty(); }
     size_t backlog() const { return queued + buffered(); }
     size_t bulk_room() const {
-        auto limit = capacity - interactive_reserve;
-        return limit - std::min(limit, backlog());
+        constexpr auto ceiling = capacity - interactive_reserve;
+        const auto room = ceiling - std::min(ceiling, backlog());
+        const auto target = std::max<size_t>(supply, 64 * 1024 + 256);
+        size_t waiting = 0;
+        for (auto label : {"files", "clipboard"}) {
+            const auto i = index(label);
+            waiting += streams[i]->bufferedAmount();
+            for (const auto &msg : pending[i])
+                waiting += std::max<size_t>(1, msg.bytes.size());
+        }
+        // An indivisible offer or clipboard item must fit in an empty queue.
+        return std::min(room, waiting ? target - std::min(target, waiting)
+                                      : std::max(target, max_channel_message));
     }
     uint64_t dispatched(std::string_view label) const { return counts[index(label)]; }
-    // Files and the clipboard
+    // Files and the clipboard, here or in SCTP. Their acknowledgments are too
+    // small to fill a path.
     bool bulk_waiting() const;
-    // While bulk messages wait, a host shares a full path between them and
-    // video. Call this after each feedback report, and every 100 ms without one.
-    void share_path(VideoProgress video, const rtc::SctpProgress &bulk, Clock::time_point now) {
-        share.update(video, bulk.bytesAcknowledged, bulk.queueingDelay, now);
-    }
+    // Measures the path while bulk messages wait and keeps its queue short. A
+    // host calls this after each feedback report on its video, and both sides
+    // call it every 100 ms without one. Returns the highest video estimate in
+    // bits per second once the two share a full path.
+    std::optional<double> share_path(VideoProgress video, Clock::time_point now);
+    // Call for a clock message with the other side's time.
+    void received(uint64_t sent_us, Clock::time_point now) { share.received(sent_us, now); }
+    // Call when the other side tells when a message from here arrived there.
+    void arrived(Clock::time_point sent, uint64_t received_us) { share.arrived(sent, received_us); }
     // Call for each picture with its size.
     void picture(size_t bytes, Clock::time_point now) { share.picture(bytes, now); }
-    // The highest video estimate in bits per second while bulk messages wait.
-    std::optional<double> video_limit() const { return bulk_waiting() ? share.video_limit() : std::nullopt; }
-    // The rate for SCTP in bytes per second, or zero for its own control.
-    // Pass it to the connection when it changes.
-    uint32_t bulk_rate(Clock::time_point now) const { return share.rate(now); }
     // One session-loop turn. Interactive messages leave in the order of their
     // submission. Return to input processing between bulk messages.
     size_t flush(Clock::time_point now);

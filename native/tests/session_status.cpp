@@ -111,7 +111,7 @@ void clocks() {
     pb::ClockReply reply;
     reply.set_host_receive_us(10);
     reply.set_host_send_us(10);
-    received.reply(reply, start + 1ms); // No matching probe.
+    require(!received.reply(reply, start + 1ms)); // No matching probe.
     received.picture(1, 0, 1000, start + 2ms);
     reply.set_client_send_us(received.probe(start + 5ms).clock_probe().client_send_us());
     constexpr uint64_t host = 48000000000ULL; // Past the first 90 kHz wrap.
@@ -119,11 +119,14 @@ void clocks() {
     reply.set_host_send_us(host + 5000); // Reversed timestamps must not consume the probe.
     received.reply(reply, start + 6ms);
     reply.set_host_send_us(host + 6000);
-    received.reply(reply, start + 7ms);
+    require(received.reply(reply, start + 7ms) == start + 5ms);
     reply.set_host_receive_us(6000);
     reply.set_host_send_us(6000);
     received.reply(reply, start + 7ms); // A duplicate must not change the estimate.
-    reply.set_client_send_us(received.probe(start + 8ms).clock_probe().client_send_us());
+    require(received.next_probe(false) == start + 1005ms && received.next_probe(true) == start + 105ms);
+    auto probe = received.probe(start + 8ms).clock_probe();
+    require(probe.host_send_us() == host + 6000 && probe.client_receive_us() == 7000);
+    reply.set_client_send_us(probe.client_send_us());
     received.reply(reply, start + 28ms); // Slower sample.
     for (unsigned delay : {50, 20, 10}) {
         auto ticks = uint32_t(host / 100 * 9 + (100 - delay) * 90);
@@ -210,7 +213,7 @@ void pause_transitions() {
     settings.bindAddress = "127.0.0.1";
     settings.disableAutoNegotiation = true;
     rtc::PeerConnection connection(settings);
-    ChannelWriter writer(open_channels(connection));
+    ChannelWriter writer(connection, open_channels(connection));
     DirectInput input(keys::Platform::Mac);
     input.attach(std::make_shared<SessionWake>());
     input.displays(2);

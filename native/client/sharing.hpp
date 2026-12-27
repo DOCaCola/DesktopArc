@@ -63,6 +63,7 @@ class SharingRun {
     SharingRun(Sharing &, ChannelWriter &, const Channels &, SharingSink *, std::shared_ptr<SessionWake>);
     ~SharingRun();
     void control(bool granted);
-    void poll();
+    // True while a file is active in either direction.
+    bool poll();
 };
 } // namespace arc::client

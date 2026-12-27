@@ -41,13 +41,17 @@ class Reception {
     stats::ClockSync clock{16};
     Time origin;
     std::deque<uint64_t> probes;
+    ClockEcho echo;
+    std::optional<Time> last_probe;
     uint64_t micros(Time at) const;
     Interval &interval(uint32_t display, Time now);
 
   public:
     explicit Reception(Time start = Clock::now()) : origin(start) {}
     desktoparc::v1::ControlMessage probe(Time now);
-    void reply(const desktoparc::v1::ClockReply &, Time now);
+    Time next_probe(bool transferring) const;
+    // Return the local send time of a matched probe.
+    std::optional<Time> reply(const desktoparc::v1::ClockReply &, Time now);
     void picture(uint32_t display, uint32_t stamp, size_t bytes, Time now);
     void keyframe(uint32_t display, Time now);
     StreamReport report(desktoparc::v1::HostStatistics host, Time now);

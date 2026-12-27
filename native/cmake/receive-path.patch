@@ -380,7 +380,7 @@
 +				enqueueRecv();
 +		}
 +
-+		if ((events & SCTP_EVENT_WRITE) && mSendWaiting)
++		if ((events & SCTP_EVENT_WRITE) && (mSendWaiting || mWakeBelow))
  			enqueueFlush();
  
  	} catch (const std::exception &e) {

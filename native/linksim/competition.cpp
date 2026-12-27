@@ -94,6 +94,10 @@ void Competition::file(const FileMessage &m, int64_t now) {
 void Competition::control(const ControlMessage &m, int64_t now) {
     if (host) {
         check(m.has_clock_probe());
+        const auto &probe = m.clock_probe();
+        heard(probe.client_send_us());
+        if (probe.host_send_us())
+            echoed(now - int64_t(probe.host_send_us()), probe.client_receive_us());
         ControlMessage reply;
         auto clock = reply.mutable_clock_reply();
         clock->set_client_send_us(m.clock_probe().client_send_us());
@@ -104,6 +108,9 @@ void Competition::control(const ControlMessage &m, int64_t now) {
     } else {
         const auto &clock = m.clock_reply();
         check(m.has_clock_reply() && clock.host_receive_us() == clock.host_send_us());
+        heard(clock.host_send_us());
+        echoed(now - int64_t(clock.client_send_us()), clock.host_receive_us());
+        echo = {clock.host_send_us(), uint64_t(now)};
         add_event("return", int64_t(clock.client_send_us()), now);
     }
     ++replies;
@@ -132,9 +139,11 @@ std::optional<int64_t> Competition::advance(int64_t now) {
         auto record = key(++inputs).encode();
         send("input", {reinterpret_cast<const char *>(record.data()), record.size()});
         add_event("input", inputs, now);
-        if (inputs % 2) {
-            ControlMessage probe;
-            probe.mutable_clock_probe()->set_client_send_us(now);
+        // The scene schedules probes on the input clock.
+        if (!last_probe || (inputs - last_probe) * interval >= ClockEcho::interval(!cancelled).count() * 1000) {
+            last_probe = inputs;
+            ++probes;
+            auto probe = echo.probe(now);
             send("control", probe.SerializeAsString());
             add_event("probe", inputs, now);
         }
@@ -178,6 +187,6 @@ void Competition::finish(std::ostream &out) {
     std::lock_guard guard(log_mutex);
     for (const auto &event : log)
         out << "load_" << event.kind << ',' << event.id << ',' << event.at << '\n';
-    check(origin && cancelled && bytes >= files::window && inputs == count && replies == count / 2);
+    check(origin && cancelled && bytes >= files::window && inputs == count && (host || replies == probes));
 }
 } // namespace arc::sim

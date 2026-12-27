@@ -11,19 +11,25 @@ uint64_t Reception::micros(Time at) const {
 }
 pb::ControlMessage Reception::probe(Time now) {
     auto sent = micros(now);
+    last_probe = now;
     probes.push_back(sent);
-    if (probes.size() > 16)
+    // Keep enough history for a delayed reply at ten probes per second.
+    if (probes.size() > 160)
         probes.pop_front();
-    pb::ControlMessage message;
-    message.mutable_clock_probe()->set_client_send_us(sent);
-    return message;
+    return echo.probe(sent);
 }
-void Reception::reply(const pb::ClockReply &reply, Time now) {
+Clock::time_point Reception::next_probe(bool transferring) const {
+    return last_probe ? *last_probe + ClockEcho::interval(transferring) : Time::min();
+}
+std::optional<Clock::time_point> Reception::reply(const pb::ClockReply &reply, Time now) {
     auto it = std::ranges::find(probes, reply.client_send_us());
     if (it == probes.end() || reply.host_send_us() < reply.host_receive_us())
-        return;
-    clock.push({*it, reply.host_receive_us(), reply.host_send_us(), micros(now)});
+        return {};
+    auto sent = origin + std::chrono::microseconds(*it);
+    echo = {reply.host_send_us(), micros(now)};
+    clock.push({*it, reply.host_receive_us(), echo.host_send_us, echo.client_receive_us});
     probes.erase(it);
+    return sent;
 }
 Reception::Interval &Reception::interval(uint32_t display, Time now) {
     auto &sample = displays.at(display);

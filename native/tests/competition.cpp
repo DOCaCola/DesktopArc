@@ -49,6 +49,13 @@ int main() {
         up.push_back({std::string(label), std::string(data)});
         return true;
     });
+    unsigned echoes = 0;
+    host.heard = client.heard = [](uint64_t sent) { require(sent > 0); };
+    client.echoed = [](int64_t age, uint64_t at) { require(age == 20000 && at > 0); };
+    host.echoed = [&](int64_t age, uint64_t at) {
+        require(age == 100000 && at == uint64_t(start + 1020000 + 100000 * echoes));
+        ++echoes;
+    };
     require(!client.advance(start));
     allowed = 1;
     host.start(start);
@@ -81,6 +88,7 @@ int main() {
         host.advance(now + 10000);
         deliver(down, client, now + 20000);
     }
+    require(echoes == 390);
     std::ostringstream tx, rx;
     host.finish(tx);
     client.finish(rx);

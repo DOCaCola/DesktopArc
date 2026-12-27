@@ -59,6 +59,14 @@ Peer::Peer(std::string address, bool sender, bool files) : link(address, sender)
     Incoming::enable_writes(config, state);
     pc = std::make_shared<rtc::PeerConnection>(config);
     pc->setMediaHandler(state);
+    try {
+        negotiate(sender, files);
+    } catch (...) {
+        std::cerr << "Setup failed with ICE " << pc->iceState() << " and connection " << pc->state() << '\n';
+        throw;
+    }
+}
+void Peer::negotiate(bool sender, bool files) {
     using Type = rtc::Description::Type;
     if (sender) {
         pc->onDataChannel([box = state](auto channel) {
@@ -131,10 +139,15 @@ void Peer::enable_traffic(bool sender) {
         if (auto box = weak.lock())
             box->wakeup.notify();
     };
-    writer.emplace(streams);
+    pc->onSctpWritable(notify);
+    writer.emplace(*pc, streams);
     competition = std::make_shared<Competition>(sender, [this](std::string_view label, std::string_view bytes) {
         return writer->submit(label, bytes, Clock::now()) == Admission::Accepted;
     });
+    competition->heard = [this](uint64_t sent) { writer->received(sent, Clock::now()); };
+    competition->echoed = [this](int64_t age, uint64_t there) {
+        writer->arrived(Clock::now() - std::chrono::microseconds(age), there);
+    };
     for (size_t i = 0; i < streams.size(); ++i) {
         streams[i]->onBufferedAmountLow(notify);
         if (immediate(channels[i]))
@@ -157,8 +170,6 @@ Clock::time_point Peer::service_traffic(Clock::time_point deadline) {
     receive_traffic();
     auto due = competition->advance(unix_us());
     auto now = Clock::now();
-    if (auto rate = writer->bulk_rate(now); rate != sctp_rate)
-        pc->setSctpRate(sctp_rate = rate);
     if (writer->flush(now) && writer->backlog())
         return now;
     if (due)

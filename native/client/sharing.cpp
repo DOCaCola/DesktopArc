@@ -25,6 +25,7 @@ struct Batch {
     std::optional<TransferQueue::Packet> packet;
     std::vector<SharingEvent> events;
     std::optional<uint64_t> superseded = {};
+    bool transferring = false;
 };
 } // namespace
 
@@ -153,6 +154,7 @@ struct SharingRun::Worker {
     std::shared_ptr<SessionWake> wake;
     size_t cursor = 0;
     uint64_t admitted = 0;
+    bool transferring = false;
     std::optional<clipboard::Sending> sending;
     std::optional<uint64_t> active;
     TransferQueue queue;
@@ -225,6 +227,7 @@ struct SharingRun::Worker {
         std::unique_lock lock(s.mutex);
         if (admitted != s.generation) {
             admitted = s.generation;
+            transferring = false;
             writer.discard_transfers();
             lock.unlock();
             cancel_sending();
@@ -257,6 +260,7 @@ struct SharingRun::Worker {
             return;
         auto &batch = *s.output;
         bool valid = batch.generation == s.generation;
+        transferring = valid && batch.transferring;
         if (valid && batch.packet) {
             auto &item = *batch.packet;
             if (writer.pending_transfer(item.label) || (item.label == "clipboard" && sending))
@@ -474,6 +478,7 @@ struct SharingRun::Worker {
             files::Events events;
             batch.packet = queue.pull(events);
             collect(batch, std::move(events));
+            batch.transferring = s.file.active();
             producing = batch.packet.has_value() || !queue.ready();
             lock.lock();
             if (batch.packet || !batch.events.empty() || batch.superseded) {
@@ -499,7 +504,8 @@ void SharingRun::control(bool granted) {
     s.permitted = true;
     s.changed.notify_one();
 }
-void SharingRun::poll() {
+bool SharingRun::poll() {
     worker->poll();
+    return worker->transferring;
 }
 } // namespace arc::client

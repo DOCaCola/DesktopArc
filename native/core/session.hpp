@@ -192,6 +192,25 @@ inline unsigned display_target(unsigned session, unsigned audio, unsigned displa
 }
 
 using Clock = std::chrono::steady_clock;
+
+// The client echoes the last valid reply in its next probe. Each timestamp
+// stays on its own clock, so either sender can measure changes in one-way delay.
+struct ClockEcho {
+    uint64_t host_send_us = 0, client_receive_us = 0;
+
+    static constexpr std::chrono::milliseconds interval(bool transferring) {
+        return std::chrono::milliseconds(transferring ? 100 : 1000);
+    }
+    desktoparc::v1::ControlMessage probe(uint64_t sent_us) const {
+        desktoparc::v1::ControlMessage message;
+        auto probe = message.mutable_clock_probe();
+        probe->set_client_send_us(sent_us);
+        probe->set_host_send_us(host_send_us);
+        probe->set_client_receive_us(client_receive_us);
+        return message;
+    }
+};
+
 class SendBudget {
     Clock::time_point last;
     double rate, credit = 0;

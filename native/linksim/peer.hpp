@@ -45,9 +45,9 @@ class Peer {
     std::shared_ptr<Incoming> state = std::make_shared<Incoming>();
     Channels streams;
     std::optional<ChannelWriter> writer;
-    uint32_t sctp_rate = 0;
     std::shared_ptr<Competition> competition;
     std::shared_ptr<rtc::PeerConnection> pc;
+    void negotiate(bool sender, bool files);
     void enable_traffic(bool sender);
     Clock::time_point service_traffic(Clock::time_point deadline);
     void publish(rtc::Description::Type type);
@@ -65,10 +65,9 @@ class Peer {
     }
     // Returns the most that video can use beside the traffic, if limited.
     std::optional<double> share_path(VideoProgress video, Clock::time_point now) {
-        if (writer->bulk_waiting())
-            writer->share_path(video, pc->sctpProgress(), now);
-        return writer->video_limit();
+        return writer->share_path(video, now);
     }
+    bool bulk_waiting() const { return writer && writer->bulk_waiting(); }
     void picture(size_t bytes, Clock::time_point now) { writer->picture(bytes, now); }
     void finish_traffic(std::ostream &out) {
         if (competition)

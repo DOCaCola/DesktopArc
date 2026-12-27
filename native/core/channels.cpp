@@ -27,7 +27,8 @@ Channels open_channels(rtc::PeerConnection &connection) {
     }
     return result;
 }
-ChannelWriter::ChannelWriter(Channels values) : streams(std::move(values)) {
+ChannelWriter::ChannelWriter(rtc::PeerConnection &connection, Channels values)
+    : connection(connection), streams(std::move(values)) {
     for (size_t i = 0; i < channels.size(); ++i)
         if (streams[i]->label() != channels[i].label)
             throw std::invalid_argument("unexpected data channel order");
@@ -39,10 +40,23 @@ size_t ChannelWriter::buffered() const {
     return total;
 }
 bool ChannelWriter::bulk_waiting() const {
+    size_t bytes = bulk_sent;
     for (size_t i = 0; i < channels.size(); ++i)
-        if (bulk(channels[i].label) && !pending[i].empty())
-            return true;
-    return false;
+        if (bulk(channels[i].label))
+            for (const auto &message : pending[i])
+                bytes += message.bytes.size();
+    return bytes > interactive_reserve;
+}
+std::optional<double> ChannelWriter::share_path(VideoProgress video, Clock::time_point now) {
+    if (!bulk_waiting())
+        return {};
+    auto path = connection.sctpProgress();
+    // The rest can be interactive messages.
+    if (path.bytesPending <= interactive_reserve)
+        bulk_sent = 0;
+    share.update(video, {path.bytesAcknowledged, path.lowestRoundTrip, path.roundTrip, path.window, path.flight, path.losses},
+                 now);
+    return share.video_limit();
 }
 size_t ChannelWriter::index(std::string_view label) {
     auto entry = std::ranges::find(channels, label, &Channel::label);
@@ -108,17 +122,56 @@ void ChannelWriter::discard(std::string_view label) {
         queued -= std::max<size_t>(1, entry.bytes.size());
     queue.clear();
 }
+bool ChannelWriter::can_dispatch_bulk(Clock::time_point now) {
+    const auto queue = connection.sctpQueue();
+    using namespace std::chrono_literals;
+    if (!sampled || now - *sampled >= 20ms) {
+        if (sampled) {
+            const auto delivered = queue.bytesAcknowledged - acknowledged;
+            const auto span = std::chrono::duration<double>(now - *sampled).count();
+            supply = std::max(supply * 3 / 4, size_t(delivered * 0.010 / span));
+        }
+        acknowledged = queue.bytesAcknowledged;
+        sampled = now;
+    }
+    // A slow-start threshold may be unlimited. Use the actual window
+    // and account for packets already flying when a check starts.
+    auto usable = queue.cwnd;
+    if (queue.fixed)
+        usable = std::min(usable, queue.fixed);
+    if (queue.probe)
+        usable = std::min(usable, queue.probe);
+    const auto limit = std::max(supply, 2 * std::max(usable, queue.flight));
+    if (queue.bytesPending < limit)
+        return true;
+    // An ACK can arrive between inspecting the window and subscribing.
+    return connection.sctpQueue(limit).bytesPending < limit;
+}
+
 size_t ChannelWriter::flush(Clock::time_point now) {
     if (bulk_waiting())
         bulk_active = now;
     else if (now - bulk_active >= std::chrono::seconds(1))
         share.finish();
+    if (auto next = share.window(now); next != window) {
+        window = next;
+        using Mode = rtc::SctpWindowMode;
+        switch (window.mode) {
+        case BulkWindow::Mode::Fixed: connection.setSctpWindow(window.bytes, Mode::Fixed); break;
+        case BulkWindow::Mode::Threshold: connection.setSctpWindow(window.bytes, Mode::Threshold); break;
+        case BulkWindow::Mode::Probe: connection.setSctpWindow(window.bytes, Mode::Probe); break;
+        case BulkWindow::Mode::Resume: connection.setSctpWindow(0, Mode::Resume); break;
+        case BulkWindow::Mode::Start: connection.setSctpWindow(window.bytes, Mode::Start); break;
+        }
+    }
     size_t sent = 0;
     auto dispatch = [&](size_t i) {
         auto &queue = pending[i];
         auto message = std::move(queue.front());
         queue.pop_front();
         queued -= std::max<size_t>(1, message.bytes.size());
+        if (bulk(channels[i].label))
+            bulk_sent += message.bytes.size();
         if (channels[i].unreliable && now - message.created >= max_age)
             return;
         if (!streams[i]->isOpen())
@@ -143,6 +196,8 @@ size_t ChannelWriter::flush(Clock::time_point now) {
     for (size_t n = 0; !buffered() && n < channels.size(); ++n) {
         auto i = (bulk_cursor + n) % channels.size();
         if (bulk(channels[i].label) && !pending[i].empty()) {
+            if (!can_dispatch_bulk(now))
+                break;
             dispatch(i);
             bulk_cursor = (i + 1) % channels.size();
             break;

@@ -1,14 +1,14 @@
 --- a/deps/usrsctp/usrsctplib/usrsctp.h
 +++ b/deps/usrsctp/usrsctplib/usrsctp.h
-@@ -586,6 +586,7 @@
- #define SCTP_PR_STREAM_STATUS           0x00000107
+@@ -587,6 +587,7 @@
  #define SCTP_PR_ASSOC_STATUS            0x00000108
+ #define SCTP_PROGRESS_PEEK              0x0000010a /* ro, retains the RTT sample */
  #define SCTP_PROGRESS                   0x00000109 /* ro */
 +#define SCTP_GET_SNDBUF_USE             0x00001101
  
  /*
   * write-only options
-@@ -858,6 +859,12 @@
+@@ -859,6 +860,12 @@
  	uint16_t sprstat_policy;
  	uint64_t sprstat_abandoned_unsent;
  	uint64_t sprstat_abandoned_sent;
@@ -20,7 +20,7 @@
 +	uint32_t ss_total_recv_buf;
  };
  
- struct sctp_progress {
+ /* A probe limits new output without changing congestion control. */
 --- a/include/rtc/peerconnection.hpp
 +++ b/include/rtc/peerconnection.hpp
 @@ -34,6 +34,11 @@

@@ -379,7 +379,7 @@ class Receiver {
     void run(std::string profile, std::string path) {
         std::optional<Json> report;
         auto end = Clock::now() + 110s;
-        auto next = Clock::now();
+        auto next = Clock::now(), next_share = next;
         // A blocking signaling read must neither delay a repair nor cause
         // periodic wakes during an idle scene. One reader owns the socket
         // through Finished. Its bounded poll also permits shutdown on error.
@@ -407,6 +407,13 @@ class Receiver {
             auto deadline = video ? std::min(end, video->due()) : end;
             if (feedback_log.size())
                 deadline = std::min(deadline, next);
+            if (peer.bulk_waiting()) {
+                if (auto now = Clock::now(); now >= next_share) {
+                    peer.share_path({}, now);
+                    next_share = now + 100ms;
+                }
+                deadline = std::min(deadline, next_share);
+            }
             peer.wait_media(peer.next_event(deadline));
             if (feedback_blocked && peer.writable())
                 feedback_blocked = !video->flush_feedback(*peer.video, Clock::now());

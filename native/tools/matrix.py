@@ -135,8 +135,12 @@ def competition_metrics(sender, receiver, phases):
             if second * 1e6 <= due - start < (second + 12) * 1e6:
                 samples[phase]["input"].append((arrived - sent) / 1000)
                 samples[phase]["scheduled_input"].append((arrived - due) / 1000)
-    if (client["probe"] != client["input"][::2] or len(host["reply"]) != 400 or
-            len(client["return"]) != 400):
+    expected = []
+    for seq, sent in client["input"]:
+        if not expected or seq - expected[-1][0] >= (2 if sent < finished else 20):
+            expected.append((seq, sent))
+    if (client["probe"] != expected or len(host["reply"]) != len(expected) or
+            len(client["return"]) != len(expected)):
         raise ValueError("incomplete control stream")
     for (seq, sent), (probe, reply), (echo, at) in zip(client["probe"], host["reply"], client["return"]):
         if sent != probe or sent != echo or not sent <= reply <= at:

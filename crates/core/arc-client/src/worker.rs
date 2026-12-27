@@ -997,7 +997,7 @@ impl Worker {
 
     /// Asks for the host's clock, which turns frame capture times into delays, design document 04.
     fn send_clock_probe(&self) -> anyhow::Result<()> {
-        self.send_control(Body::ClockProbe(ClockProbe { client_send_us: self.client_us() }))
+        self.send_control(Body::ClockProbe(ClockProbe { client_send_us: self.client_us(), ..Default::default() }))
     }
 
     /// Checks how long the host has been silent and sends the next clock
