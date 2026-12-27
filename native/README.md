@@ -3,6 +3,18 @@
 
 This directory builds the C++20 transport, broker and client. CMake generates C++ sources from the shared [protocol](../crates/core/arc-proto/proto/desktoparc.proto). The [Mac application](../apps/macos-client/README.md) compiles the native Swift interfaces, imports the [client API](client/desktoparc.h) and links the [static client archive](cmake/AppleClient.cmake). These targets build independently of Cargo, rustc, generated Swift bindings and the historical executable. Full application validation is pending. The Windows services and deployed broker still use their original build paths.
 
+## Windows x64
+
+Run `bash native/tools/windows.sh` from the repository root in MSYS2 UCRT64. Put Git, curl, Perl, make, GNU patch, tar, Ninja, Windows CMake and Windows Python 3 on PATH. Use the MSYS2 patch package so it resolves the same temporary directory as Bash.
+
+The script downloads LLVM MinGW UCRT and pinned dependencies, builds the native targets and lists the tests. Set `ARC_WINDOWS_BUILD` and `ARC_SOURCE_CACHE` to choose output and source directories, and `ARC_JOBS` to limit parallel builds. With the default paths, run the ordinary tests with
+
+```sh
+ctest --test-dir target/native-windows/build-x86_64 --output-on-failure -E '^(screen_capture|encoders)$'
+```
+
+Reserve `screen_capture` for an idle desktop because it moves the pointer. The `encoders` test exercises the GPU. The process isolation tests require a separate LocalSystem runner.
+
 ## Linux
 
 Run these commands from the repository root with Git, Bash and Docker installed.
