@@ -57,7 +57,10 @@ install_package() {
 }
 
 # Rebuild the libraries when their versions, options or patches change.
-recipe=$(cat "$repo/native/tools/windows.sh" "$repo/native/cmake/opus/opus-neon.patch" | sha256sum)
+recipe=$({
+    sed '/^# End of library recipe/q' "$repo/native/tools/windows.sh"
+    cat "$repo/native/cmake/opus/opus-neon.patch"
+} | sha256sum)
 if [[ ! -f "$prefix/recipe" || "$(cat "$prefix/recipe")" != "$recipe" ]]; then
     fetch protobuf-all-21.12.tar.gz 2c6a36c7b5a55accae063667ef3c55f2642e67476d96d355ff0acb13dbb47f09 \
         https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protobuf-all-21.12.tar.gz
@@ -102,6 +105,7 @@ if [[ ! -f "$prefix/recipe" || "$(cat "$prefix/recipe")" != "$recipe" ]]; then
     test -f "$prefix/include/boost/beast.hpp"
     echo "$recipe" > "$prefix/recipe"
 fi
+# End of library recipe
 "$prefix/bin/protoc.exe" --version | tr -d '\r' | grep -Fx 'libprotoc 3.21.12'
 
 # The interface of Cisco's OpenH264. Users install the library themselves.
@@ -136,7 +140,7 @@ cmake -S "$repo/native" -B "$build" "${common[@]}" -DFETCHCONTENT_FULLY_DISCONNE
     -DOPENSSL_INCLUDE_DIR="$prefix/include" -DSSL_EAY:FILEPATH="$prefix/lib/libssl.a" \
     -DLIB_EAY:FILEPATH="$prefix/lib/libcrypto.a" -DOPENSSL_USE_STATIC_LIBS=TRUE \
     -DARC_OPENH264_HEADERS="$openh264" \
-    -DProtobuf_PROTOC_EXECUTABLE="$prefix/bin/protoc.exe" \
+    -DProtobuf_USE_STATIC_LIBS=TRUE -DProtobuf_PROTOC_EXECUTABLE="$prefix/bin/protoc.exe" \
     -DProtobuf_LIBRARY_RELEASE:FILEPATH="$prefix/lib/libprotobuf.a" \
     -DProtobuf_INCLUDE_DIR="$prefix/include" -Dnlohmann_json_DIR="$prefix/share/cmake/nlohmann_json"
 cmake --build "$build" --parallel "$jobs"
