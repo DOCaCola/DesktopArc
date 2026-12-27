@@ -31,6 +31,28 @@ if [[ ! -d "$out/$sdk" ]]; then
 fi
 export PATH="$out/$sdk/bin:$PATH"
 
+# The interface of Cisco's OpenH264. Users install the library themselves.
+openh264="$cache/openh264-2.7.0"
+check_openh264() {
+    (cd "$1/wels" && shasum -c -) <<'END'
+21f29b20c24f7c7946f2e243d0bc2532fb3542f6c28af338209477e70d9036c9  codec_api.h
+a40581a24263866dca19911928f7bc4eb354ff78d9dd56dbf0f55fc4fd923726  codec_app_def.h
+f974d269b5935e8dc7265b8bfc02f60e5185b4d6165d30541d2758a4506f1979  codec_def.h
+7064ce53c15b1ed4295740a01293865c3306c23845562fe40bb11c1cea481f36  codec_ver.h
+END
+}
+if [[ ! -d "$openh264" ]]; then
+    mkdir -p "$work/openh264/wels"
+    for name in codec_api.h codec_app_def.h codec_def.h codec_ver.h; do
+        curl --fail --location --proto '=https' --retry 3 \
+            "https://raw.githubusercontent.com/cisco/openh264/v2.7.0/codec/api/wels/$name" \
+            -o "$work/openh264/wels/$name"
+    done
+    check_openh264 "$work/openh264"
+    mv "$work/openh264" "$openh264"
+fi
+check_openh264 "$openh264"
+
 # Keep the makefile builds in a path without spaces. The installed libraries,
 # generated headers, build logs and test binaries remain in the output tree.
 extract() {
@@ -80,6 +102,7 @@ for arch in x86_64 aarch64; do
         -DOPUS_LIBRARY="$prefix/lib/libopus.a" -DOPUS_INCLUDE_DIR="$prefix/include" \
         -DOPENSSL_INCLUDE_DIR="$prefix/include" -DSSL_EAY:FILEPATH="$prefix/lib/libssl.a" \
         -DLIB_EAY:FILEPATH="$prefix/lib/libcrypto.a" -DOPENSSL_USE_STATIC_LIBS=TRUE \
+        -DARC_OPENH264_HEADERS="$openh264" \
         -DProtobuf_PROTOC_EXECUTABLE="$protoc" -DProtobuf_LIBRARY_RELEASE:FILEPATH="$prefix/lib/libprotobuf.a" \
         -DProtobuf_INCLUDE_DIR="$prefix/include" -Dnlohmann_json_DIR="$host/common/share/cmake/nlohmann_json"
     ninja -C "$build" -t commands > "$prefix/native.commands"
