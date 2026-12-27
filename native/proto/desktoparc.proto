@@ -2,10 +2,8 @@
 
 // DesktopArc protocol schema, version 1.
 //
-// This file is the single source of the control, cursor, clipboard, and agent
-// IPC messages. The Rust core compiles it with prost, and the Swift and C#
-// clients generate their own code from it. Input records use the fixed binary
-// layout in arc-proto's input module, design document 05.
+// CMake runs protoc for control, cursor, clipboard and agent IPC messages.
+// Input uses the fixed binary layout in native/core/session.hpp and design 05.
 
 syntax = "proto3";
 

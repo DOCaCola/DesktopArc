@@ -11,8 +11,8 @@ if [[ ! -s "$out/image.id" ]]; then
 fi
 image=$(cat "$out/image.id")
 docker image inspect "$image" >/dev/null
-# Only mount the native source, schema and the output directory.
-volumes=(-v "$repo/native:/src/native:ro" -v "$repo/crates/core/arc-proto/proto:/src/crates/core/arc-proto/proto:ro" -v "$out:/build" -w /build)
+# Only mount the native tree and the output directory.
+volumes=(-v "$repo/native:/src/native:ro" -v "$out:/build" -w /build)
 if [[ ! -d "$out/deps" ]]; then
     docker run --rm "${volumes[@]}" "$image" bash /src/native/tools/prepare.sh /build/deps | tee "$out/fetch.log"
 fi

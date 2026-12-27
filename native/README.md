@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 # DesktopArc native trial
 
-This directory builds the C++20 transport, broker and client. CMake generates C++ sources from the shared [protocol](../crates/core/arc-proto/proto/desktoparc.proto). The [Mac application](../apps/macos-client/README.md) compiles the native Swift interfaces, imports the [client API](client/desktoparc.h) and links the [static client archive](cmake/AppleClient.cmake). These targets build independently of Cargo, rustc, generated Swift bindings and the historical executable. Full application validation is pending. The Windows services and deployed broker still use their original build paths.
+This directory builds the C++20 transport, broker and client. CMake generates C++ sources from the shared [protocol](proto/desktoparc.proto). The [Mac application](../apps/macos-client/README.md) compiles the native Swift interfaces, imports the [client API](client/desktoparc.h) and links the [static client archive](cmake/AppleClient.cmake). These targets build independently of Cargo, rustc, generated Swift bindings and the historical executable. Full application validation is pending. The Windows services and deployed broker still use their original build paths.
 
 ## Windows x64
 

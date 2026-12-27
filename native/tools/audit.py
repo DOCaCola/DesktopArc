@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Check the isolated Linux trial inputs and generated Ninja commands."""
+"""Check the isolated Linux build inputs and generated Ninja commands."""
 import pathlib
 import re
 import shutil
@@ -22,7 +22,7 @@ for item in pathlib.Path("/var/lib/dpkg/info").iterdir():
     hooks += 1
     if forbidden.search(item.read_text(errors="replace")):
         sys.exit("inspect package hook " + str(item))
-for root in (pathlib.Path("deps"), pathlib.Path("pugixml"), pathlib.Path("/src/native"), pathlib.Path("/src/crates")):
+for root in (pathlib.Path("deps"), pathlib.Path("pugixml"), pathlib.Path("/src")):
     for item in root.rglob("*"):
         if not item.is_file() or item.resolve() == pathlib.Path(__file__).resolve():
             continue
