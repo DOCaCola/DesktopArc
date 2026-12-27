@@ -118,12 +118,12 @@ void AgentLink::send(std::string_view framed, Deadline deadline) {
         throw;
     }
 }
-std::string AgentLink::receive(Deadline deadline) {
+std::string AgentLink::receive(Deadline deadline, HANDLE cancelled) {
     try {
         std::string result(4, '\0');
-        state->rx.transfer(std::span<char>(result), deadline);
+        state->rx.transfer(std::span<char>(result), deadline, cancelled);
         result.resize(4 + frame_size(result));
-        state->rx.transfer(std::span<char>(result).subspan(4), deadline);
+        state->rx.transfer(std::span<char>(result).subspan(4), deadline, cancelled);
         return result;
     } catch (...) {
         state->rx.close();

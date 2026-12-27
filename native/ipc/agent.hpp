@@ -33,7 +33,7 @@ class AgentLink {
     AgentLink(AgentLink &&) noexcept;
     static AgentLink connect(const AgentNames &, DWORD service_pid);
     void send(std::string_view framed, Deadline);
-    std::string receive(Deadline);
+    std::string receive(Deadline, HANDLE cancelled = nullptr);
 
     // The service consumes all records before waiting on the auto-reset event.
     bool wait_media(Deadline);
