@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "host_channels.hpp"
+#include "ice.hpp"
+#include "keyframe.hpp"
+#include "reports.hpp"
+#include "video_source.hpp"
+#include "worker_process.hpp"
+#include <iostream>
+
+namespace arc::direct {
+namespace pb = desktoparc::v1;
+using namespace std::chrono_literals;
+using Data = std::shared_ptr<rtc::DataChannel>;
+
+struct Channels {
+    std::mutex mutex;
+    std::map<std::string, Data> open;
+
+    void add(Data channel, std::shared_ptr<SessionWake> wake) {
+        auto notify = [wake] { wake->notify(); };
+        channel->onAvailable(notify);
+        channel->onClosed(notify);
+        channel->onOpen(notify);
+        channel->onBufferedAmountLow(notify);
+        std::lock_guard lock(mutex);
+        if (!open.emplace(channel->label(), channel).second)
+            wake->fail(std::make_exception_ptr(std::invalid_argument("duplicate channel")));
+        notify();
+    }
+    Data get(const std::string &name) {
+        std::lock_guard lock(mutex);
+        auto it = open.find(name);
+        return it == open.end() ? nullptr : it->second;
+    }
+};
+
+struct Video {
+    static constexpr uint32_t primary = 100;
+    rtp::Pacer pacer;
+    rtp::Reports reports{primary};
+    rtp::KeyframeRequests keyframes{primary};
+    std::shared_ptr<rtc::Track> track;
+    std::unique_ptr<rtp::VideoSource> source;
+    uint32_t rate = 0;
+    bool paused = false;
+    bool blocked = false;
+    Clock::time_point next_report = Clock::now();
+
+    Video(rtc::PeerConnection &connection, const pb::StreamedDisplay &display) {
+        rtc::Description::Video desc(display.mid(), rtc::Description::Direction::SendOnly);
+        rtp::VideoCodec codec;
+        switch (display.codec()) {
+        case pb::CODEC_AV1:
+            desc.addAV1Codec(96);
+            codec = rtp::VideoCodec::AV1;
+            break;
+        case pb::CODEC_HEVC:
+            desc.addH265Codec(96);
+            codec = rtp::VideoCodec::HEVC;
+            break;
+        case pb::CODEC_H264:
+            desc.addH264Codec(96);
+            codec = rtp::VideoCodec::H264;
+            break;
+        default:
+            throw std::invalid_argument("unknown video codec");
+        }
+        desc.addSSRC(primary, display.mid(), display.mid(), display.mid());
+        desc.addRtxCodec(120, 96, 90000);
+        desc.addRtxSSRC(primary, 300, display.mid());
+        desc.addExtMap({3, "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"});
+        desc.rtpMap(96)->addFeedback("transport-cc");
+        track = connection.addTrack(desc);
+        rtp::VideoRoute route{primary, 96, rtp::VideoRoute::Repair{300, 120}};
+        source = std::make_unique<rtp::VideoSource>(pacer, route, codec, display.mid());
+    }
+    void enqueue(const ipc::Frame &frame) {
+        auto data = std::as_bytes(std::span(frame.data));
+        source->enqueue({data.begin(), data.end()}, uint32_t(frame.capture_us * 9 / 100), frame.keyframe);
+    }
+    void feedback(TransportSocket &stream, rtp::FeedbackInbox &inbox) {
+        auto now = Clock::now();
+        bool key = false;
+        for (auto &item : inbox.take()) {
+            auto kind = rtp::rtcp_kind(item.packet);
+            if (kind == 0x8fcd)
+                pacer.feedback_log.update(item.packet, item.arrival);
+            else if (kind == 0x81cd)
+                key |= pacer.nack(item.packet, item.arrival, reports.rtt.value_or(100ms)).has_value();
+            else if (keyframes.accept(item.packet))
+                key |= pacer.keyframe_requested(primary).has_value();
+        }
+        while (auto packet = track->receive()) {
+            auto &data = std::get<rtc::binary>(*packet);
+            reports.handle_feedback(data, now);
+        }
+        if (now >= next_report) {
+            reports.request_report();
+            if (reports.rtt)
+                pacer.feedback_log.round_trip(*reports.rtt, now);
+            next_report = now + 1s;
+        }
+        auto &estimate = pacer.feedback_log;
+        const auto kbps = uint32_t(estimate.kbps * (1 - estimate.reserve()));
+        bool hold = pacer.stalled(now) || pacer.queued_bytes() > kbps * 25;
+        if (key || paused != hold || std::abs(double(kbps) - rate) > rate * 0.05) {
+            if (!stream.video_feedback(0, key, kbps, hold))
+                throw std::runtime_error("video subscription ended");
+            paused = hold;
+            rate = kbps;
+        }
+    }
+    Clock::time_point send(bool writable) {
+        auto now = Clock::now();
+        if (writable) {
+            pacer.writable(now);
+            blocked = false;
+        }
+        if (blocked || pacer.waiting_for_socket())
+            return next_report;
+        if (!reports.flush(*track, now)) {
+            blocked = true;
+            return next_report;
+        }
+        auto next = std::min(next_report, pacer.probe(now));
+        if (pacer.ready(now)) {
+            auto packet = pacer.send(now, [&](uint32_t) -> rtc::Track & { return *track; });
+            if (packet && packet->original && !packet->dropped)
+                reports.sent(packet->timestamp, packet->payload, packet->accepted);
+        }
+        return pacer.empty() ? next : std::min(next, pacer.due());
+    }
+};
+
+void session(TransportSocket &stream) {
+    auto wake = std::make_shared<SessionWake>();
+    auto notify = [wake] { wake->notify(); };
+    auto data = std::make_shared<Channels>();
+    HostChannels channels(stream, wake);
+    ice::Options settings{ice::Policy::DirectOnly, {41401, 41499}, {}, {}};
+    auto config = settings.configuration();
+    config.pacedWritable = [wake] { wake->signal_writable(); };
+    rtc::PeerConnection connection(config);
+    auto feedback = std::make_shared<rtp::FeedbackInbox>();
+    connection.setMediaHandler(feedback);
+    connection.onDataChannel([data, wake](auto channel) { data->add(channel, wake); });
+    connection.onGatheringStateChange([notify](auto) { notify(); });
+    connection.onStateChange([notify](auto) { notify(); });
+    connection.setRemoteDescription(rtc::Description(std::string(stream.offer()), rtc::Description::Type::Offer));
+    connection.setLocalDescription(rtc::Description::Type::Answer);
+    auto until = Clock::now() + 10s;
+    auto wait = [&] {
+        if (channels.closed() || Clock::now() >= until || !wake->wait(until))
+            throw std::runtime_error("RTC setup ended");
+    };
+    while (connection.gatheringState() != rtc::PeerConnection::GatheringState::Complete)
+        wait();
+    stream.answer(std::string(connection.localDescription().value()));
+    Data control;
+    while (!(control = data->get("control")) || !control->isOpen())
+        wait();
+
+    std::unique_ptr<Video> video;
+    std::shared_ptr<rtc::Track> sound;
+    bool read_media = false;
+    while (!channels.closed() && !control->isClosed()) {
+        if (connection.state() == rtc::PeerConnection::State::Failed)
+            return;
+        auto presence = data->get("presence");
+        while (channels.flush(*control, presence.get())) {}
+        if (channels.closed())
+            return;
+        bool work = false;
+        if (auto packet = control->receive()) {
+            auto &bytes = std::get<rtc::binary>(*packet);
+            pb::ControlMessage command;
+            if (bytes.size() > 65536 || !command.ParseFromArray(bytes.data(), int(bytes.size())))
+                throw std::invalid_argument("malformed control message");
+            channels.forward(command);
+            while (channels.flush(*control, presence.get())) {}
+            work = true;
+            if (stream.offer_pending()) {
+                auto layout = channels.take_layout();
+                if (!layout || layout->displays_size() != 1 || video)
+                    throw std::invalid_argument("expected an initial single display");
+                video = std::make_unique<Video>(connection, layout->displays(0));
+                video->track->onOpen(notify);
+                video->track->onAvailable(notify);
+                rtc::Description::Audio audio("sound", rtc::Description::Direction::SendRecv);
+                audio.addOpusCodec(111);
+                audio.addSSRC(200, "sound", "sound", "sound");
+                sound = connection.addTrack(audio);
+                sound->onAvailable(notify);
+                connection.setLocalDescription(rtc::Description::Type::Offer);
+                rtc::Description answer(stream.negotiate(std::string(connection.localDescription().value())),
+                                        rtc::Description::Type::Answer);
+                connection.setRemoteDescription(answer);
+                channels.negotiate_audio(sound, answer);
+                until = Clock::now() + 10s;
+                while (!video->track->isOpen())
+                    wait();
+                read_media = true;
+            }
+        }
+        for (auto label : {"input", "pointer", "pen"}) {
+            if (auto input = data->get(label)) {
+                if (auto packet = input->receive()) {
+                    auto &bytes = std::get<rtc::binary>(*packet);
+                    stream.input({reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
+                    work = true;
+                }
+            }
+        }
+        if (presence && channels.receive_presence(*presence))
+            work = true;
+        auto next = Clock::time_point::max();
+        if (video) {
+            if (channels.receive_microphone(*sound))
+                work = true;
+            const bool writable = wake->take_writable();
+            if (writable)
+                channels.resume_audio();
+            read_media |= channels.take_media_ready();
+            if (read_media) {
+                read_media = stream.media([&](ipc::Frame frame) {
+                    if (frame.kind == ipc::Kind::Video)
+                        video->enqueue(frame);
+                    else
+                        channels.send_audio(frame);
+                });
+                work |= read_media;
+            }
+            video->feedback(stream, *feedback);
+            next = std::min(video->send(writable), Clock::now() + 10ms);
+        }
+        if (!work && Clock::now() < next)
+            wake->wait(next);
+    }
+}
+} // namespace arc::direct
+
+int main(int argc, char **argv) try {
+    auto channel = arc::ipc::inherited_worker_channel(argc, argv);
+    arc::direct::Transport::run(*channel, arc::direct::session, [](std::exception_ptr failure) {
+        try {
+            std::rethrow_exception(failure);
+        } catch (const std::exception &error) {
+            std::cerr << error.what() << std::endl;
+        }
+    });
+    return 0;
+} catch (const std::exception &error) {
+    std::cerr << error.what() << std::endl;
+    return 1;
+}
