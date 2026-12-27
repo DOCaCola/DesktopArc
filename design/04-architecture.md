@@ -136,6 +136,8 @@ The agent's SYSTEM token holds the privilege to raise scheduling priority, so th
 
 The agent creates the D3D11 device on the adapter that owns the captured output. [Encoder discovery](../native/encode/encoders.cpp) lists the adapter's Media Foundation encoders and includes OpenH264 when configured. The session negotiates a format that the host can encode and the client can decode ([05](05-connectivity-and-protocol.md)). The hardware path for 4:2:0 uses Media Foundation. The optional software encoder reads frames back to system memory.
 
+If an encoder fails, [DisplayStream](../native/console/display_stream.cpp) tries the next compatible encoder in the same session, starting with the current picture. The stream statistics identify the active encoder. If no compatible encoder remains, the agent reports an encoding failure.
+
 Direct NVIDIA and Intel paths for HEVC 4:4:4 need separate integration and testing. Measure them on the capture adapter at native resolution. A codec name alone does not identify an encoding path.
 
 ### Display management

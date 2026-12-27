@@ -99,7 +99,7 @@ void exercise(Route route) {
         }
     };
     auto until = [&](auto done, const char *why) {
-        // The old two-second nomination timeout must not be needed.
+        // Select the working relay promptly, then switch to the direct route when it answers.
         auto deadline = std::chrono::steady_clock::now() + 1500ms;
         while (!done()) {
             check(std::chrono::steady_clock::now() < deadline, why);

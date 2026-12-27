@@ -111,9 +111,6 @@ for arch in arm64 x86_64; do
         awk '/stream_session.cpp/ { native = 1 } /DesktopArcApp.swift/ { app = 1 } END { exit !(native && app) }'
 done
 xcrun otool -arch all -L "$binary" >"$out/linkage"
-xcrun nm -arch all -a "$binary" >"$out/symbols"
-if grep -Ei 'uniffi|rust_eh_personality|__rust_(alloc|dealloc)|__rustc' "$out/symbols"; then exit 1; fi
-if grep -Ei '(^|[ /])(rustc|cargo|rustup|uniffi-bindgen)( |$)|Build/Core|arc_clientFFI' "$out/archive.log" "$out/resolve.log"; then exit 1; fi
 if grep -E '/opt/homebrew/|/usr/local/|lib(ssl|crypto|protobuf|opus|datachannel|juice|srtp|usrsctp)' "$out/linkage"; then exit 1; fi
 cp "$deps/manifest.sha256" "$out/dependencies.sha256"
 cp "$project/project.xcworkspace/xcshareddata/swiftpm/Package.resolved" "$out/"

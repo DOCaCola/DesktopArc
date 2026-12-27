@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
         reject("invalid_token", [&] { first.enroll(broker, request, 10); });
         token = first.token(1, 1000);
     }
-    // Substitute an encoded password from the historical broker in the disposable store.
+    // Check password verification after reopening a database with a known Argon2id hash.
     auto encoded = arc::test::read(argv[1]);
     if (encoded.ends_with('\n'))
         encoded.pop_back();

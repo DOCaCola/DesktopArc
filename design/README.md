@@ -69,7 +69,7 @@ These documents describe the architecture and product requirements. The [worklis
 - DesktopArc is open source under MPL 2.0 (D13). GPL code such as x264 stays out, because a release that contains GPL code can only be distributed under the GPL as a whole.
 - Platform-specific code handles hardware, device access and UI. The core owns the protocol.
 - Phase 2 brings the Windows client and Phase 3 the Mac host. The Windows client comes first because it builds on the Direct3D and Media Foundation work of the Windows host, and the Mac host needs its own spikes first.
-- macOS 14 Sonoma is the oldest supported macOS release for clients and hosts. It covers ScreenCaptureKit audio capture and the Remote Desktop privacy permission that unattended Mac hosts rely on.
+- The Mac app requires macOS 15 or later. The Mac host design targets the same minimum version.
 - Browser, iPadOS, iOS, and Android clients are out of scope. WebRTC keeps a browser client possible later.
 - Users install hosts with administrator rights, because the Windows service, the display driver, and the Mac launch daemon need them.
 

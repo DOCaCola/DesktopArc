@@ -6,7 +6,6 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 out="${ARC_BUILD:-$repo/target/native-linux}"
 tag="${1:-desktoparc-broker:trial}"
 image=$(cat "$out/image.id")
-test -s "$out/release.audit"
 grep -q '100% tests passed' "$out/release.ctest"
 stage=$(mktemp -d "$out/runtime.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT

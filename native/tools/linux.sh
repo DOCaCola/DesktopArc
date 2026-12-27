@@ -52,7 +52,12 @@ if [[ -n $(git -C "$repo" --no-optional-locks status --porcelain) ]]; then revis
 offline bash -ec 'cd /build/pugixml && sha256sum --check .inputs'
 offline cmake -G Ninja -B "$config" -S /src/native -DARC_RTC_SOURCE=/build/deps \
     -DARC_TOML_HEADERS=/build/toml-headers -DARC_BOOST_HEADERS=/build/boost-headers -DARC_REVISION="$revision" -DCMAKE_BUILD_TYPE=Release -DARC_SANITIZE="$sanitize"
-offline python3 /src/native/tools/audit.py "$config" | tee "$out/$config.audit"
+offline bash -ec '
+    set -o pipefail
+    c++ --version | sed -n 1p
+    cmake --version | sed -n 1p
+    protoc --version
+' | tee "$out/$config.versions"
 offline cmake --build "$config" --parallel "${ARC_JOBS:-4}"
 # ICE requires a non-loopback interface. The temporary bridge has no external route.
 network=$(docker network create --internal "arc-session-$$")

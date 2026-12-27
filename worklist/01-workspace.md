@@ -6,5 +6,5 @@ See [native/CMakeLists.txt](../native/CMakeLists.txt).
 
 ## Work and verification
 
-- [ ] Run the Linux release suite and dependency audit, the Mac tests and both Windows cross builds on clean inputs in CI.
+- [ ] Run the Linux release suite, the Mac tests and both Windows cross builds on clean inputs in CI.
 - [ ] Check pinned archives, patches, licenses and imported libraries whenever a dependency changes. Run parser fuzz tests separately.

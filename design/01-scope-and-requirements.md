@@ -30,9 +30,9 @@ Virtual displays are an optional host component. Windows hosts get them from the
 | Role | Platform | Phase |
 | --- | --- | --- |
 | Host | Windows 10 version 1809 or later and Windows 11, x64 | 1 |
-| Client | macOS 14 Sonoma or later, Apple silicon and Intel | 1 |
+| Client | macOS 15 or later, Apple silicon and Intel | 1 |
 | Client | Windows 10 and Windows 11, x64 and ARM64 | 2 |
-| Host | macOS 14 Sonoma or later, Apple silicon and Intel | 3 |
+| Host | macOS 15 or later, Apple silicon and Intel | 3 |
 | Host | Windows on ARM | After VDD's ARM64 package passes testing |
 | Client | Browser, iPadOS, iOS, Android | Unplanned |
 | Host | Linux | Unplanned |

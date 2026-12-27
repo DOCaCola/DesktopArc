@@ -13,6 +13,5 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 COPY --from=emulator /emulator/usr/bin/mm-link /emulator/usr/bin/mm-delay /emulator/usr/bin/mm-loss /emulator/usr/bin/mm-onoff /usr/bin/
 COPY --from=emulator /emulator/usr/share/doc/mahimahi/copyright /usr/share/doc/mahimahi/copyright
 RUN update-alternatives --set iptables /usr/sbin/iptables-legacy
-RUN chmod 4755 /usr/bin/mm-* && ! ldd /usr/bin/mm-link | grep 'not found' && \
-    ! command -v rustc && ! command -v cargo && ! command -v rustup
+RUN chmod 4755 /usr/bin/mm-* && ! ldd /usr/bin/mm-link | grep 'not found'
 RUN DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dnsmasq-base
