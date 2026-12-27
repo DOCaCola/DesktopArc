@@ -19,7 +19,10 @@ if [[ -n "${ARC_PREFIX_ARM64:-}${ARC_PREFIX_X86_64:-}${ARC_PROTOC:-}" ]]; then
 fi
 identity=${ARC_SIGNING_IDENTITY:--}
 options=("CODE_SIGN_IDENTITY=$identity")
-if [[ "$identity" != '-' ]]; then
+if [[ "$identity" == '-' ]]; then
+    # Ad hoc signatures have no team identity for library validation of Sparkle.
+    options+=("ENABLE_HARDENED_RUNTIME=NO")
+else
     : "${ARC_SOURCE_URL:?URL for the release source and dependency changes}"
     options+=("DEVELOPMENT_TEAM=${ARC_TEAM_ID:?signing team}" "OTHER_CODE_SIGN_FLAGS=--timestamp")
 fi
