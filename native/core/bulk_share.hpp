@@ -272,11 +272,9 @@ class BulkShare {
         const auto wait = wait_there();
         if (wait < queue_limit)
             return Finding::Drained;
-        if (!c.moving)
-            return file_relief(c, wait);
-        // Wait for picture bursts to drain. Each new low needs its own
+        // Wait for the queue to drain. Each new low needs its own
         // round trip and reporting allowance before we can call it steady.
-        if (wait < long_queue && wait < c.queue * rest)
+        if (c.moving ? wait < long_queue && wait < c.queue * rest : file_relief(c, wait) == Finding::Drained)
             return Finding::Drained;
         if (!c.least || wait < *c.least) {
             c.least = wait;

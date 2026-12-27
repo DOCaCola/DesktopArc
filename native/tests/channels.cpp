@@ -177,6 +177,8 @@ void bulk_share() {
         observe.share.update({}, {observe.acknowledged, 40ms, 40ms, 200000, 20000}, observe.now);
         check(observe.share.window(observe.now).mode == Mode::Probe, "old feedback ended a test");
     }
+    for (int i = 0; i < 2; ++i)
+        check(observe.step(80ms, 1000, 20000) == ceiling, "file plateau too short");
     check(observe.step(80ms, 1000, 20000).mode == Mode::Resume, "standing after drainage");
 
     SharedPath weak;
@@ -225,6 +227,9 @@ void bulk_share() {
     check(floor.share.window(floor.now) == BulkWindow{2400, Mode::Probe}, "minimum flight probe");
     for (int i = 0; i < 3; ++i)
         floor.step(60ms, 1000, 2400);
+    check(floor.share.window(floor.now).mode == Mode::Probe, "minimum flight needs a plateau");
+    check(floor.step(60ms, 1000, 2400).mode == Mode::Probe, "minimum flight plateau too short");
+    floor.step(60ms, 1000, 2400);
     check(floor.share.window(floor.now) == BulkWindow{0, Mode::Resume}, "minimum flight took ownership");
 
     // With no video, compare the 60 kB reduction at 10 Mb/s to the
@@ -234,6 +239,11 @@ void bulk_share() {
         file.fill(125000);
         file.step(60ms, 30000, 20000);
         auto action = file.step(60ms - relief, 30000, 20000);
+        if (relief == 33ms) {
+            check(action.mode == Mode::Probe, "one sample without relief");
+            check(file.step(27ms, 30000, 20000).mode == Mode::Probe, "100 ms without relief");
+            action = file.step(27ms, 30000, 20000);
+        }
         check(action.mode == (relief == 34ms ? Mode::Fixed : Mode::Resume), "file drain at measured rate");
     }
 

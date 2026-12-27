@@ -98,7 +98,7 @@
  		           stcb->asoc.my_vtag,
 --- a/deps/usrsctp/usrsctplib/netinet/sctp_output.c
 +++ b/deps/usrsctp/usrsctplib/netinet/sctp_output.c
-@@ -8272,6 +8272,43 @@
+@@ -8272,6 +8272,44 @@
  	return (to_move);
  }
  
@@ -132,7 +132,8 @@
 +		return (false);
 +	}
 +	TAILQ_FOREACH(chk, &asoc->sent_queue, sctp_next) {
-+		if (sctp_is_urgent(asoc, &asoc->strmout[chk->rec.data.sid])) {
++		if ((chk->sent < SCTP_DATAGRAM_ACKED) &&
++		    sctp_is_urgent(asoc, &asoc->strmout[chk->rec.data.sid])) {
 +			in_flight += chk->book_size;
 +		}
 +	}
@@ -142,7 +143,7 @@
  static void
  sctp_fill_outqueue(struct sctp_tcb *stcb, struct sctp_nets *net,
                     uint32_t frag_point, int eeor_mode, int *quit_now,
-@@ -8281,6 +8318,7 @@
+@@ -8281,6 +8319,7 @@
  	struct sctp_stream_out *strq;
  	uint32_t space_left, moved, total_moved;
  	int bail, giveup;
@@ -150,7 +151,7 @@
  
  	SCTP_TCB_LOCK_ASSERT(stcb);
  	asoc = &stcb->asoc;
-@@ -8311,10 +8349,11 @@
+@@ -8311,10 +8350,11 @@
  
  	/* must make even word boundary */
  	space_left &= 0xfffffffc;
@@ -163,7 +164,7 @@
  		moved = sctp_move_to_outqueue(stcb, net, strq, space_left,
  		                              frag_point, &giveup, eeor_mode,
  		                              &bail, so_locked);
-@@ -8436,7 +8475,7 @@
+@@ -8436,7 +8476,7 @@
  	/* JRS 5/14/07 - Add flag for whether a heartbeat is sent to
  	   the destination. */
  	int quit_now = 0;
@@ -172,7 +173,7 @@
  
  #if defined(__APPLE__) && !defined(__Userspace__)
  	if (so_locked) {
-@@ -8448,6 +8487,7 @@
+@@ -8448,6 +8488,7 @@
  	*num_out = 0;
  	*reason_code = 0;
  	auth_keyid = stcb->asoc.authinfo.active_keyid;
@@ -180,7 +181,7 @@
  	if ((asoc->state & SCTP_STATE_SHUTDOWN_PENDING) ||
  	    (SCTP_GET_STATE(stcb) == SCTP_STATE_SHUTDOWN_RECEIVED) ||
  	    (sctp_is_feature_on(inp, SCTP_PCB_FLAGS_EXPLICIT_EOR))) {
-@@ -8552,7 +8592,7 @@
+@@ -8552,7 +8593,7 @@
  			    (net->flight_size == 0)) {
  				(*stcb->asoc.cc_functions.sctp_cwnd_new_transmission_begins)(stcb, net);
  			}
@@ -189,7 +190,7 @@
  				/* skip this network, no room - can't fill */
  				if (SCTP_BASE_SYSCTL(sctp_logging_level) & SCTP_CWND_LOGGING_ENABLE) {
  					sctp_log_cwnd(stcb, net, 3,
-@@ -8618,7 +8658,7 @@
+@@ -8618,7 +8659,7 @@
  		tsns_sent = 0xa;
  		if (TAILQ_EMPTY(&asoc->control_send_queue) &&
  		    TAILQ_EMPTY(&asoc->asconf_send_queue) &&
@@ -198,7 +199,7 @@
  			/* Nothing on control or asconf and flight is full, we can skip
  			 * even in the CMT case.
  			 */
-@@ -9168,7 +9208,7 @@
+@@ -9168,7 +9209,7 @@
  		    (net->dest_state & SCTP_ADDR_PF)) {
  			goto no_data_fill;
  		}
@@ -207,7 +208,7 @@
  			goto no_data_fill;
  		}
  		if ((asoc->sctp_cmt_on_off > 0) &&
-@@ -9244,7 +9284,7 @@
+@@ -9244,7 +9285,7 @@
  					*reason_code = 1;
  					break;
  				}
@@ -216,7 +217,59 @@
  					/* skip this net, no room for data */
  					*reason_code = 2;
  					break;
-@@ -10789,7 +10829,10 @@
+@@ -10073,7 +10114,7 @@
+ 	int override_ok = 1;
+ 	int data_auth_reqd = 0;
+ 	uint32_t dmtu = 0;
+-	bool use_zero_crc;
++	bool use_zero_crc, urgent;
+ 
+ #if defined(__APPLE__) && !defined(__Userspace__)
+ 	if (so_locked) {
+@@ -10216,11 +10257,23 @@
+ 	sctp_auditing(20, inp, stcb, NULL);
+ #endif
+ 	data_auth_reqd = sctp_auth_is_required_chunk(SCTP_DATA, stcb->asoc.peer_auth_chunks);
++	/* Lost urgent messages go before other lost data and do not wait for the window. */
++	urgent = false;
++	TAILQ_FOREACH(chk, &asoc->sent_queue, sctp_next) {
++		if ((chk->sent == SCTP_DATAGRAM_RESEND) &&
++		    sctp_is_urgent(asoc, &asoc->strmout[chk->rec.data.sid])) {
++			urgent = true;
++			break;
++		}
++	}
+ 	TAILQ_FOREACH(chk, &asoc->sent_queue, sctp_next) {
+ 		if (chk->sent != SCTP_DATAGRAM_RESEND) {
+ 			/* No, not sent to this net or not ready for rtx */
+ 			continue;
+ 		}
++		if (urgent && !sctp_is_urgent(asoc, &asoc->strmout[chk->rec.data.sid])) {
++			continue;
++		}
+ 		if (chk->data == NULL) {
+ 			SCTP_PRINTF("TSN:%x chk->snd_count:%d chk->sent:%d can't retran - no data\n",
+ 			            chk->rec.data.tsn, chk->snd_count, chk->sent);
+@@ -10302,7 +10355,7 @@
+ 			 * if no FR in progress skip destination that have
+ 			 * flight_size > cwnd.
+ 			 */
+-			if (net->flight_size >= net->cwnd) {
++			if (!urgent && (net->flight_size >= net->cwnd)) {
+ 				continue;
+ 			}
+ 		} else {
+@@ -10380,6 +10433,9 @@
+ 					/* Nope, not the net in question */
+ 					continue;
+ 				}
++				if (urgent && !sctp_is_urgent(asoc, &asoc->strmout[fwd->rec.data.sid])) {
++					continue;
++				}
+ 				if (data_auth_reqd && (auth == NULL)) {
+ 					dmtu = sctp_get_auth_chunk_len(stcb->asoc.peer_hmac_id);
+ 				} else
+@@ -10789,7 +10845,10 @@
  			 * SCTP_SAT_NETWORK_BURST_INCR; }
  			 */
  			if (asoc->max_burst > 0) {
@@ -228,7 +281,7 @@
  					if ((net->flight_size + (asoc->max_burst * net->mtu)) < net->cwnd) {
  						/* JRS - Use the congestion control given in the congestion control module */
  						asoc->cc_functions.sctp_cwnd_update_after_output(stcb, net, asoc->max_burst);
-@@ -10860,10 +10903,10 @@
+@@ -10860,10 +10919,10 @@
  		}
  	} while (num_out &&
  	         ((asoc->max_burst == 0) ||
@@ -241,7 +294,7 @@
  		if ((asoc->max_burst > 0) && (burst_cnt >= asoc->max_burst)) {
  			SCTP_STAT_INCR(sctps_maxburstqueued);
  			asoc->burst_limit_applied = 1;
-@@ -14506,7 +14549,7 @@
+@@ -14506,7 +14565,7 @@
  					queue_only = 1;
  				}
  			}
@@ -250,7 +303,7 @@
  			    (asoc->sctp_cmt_on_off == 0)) {
  				SCTP_STAT_INCR(sctps_send_cwnd_avoid);
  				queue_only = 1;
-@@ -14826,8 +14869,8 @@
+@@ -14826,8 +14885,8 @@
  	KASSERT((asoc->state & SCTP_STATE_WAS_ABORTED) == 0,
  	        ("Association was aborted"));
  
