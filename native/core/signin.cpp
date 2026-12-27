@@ -172,7 +172,7 @@ Actions Session::accept(Method method, const Account &user, std::string particip
     for (auto &mac : macs)
         result->add_mac_addresses(mac);
     ownership.mutable_input_ownership()->set_owns_input(owns_input);
-    return {msg, ownership, SignedIn{account, method, start}};
+    return {msg, ownership, SignedIn{account, method, start, client_hello}};
 }
 Actions Session::login(const SignIn &request, Context ctx) {
     auto method = request.method_case();
@@ -304,7 +304,7 @@ Actions Session::handle(ControlMessage msg, Context ctx) {
             return {End{*report}};
         }
         name = hello.device_name();
-        speakers = hello.audio_channels();
+        client_hello = std::move(hello);
         state = Stage::SignIn;
         ControlMessage welcome, nonce;
         *welcome.mutable_hello() = host;

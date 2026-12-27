@@ -31,6 +31,8 @@ struct Service : ServiceEvents {
     Service() { policy.add_sign_in_methods(pb::SIGN_IN_METHOD_HOST_ACCOUNT); }
     std::shared_ptr<const arc::ipc::Frame> sample;
     MediaWake pending_media;
+    std::vector<ipc::VideoFeedback> feedback;
+    pb::Hello client_hello;
     std::optional<MediaEnd> media_end;
     ServiceResponse dispatch(ConnectionId, pb::ControlMessage command) override {
         if (command.has_stream_settings())
@@ -45,7 +47,8 @@ struct Service : ServiceEvents {
                 pending_media = std::move(wake);
             return std::exchange(sample, {});
         }};
-        return {{std::move(response)}, std::move(feed)};
+        return {{std::move(response)}, std::move(feed), 1,
+                [this](const auto &report) { feedback.push_back(report); }};
     }
     void action(ConnectionId id, Action value) override {
         if (auto start = std::get_if<MicrophoneStarted>(&value))
@@ -54,8 +57,10 @@ struct Service : ServiceEvents {
             prompts.push_back(prompt->id);
         if (std::holds_alternative<InputReleased>(value))
             revoked.push_back(id);
-        if (std::holds_alternative<SignedIn>(value))
+        if (auto login = std::get_if<SignedIn>(&value)) {
             ++authenticated;
+            client_hello = login->client_hello;
+        }
     }
     void input(ConnectionId, std::span<const arc::Input> record) override {
         inputs.insert(inputs.end(), record.begin(), record.end());
@@ -110,6 +115,7 @@ struct Service : ServiceEvents {
         auto command = next(id);
         pb::ControlMessage hello;
         hello.mutable_hello()->set_protocol_major(arc::protocol_major);
+        hello.mutable_hello()->set_preferred_codec(pb::CODEC_HEVC);
         command.set_control(hello.SerializeAsString());
         check(send(worker, command).control().messages_size() == 2);
         pb::ControlMessage login;
@@ -926,7 +932,18 @@ void media_negotiation() {
         };
         check(!display().has_offer() && s.signer->calls == calls);
         s.login(worker, id, "viewer");
+        check(s.client_hello.preferred_codec() == pb::CODEC_HEVC);
+        auto report = [&](uint32_t index) {
+            auto request = s.next(id);
+            auto value = request.mutable_video_feedback();
+            value->set_display(index);
+            value->set_bitrate_kbps(1800);
+            value->set_keyframe(true);
+            return s.send(worker, request).accepted();
+        };
+        check(!report(0));
         auto reply = display();
+        check(!report(0));
         check(reply.has_offer() && reply.offer().negotiation() == 2 && s.signer->calls == calls + 1);
         check(s.key.public_key().verify(
             Proof::description(Role::Host, "a=fingerprint:" + prior.local_fingerprint()),
@@ -940,6 +957,10 @@ void media_negotiation() {
         switch (test) {
         case 0:
             check(s.send(worker, command).accepted() && worker.reserve_media(id, 1));
+            check(!report(1) && !report(256) && report(0));
+            check(s.feedback.size() == 1 && s.feedback.front().bitrate_kbps() == 1800 &&
+                  s.feedback.front().keyframe());
+            check(!s.click(worker, id, 0)); // A viewer may request repairs, never input.
             command.mutable_header()->set_request(++s.request);
             break;
         case 1:

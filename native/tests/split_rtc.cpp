@@ -115,6 +115,9 @@ void peer_session(arc::direct::TransportSocket &stream) {
     if (hello.hello().codecs_size()) {
         require(process().has_stream_settings());
         require(process().has_display_request() && stream.offer_pending());
+        auto layout = channels.take_layout();
+        require(layout && layout->displays_size() == 1 && layout->displays(0).mid() == "screen");
+        require(!channels.take_layout());
         rtc::Description::Video desc("screen", rtc::Description::Direction::SendOnly);
         desc.addH264Codec(96);
         desc.addSSRC(100, "screen", "screen", "screen");

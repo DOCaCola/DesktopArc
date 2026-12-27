@@ -423,6 +423,17 @@ TransportSocket::control(const desktoparc::v1::ControlMessage &message, bool for
         check(result.emplace_back().ParseFromString(bytes));
     return result;
 }
+bool TransportSocket::video_feedback(uint8_t display, bool keyframe, uint32_t bitrate_kbps, bool paused) {
+    Request request;
+    auto feedback = request.mutable_video_feedback();
+    feedback->set_display(display);
+    feedback->set_keyframe(keyframe);
+    feedback->set_bitrate_kbps(bitrate_kbps);
+    feedback->set_paused(paused);
+    auto reply = stream->call(std::move(request));
+    check(reply.has_accepted());
+    return reply.accepted();
+}
 bool TransportSocket::microphone(std::span<const std::byte> packet) {
     check(stream->answered && !packet.empty() && packet.size() <= arc::ipc::microphone_packet_limit);
     Request request;

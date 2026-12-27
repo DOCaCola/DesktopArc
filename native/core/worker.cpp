@@ -387,6 +387,9 @@ void Worker::controls(ConnectionId id, Actions actions, ipc::Controls &reply) {
                 require(connection.session.stage() == Stage::Active && connection.verified() &&
                         !connection.outstanding);
                 connection.waiting_for_media = 0;
+                require((result.input_displays & ~result.media->video).none());
+                connection.displays = result.input_displays;
+                connection.feedback = std::move(result.feedback);
                 connection.feed = std::move(result.media);
                 connection.compatible_audio = false;
                 connection.subscribe();
@@ -509,6 +512,17 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
                            ? session.busy(message.sign_in().method_case(), context.now)
                            : session.handle(std::move(message), context);
         changed(id, before, controlled, std::move(actions), context, *reply.mutable_control());
+        break;
+    }
+    case ipc::Request::kVideoFeedback: {
+        const auto &feedback = request.video_feedback();
+        const bool allowed = connection.session.stage() == Stage::Active &&
+                             connection.pending == Connection::Pending::None && connection.feedback &&
+                             connection.feed && feedback.display() < connection.feed->video.size() &&
+                             connection.feed->video.test(feedback.display());
+        if (allowed)
+            connection.feedback(feedback);
+        reply.set_accepted(allowed);
         break;
     }
     case ipc::Request::kPresence:

@@ -73,6 +73,14 @@ message Identify {
   string public_key = 1;
 }
 
+// Feedback for one source in an already confirmed media subscription.
+message VideoFeedback {
+  uint32 display = 1;
+  bool keyframe = 2;
+  uint32 bitrate_kbps = 3;
+  bool paused = 4;
+}
+
 message Request {
   Header header = 1;
   oneof operation {
@@ -91,6 +99,7 @@ message Request {
     bytes presence = 23;
     // One encoded packet. The service alone selects the console endpoint.
     bytes microphone_packet = 28;
+    VideoFeedback video_feedback = 29;
   }
 }
 

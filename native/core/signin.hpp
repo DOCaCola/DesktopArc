@@ -77,6 +77,7 @@ struct SignedIn {
     Account account;
     Method method;
     Time start;
+    pb::Hello client_hello;
 };
 struct Denied {
     Method method;
@@ -125,7 +126,7 @@ class Session {
     std::vector<std::string> limits;
     std::string challenge, name, token, participant_name;
     Stage state = Stage::Hello;
-    uint32_t speakers = 0;
+    pb::Hello client_hello;
     Account account{"", pb::ROLE_UNSPECIFIED};
     bool owns_input = false;
     std::optional<Approval> approval;
@@ -142,7 +143,7 @@ class Session {
     ~Session();
     Session(const Session &) = delete;
     Session &operator=(const Session &) = delete;
-    uint32_t audio_channels() const { return speakers; }
+    uint32_t audio_channels() const { return client_hello.audio_channels(); }
     Stage stage() const { return state; }
     bool controls() const { return state == Stage::Active && owns_input && allowed(); }
     bool permits(const Input &record) const {

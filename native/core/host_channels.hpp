@@ -37,6 +37,8 @@ class HostChannels {
     bool closed() const { return ended || closing.stop_requested(); }
     // Consume the wake once, then drain TransportSocket::media until empty.
     bool take_media_ready();
+    // Read after forwarding a display request, before creating the offer.
+    std::optional<desktoparc::v1::DisplayStatus> take_layout();
     void forward(const desktoparc::v1::ControlMessage &);
     // Apply after each accepted answer. Drain on the session thread.
     void negotiate_audio(std::shared_ptr<rtc::Track>, const rtc::Description &answer);

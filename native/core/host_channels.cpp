@@ -21,6 +21,7 @@ struct HostChannels::Inbox {
     std::optional<TransportSocket::Departure> departure;
     size_t pending = 0;
     bool media_ready = false;
+    std::optional<pb::DisplayStatus> layout;
     struct Point {
         Clock::time_point at;
         std::string bytes;
@@ -38,6 +39,8 @@ struct HostChannels::Inbox {
             if (bytes.empty() || bytes.size() > max_channel_message ||
                 pending + bytes.size() > ChannelWriter::capacity)
                 throw std::length_error("host control queue full");
+            if (message->has_display_status())
+                layout = message->display_status();
             if (message->has_participants()) {
                 auto &members = message->participants().participants();
                 std::erase_if(pointers, [&](auto &entry) {
@@ -68,6 +71,10 @@ HostChannels::HostChannels(TransportSocket &socket, std::shared_ptr<SessionWake>
     });
 }
 
+std::optional<pb::DisplayStatus> HostChannels::take_layout() {
+    std::lock_guard lock(inbox->mutex);
+    return std::exchange(inbox->layout, {});
+}
 bool HostChannels::take_media_ready() {
     std::lock_guard lock(inbox->mutex);
     return std::exchange(inbox->media_ready, false);

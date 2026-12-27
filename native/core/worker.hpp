@@ -21,6 +21,9 @@ using ConnectionId = uint64_t;
 struct ServiceResponse {
     std::vector<pb::ControlMessage> messages;
     std::optional<MediaFeed> media;
+    // The service chooses the input destinations independently of viewing.
+    std::bitset<256> input_displays{};
+    std::function<void(const ipc::VideoFeedback &)> feedback{};
 };
 struct MicrophoneCable {
     std::shared_ptr<AgentCommands> agent;
@@ -109,6 +112,7 @@ class Worker {
         bool verified() const { return !peer_fingerprint.empty(); }
         uint64_t begin(Pending);
         std::optional<MediaFeed> feed;
+        std::function<void(const ipc::VideoFeedback &)> feedback;
         std::optional<Sound> sound;
         bool compatible_audio = false;
         void subscribe();
