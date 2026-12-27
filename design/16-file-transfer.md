@@ -88,10 +88,9 @@ The sender makes names portable before it offers them, because Mac names often h
 
 | Part | Owner | Content |
 | --- | --- | --- |
-| `arc-files` crate | Core | Entries from local files and folders, chunking with the send window, the receive side with path checks, partial files, hashes, and unique names |
+| `arc-files` library | Core | Entries from local files and folders, chunking with the send window, the receive side with path checks, partial files, hashes, and unique names |
 | `arc-proto` | Core | The `files` channel and its messages |
 | `arc-client` | Core | Sending paths, receiving into a folder, progress and results for the app |
 | arc-host service and arc-user helper | Windows host | Accepting transfers, writing and reading with the user's token, the Send to entry, virtual files for pasting, the host settings, the audit log |
 | arc-agent | Windows host | The client's file list for pasting, taken from its clipboard offer |
 | Mac client | Client | Send Files…, dropping on the session window, the transfers window, file URLs for pasting that it fetches on demand |
-

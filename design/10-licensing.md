@@ -25,28 +25,22 @@ New libraries need a permissive license or MPL 2.0. Platform frameworks and runt
 
 | Component | License | Use in DesktopArc |
 | --- | --- | --- |
-| VDD | MIT | Bundled as the signed upstream release |
-| str0m | MIT or Apache-2.0 | WebRTC transport in the core |
-| libwebrtc through LiveKit's Rust SDK | BSD-3-Clause and Apache-2.0 | Alternative transport if spike S3 rules out str0m |
-| UniFFI and uniffi-bindgen-cs | MPL-2.0 | Bindings from Rust to Swift and C# |
-| windows-rs | MIT or Apache-2.0 | Windows APIs from Rust |
-| objc2 | MIT | Apple frameworks from Rust |
-| C#/WinRT | MIT | Windows Runtime projections for the Windows client |
-| .NET 10 | MIT for the source, .NET Library License for Microsoft's Windows builds | Windows client |
-| Windows App SDK with WinUI 3 | MIT for the source, Microsoft Software License Terms for the NuGet package and the runtime | Windows client interface |
-| `nvEncodeAPI.h` | MIT | NVENC interface. The encoder ships with the NVIDIA driver |
-| AMF headers | MIT | AMF interface. The encoder ships with the AMD driver |
-| Intel VPL headers | MIT | Intel VPL interface. The runtime ships with the Intel driver |
+| libdatachannel and libjuice | MPL-2.0 | Peer connections and ICE. Include the local changes and the corresponding source. |
+| usrsctp and libsrtp | BSD family | Data channels and secure media |
+| OpenSSL | Apache-2.0 | TLS, identities and file digests |
+| Protocol Buffers | BSD-3-Clause | Generated C++ messages and runtime |
+| Boost | Boost Software License 1.0 | Asynchronous I/O, HTTP and WebSocket |
+| nlohmann JSON, pugixml | MIT | Signaling and gateway XML |
+| Screen estimator | [MIT notice](../native/core/LICENSE-str0m.txt) | C++ bandwidth estimation |
+| VDD | Verify the signed package and its notices | Optional Windows virtual displays |
 | OpenH264 | BSD-2-Clause | Software encoder, used as the binary downloaded from Cisco, which carries Cisco's patent coverage |
 | Inno Setup | Inno Setup License, a permissive license that allows commercial use | Builds the Windows setup programs and ships inside them as Setup's runtime ([14](14-windows-installers.md)) |
 | libopus | BSD-3-Clause | Audio encoding and decoding |
-| mdns-sd | Apache-2.0 or MIT | mDNS responder on Windows hosts ([15](15-local-discovery.md)) |
-| simple-dns | MIT | One-shot mDNS queries from both clients |
-| vigem-client | MIT | Virtual game controllers on Windows hosts through a ViGEmBus driver that the user installed ([11](11-keyboard-cursor-and-game-mode.md)) |
+| Virtual controller adapter | [MIT notice](../native/core/LICENSE-vigem-client.txt) | Windows controller interface |
 | Sparkle | MIT, with parts under BSD-2-Clause, MIT, and zlib licenses | Updates of the Mac client |
 | coturn | BSD-3-Clause | Runs on DesktopArc's relay servers and ships to no user |
 
-Licenses come from each project's repository, crates.io entry, or NuGet package, checked on 3 December 2026, for mdns-sd and simple-dns on 5 December 2026, and for Sparkle on 11 December 2026. ([.NET license information](https://github.com/dotnet/core/blob/main/license-information.md), [Windows App SDK package license](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.0/license))
+The [Mac packaging script](../apps/macos-client/Scripts/package.sh) assembles notices from the pinned exports. Check each release artifact against its own contents. The Linux broker also uses SQLite, Argon2 and toml++. Keep the optional Windows driver and codec distribution reviews separate from the Mac package.
 
 Inno Setup's license allows use for any purpose and asks redistributions to keep its copyright notice and web addresses, for example in About boxes. Its authors ask commercial users to buy a commercial license and state that it is not strictly required. They count for-profit organizations and individuals with more than USD 5000 in annual revenue as commercial users, donations to open source projects included, and count each CI machine that runs the compiler as one user. DesktopArc buys a license once its income passes that threshold (open question 21 in the [README](README.md)). The Inno Setup License is not on the Open Source Initiative's list, so SignPath confirms that Inno Setup's runtime inside the setup programs is acceptable, together with the Microsoft runtimes. ([Inno Setup License](https://jrsoftware.org/files/is/license.txt), [Inno Setup commercial licenses](https://jrsoftware.org/isorder.php))
 
@@ -67,7 +61,7 @@ SignPath Foundation signs Windows releases of open source projects at no cost. T
 
 ## Alternatives
 
-| License | Closed products built on DesktopArc | Modified broker run as a service | SignPath Foundation | Code from GPL projects |
+| License | Closed products built on DesktopArc | Modified broker run as a service | SignPath Foundation | GPL components |
 | --- | --- | --- | --- | --- |
 | MPL 2.0 | Allowed, with changes to DesktopArc files published | Changes may stay private | Eligible | Excluded |
 | Apache-2.0 or MIT | Allowed, and changes may stay private | Changes may stay private | Eligible | Excluded |
@@ -77,4 +71,4 @@ SignPath Foundation signs Windows releases of open source projects at no cost. T
 
 In 2010 the Free Software Foundation found the App Store's usage rules in conflict with the GPL, which makes a Mac App Store release of the client uncertain under GPL-3.0 and AGPL-3.0. ([More about the App Store GPL enforcement](https://www.fsf.org/blogs/licensing/more-about-the-app-store-gpl-enforcement))
 
-MPL 2.0 keeps changes to DesktopArc's own files open in every product built on them, lets companies combine DesktopArc with their own code, allows a Mac App Store release of the client, and matches the license of UniFFI, which DesktopArc already uses.
+The release checklist covers source availability, changes to bundled libraries, notices and packaging terms for each target.

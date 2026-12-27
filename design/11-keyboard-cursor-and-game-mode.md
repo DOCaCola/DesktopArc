@@ -4,7 +4,7 @@ This document covers how the clients present the keyboard, the mouse, the cursor
 
 ## Keyboard profiles
 
-Each saved computer has a keyboard profile. The Rust core keeps the profiles in `arc-keymap` and applies them on the client before it encodes key records, so both clients behave the same and the host receives ordinary key combinations. A profile has four parts, applied in this order.
+Each saved computer has a keyboard profile. The C++ core keeps the profiles in `arc-keymap` and applies them on the client before it encodes key records, so both clients behave the same and the host receives ordinary key combinations. A profile has four parts, applied in this order.
 
 | Part | Effect | Default |
 | --- | --- | --- |
@@ -207,11 +207,11 @@ A host needs a virtual controller that games accept, and every option depends on
 | HIDMaestro | UMDF2 driver with controller profiles that XInput, DirectInput, SDL3, and GameInput see | Signed on the machine with a self-signed certificate that the installer trusts locally. ARM64 does not accept that, so it falls back to usbip-win2 ([HIDMaestro](https://github.com/hifihedgehog/HIDMaestro)) |
 | libvirtualhid | UMDF2 and Virtual HID Framework library | Its Windows driver needs a paid license ([libvirtualhid](https://github.com/LizardByte/libvirtualhid)) |
 | usbip-win2 with VIIPER | Emulates whole USB controllers over a virtual USB host controller, so every game API sees a real device | usbip-win2's kernel driver carries a Microsoft signature, and DS4Windows 5 uses this path ([VIIPER](https://github.com/Alia5/VIIPER), [DS4Windows on usbip](https://pav-osmolski.github.io/DS4Windows/docs/usbip-upgrade/)) |
-| `InputInjector` gamepad injection | Windows API since Windows 10 version 1709, no driver | Needs the restricted `inputInjectionBrokered` capability, and unpackaged apps have reported Access denied. Games that read XInput may not see it ([InjectGamepadInput](https://learn.microsoft.com/en-us/uwp/api/windows.ui.input.preview.injection.inputinjector.injectgamepadinput), [windows-rs issue 2574](https://github.com/microsoft/windows-rs/issues/2574)) |
+| InputInjector | Windows input injection API | Verify capability requirements and visibility to games that use XInput. |
 
 Spike S12 tests usbip-win2 with VIIPER, an existing ViGEmBus installation, and `InputInjector`, and records which of XInput, Windows.Gaming.Input, GameInput, DirectInput, and SDL see each option. A self-signed certificate in the machine's trusted store weakens the host's security, so HIDMaestro's approach stays out unless the user installs it separately.
 
-Until spike S12 picks a backend, the Windows host uses an existing ViGEmBus installation through the vigem-client crate ([vigem-client](https://github.com/CasualX/vigem-client)).
+The [Windows bus adapter](../native/core/gamepad_windows.cpp) uses an existing ViGEmBus installation. Hardware tests cover attachment, release and motor feedback.
 
 - The host connects to the driver when a client connects and sets `gamepad_input` in its hello only when the driver answers, so a driver installed while the service runs serves the next client.
 - Every client controller becomes a wired Xbox 360 controller, whatever its kind, and `GamepadStatus` reports Xbox as the emulated kind. Xbox 360 controllers have no paddles, touchpad, motion sensors, trigger motors, or light bar, so those parts of a client controller have no effect on the host.

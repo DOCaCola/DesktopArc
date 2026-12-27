@@ -8,7 +8,7 @@ A remote desktop host hands full control of a computer to whoever authenticates.
 | --- | --- | --- |
 | Control of the host | Network attacker, stolen credentials, brute force | Host-side sign-in, rate limiting, device keys |
 | Session content | Eavesdropping relay or broker | DTLS-SRTP with fingerprints signed by device keys |
-| Host integrity | Memory corruption in network parsing | Rust, fuzzing, process isolation in Phase 5 |
+| Host integrity | Malformed network messages | Bounded parsing, fuzz targets and separation of service policy from network processing |
 | Display availability on Windows hosts | Local process reconfiguring VDD | Detection and restore, settings directory permissions, upstream fix |
 | Privacy permissions on Mac hosts | Another process borrowing DesktopArc's Screen Recording or Accessibility grants | Hardened runtime, library validation, signature checks on every IPC connection |
 | People receiving support | Remote support scams | View-only default, visible session indicator, explicit approval before control |
@@ -116,7 +116,8 @@ In host displays mode and in host and virtual displays mode, anyone at the host 
 
 | Process | Privileges | Exposure |
 | --- | --- | --- |
-| arc-host service | LocalSystem | Network-facing in Phases 1 to 4 |
+| arc-host service | LocalSystem | Accepts TLS, validates identity and owns authorization |
+| Transport worker | Restricted token | WebSocket and WebRTC, bounded IPC with the service |
 | arc-agent | LocalSystem token in the console session | Local IPC only |
 | arc-user helper, Phase 4 | The signed-in user's token | Local IPC only |
 
@@ -134,9 +135,9 @@ The daemon's socket admits only processes signed by DesktopArc's Developer ID te
 
 ### Both hosts
 
-In Phase 5 the WebRTC transport moves into its own process on both hosts, under a virtual service account on Windows and an unprivileged user on macOS. The privileged process keeps orchestration and sign-in.
+The Windows [service boundary](../native/README.md#service-boundary) ties each worker connection to its launch generation. Service code checks commands and limits which records each viewer receives. Windows token and ACL behavior needs a test under the actual service accounts.
 
-Network parsing of STUN, DTLS, SRTP, RTCP, SCTP, and SDP runs in Rust, and the transport crate gets a fuzz target for each parser from Phase 1 on.
+The [native tests](../native/tests) exercise framing, signaling, transport feedback and media reassembly. Fuzz targets cover protocol and discovery inputs. These tests do not establish end-to-end process isolation.
 
 ## VDD exposure
 

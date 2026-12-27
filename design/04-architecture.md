@@ -41,65 +41,35 @@ flowchart LR
 
 ## Portable core and platform layers
 
-Every host and client links one Rust core that builds for Windows and macOS on x64 and ARM64. Platform layers handle the work that depends on operating system APIs, and each client has its own native interface.
+[The native build](../native/CMakeLists.txt) compiles C++20 libraries for the protocol, authentication, sessions, network transport, media, files and device discovery. The [shared schema](../native/proto/desktoparc.proto) describes control messages. The private [worker protocol](../native/core/worker.proto) stays inside the host.
 
-Each component's language and the reasons for it are in [09 Languages](09-languages.md).
+| Component | Boundary |
+|---|---|
+| Mac client | Swift 6, AppKit, SwiftUI, VideoToolbox and Metal. Xcode links the static core and imports [desktoparc.h](../native/client/desktoparc.h). |
+| Windows host | C++ service and console libraries, Windows SDK, DXGI, D3D11, Media Foundation and WASAPI. Program integration and service deployment are open. |
+| Linux broker | C++ server with TLS, account management, WebSocket signaling and SQLite storage. |
+| Planned clients and hosts | The Windows UI and the Mac host are designs. The shared core owns the protocol and transport on each platform. |
 
-| Layer | Language | Contents |
-| --- | --- | --- |
-| Rust core | Rust | Protocol messages and input records, WebRTC transport on str0m, TURN client, session state machine, signaling for direct and brokered modes, capability negotiation, sign-in protocol, device identity and fingerprint signatures, frame admission and bitrate control, Opus encoding and decoding, key conversion profiles and HID tables, statistics and clock sync |
-| Windows host | Rust with the `windows` crate | Service and session agent, VDD control, Desktop Duplication, NVENC, AMF, Intel VPL, Media Foundation, OpenH264, `SendInput`, synthetic pointer input, WASAPI, clipboard |
-| macOS client | Swift with SwiftUI and AppKit | Computer list, settings, session windows, VideoToolbox decoding, presentation, keyboard, mouse, and trackpad capture, cursor, clipboard, audio output |
-| Windows client | C# with WinUI 3, plus a Rust render engine | Computer list, settings, and session windows in WinUI 3, decoding and presentation with Direct3D 11 in Rust |
-| macOS host | Rust daemon, Swift agent | Daemon around the Rust core, agent with CGVirtualDisplay, ScreenCaptureKit, VideoToolbox, and Quartz event injection ([08 macOS host](08-macos-host.md)) |
-| Broker | Rust | Accounts, devices, presence, signaling relay, TURN credentials, sharing the protocol crate with the core |
+### Client API
 
-Key storage differs per platform. The core defines a key store interface, and each platform layer implements it with the TPM or DPAPI on Windows and the Keychain or the Secure Enclave on macOS ([06 Security](06-security.md)).
-
-### Boundary between the core and native code
-
-```mermaid
-flowchart TB
-    subgraph swift["macOS client, Swift"]
-        UI["SwiftUI and AppKit"]
-        INP["Keyboard, mouse,<br/>trackpad capture"]
-        DEC["VideoToolbox decoding<br/>and presentation"]
-    end
-    subgraph rust["Rust core"]
-        API["Client API<br/>UniFFI bindings"]
-        MEDIA["Media ABI<br/>C functions and callbacks"]
-        SES["Session, signaling,<br/>sign-in, statistics"]
-        TR["Transport on str0m"]
-    end
-    UI <--> API
-    INP -->|"input events"| API
-    MEDIA -->|"encoded frames, cursor shapes"| DEC
-    DEC -->|"decode and present times"| MEDIA
-    API --- SES
-    MEDIA --- SES
-    SES --- TR
-```
-
-- UniFFI generates the Swift bindings for the client API, and NordSecurity's uniffi-bindgen-cs generates the C# bindings. The API covers the computer list, connecting and disconnecting, sign-in, display requests, settings, input events, clipboard, and statistics. uniffi-bindgen-cs is still at major version 0, so the Windows client pins its version. ([UniFFI](https://github.com/mozilla/uniffi-rs), [uniffi-bindgen-cs](https://github.com/NordSecurity/uniffi-bindgen-cs))
-- Encoded video and cursor shapes cross through a small hand-written C ABI. The core calls a registered callback with a pointer to each reassembled access unit, its display index, its codec, and its capture timestamp. The buffer stays valid until the callback returns, so the platform layer copies it once into its decoder's input buffer. UniFFI passes byte arrays through its own serialization buffer, which would add copies on the hottest path.
-- Input crosses as platform-neutral events carrying HID usages, buttons, coordinates, and wheel deltas. The core applies the key conversion profile and encodes the input records ([05 Connectivity and protocol](05-connectivity-and-protocol.md)).
-- The core runs its own threads for networking and invokes callbacks on them. Each platform layer moves the work to its decode queue or its main thread.
-
-The Mac client links the core as an XCFramework built by Cargo. The Windows client loads one DLL that holds the core and the Rust render engine. The Windows host is a Rust program that links the core directly, and so is the Mac host's daemon, whose Swift agent reaches the core over local IPC ([08](08-macos-host.md)).
+Swift wrappers own opaque C handles and register callbacks for session events, encoded frames, sound, cursor shapes and file transfer. The receiver hands complete frames to the decoder. A callback that needs data after it returns must retain or copy it under the contract of the specific header. UI work belongs on the main actor.
 
 ## Windows host
 
 ### Processes
 
+This section describes the target Windows installation. The service and agent boundaries have portable fixtures. The [worklist](../worklist/README.md) tracks executable and hardware coverage.
+
 | Process | Account and session | Responsibilities |
 | --- | --- | --- |
-| arc-host service | LocalSystem in session 0 | Direct-mode listener, local network advertising, and broker connection, signaling, WebRTC transport and UDP sockets, authentication, policy, VDD settings and device state, agent supervision, `SendSAS`, audit log |
+| arc-host service | LocalSystem in session 0 | Identity, TLS, device proof, sign-in, agent lifecycle, permissions and session state |
+| Transport worker | Restricted service account | WebSocket, peer connections and delivery of approved streams |
 | arc-agent | LocalSystem token in the active console session | Desktop tracking, display topology, capture, GPU color conversion, encoding, input injection, cursor, audio capture, clipboard |
 | arc-user helper | The token of the user signed in at the console, in the console session | File transfer, copied files on the clipboard, the dialog for attended requests, and other operations that must respect the user's file permissions or appear on the user's desktop. The service starts it with `WTSQueryUserToken` and restarts it when another user signs in. Its pipes admit SYSTEM and that user |
 
-The service owns the WebRTC session so a connection survives events in the console session. Windows switches desktops for UAC prompts, the lock screen, and sign-in, and fast user switching moves the console to another session. The agent re-attaches or restarts in those cases while the peer connection, the authentication state, and the bandwidth estimate stay intact in the service. Encoded frames cross from the agent to the service through a shared-memory ring with an event for wake-ups. Copying a 200 KB access unit takes microseconds, which is small against a frame interval of 7 to 17 ms.
+The service owns the session across desktop switches. The agent publishes media to the service through a ring. The worker consumes authorized feeds and carries the client connection. Replacing the worker revokes its generation and requires a new connection.
 
-The cost is a network-facing parser in a LocalSystem process. [06 Security](06-security.md) covers the mitigations and the Phase 5 move of the transport into a restricted process.
+The [security design](06-security.md) separates network processing from actions that need the service identity.
 
 ### Agent lifecycle
 
@@ -164,9 +134,9 @@ The agent's SYSTEM token holds the privilege to raise scheduling priority, so th
 
 ### Encoders
 
-The service probes encoders at start for each GPU. The order of preference is NVENC, AMF, Intel VPL, a hardware H.264 encoder exposed through Media Foundation, and OpenH264. The codec for each display comes from the intersection of host encoders and client decoders ([05](05-connectivity-and-protocol.md)). A failing encoder hands over to the next one within the session, and the statistics overlay names the active encoder.
+The agent creates the D3D11 device on the adapter that owns the captured output. [Encoder discovery](../native/encode/encoders.cpp) lists the adapter's Media Foundation encoders and includes OpenH264 when configured. The session negotiates a format that the host can encode and the client can decode ([05](05-connectivity-and-protocol.md)). The hardware path for 4:2:0 uses Media Foundation. The optional software encoder reads frames back to system memory.
 
-The agent creates its D3D11 device on the adapter that owns the captured output, and the encoder registers textures from that device. Frames never leave GPU memory between capture and the encoded bitstream.
+Direct NVIDIA and Intel paths for HEVC 4:4:4 need separate integration and testing. Measure them on the capture adapter at native resolution. A codec name alone does not identify an encoding path.
 
 ### Display management
 
@@ -244,7 +214,7 @@ The Windows client ships in Phase 2.
 
 - A C# app uses WinUI 3 and the Windows App SDK for the computer list, settings, and session window chrome.
 - The computer list shows nearby hosts found through the Windows DNS Client service, and connects to any host by IP address or host name ([15](15-local-discovery.md)).
-- A Rust render engine owns decoding and presentation. It decodes into Direct3D 11 textures, converts to RGB in a shader, and presents through a flip-model swap chain.
+- A C++ render engine owns decoding and presentation. It decodes into Direct3D 11 textures, converts to RGB in a shader, and presents through a flip-model swap chain.
 - Two present paths are candidates. A composition swap chain in a WinUI 3 `SwapChainPanel` keeps the video inside the WinUI window. A separate Win32 window with its own swap chain can reach independent flip in full screen, which skips a composition pass. Spike S6 measures both.
 - Media Foundation's HEVC decoder depends on Microsoft's HEVC Video Extensions package. Spike S6 decides between requiring that package and decoding HEVC through Direct3D 11 video decoding directly. ([heic-decoder-rs decoder backends](https://github.com/imazen/heic-decoder-rs))
 - Raw input captures the keyboard and mouse, plus a low-level keyboard hook while a session window has focus, so Alt+Tab and the Windows key reach the host. In game mode `ClipCursor` holds the hidden cursor inside the window, and raw input supplies unaccelerated motion ([11](11-keyboard-cursor-and-game-mode.md)).
@@ -253,45 +223,21 @@ The Windows client ships in Phase 2.
 
 ## macOS host
 
-Mac hosts arrive in Phase 3 with a root launch daemon around the Rust core and a per-user agent for virtual displays, capture, encoding, and input. [08 macOS host](08-macos-host.md) covers the design.
+Mac hosts arrive in Phase 3 with a root launch daemon around the C++ core and a per-user agent for virtual displays, capture, encoding, and input. [08 macOS host](08-macos-host.md) covers the design.
 
 ## Repository layout
 
-```text
-crates/
-  core/
-    arc-proto          control messages and input records
-    arc-transport      WebRTC session on str0m, TURN client, pacing
-    arc-session        session state machine, signaling, capability negotiation, sign-in protocol
-    arc-identity       device keys behind a key store interface, fingerprint signatures
-    arc-discovery      mDNS and DNS-SD service records, registration and search through the operating system
-    arc-keymap         HID usage tables, keyboard profiles, key remapping, Send keys entries
-    arc-clipboard      clipboard offers and transfers, MIME conversions, CF_HTML
-    arc-gamepad        SDL3 controller input for both clients, Phase 4
-    arc-audio          Opus encoding and decoding
-    arc-stats          frame timing and clock sync
-    arc-client         client API for UniFFI and the media C ABI
-  windows/
-    arc-display-vdd    VDD control, topology save and restore
-    arc-capture-dxgi   Desktop Duplication, desktop tracking
-    arc-encode-win     NVENC, AMF, Intel VPL, Media Foundation, OpenH264
-    arc-input-win      SendInput, synthetic pointer input, SAS requests
-    arc-host           Windows service
-    arc-agent          Windows session agent
-    arc-user           Windows helper with the signed-in user's token, file transfer
-    arc-credprov       Windows credential provider for sign-in at the sign-in and lock screens
-    arc-render-win     Windows client decoding and presentation, Phase 2
-  macos/
-    arc-hostd          Mac host launch daemon, Phase 3
-apps/
-  macos-client         Swift, SwiftUI and AppKit
-  windows-client       C#, WinUI 3, Phase 2
-  macos-host-agent     Swift, virtual displays, capture, encoding, input, Phase 3
-services/
-  broker               Rust
-installers/
-  windows              Inno Setup scripts for the host and client setup programs, shared include files
-deploy/
-  coturn
-LICENSE                MPL 2.0 license text
-```
+| Directory | Contents |
+|---|---|
+| [native/core](../native/core) | Protocol handling, media and transport, identity, host policy and sessions |
+| [native/client](../native/client) and [apps/macos-client](../apps/macos-client) | Client session, C API, Swift wrappers and app |
+| [native/identity](../native/identity) and [native/ipc](../native/ipc) | Key stores, service channels and process isolation |
+| [native/host](../native/host) | Windows service, installation, advertisement and administration commands |
+| [native/transport](../native/transport) | Restricted Windows network process |
+| [native/agent](../native/agent) | Windows session agent and clipboard |
+| [native/capture](../native/capture), [encode](../native/encode) and [console](../native/console) | Desktop capture, encoding, input, audio and scheduling |
+| [native/display](../native/display) | Virtual display control, topology and recovery |
+| [native/credprov](../native/credprov) | Windows credential provider |
+| [native/user](../native/user) | Windows helper for the signed-in user |
+| [native/broker](../native/broker) | Broker server and client protocol |
+| [native/linksim](../native/linksim) and [native/tests](../native/tests) | Network simulation, fixtures and tests |

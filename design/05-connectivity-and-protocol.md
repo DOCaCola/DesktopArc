@@ -118,9 +118,9 @@ The first matching row decides the path.
 | Hard NAT | Any | Relay over TURN on UDP 3478 |
 | Any | Hard NAT | Relay over TURN on UDP 3478 |
 
-### str0m and the core
+### ICE and the core
 
-str0m acts as the ICE agent. It pairs candidates, runs the checks, and nominates a pair, over IPv4 and IPv6 and over UDP and TCP. str0m performs no I/O, so the DesktopArc core gathers candidates, binds the sockets, sends STUN binding requests, runs the TURN client, requests port mappings, and moves every packet between the sockets and str0m. If spike S3 picks libwebrtc, its built-in ICE agent brings STUN and TURN, and only port mapping stays with the core. ([str0m documentation](https://docs.rs/str0m/latest/str0m/))
+[ICE configuration](../native/core/ice.cpp) supplies interface policy, port range, relay settings and address filtering. libjuice checks candidates and nominates the best validated route. Both peers accept a later nomination of a better route. Until it succeeds the previous route carries traffic. A signaled candidate for a known peer-reflexive endpoint updates the existing route. If consent for the selected route expires during an unanswered upgrade, the connection closes. The [transport guide](../native/README.md) covers the 30-second consent window and the independent client reconnect policy.
 
 ### Port mappings
 
@@ -197,7 +197,7 @@ After sign-in the host sends the display modes it offers, its active monitors wi
 
 ## Message encoding
 
-Control messages use Protocol Buffers, which keeps them compact and lets either side add fields without breaking older peers. Input uses fixed 20-byte big-endian records that include a display index and a sequence number.
+[Control messages](../native/proto/desktoparc.proto) use Protocol Buffers, which keeps them compact and lets either side add fields without breaking older peers. [Input](../native/core/session.hpp) uses fixed 20-byte big-endian records that include a display index and a sequence number.
 
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |

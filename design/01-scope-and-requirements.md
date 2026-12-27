@@ -37,7 +37,7 @@ Virtual displays are an optional host component. Windows hosts get them from the
 | Client | Browser, iPadOS, iOS, Android | Unplanned |
 | Host | Linux | Unplanned |
 
-The order of Phases 2 and 3 is an assumption. Both hosts and both clients build on the same Rust core ([04 Architecture](04-architecture.md)), so either platform can move first.
+The order of Phases 2 and 3 is an assumption. Both hosts and both clients build on the same C++ core ([04 Architecture](04-architecture.md)), so either platform can move first.
 
 ## Quality targets
 
@@ -64,15 +64,15 @@ The spikes confirm or correct these numbers. Glass-to-glass latency is the time 
 | Host displays, the host's own monitors without virtual displays | 1 on Windows hosts with one display at a time, 2 with all displays at once, 3 on Mac hosts | Desktop Duplication of the physical outputs, ScreenCaptureKit on Mac hosts |
 | One virtual display matching the client, at Retina pixel density, with the host's monitors off | 1 on Windows hosts, 3 on Mac hosts | VDD as an optional component ([03](03-virtual-display-driver.md)), CGVirtualDisplay ([08](08-macos-host.md)) |
 | Up to four virtual displays, fixed layouts, displays kept after disconnect | 2 on Windows hosts, 3 on Mac hosts | VDD mode catalog and device lifecycle, CGVirtualDisplay |
-| Hardware encoding | 1 for NVIDIA, 2 for AMD and Intel, 3 on Mac hosts | NVENC, AMF, Intel VPL, VideoToolbox |
+| Hardware encoding | 1 on Windows, 3 on Mac hosts | Media Foundation for 4:2:0, direct NVIDIA and Intel interfaces for HEVC 4:4:4, VideoToolbox on Mac hosts |
 | Software codec fallback | 1 | OpenH264 |
 | HEVC | 1 for 4:2:0 8-bit | GPU encoders, VideoToolbox decoding on the Mac client |
 | 4:4:4 and 10-bit color levels | 4 | HEVC Range Extensions |
 | HDR | 4 | VDD HDR mode, FP16 capture, HEVC Main 10 |
-| Keyboard and mouse profiles with key conversions | 1 | Profiles in the Rust core, with Mac-to-Windows defaults such as Cmd+C sent as Ctrl+C ([05](05-connectivity-and-protocol.md)) |
+| Keyboard and mouse profiles with key conversions | 1 | Profiles in the C++ core, with Mac-to-Windows defaults such as Cmd+C sent as Ctrl+C ([05](05-connectivity-and-protocol.md)) |
 | System shortcuts sent to the host | 1 | Event tap on the Mac client, low-level keyboard hook on the Windows client |
 | Trackpad scrolling and gestures | 1 | High-resolution wheel records, pinch sent as Ctrl and wheel |
-| Key remapping and a switch between Mac and Windows key layouts | 1 | Keyboard profiles in the Rust core ([11](11-keyboard-cursor-and-game-mode.md)) |
+| Key remapping and a switch between Mac and Windows key layouts | 1 | Keyboard profiles in the C++ core ([11](11-keyboard-cursor-and-game-mode.md)) |
 | Send keys menu for special keys and combinations such as Ctrl+Alt+Del, F1 to F24, Print Screen, and Num Lock | 1 | Fixed key records and control messages ([11](11-keyboard-cursor-and-game-mode.md)) |
 | Typing with the client's keyboard layout | 2 | Text records resolved on the client ([11](11-keyboard-cursor-and-game-mode.md)) |
 | Host cursor with matching shapes, sizes, inverting cursors, and cursor moves made on the host | 1 | Cursor shapes drawn by the client's operating system ([11](11-keyboard-cursor-and-game-mode.md)) |
@@ -95,7 +95,7 @@ The spikes confirm or correct these numbers. Glass-to-glass latency is the time 
 | Nearby computers list through local network discovery | 1 for Windows hosts and the macOS client, 2 for the Windows client, 3 for Mac hosts | mDNS and DNS-SD, with no Bonjour installation on Windows ([15](15-local-discovery.md)) |
 | Connections by IP address or host name | 1 for the macOS client, 2 for the Windows client | Direct mode to a typed address ([15](15-local-discovery.md)) |
 | Organization accounts, SSO, SCIM, REST API | 5 | Broker features |
-| CLI and AI agent control | 5 | Scripted control API |
+| CLI and automation | 5 | Scripted control with per-session authorization |
 | RDP and VNC client connections | Later | |
 | USB devices and security keys | Blocked on Windows hosts | See the next section |
 

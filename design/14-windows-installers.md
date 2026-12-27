@@ -7,7 +7,7 @@ DesktopArc installs on Windows with setup programs built by Inno Setup, for the 
 | Setup program | Installs | Rights | Architectures | Phase |
 | --- | --- | --- | --- | --- |
 | DesktopArc Host Setup | arc-host service, arc-agent, arc-user, the host's tray app, VDD as an optional component | Administrator, for all users | x64, Arm64 once VDD's Arm64 package passes testing | 1 |
-| DesktopArc Client Setup | The Windows client with its Rust render engine | Without administrator rights for the current user, or with them for all users | x64 and Arm64 in one setup program | 2 |
+| DesktopArc Client Setup | The Windows client with its C++ render engine | Without administrator rights for the current user, or with them for all users | x64 and Arm64 in one setup program | 2 |
 
 Host and client ship as separate setup programs, because the host needs administrator rights and the client does not. A computer that is host and client runs both. The two scripts live in `installers/windows` and share include files for version information, branding, signing, and translations.
 

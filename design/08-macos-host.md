@@ -1,6 +1,6 @@
 # 08 macOS host
 
-Mac hosts arrive in Phase 3. They reuse the Rust core and the protocol and replace the Windows platform layer with macOS APIs. Spikes S7 to S9 in [07 Roadmap and spikes](07-roadmap-and-spikes.md) validate this design before Phase 3 starts.
+Mac hosts arrive in Phase 3. They reuse the C++ core and the protocol and replace the Windows platform layer with macOS APIs. Spikes S7 to S9 in [07 Roadmap and spikes](07-roadmap-and-spikes.md) validate this design before Phase 3 starts.
 
 ## Building blocks
 
@@ -73,7 +73,7 @@ macOS has no public API that turns a display off. SimpleDisplay and displayplace
 flowchart LR
     C["Client"]
     subgraph system["System domain"]
-        D["arc-hostd<br/>launch daemon, root<br/>Rust core, transport, sign-in"]
+        D["arc-hostd<br/>launch daemon, root<br/>C++ core, transport, sign-in"]
     end
     subgraph gui["Each signed-in GUI session"]
         A["DesktopArc Agent<br/>virtual displays, capture,<br/>encoding, input"]
@@ -88,7 +88,7 @@ flowchart LR
 
 | Process | Runs as | Responsibilities |
 | --- | --- | --- |
-| arc-hostd | root, launch daemon | Rust core, direct-mode listener, local network advertising, and broker connection, WebRTC transport, sign-in, policy, agent supervision, audit log |
+| arc-hostd | root, launch daemon | C++ core, direct-mode listener, local network advertising, and broker connection, WebRTC transport, sign-in, policy, agent supervision, audit log |
 | DesktopArc Agent | The signed-in user, launch agent in every GUI session | Virtual displays, capture, encoding, input, cursor, audio, clipboard, holder of the privacy permissions |
 | Login-window agent | root in the login window session, launch agent limited to the `LoginWindow` session type | Capture of the physical displays and input while no one is signed in |
 

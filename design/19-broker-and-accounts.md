@@ -2,7 +2,7 @@
 
 The broker lets clients reach hosts outside the local network. Hosts and clients sign in to an account once, the client lists the account's hosts with their presence, and the broker forwards signaling between the two sides and hands out relay credentials. Session content never passes through the broker, and every sign-in decision stays on the host ([06](06-security.md)). The broker arrives in Phase 2.
 
-The broker is a Rust service in `services/broker` that anyone can run. Open question 4 asks whether DesktopArc also runs a hosted broker, and open question 13 asks whether the broker uses AGPL-3.0. The protocol in this document serves either answer.
+The broker is a C++ service in [native/broker](../native/broker) that anyone can run. Open question 4 asks whether DesktopArc also runs a hosted broker, and open question 13 asks whether the broker uses AGPL-3.0. The protocol in this document serves either answer.
 
 ## What users do
 
@@ -146,4 +146,3 @@ Devices check the broker's certificate against the system's trusted roots. A sel
 - Removing a device on the web page closes its broker connection and refuses its key from then on.
 - The broker refuses form posts whose `Origin` header names another site, which stops cross-site request forgery of every form, sign-in included. Its cookie is also `SameSite=Lax`.
 - The broker keeps no logs of signaling content. It logs connections, enrollments, and session starts and ends with device IDs for the account's activity log ([06](06-security.md)).
-

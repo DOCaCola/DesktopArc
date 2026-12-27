@@ -56,4 +56,4 @@ The Windows host encodes each display once and sends the same encoded stream to 
 
 ## Status
 
-The protocol, the client core, the macOS client, and the Windows host are done. Tested with arc-probe and the macOS client in both orders: joining, the participant list on sign-in, leave, and input change, the joiner's own tracks and video, the pointer relay from arc-probe to the Mac, taking control from a session where nobody had control, and moving control from a client that holds it. The pointer relay from the Mac, two clients with different bandwidth, and a joiner without the streamed codec are untested.
+The [participant logic](../native/core/participants.cpp) tracks membership and control. The [session tests](../native/tests/split_rtc.cpp) exercise the policy. Windows service integration still needs a multi-client check. Join in both orders, verify independent tracks and pointer relay in each direction, transfer control, then disconnect the controller. Include unequal bandwidth and a joiner without a decoder for the active codec.

@@ -67,6 +67,6 @@ The touch frame record carries the modifiers and the sequence number. Clients se
 | Part | Owner | Content |
 | --- | --- | --- |
 | `arc-proto` | Core | The `pen` channel, the record types, and `pen_input` and `touch_input` in the hello |
-| `arc-client` | Core | `send_pen`, `send_pen_leave`, and `send_touch`, and whether the host takes pen and touch input in the signed-in state |
+| `arc-client` | Core | `arc_stream_pen`, `arc_stream_pen_leave`, and `arc_stream_touch`, and whether the host takes pen and touch input in the signed-in state |
 | arc-agent | Windows host | The synthetic pen and touch devices and the injection |
 | Mac client | Client | Tablet events in the session window and the per-computer setting |
