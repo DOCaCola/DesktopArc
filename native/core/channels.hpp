@@ -21,6 +21,7 @@ class ChannelWriter {
     };
     rtc::PeerConnection &connection;
     Channels streams;
+    std::function<rtc::SctpProgress()> measure;
     std::array<std::deque<Pending>, channels.size()> pending;
     std::array<uint64_t, channels.size()> counts{};
     size_t queued = 0, bulk_cursor = 0;
@@ -49,6 +50,7 @@ class ChannelWriter {
     static constexpr size_t interactive_reserve = 64 * 1024;
     static constexpr std::chrono::milliseconds max_age{50};
     ChannelWriter(rtc::PeerConnection &connection, Channels streams);
+    ChannelWriter(rtc::PeerConnection &, Channels, std::function<rtc::SctpProgress()>);
     Admission submit(std::string_view label, std::string_view bytes, Clock::time_point now);
     // Controller states share a channel. Replacing an old sample must
     // preserve pending samples for other controllers.
@@ -62,6 +64,11 @@ class ChannelWriter {
     bool presence_open() const { return streams[index("presence")]->isOpen(); }
     void discard_presence() { discard("presence"); }
     void discard_transfers();
+    void discard_files() { discard("files"); }
+    void discard_clipboard() { discard("clipboard"); }
+    Admission submit_presence(uint32_t participant, std::string_view bytes, Clock::time_point now) {
+        return enqueue("presence", bytes, now, false, participant);
+    }
     bool pending_transfer(std::string_view label) const { return !pending[index(label)].empty(); }
     size_t backlog() const { return queued + buffered(); }
     size_t bulk_room() const {

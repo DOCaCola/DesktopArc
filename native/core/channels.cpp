@@ -28,7 +28,10 @@ Channels open_channels(rtc::PeerConnection &connection) {
     return result;
 }
 ChannelWriter::ChannelWriter(rtc::PeerConnection &connection, Channels values)
-    : connection(connection), streams(std::move(values)) {
+    : ChannelWriter(connection, std::move(values), [&connection] { return connection.sctpProgress(); }) {}
+ChannelWriter::ChannelWriter(rtc::PeerConnection &connection, Channels values,
+                             std::function<rtc::SctpProgress()> progress)
+    : connection(connection), streams(std::move(values)), measure(std::move(progress)) {
     for (size_t i = 0; i < channels.size(); ++i)
         if (streams[i]->label() != channels[i].label)
             throw std::invalid_argument("unexpected data channel order");
@@ -50,7 +53,7 @@ bool ChannelWriter::bulk_waiting() const {
 std::optional<double> ChannelWriter::share_path(VideoProgress video, Clock::time_point now) {
     if (!bulk_waiting())
         return {};
-    auto path = connection.sctpProgress();
+    auto path = measure();
     // The rest can be interactive messages.
     if (path.bytesPending <= interactive_reserve)
         bulk_sent = 0;

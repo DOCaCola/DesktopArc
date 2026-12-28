@@ -26,28 +26,14 @@ using namespace worker_test;
 void peer_session(arc::direct::TransportSocket &stream) {
     auto wake = std::make_shared<arc::SessionWake>();
     auto notify = [wake] { wake->notify(); };
-    auto control = std::make_shared<std::shared_ptr<rtc::DataChannel>>();
-    auto pads = std::make_shared<std::shared_ptr<rtc::DataChannel>>();
-    auto presence = std::make_shared<std::shared_ptr<rtc::DataChannel>>();
+    auto data = std::make_shared<arc::direct::RemoteChannels>();
     arc::direct::HostChannels channels(stream, wake);
     arc::ice::Options settings{arc::ice::Policy::DirectOnly, arc::ice::host_ports, "127.0.0.1", {}};
     auto rtc_config = settings.configuration();
     rtc_config.pacedWritable = [wake] { wake->signal_writable(); };
     rtc::PeerConnection connection(rtc_config);
-    connection.onDataChannel([control, pads, presence, notify](auto channel) {
-        auto label = channel->label();
-        if (label == "control" || label == "gamepad" || label == "presence") {
-            channel->onAvailable(notify);
-            channel->onClosed(notify);
-            channel->onOpen(notify);
-            channel->onBufferedAmountLow(notify);
-            std::atomic_store(label == "control"    ? control.get()
-                              : label == "presence" ? presence.get()
-                                                    : pads.get(),
-                              channel);
-            notify();
-        }
-    });
+    connection.onSctpWritable(notify);
+    connection.onDataChannel([data, wake](auto channel) { data->add(channel, wake); });
     connection.onGatheringStateChange([notify](auto) { notify(); });
     connection.setRemoteDescription(
         rtc::Description(std::string(stream.offer()), rtc::Description::Type::Offer));
@@ -56,21 +42,23 @@ void peer_session(arc::direct::TransportSocket &stream) {
     while (connection.gatheringState() != rtc::PeerConnection::GatheringState::Complete)
         require(wake->wait(until));
     stream.answer(std::string(connection.localDescription().value()));
-    std::shared_ptr<rtc::DataChannel> channel;
-    while (!(channel = std::atomic_load(control.get())))
+    std::optional<arc::Channels> opened;
+    while (!(opened = data->ready()))
         require(wake->wait(until));
+    auto &writer = channels.attach(connection, std::move(*opened));
+    auto channel = data->get("control");
     std::shared_ptr<rtc::Track> sound;
     auto send_sound = [&](const arc::ipc::Frame &frame) {
         channels.send_audio(frame);
         if (frame.kind == arc::ipc::Kind::AudioFormat)
-            while (channels.flush(*channel, std::atomic_load(presence.get()).get())) {
+            while (channels.flush()) {
             }
     };
     auto transfer = [&]() -> std::optional<pb::ControlMessage> {
         if (wake->take_writable())
             channels.resume_audio();
-        auto pointer = std::atomic_load(presence.get());
-        while (channels.flush(*channel, pointer.get())) {
+        auto pointer = data->get("presence");
+        while (channels.flush()) {
         }
         if (channels.closed())
             return {};
@@ -89,7 +77,7 @@ void peer_session(arc::direct::TransportSocket &stream) {
                 std::this_thread::sleep_for(40ms);
             }
             channels.forward(command);
-            while (channels.flush(*channel, pointer.get())) {
+            while (channels.flush()) {
             }
             return command;
         }
@@ -174,16 +162,15 @@ void peer_session(arc::direct::TransportSocket &stream) {
                 std::call_once(*sent, [&] { motor->set_value(std::move(bytes)); });
             });
             require(process().has_gamepad_arrived());
-            std::shared_ptr<rtc::DataChannel> pad;
-            while (!(pad = std::atomic_load(pads.get())))
-                require(wake->wait(until));
+            auto pad = data->get("gamepad");
             std::optional<rtc::message_variant> packet;
             while (!(packet = pad->receive()))
                 require(!pad->isClosed() && wake->wait(until));
             auto &state = std::get<rtc::binary>(*packet);
             require(!stream.gamepad({reinterpret_cast<const char *>(state.data()), state.size()}));
             require(feedback.wait_until(until) == std::future_status::ready);
-            pad->sendBuffer(feedback.get());
+            require(writer.submit("gamepad", feedback.get(), arc::Clock::now()) == arc::Admission::Accepted);
+            channels.flush();
             stream.on_gamepad_feedback({});
         }
     }

@@ -10,6 +10,35 @@
 
 namespace arc::direct {
 namespace pb = desktoparc::v1;
+void RemoteChannels::add(std::shared_ptr<rtc::DataChannel> channel, std::shared_ptr<SessionWake> wake) {
+    auto entry = std::ranges::find(channels, channel->label(), &Channel::label);
+    if (entry == channels.end())
+        return wake->fail(std::make_exception_ptr(std::invalid_argument("unknown data channel")));
+    auto notify = [wake] { wake->notify(); };
+    channel->onAvailable(notify);
+    channel->onClosed(notify);
+    channel->onOpen(notify);
+    channel->onBufferedAmountLow(notify);
+    std::lock_guard lock(mutex);
+    auto &slot = streams[entry - channels.begin()];
+    if (slot)
+        return wake->fail(std::make_exception_ptr(std::invalid_argument("duplicate data channel")));
+    slot = std::move(channel);
+    notify();
+}
+std::optional<arc::Channels> RemoteChannels::ready() {
+    std::lock_guard lock(mutex);
+    if (std::ranges::all_of(streams, [](const auto &stream) { return stream && stream->isOpen(); }))
+        return streams;
+    return {};
+}
+std::shared_ptr<rtc::DataChannel> RemoteChannels::get(std::string_view label) {
+    std::lock_guard lock(mutex);
+    auto entry = std::ranges::find(channels, label, &Channel::label);
+    if (entry == channels.end())
+        throw std::invalid_argument("unknown data channel");
+    return streams[entry - channels.begin()];
+}
 struct HostChannels::Inbox {
     std::mutex mutex;
     struct Control {
@@ -20,6 +49,7 @@ struct HostChannels::Inbox {
     std::deque<std::string> clipboard;
     std::optional<TransportSocket::Files> files;
     size_t clipboard_bytes = 0;
+    bool reset_files = false, reset_clipboard = false, reset_presence = false;
     size_t pending_layouts = 0;
     std::optional<TransportSocket::Departure> departure;
     size_t pending = 0;
@@ -36,14 +66,16 @@ struct HostChannels::Inbox {
     void push(TransportSocket::Update event) {
         std::lock_guard lock(mutex);
         if (auto file = std::get_if<TransportSocket::Files>(&event)) {
-            if (file->bytes.empty())
+            if (file->bytes.empty()) {
                 files.reset();
-            else if (files || file->bytes.size() > max_channel_message)
+                reset_files = true;
+            } else if (files || file->bytes.size() > max_channel_message)
                 throw std::length_error("unexpected file packet");
             else
                 files = std::move(*file);
         } else if (auto packet = std::get_if<TransportSocket::Clipboard>(&event)) {
             if (packet->bytes.empty()) {
+                reset_clipboard = true;
                 clipboard.clear();
                 clipboard_bytes = 0;
             } else {
@@ -72,6 +104,7 @@ struct HostChannels::Inbox {
                 layouts.push_back(message->display_status());
             }
             if (message->has_participants()) {
+                reset_presence = true;
                 auto &members = message->participants().participants();
                 std::erase_if(pointers, [&](auto &entry) {
                     return std::ranges::none_of(
@@ -119,6 +152,15 @@ bool HostChannels::take_media_ready() {
     return std::exchange(inbox->media_ready, false);
 }
 void HostChannels::forward(const pb::ControlMessage &message) {
+    if (message.has_clock_probe()) {
+        auto &probe = message.clock_probe();
+        auto now = Clock::now();
+        writer->received(probe.client_send_us(), now);
+        auto local = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+        if (probe.host_send_us() && probe.client_receive_us() && probe.host_send_us() <= uint64_t(local))
+            writer->arrived(Clock::time_point(std::chrono::duration_cast<Clock::duration>(
+                                std::chrono::microseconds(probe.host_send_us()))), probe.client_receive_us());
+    }
     stream.forward_control(message);
 }
 void HostChannels::negotiate_audio(std::shared_ptr<rtc::Track> track, const rtc::Description &answer) {
@@ -182,7 +224,7 @@ void HostChannels::send_audio(const arc::ipc::Frame &frame) {
         // Never send a packet ahead of a layout still queued behind other
         // controls. Do not accumulate stale sound while SCTP is blocked.
         std::lock_guard lock(inbox->mutex);
-        if (inbox->pending_layouts)
+        if (inbox->pending_layouts || writer->dispatched("control") < audio_after)
             return;
     }
     if (sound->track->isOpen()) {
@@ -233,11 +275,11 @@ bool HostChannels::files(rtc::DataChannel &channel) {
     std::optional<TransportSocket::Files> packet;
     {
         std::lock_guard lock(inbox->mutex);
-        if (!inbox->files || channel.bufferedAmount() > 128 * 1024)
+        reset_transfers();
+        if (!inbox->files || writer->submit("files", inbox->files->bytes, Clock::now()) != Admission::Accepted)
             return work;
         packet = std::exchange(inbox->files, {});
     }
-    channel.sendBuffer(packet->bytes);
     stream.files_consumed(packet->grant);
     return true;
 }
@@ -257,7 +299,9 @@ bool HostChannels::clipboard(rtc::DataChannel &channel) {
     std::string packet;
     {
         std::lock_guard lock(inbox->mutex);
-        if (inbox->clipboard.empty() || channel.bufferedAmount() > 128 * 1024)
+        reset_transfers();
+        if (inbox->clipboard.empty() ||
+            writer->submit("clipboard", inbox->clipboard.front(), Clock::now()) != Admission::Accepted)
             return work;
         packet = std::move(inbox->clipboard.front());
         inbox->clipboard.pop_front();
@@ -266,7 +310,6 @@ bool HostChannels::clipboard(rtc::DataChannel &channel) {
     desktoparc::v1::ClipboardMessage message;
     if (!message.ParseFromString(packet))
         throw std::invalid_argument("invalid host clipboard packet");
-    channel.sendBuffer(packet);
     if (message.has_chunk())
         stream.clipboard_consumed();
     return true;
@@ -282,7 +325,27 @@ bool HostChannels::receive_presence(rtc::DataChannel &channel) {
     stream.presence(point);
     return true;
 }
-bool HostChannels::flush(rtc::DataChannel &control, rtc::DataChannel *presence) {
+ChannelWriter &HostChannels::attach(rtc::PeerConnection &connection, arc::Channels streams) {
+    writer = std::make_unique<ChannelWriter>(connection, std::move(streams));
+    return *writer;
+}
+void HostChannels::no_video(Clock::time_point now) {
+    if (now >= next_share) {
+        writer->share_path({}, now);
+        next_share = now + std::chrono::milliseconds(100);
+    }
+}
+void HostChannels::reset_transfers() {
+    if (std::exchange(inbox->reset_files, false)) {
+        pending_files.clear();
+        writer->discard_files();
+    }
+    if (std::exchange(inbox->reset_clipboard, false)) {
+        pending_clipboard.clear();
+        writer->discard_clipboard();
+    }
+}
+bool HostChannels::flush() {
     std::unique_lock lock(inbox->mutex);
     if (inbox->departure) {
         auto bye = std::move(inbox->departure->signal);
@@ -291,23 +354,29 @@ bool HostChannels::flush(rtc::DataChannel &control, rtc::DataChannel *presence) 
         stream.send(bye);
         return false;
     }
-    if (!inbox->messages.empty()) {
-        if (control.bufferedAmount())
-            return false;
-        auto message = std::move(inbox->messages.front());
-        inbox->messages.pop_front();
+    reset_transfers();
+    auto now = Clock::now();
+    while (!inbox->messages.empty()) {
+        auto &message = inbox->messages.front();
+        if (writer->submit("control", message.bytes, now) != Admission::Accepted)
+            break;
+        ++controls;
+        if (message.layout) {
+            --inbox->pending_layouts;
+            audio_after = controls;
+        }
         inbox->pending -= message.bytes.size();
-        inbox->pending_layouts -= message.layout;
-        lock.unlock();
-        control.sendBuffer(message.bytes);
-        return true;
+        inbox->messages.pop_front();
     }
-    if (inbox->pointers.empty() || !presence || !presence->isOpen() || presence->bufferedAmount())
-        return false;
-    auto point = inbox->pointers.extract(inbox->pointers.begin());
+    if (std::exchange(inbox->reset_presence, false))
+        writer->discard_presence();
+    if (writer->presence_open()) {
+        for (auto &[peer, point] : inbox->pointers)
+            if (now - point.at < ChannelWriter::max_age)
+                writer->submit_presence(peer, point.bytes, point.at);
+        inbox->pointers.clear();
+    }
     lock.unlock();
-    if (Clock::now() - point.mapped().at < ChannelWriter::max_age)
-        presence->sendBuffer(point.mapped().bytes);
-    return true;
+    return writer->flush(now) != 0;
 }
 } // namespace arc::direct

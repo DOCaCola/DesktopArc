@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "keyframe.hpp"
+#include "channels.hpp"
 #include "reports.hpp"
 #include "session.hpp"
 #include "video_source.hpp"
@@ -62,8 +63,23 @@ class Video {
     bool paused = false;
     bool blocked = false;
     Clock::time_point next_report = Clock::now();
-
+    ChannelWriter *writer = nullptr;
+    Clock::time_point next_share = Clock::time_point::max();
+    double requested = 0, applied = 0;
   public:
+    void share_path(Clock::time_point now) {
+        auto limit = requested;
+        if (writer) {
+            if (auto shared = writer->share_path(pacer.feedback_log.progress(), now))
+                limit = std::min(limit, *shared);
+            next_share = now + 100ms;
+        }
+        if (limit != applied) {
+            pacer.feedback_log.desired(applied = limit);
+            capture.set_rate(pacer.feedback_log.kbps, now);
+        }
+    }
+
     SendBudget capture{pacer.feedback_log.kbps, Clock::now()};
 
     explicit Video(rtc::PeerConnection &connection) {
@@ -74,8 +90,13 @@ class Video {
             capture.set_rate(pacer.feedback_log.kbps, now);
         }
     }
+    void compete(ChannelWriter &outgoing) {
+        writer = &outgoing;
+        next_share = Clock::now();
+    }
     void configure(const pb::StreamSettings &settings) {
-        pacer.feedback_log.desired(1000. * desired_kbps(settings));
+        requested = 1000. * desired_kbps(settings);
+        share_path(Clock::now());
         capture.set_rate(pacer.feedback_log.kbps, Clock::now());
         rate = 0;
     }
@@ -155,7 +176,10 @@ class Video {
         if (!screen.visible)
             return;
         auto data = std::as_bytes(bytes);
-        capture.spend(data.size(), Clock::now());
+        auto now = Clock::now();
+        if (writer)
+            writer->picture(data.size(), now);
+        capture.spend(data.size(), now);
         auto dropped = screen.source->enqueue(
             {data.begin(), data.end()}, uint32_t(capture_us * 9 / 100), keyframe);
         capture.refund(dropped, Clock::now());
@@ -171,6 +195,7 @@ class Video {
             auto kind = rtp::rtcp_kind(item.packet);
             if (kind == 0x8fcd) {
                 pacer.feedback_log.update(item.packet, item.arrival);
+                share_path(Clock::now());
                 capture.set_rate(pacer.feedback_log.kbps, Clock::now());
             } else if (kind == 0x81cd) {
                 refresh(pacer.nack(item.packet, item.arrival, rtt.value_or(100ms)));
@@ -188,6 +213,8 @@ class Video {
             }
         }
         auto now = Clock::now();
+        if (now >= next_share)
+            share_path(now);
         const bool reporting = now >= next_report;
         if (reporting) {
             std::optional<std::chrono::milliseconds> measured;

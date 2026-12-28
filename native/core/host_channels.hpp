@@ -1,17 +1,34 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "direct_transport.hpp"
+#include "channels.hpp"
+#include <mutex>
 #include "audio_sender.hpp"
 #include "session_wake.hpp"
 #include <rtc/rtc.hpp>
 
 namespace arc::direct {
+// The client creates the channels. Their arrival order is unrelated to the
+// protocol order used for priorities and per-channel queues.
+class RemoteChannels {
+    std::mutex mutex;
+    arc::Channels streams{};
+  public:
+    void add(std::shared_ptr<rtc::DataChannel>, std::shared_ptr<SessionWake>);
+    std::optional<arc::Channels> ready();
+    std::shared_ptr<rtc::DataChannel> get(std::string_view label);
+};
+
 // The pipe reader only publishes messages. The session thread writes SCTP
 // in service order and keeps the latest pointer independently for each peer.
 class HostChannels {
     struct Inbox;
     std::shared_ptr<Inbox> inbox;
     TransportSocket &stream;
+    std::unique_ptr<ChannelWriter> writer;
+    uint64_t controls = 0, audio_after = 0;
+    Clock::time_point next_share{};
+    void reset_transfers();
     struct Microphone {
         uint32_t source;
         unsigned payload_type;
@@ -52,6 +69,8 @@ class HostChannels {
     bool receive_presence(rtc::DataChannel &);
     // Call after notification and on writable edges. Returns true if there
     // may be more immediately writable data.
-    bool flush(rtc::DataChannel &control, rtc::DataChannel *presence);
+    bool flush();
+    ChannelWriter &attach(rtc::PeerConnection &, arc::Channels);
+    void no_video(Clock::time_point now);
 };
 } // namespace arc::direct

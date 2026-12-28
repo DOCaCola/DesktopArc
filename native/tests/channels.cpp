@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "channels.hpp"
+#include "../transport/video.hpp"
 #include "session_wake.hpp"
 #include <atomic>
 #include <cstring>
@@ -481,6 +482,52 @@ void run() {
         check(inbox->order == order, "order of interactive messages");
         inbox->data.clear();
         inbox->files_before_control.clear();
+    }
+    {
+        // The client opened the channels. Keep a host file ready while a
+        // synthetic 4 Mb/s path builds a queue. The window is applied to
+        // the real host SCTP association and the real video estimator.
+        rtc::SctpProgress path{};
+        path.bytesPending = 160000;
+        path.window = 200000;
+        path.flight = 80000;
+        ChannelWriter host(receiver, remote, [&] { return path; });
+        direct::Video video(receiver);
+        video.compete(host);
+        video.configure({});
+        auto before = video.estimate().kbps;
+        auto now = Clock::now();
+        std::string file(65537, 'x');
+        check(host.submit("files", file, now) == Admission::Accepted &&
+              host.submit("files", file, now) == Admission::Backpressure, "host file queue");
+        for (auto delay : {0ms, 0ms, 0ms, 0ms, 0ms, 60ms, 60ms, 60ms}) {
+            now += 100ms;
+            auto there = std::chrono::duration_cast<std::chrono::microseconds>(
+                now.time_since_epoch() + 7s - 20ms).count();
+            host.received(there, now);
+            host.arrived(now - 40ms - delay, there);
+            path.bytesAcknowledged += 50000;
+            path.lowestRoundTrip = path.roundTrip = 40ms + delay;
+            host.picture(22000, now);
+            video.share_path(now);
+        }
+        check(video.estimate().kbps < before, "file did not reduce video estimate");
+        check(host.submit("control", "reply", now) == Admission::Accepted, "control lacked room");
+        host.flush(now);
+        auto applied = receiver.sctpProgress();
+        check(applied.fixed || applied.probe, "host SCTP limit not applied");
+        wait([&] {
+            std::lock_guard guard(reverse->mutex);
+            return !reverse->data["control"].empty() && !reverse->data["files"].empty();
+        });
+        {
+            std::lock_guard guard(reverse->mutex);
+            check(reverse->files_before_control.front() == 0, "host reply behind waiting file");
+            reverse->files_before_control.clear();
+            reverse->data.clear();
+            reverse->order.clear();
+        }
+        receiver.setSctpWindow(0, rtc::SctpWindowMode::Resume);
     }
     full_receiver(streams, remote, *reverse);
     listen(channel(remote, "clipboard"), inbox);

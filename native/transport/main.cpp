@@ -10,39 +10,18 @@
 namespace arc::direct {
 namespace pb = desktoparc::v1;
 using namespace std::chrono_literals;
-using Data = std::shared_ptr<rtc::DataChannel>;
 
-struct Channels {
-    std::mutex mutex;
-    std::map<std::string, Data> open;
-
-    void add(Data channel, std::shared_ptr<SessionWake> wake) {
-        auto notify = [wake] { wake->notify(); };
-        channel->onAvailable(notify);
-        channel->onClosed(notify);
-        channel->onOpen(notify);
-        channel->onBufferedAmountLow(notify);
-        std::lock_guard lock(mutex);
-        if (!open.emplace(channel->label(), channel).second)
-            wake->fail(std::make_exception_ptr(std::invalid_argument("duplicate channel")));
-        notify();
-    }
-    Data get(const std::string &name) {
-        std::lock_guard lock(mutex);
-        auto it = open.find(name);
-        return it == open.end() ? nullptr : it->second;
-    }
-};
 
 void session(TransportSocket &stream, ice::Ports ports) {
     auto wake = std::make_shared<SessionWake>();
     auto notify = [wake] { wake->notify(); };
-    auto data = std::make_shared<Channels>();
+    auto data = std::make_shared<RemoteChannels>();
     HostChannels channels(stream, wake);
     ice::Options settings{ice::Policy::DirectOnly, ports, {}, {}};
     auto config = settings.configuration();
     config.pacedWritable = [wake] { wake->signal_writable(); };
     rtc::PeerConnection connection(config);
+    connection.onSctpWritable(notify);
     connection.onDataChannel([data, wake](auto channel) { data->add(channel, wake); });
     connection.onGatheringStateChange([notify](auto) { notify(); });
     connection.onStateChange([notify](auto) { notify(); });
@@ -56,9 +35,11 @@ void session(TransportSocket &stream, ice::Ports ports) {
     while (connection.gatheringState() != rtc::PeerConnection::GatheringState::Complete)
         wait();
     stream.answer(std::string(connection.localDescription().value()));
-    Data control;
-    while (!(control = data->get("control")) || !control->isOpen())
+    std::optional<arc::Channels> opened;
+    while (!(opened = data->ready()))
         wait();
+    auto &writer = channels.attach(connection, std::move(*opened));
+    auto control = data->get("control");
 
     std::unique_ptr<Video> video;
     pb::StreamSettings preferences;
@@ -89,10 +70,9 @@ void session(TransportSocket &stream, ice::Ports ports) {
         if (connection.state() == rtc::PeerConnection::State::Failed)
             return;
         auto presence = data->get("presence");
-        while (channels.flush(*control, presence.get())) {}
+        bool work = channels.flush();
         if (channels.closed())
             return;
-        bool work = false;
         pb::ControlMessage command;
         const bool restoring = channels.take_reselection().has_value();
         if (auto packet = restoring ? std::nullopt : control->receive()) {
@@ -111,7 +91,7 @@ void session(TransportSocket &stream, ice::Ports ports) {
                 stream.resume_display(true);
             else
                 channels.forward(command);
-            while (channels.flush(*control, presence.get())) {}
+            channels.flush();
             work = true;
             if (stream.offer_pending()) {
                 auto layout = apply_layouts();
@@ -120,6 +100,7 @@ void session(TransportSocket &stream, ice::Ports ports) {
                 const bool continuing = bool(video);
                 if (!video) {
                     video = std::make_unique<Video>(connection);
+                    video->compete(writer);
                     video->configure(preferences);
                 }
                 video->update(connection, *layout, notify);
@@ -141,7 +122,7 @@ void session(TransportSocket &stream, ice::Ports ports) {
                     audio_ready |= channels.take_media_ready();
                     if (audio_ready)
                         audio_ready = stream.media([&](auto frame) { channels.send_audio(frame); }, forward_input, true);
-                    while (channels.flush(*control, presence.get())) {}
+                    channels.flush();
                 };
                 auto remote = stream.negotiate(std::string(connection.localDescription().value()), progress);
                 rtc::Description answer(remote, rtc::Description::Type::Answer);
@@ -193,6 +174,9 @@ void session(TransportSocket &stream, ice::Ports ports) {
                 next = std::min(next, *resume);
             next = std::min(next, Clock::now() + 10ms);
         }
+        if (!video)
+            channels.no_video(Clock::now());
+        work |= channels.flush();
         if (!work && Clock::now() < next)
             wake->wait(std::min(next, Clock::now() + 50ms));
     }
@@ -200,6 +184,7 @@ void session(TransportSocket &stream, ice::Ports ports) {
 } // namespace arc::direct
 
 int main(int argc, char **argv) try {
+    arc::configure_sctp();
     auto channel = arc::ipc::inherited_worker_channel(argc, argv);
     const auto setup = arc::unframe<desktoparc::worker::v1::NetworkSettings>(
         channel->receive(arc::Clock::now() + std::chrono::seconds(5)));
