@@ -73,7 +73,12 @@ struct ServiceEvents {
     virtual std::optional<pb::HostStatistics> statistics(ConnectionId, const pb::EncoderStatistics &, Time) {
         return std::nullopt;
     }
+    virtual void topology_event(const pb::AgentEvent &) {}
+    virtual Time display_deadline() const { return Time::max(); }
+    virtual void expire_displays(Time) {}
+    virtual bool shutdown_displays() { return true; }
     virtual void release(ConnectionId) noexcept = 0;
+    virtual void ending(ConnectionId id, bool, Time) { release(id); }
 };
 
 // All operations and completions run on the service owner thread. A read
@@ -193,7 +198,7 @@ class Worker {
     Worker &operator=(const Worker &) = delete;
     ConnectionId open(identity::PublicKey peer, const pb::Hello &policy, std::optional<std::string> address);
     ConnectionId attach(std::shared_ptr<DirectEndpoint>, pb::Hello, std::string address);
-    void disconnect(ConnectionId, Time);
+    void disconnect(ConnectionId, Time, bool lost = true);
     void attach_console(std::shared_ptr<AgentCommands>, const pb::AgentReady *ready = nullptr);
     void audio_endpoints(AgentCommands &, std::optional<AudioReport>);
     void stream_event(AgentCommands &, const pb::AgentEvent &, Time now);

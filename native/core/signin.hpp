@@ -8,6 +8,7 @@
 #include <variant>
 
 namespace arc::host {
+inline constexpr auto resume_window = std::chrono::seconds(60);
 using Time = std::chrono::steady_clock::time_point;
 using identity::Fingerprint;
 namespace pb = desktoparc::v1;

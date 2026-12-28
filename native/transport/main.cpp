@@ -85,6 +85,7 @@ void session(TransportSocket &stream, ice::Ports ports) {
     };
     bool read_media = false;
     while (!channels.closed() && !control->isClosed()) {
+        stream.check_signaling();
         if (connection.state() == rtc::PeerConnection::State::Failed)
             return;
         auto presence = data->get("presence");
@@ -189,8 +190,11 @@ void session(TransportSocket &stream, ice::Ports ports) {
             next = std::min(next, Clock::now() + 10ms);
         }
         if (!work && Clock::now() < next)
-            wake->wait(next);
+            wake->wait(std::min(next, Clock::now() + 50ms));
     }
+    // SCTP teardown can cross the client's last TLS write.
+    if (!channels.closed())
+        stream.check_signaling(150ms);
 }
 } // namespace arc::direct
 

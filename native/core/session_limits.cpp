@@ -32,7 +32,7 @@ Time Worker::deadline() const {
     auto due = prompt ? prompt->deadline : Time::max();
     for (auto &entry : connections)
         due = std::min(due, entry.second.deadline());
-    return due;
+    return std::min(due, events.display_deadline());
 }
 
 void Worker::activity(ConnectionId id, Time now) {
@@ -45,6 +45,7 @@ void Worker::activity(ConnectionId id, Time now) {
 }
 
 void Worker::expire(Context context) {
+    events.expire_displays(context.now);
     if (prompt && prompt->deadline <= context.now)
         answer(prompt->id, Deny::Timeout, context);
     bool changed = false;

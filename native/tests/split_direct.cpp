@@ -168,6 +168,8 @@ void serve(TransportSocket &socket) {
     display.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
     require(!socket.offer_pending());
     invalid([&] { socket.negotiate(sdp('B')); });
+    // An idle signaling read must also accept the next signed answer.
+    socket.check_signaling();
     auto layout = socket.control(display);
     require(layout.size() == 1 && layout.front().has_display_status() && socket.offer_pending());
     invalid([&] { socket.negotiate(sdp('C')); });
@@ -195,7 +197,10 @@ void serve(TransportSocket &socket) {
         require(socket.control(pad).at(0).error().code() == pb::ERROR_CODE_NOT_PERMITTED);
     }
     socket.send(payload);
-    if (!member && !first) {
+    if (member || first) {
+        socket.check_signaling(2s);
+        throw std::runtime_error("missing explicit end");
+    } else {
         socket.receive();
         throw std::runtime_error("unexpected signal after final exchange");
     }
@@ -232,6 +237,14 @@ struct Events : ServiceEvents {
             ++changed;
     }
     void input(ConnectionId, std::span<const arc::Input>) override { ++inputs; }
+    // Simulate an attached console that never confirms shutdown.
+    bool shutdown_displays() override { return false; }
+    std::atomic_uint deliberate = 0;
+    void ending(ConnectionId id, bool lost, Time) override {
+        if (!lost)
+            ++deliberate;
+        release(id);
+    }
     void release(ConnectionId) noexcept override { ++released; }
 };
 void exercise(DirectService::Endpoint endpoint, const PublicKey &host, Events &events) {
@@ -294,6 +307,12 @@ void exercise(DirectService::Endpoint endpoint, const PublicKey &host, Events &e
         auto second = session('C');
         exchange(first, 'a');
         exchange(second, 'b');
+        first.send(R"({"type":"bye","reason":"ended","message":""})");
+        second.send(R"({"type":"bye","reason":"connection_lost","message":""})");
+        auto deadline = arc::Clock::now() + 3s;
+        while (!events.deliberate && arc::Clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        require(events.deliberate == 1);
     }
     refused(idle);
     boost::system::error_code error;
@@ -304,13 +323,25 @@ void exercise(DirectService::Endpoint endpoint, const PublicKey &host, Events &e
         require(arc::Clock::now() < until);
         std::this_thread::sleep_for(1ms);
     }
+    require(events.deliberate == 1);
+    {
+        auto lost = session('E');
+        exchange(lost, 'd');
+        // Drop TLS without a Bye. The outstanding read must retire as loss.
+    }
+    until = arc::Clock::now() + 3s;
+    while (events.released < 5) {
+        require(arc::Clock::now() < until);
+        std::this_thread::sleep_for(1ms);
+    }
+    require(events.deliberate == 1);
     events.session_seconds = 2;
     auto last = session('E');
     exchange(last, 'c');
     // Keep the worker blocked in a synchronous WebSocket read at expiry.
     auto bye = arc::wire::parse(arc::wire::Link::Direct, last.receive());
     require(bye.at("type") == "bye" && bye.at("reason") == "time_limit");
-    require(events.authorized == 3 && events.changed == 3 && !events.inputs);
+    require(events.authorized == 4 && events.changed == 4 && !events.inputs);
 }
 void parent_test(char *exe) {
     auto signer = std::make_shared<arc::test::TestKey>();
@@ -332,7 +363,7 @@ void parent_test(char *exe) {
                               context.session_seconds = events.session_seconds;
                               return context;
                           },
-                          {8, 16, 2s});
+                          {8, 16, 2s, 100ms});
     events.approve = [&](ApprovalId id) { service.answer(id, Allow{"Guest", true}); };
     auto endpoint = service.endpoint();
     Child peer(exe, "direct", "", "");
@@ -344,12 +375,16 @@ void parent_test(char *exe) {
         loop.get();
         throw;
     }
+    require(DirectService::Limits{}.display_restore == 10s);
+    const auto stop = arc::Clock::now();
     service.stop();
     loop.get();
+    const auto elapsed = arc::Clock::now() - stop;
+    require(elapsed >= 95ms && elapsed < 2s);
 #ifndef _WIN32
     peer.join();
 #endif
-    require(events.released == 5 && !bridge.running());
+    require(events.released == 6 && events.deliberate == 2 && !bridge.running());
 }
 } // namespace
 int main(int argc, char **argv) try {

@@ -29,6 +29,8 @@ class TransportSocket {
     // Service input and established audio on the session thread while waiting
     // for the remote answer. The callback must not perform signaling.
     std::string negotiate(std::string_view local_sdp, const std::function<void()> &progress = {});
+    // One outstanding signaling read, shared with the next negotiation.
+    void check_signaling(std::chrono::milliseconds timeout = {});
     std::string receive();
     void send(std::string_view message);
     std::vector<desktoparc::v1::ControlMessage> control(const desktoparc::v1::ControlMessage &);

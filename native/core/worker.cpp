@@ -59,7 +59,7 @@ ConnectionId Worker::attach(std::shared_ptr<DirectEndpoint> endpoint, pb::Hello 
     direct.emplace(id, Direct{std::move(endpoint), std::move(policy), std::move(address)});
     return id;
 }
-void Worker::disconnect(ConnectionId id, Time now) {
+void Worker::disconnect(ConnectionId id, Time now, bool lost) {
     auto entry = connections.find(id);
     bool signed_in = entry != connections.end() && entry->second.session.stage() == Stage::Active;
     if (prompt && prompt->connection == id)
@@ -67,7 +67,7 @@ void Worker::disconnect(ConnectionId id, Time now) {
     if (entry != connections.end()) {
         entry->second.session.finish(now);
         connections.erase(entry);
-        events.release(id);
+        events.ending(id, lost, now);
     }
     if (auto socket = direct.extract(id); !socket.empty())
         socket.mapped().endpoint->cancel();
@@ -82,7 +82,7 @@ void Worker::disconnect(ConnectionId id, Time now) {
 void Worker::retire(ConnectionId id, ipc::Departure reason) {
     connections.erase(id);
     refresh_sound();
-    events.release(id);
+    events.ending(id, reason == ipc::REPLACED, Clock::now());
     if (auto link = direct.find(id); link != direct.end()) {
         link->second.departure = reason;
         link->second.remaining = 512;
@@ -358,6 +358,15 @@ void Worker::stream_event(AgentCommands &source, const pb::AgentEvent &event, Ti
         console_changed(console, event.ready());
         return;
     }
+    if (event.has_topology_saved() || event.has_topology_applied() || event.has_topology_restored() ||
+        event.has_local_restore_requested() || (event.has_error() && !event.error().stream_id() &&
+                                                event.error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE)) {
+        events.topology_event(event);
+        for (auto &[id, connection] : connections)
+            if (connection.session.stage() == Stage::Active)
+                recover(id, connection, events.resume(id));
+        return;
+    }
     auto route = [&](const auto &sample, auto deliver) {
         if (!sample.stream_id() || sample.display() >= max_displays)
             return;
@@ -539,7 +548,7 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
     require(id && id <= last_connection);
     if (request.has_close() || (it == connections.end() && stream == direct.end()) ||
         (it != connections.end() && it->second.session.stage() == Stage::Ended)) {
-        disconnect(id, context.now);
+        disconnect(id, context.now, !request.close().ended());
         reply.mutable_closed();
         return reply;
     }

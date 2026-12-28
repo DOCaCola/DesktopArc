@@ -32,6 +32,7 @@ class WorkerBridge {
     void stream_event(AgentCommands &, const pb::AgentEvent &, Time deadline);
     void audio_endpoints(AgentCommands &, std::optional<AudioReport>, Time deadline);
     Time feedback(Time now, Time deadline);
+    bool shutdown_displays() { return events.shutdown_displays(); }
     void stop() noexcept;
     bool running() const { return bool(dispatcher); }
     WorkerConnection open(identity::PublicKey, const pb::Hello &, std::optional<std::string> address,

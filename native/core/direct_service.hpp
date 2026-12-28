@@ -16,6 +16,7 @@ class DirectService {
         size_t pending = 32;
         size_t connections = 64;
         std::chrono::milliseconds stage = std::chrono::seconds(10);
+        std::chrono::milliseconds display_restore = std::chrono::seconds(10);
     };
     DirectService(WorkerBridge &, const identity::Device &, std::string host, Endpoint, pb::Hello,
                   std::function<Context()>, Limits);

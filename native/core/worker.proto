@@ -37,7 +37,10 @@ message Confirm {
   string peer_signature = 3;
 }
 
-message Close {}
+message Close {
+  // Explicit signaling Bye. Socket loss alone never implies a deliberate end.
+  bool ended = 1;
+}
 
 // Only a service decision can retire a connection and allow a final Bye.
 enum Departure {

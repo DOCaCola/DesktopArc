@@ -11,7 +11,6 @@ using Json = nlohmann::json;
 namespace {
 constexpr auto window = 15min, lock_time = 5min;
 constexpr size_t max_failures = 5;
-constexpr auto resume_window = 60s;
 std::string random_bytes() {
     std::string bytes(32, '\0');
     if (RAND_bytes(reinterpret_cast<unsigned char *>(bytes.data()), 32) != 1)

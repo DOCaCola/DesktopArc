@@ -86,7 +86,7 @@ class Router {
         while (!live.empty())
             closed(live.begin()->first);
     }
-    Reply call(Id id, Request request, bool forward = false, const std::function<void()> &progress = {}) {
+    std::future<Reply> submit(Id id, Request request, bool forward = false) {
         std::future<Reply> result;
         {
             std::lock_guard serialize(writer);
@@ -113,6 +113,9 @@ class Router {
                 throw;
             }
         }
+        return result;
+    }
+    static Reply wait(std::future<Reply> result, const std::function<void()> &progress) {
         // The pipe reader resolves requests independently. Pump only while
         // signaling waits, never while holding the router or writer lock.
         if (progress)
@@ -120,9 +123,12 @@ class Router {
                 progress();
         return result.get();
     }
-    void close(Id id) {
+    Reply call(Id id, Request request, bool forward = false, const std::function<void()> &progress = {}) {
+        return wait(submit(id, std::move(request), forward), progress);
+    }
+    void close(Id id, bool ended = false) {
         Request request;
-        request.mutable_close();
+        request.mutable_close()->set_ended(ended);
         try {
             check(call(id, std::move(request)).has_closed());
         } catch (const Terminated &) {
@@ -246,11 +252,23 @@ struct Plaintext {
     std::string data;
     size_t cursor = 0;
     std::function<void()> progress{};
+    std::future<Reply> pending{};
+    bool readable(std::chrono::milliseconds timeout) {
+        if (cursor != data.size())
+            return true;
+        if (!pending.valid()) {
+            Request request;
+            request.mutable_direct_read();
+            pending = router.submit(id, std::move(request));
+        }
+        return pending.wait_for(timeout) == std::future_status::ready;
+    }
     executor_type get_executor() noexcept { return io.get_executor(); }
     Reply call(Request request, bool forward = false) {
         const bool reading = request.has_direct_read();
-        auto reply = reading ? router.call(id, std::move(request), forward, progress)
-                             : router.call(id, std::move(request), forward);
+        auto reply = reading && pending.valid() ? Router::wait(std::move(pending), progress)
+                     : reading ? router.call(id, std::move(request), forward, progress)
+                               : router.call(id, std::move(request), forward);
         if (reply.has_departure())
             throw departure(reply.departure());
         return reply;
@@ -315,6 +333,14 @@ struct TransportSocket::Stream {
         auto &pipe = ws.next_layer();
         pipe.router.close(pipe.id);
         throw Terminated{};
+    }
+    void check_end(const wire::Json &signal) {
+        if (signal.at("type") == "bye") {
+            auto &pipe = ws.next_layer();
+            const auto &reason = signal.at("reason");
+            pipe.router.close(pipe.id, reason != "connection_lost" && reason != "replaced");
+            throw Terminated{};
+        }
     }
     std::string receive() try {
         beast::flat_buffer data;
@@ -396,6 +422,7 @@ std::string TransportSocket::negotiate(std::string_view sdp, const std::function
     pump = progress;
     auto answer = wire::parse(wire::Link::Direct, receive());
     pump = {};
+    stream->check_end(answer);
     check(answer.at("type") == "answer");
     auto remote = answer.at("sdp").get<std::string>();
     auto fingerprint = identity::dtls_fingerprint(remote);
@@ -410,6 +437,13 @@ std::string TransportSocket::negotiate(std::string_view sdp, const std::function
     check(stream->call(std::move(request)).accepted());
     stream->media_ready = true;
     return remote;
+}
+void TransportSocket::check_signaling(std::chrono::milliseconds timeout) {
+    if (!stream->ws.next_layer().readable(timeout))
+        return;
+    auto signal = wire::parse(wire::Link::Direct, receive());
+    stream->check_end(signal);
+    check(signal.at("type") == "candidate");
 }
 std::string TransportSocket::receive() {
     return stream->receive();

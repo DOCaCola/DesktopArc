@@ -34,6 +34,20 @@ struct DirectService::State {
     asio::ssl::context tls{asio::ssl::context::tls_server};
     Tcp::acceptor listener{loop};
     asio::steady_timer retry{loop}, motors{loop}, timer{loop};
+    asio::steady_timer shutdown_timer{loop};
+    bool stopping = false;
+    void stop() {
+        if (bridge.shutdown_displays())
+            return loop.stop();
+        if (stopping)
+            return;
+        stopping = true;
+        shutdown_timer.expires_after(limits.display_restore);
+        shutdown_timer.async_wait([this](Error error) {
+            if (!error)
+                loop.stop();
+        });
+    }
     Time scheduled_deadline = Time::max();
     asio::thread_pool reader{1};
     std::set<std::shared_ptr<Client>> clients;
@@ -185,9 +199,10 @@ struct DirectService::State::Client final : DirectEndpoint, std::enable_shared_f
     void disconnect() {
         if (closed)
             return;
-        if (connection)
+        if (connection) {
             owner.bridge.disconnected(*connection, pipe_deadline());
-        else
+            owner.schedule_deadline();
+        } else
             cancel();
     }
     void read(ipc::Header header) override {
@@ -325,6 +340,8 @@ ConsoleEvents DirectService::attach_console(std::shared_ptr<AgentCommands> comma
                     owner->policy.clear_codecs();
                 }
                 owner->bridge.audio_endpoints(*commands, std::move(report), pipe_deadline());
+                if (owner->stopping)
+                    owner->stop();
             });
     });
 }
@@ -334,9 +351,12 @@ void DirectService::stream_event(std::shared_ptr<AgentCommands> source, pb::Agen
         if (event.has_ready() && source == owner->active_agent.lock())
             *owner->policy.mutable_codecs() = event.ready().encoders();
         owner->bridge.stream_event(*source, event, pipe_deadline());
+        owner->schedule_deadline();
+        if (owner->stopping)
+            owner->stop();
     });
 }
 void DirectService::stop() {
-    state->loop.stop();
+    asio::post(state->loop, [owner = state.get()] { owner->stop(); });
 }
 } // namespace arc::host
