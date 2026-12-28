@@ -88,7 +88,7 @@ Three host settings limit sessions, and all three start turned off.
 
 ## Authorization
 
-Each session carries a role of owner, controller, or viewer. Share-link grants follow screen-relay's model with a scope of watch or control, a lifetime, and an optional single-connection limit, and revoking a grant ends its connections. ([screen-relay remote access](https://screen-relay.dev/docs/remote-access)) One client owns input at a time.
+Each session carries a role of owner, controller, or viewer. Share-link grants have a scope of watch or control, a lifetime, and an optional single-connection limit, and revoking a grant ends its connections. One client owns input at a time.
 
 | Capability | Owner | Controller | Viewer | Support links |
 | --- | --- | --- | --- | --- |

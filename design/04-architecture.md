@@ -124,7 +124,7 @@ flowchart LR
 ```
 
 1. Desktop Duplication through `IDXGIOutput5::DuplicateOutput1` waits for the next composed frame. Frame timing follows the captured monitor's refresh rate, so a 120 Hz virtual display shortens the wait. In host displays mode the physical monitor's refresh rate sets the pace, and spike S2 records the frame rate it allows.
-2. The agent admits a frame only when the service reports room in the send window. A standing queue in the network pauses capture, following screen-relay's design.
+2. The agent admits a frame only when the service reports room in the send window. A standing queue in the network pauses capture.
 3. The agent copies the frame into a texture from its pool and releases the duplication frame at once.
 4. Dirty and move rectangles tell whether anything changed. An unchanged frame produces no output.
 5. A D3D11 video processor or a compute shader converts BGRA to the encoder's input format on the GPU. Encoders that accept ARGB input convert internally.
@@ -199,7 +199,7 @@ Retina Macs report a backing scale of 2. The panel of a 14-inch MacBook Pro has 
 - The agent releases all held keys and buttons when the client disconnects, loses input ownership, or reports lost focus.
 - The agent runs with a LocalSystem token on the current input desktop, so its input reaches elevated windows, UAC prompts, and the sign-in screen.
 - Ctrl+Alt+Del arrives as a control message, and the service calls `SendSAS`. This needs the software SAS generation policy enabled for services, which the installer sets.
-- One client owns input at a time. Other clients watch, and a client takes control through an explicit action, as in screen-relay.
+- One client owns input at a time. Other clients watch, and a client takes control through an explicit action.
 
 ### Cursor
 

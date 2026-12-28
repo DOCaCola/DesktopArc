@@ -197,7 +197,7 @@ After sign-in the host sends the display modes it offers, its active monitors wi
 
 ## Message encoding
 
-Control messages use Protocol Buffers, which keeps them compact and lets either side add fields without breaking older peers. Input uses fixed 20-byte big-endian records, modeled on screen-relay's 16-byte input records with an added display index and sequence number. ([screen-relay PROTOCOL.md](https://github.com/vercel-labs/screen-relay/blob/main/PROTOCOL.md))
+Control messages use Protocol Buffers, which keeps them compact and lets either side add fields without breaking older peers. Input uses fixed 20-byte big-endian records that include a display index and a sequence number.
 
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |

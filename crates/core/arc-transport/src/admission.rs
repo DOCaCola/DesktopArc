@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 ///
 /// The budget fills at the estimated rate and every sent frame spends its
 /// size. When frames outrun the estimate, the debt stands for a queue in the
-/// network, and capture pauses until the budget recovers. This follows
-/// screen-relay's design, where a standing queue pauses capture.
+/// network, and capture pauses until the budget recovers.
 #[derive(Debug)]
 pub struct SendBudget {
     bytes_per_second: f64,

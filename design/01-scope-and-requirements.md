@@ -85,7 +85,7 @@ The spikes confirm or correct these numbers. Glass-to-glass latency is the time 
 | File transfer | 4 | Data channel and a helper process with the user's rights |
 | Sign-in screen and unattended access | 1 on Windows hosts, 3 on Mac hosts | LocalSystem service and session agent, launch daemon and login-window agent |
 | Sign in to hosts without a password | 4 | Windows credential provider, a user-mode COM DLL. Mac hosts need research |
-| Observe mode and view-only sharing | 2 | Input ownership model from screen-relay |
+| Observe mode and view-only sharing | 2 | One input owner per session, everyone else watches |
 | Screen sharing links | 4 | Scoped, expiring grants |
 | Privacy mode | 1 on Windows hosts, 3 on Mac hosts after spike S7 | Virtual displays only mode turns off the host's own monitors for the session |
 | Pen and touch | 4 | Pen from Mac and Windows clients, touch from Windows clients, synthetic pointer injection on Windows hosts ([17](17-pen-input.md)) |
@@ -95,7 +95,7 @@ The spikes confirm or correct these numbers. Glass-to-glass latency is the time 
 | Nearby computers list through local network discovery | 1 for Windows hosts and the macOS client, 2 for the Windows client, 3 for Mac hosts | mDNS and DNS-SD, with no Bonjour installation on Windows ([15](15-local-discovery.md)) |
 | Connections by IP address or host name | 1 for the macOS client, 2 for the Windows client | Direct mode to a typed address ([15](15-local-discovery.md)) |
 | Organization accounts, SSO, SCIM, REST API | 5 | Broker features |
-| CLI and AI agent control | 5 | Scripted control API modeled on screen-relay |
+| CLI and AI agent control | 5 | Scripted control API |
 | RDP and VNC client connections | Later | |
 | USB devices and security keys | Blocked on Windows hosts | See the next section |
 
@@ -125,7 +125,7 @@ The planned Mac host features need no kernel extension.
 | Virtual displays | Private CGVirtualDisplay API in the per-user agent | Developer ID signing, a process outside the App Sandbox |
 | Physical displays off during a session | Private `CGSConfigureDisplayEnabled` call in the per-user agent | Developer ID signing, spike S7 |
 | System audio | ScreenCaptureKit audio capture, macOS 13 and later | The Screen Recording permission |
-| Microphone redirection | A Core Audio HAL plug-in in `/Library/Audio/Plug-Ins/HAL`, a user-space bundle that coreaudiod loads. OpenRDP ships one for its microphone redirection ([OpenRDP](https://github.com/org-event/OpenRDP)) | Developer ID signing and notarization |
+| Microphone redirection | A Core Audio HAL plug-in in `/Library/Audio/Plug-Ins/HAL`, a user-space bundle that coreaudiod loads | Developer ID signing and notarization |
 | USB devices and security keys | DriverKit system extension | DriverKit entitlements that Apple grants on request, so defer |
 | Game controllers | Virtual HID device | An entitlement that Apple grants on request, so defer |
 

@@ -66,7 +66,7 @@ The Swift 6 language mode checks for data races at compile time. The core calls 
 
 The Mac host agent uses Swift for the same frameworks. It holds the privacy permissions ([06 Security](06-security.md)), so it also walks the user through granting them. CGVirtualDisplay is a private class without a public header, so one Objective-C header declares the classes DesktopArc uses, and Swift calls them through a bridging header. Every private call stays in that one file ([08 macOS host](08-macos-host.md)). The agent links the core's IPC code through UniFFI, as the macOS client links the core, so the Protocol Buffers messages and the frame ring to arc-hostd have a single implementation.
 
-OpenRDP runs its whole Mac server in Rust with ScreenCaptureKit, VideoToolbox, and CGVirtualDisplay, so a Rust agent remains possible if spike S8 finds the Swift agent hard to keep in step with the core. ([OpenRDP](https://github.com/org-event/OpenRDP))
+ScreenCaptureKit, VideoToolbox, and CGVirtualDisplay can also be called from Rust, so a Rust agent remains possible if spike S8 finds the Swift agent hard to keep in step with the core.
 
 ## Windows client
 

@@ -45,9 +45,6 @@ New libraries need a permissive license or MPL 2.0. Platform frameworks and runt
 | vigem-client | MIT | Virtual game controllers on Windows hosts through a ViGEmBus driver that the user installed ([11](11-keyboard-cursor-and-game-mode.md)) |
 | Sparkle | MIT, with parts under BSD-2-Clause, MIT, and zlib licenses | Updates of the Mac client |
 | coturn | BSD-3-Clause | Runs on DesktopArc's relay servers and ships to no user |
-| screen-relay | Apache-2.0, with an engine that links x264 under GPL-2.0-or-later | Measurement baseline in spike S1, its engine code stays out |
-| OpenRDP | Apache-2.0 and MIT | Reference for the Mac host |
-| Sunshine, Moonlight | GPL-3.0 | Design reference only |
 
 Licenses come from each project's repository, crates.io entry, or NuGet package, checked on 3 December 2026, for mdns-sd and simple-dns on 5 December 2026, and for Sparkle on 11 December 2026. ([.NET license information](https://github.com/dotnet/core/blob/main/license-information.md), [Windows App SDK package license](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.0/license))
 
@@ -55,7 +52,7 @@ Inno Setup's license allows use for any purpose and asks redistributions to keep
 
 ## Code signing through SignPath Foundation
 
-SignPath Foundation signs Windows releases of open source projects at no cost. The certificate is issued to SignPath Foundation, which makes SignPath Foundation the publisher Windows shows for DesktopArc's installers and executables. Open source remote desktop projects such as CrossDesk and BMuster sign their Windows releases this way, and NETworkManager shows that SignPath signs C# apps on .NET. macOS releases still need Developer ID signing through Apple (open question 3 in the [README](README.md)). ([SignPath Foundation conditions](https://signpath.org/terms.html), [CrossDesk](https://github.com/kunkundi/crossdesk), [BMuster](https://bmuster.com/), [NETworkManager](https://github.com/BornToBeRoot/NETworkManager))
+SignPath Foundation signs Windows releases of open source projects at no cost. The certificate is issued to SignPath Foundation, which makes SignPath Foundation the publisher Windows shows for DesktopArc's installers and executables. macOS releases still need Developer ID signing through Apple (open question 3 in the [README](README.md)). ([SignPath Foundation conditions](https://signpath.org/terms.html))
 
 | SignPath Foundation condition | Consequence for DesktopArc |
 | --- | --- |
@@ -70,7 +67,7 @@ SignPath Foundation signs Windows releases of open source projects at no cost. T
 
 ## Alternatives
 
-| License | Closed products built on DesktopArc | Modified broker run as a service | SignPath Foundation | Code from GPL projects such as Sunshine |
+| License | Closed products built on DesktopArc | Modified broker run as a service | SignPath Foundation | Code from GPL projects |
 | --- | --- | --- | --- | --- |
 | MPL 2.0 | Allowed, with changes to DesktopArc files published | Changes may stay private | Eligible | Excluded |
 | Apache-2.0 or MIT | Allowed, and changes may stay private | Changes may stay private | Eligible | Excluded |

@@ -12,7 +12,7 @@ This document covers Windows hosts. Mac hosts create virtual displays without a 
 
 ## How an indirect display driver fits in
 
-VDD is a UMDF driver built on the Indirect Display Driver class extension (IddCx). Windows treats each monitor it reports like a physical monitor, and the desktop window manager composes into a swap chain that the driver owns, on the render GPU the driver selects. ([Indirect Display Driver Model Overview](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/indirect-display-driver-model-overview)) The monitors appear as ordinary outputs, so DesktopArc captures them with DXGI Desktop Duplication like any other display. Sunshine and OBS setups capture VDD monitors the same way, and spike S2 confirms it for DesktopArc.
+VDD is a UMDF driver built on the Indirect Display Driver class extension (IddCx). Windows treats each monitor it reports like a physical monitor, and the desktop window manager composes into a swap chain that the driver owns, on the render GPU the driver selects. ([Indirect Display Driver Model Overview](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/indirect-display-driver-model-overview)) The monitors appear as ordinary outputs, so DesktopArc captures them with DXGI Desktop Duplication like any other display. Spike S2 confirms this for VDD monitors.
 
 ## Control surface
 
@@ -43,7 +43,7 @@ These come from reading [Driver.cpp](https://github.com/VirtualDrivers/Virtual-D
 - The driver never updates a live monitor's modes. A new resolution needs a settings change followed by an adapter reinitialization, which removes and re-adds every virtual monitor. Windows rearranges open windows as a result.
 - A monitor count of zero becomes one, so an enabled device always shows at least one monitor.
 - The named pipe's security descriptor is `D:(A;;GA;;;WD)`, which grants every local user full access. Any process on the host can change the monitor count or the render GPU and reload the adapter during a session. Only the command that changes the static desktop re-encode count checks for administrator rights.
-- The settings path and registry key are fixed and shared with every other application that uses VDD, such as Virtual Driver Control, Sunshine, or Apollo.
+- The settings path and registry key are fixed and shared with every other application that uses VDD.
 - The driver runs in a driver host process under LocalService and reads the settings when the adapter starts. The service creates the directory with full access for SYSTEM and Administrators and read access for LocalService. It refuses an existing directory that another account owns or can change, or that is a link, because the write runs as LocalSystem. The session then shows the host's monitors, and the host log names the cause.
 
 ## Session lifecycle
@@ -117,7 +117,7 @@ The VDD README tells users to remove the driver before a major GPU or chipset dr
 
 ## Coexistence with other VDD users
 
-A host that already uses VDD for Sunshine, Apollo, OBS, or VR shares the device, the settings file, and the pipe with DesktopArc. Disabling the device between sessions would break those setups. Open question 6 in the [README](README.md) decides whether DesktopArc supports a shared installation. A shared mode would leave the device enabled, save the user's settings file before each session and restore it afterwards, and change only the topology during a session.
+A host that already uses VDD for another streaming or recording application or for VR shares the device, the settings file, and the pipe with DesktopArc. Disabling the device between sessions would break those setups. Open question 6 in the [README](README.md) decides whether DesktopArc supports a shared installation. A shared mode would leave the device enabled, save the user's settings file before each session and restore it afterwards, and change only the topology during a session.
 
 ## Risks
 
@@ -139,9 +139,9 @@ Restricting the settings directory only helps if the driver host process lacks w
 | Option | Signing | Assessment |
 | --- | --- | --- |
 | VDD from VirtualDrivers | Release-signed x64 and ARM64 packages | Chosen |
-| Parsec VDD | Signed | IddCx 1.9, 8-bit SDR only, and Parsec owns the driver binary, so bundling it needs Parsec's permission |
-| SudoVDA, used by Apollo | Project certificate | Creates displays per client at runtime over IOCTLs, but the machine has to trust a project certificate first |
-| RustDeskIddDriver | Test certificate | Needs test-signing mode |
+| Proprietary signed driver | Signed | IddCx 1.9, 8-bit SDR only, and bundling it needs its owner's permission |
+| Driver that adds displays at runtime | Project certificate | Creates displays per client at runtime over IOCTLs, but the machine has to trust a project certificate first |
+| Driver without a release signature | Test certificate | Needs test-signing mode |
 | Amyuni usbmmidd_v2 | Signed | IddCx 1.2, 8-bit SDR, registry configuration |
 | DesktopArc fork of VDD | SignPath Foundation for open source projects, or a commercial signing route | Best technical fit, depends on open question 1 |
 | HDMI or DisplayPort dummy plug | No driver | Hardware the user buys, fixed EDID modes |

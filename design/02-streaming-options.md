@@ -12,29 +12,9 @@ DesktopArc's transport has to meet these requirements.
 - Run the same transport code in Windows and macOS hosts and clients.
 - Fit DesktopArc's MPL 2.0 license ([10 Licensing](10-licensing.md)).
 
-## screen-relay
+## Capture and input
 
-screen-relay from Vercel Labs streams a desktop to a browser and gives AI agents a CLI, a Node SDK, and an HTTP and WebSocket API for the same session. Its engine captures the screen, encodes H.264, and serves the viewer, the stream, and the input API on one port. ([README](https://github.com/vercel-labs/screen-relay))
-
-| Area | screen-relay | Consequence for DesktopArc |
-| --- | --- | --- |
-| Transport | Binary messages over a WebSocket, built on libwebsockets and TCP | Head-of-line blocking on lossy links, no NAT traversal or relays |
-| Encoder | x264 with ultrafast and zerolatency settings on one thread, CPU color conversion to NV12 | CPU-bound at high resolutions and frame rates |
-| Decoder | WebCodecs in the browser viewer | Native clients need their own decoder |
-| Windows capture | Desktop Duplication in the signed-in user's session, frames read on the CPU | No service mode, no sign-in screen, no RDP sessions |
-| macOS capture | The signed-in user's display on macOS 12.3 and later, with the Screen & System Audio Recording and Accessibility permissions, no virtual displays, pointer left out of the video | A reference point for Mac host spike S8 |
-| Displays | One display per session, and the stream stops when that display changes size or position | Virtual displays that follow the client window need a reconnect |
-| Frame rate and bitrate | Up to 120 fps with a default of 60, 1 to 40 Mbps starting at 8 Mbps | Adequate for LAN tests |
-| Input | SendInput, HID usage codes, coordinates from 0 to 65535, one input owner | Elevated windows refuse its input |
-| Audio | None documented | |
-| Access control | Session token plus scoped grants for watching or control, with a lifetime and an optional single-connection limit | Good model for share links |
-| License | Apache-2.0, with an engine that links x264 under GPL-2.0-or-later | Reusing engine code brings GPL obligations |
-
-Sources for the table are the [Windows guide](https://screen-relay.dev/docs/windows), the [macOS guide](https://screen-relay.dev/docs/macos), [CONTRIBUTING.md](https://github.com/vercel-labs/screen-relay/blob/main/CONTRIBUTING.md), [PROTOCOL.md](https://github.com/vercel-labs/screen-relay/blob/main/PROTOCOL.md), [How streaming works](https://screen-relay.dev/docs/how-streaming-works), and [Remote access](https://screen-relay.dev/docs/remote-access).
-
-Its rate control deserves a close look. The viewer acknowledges every frame and reports how long the frame waited before drawing. From these acknowledgements the engine derives a base delay and a standing queue, sizes the number of frames in flight from the round trip, pauses capture while a queue stands, cuts the bitrate by a quarter when the network queue is high, and raises it by 10 % per second while the link is clear. The engine captures only when the screen changed, reads only the changed region, skips unchanged blocks, and sends a few refinement frames that sharpen the picture once the screen goes quiet. ([How streaming works](https://screen-relay.dev/docs/how-streaming-works))
-
-DesktopArc borrows these ideas.
+DesktopArc follows these rules with every transport.
 
 - Capture only when the transport can accept another frame, so frames never queue behind congestion.
 - Capture changed regions only and send nothing when nothing changed.
@@ -43,8 +23,6 @@ DesktopArc borrows these ideas.
 - Encode keys as physical HID usages, send Unicode text separately, and release held keys when input ownership ends.
 - Keep one input owner per session, with view-only observers and an explicit take-control action.
 - Issue scoped, expiring grants for watch or control links.
-
-screen-relay can capture a VDD display today through its `--output` option, which makes it a baseline for spike S1 that needs no new code. ([Windows guide](https://screen-relay.dev/docs/windows))
 
 ## WebRTC
 
@@ -58,11 +36,9 @@ WebRTC bundles the pieces a remote desktop needs on the internet. ICE with STUN 
 
 Sources are the [str0m README](https://github.com/algesten/str0m), [libdatachannel README](https://github.com/paullouisageneau/libdatachannel), and [LiveKit Rust SDKs](https://github.com/livekit/rust-sdks).
 
-## Moonlight and Sunshine
+## WebSocket over TCP
 
-Sunshine is a self-hosted game streaming host for Moonlight clients, licensed under GPL-3.0. It negotiates sessions over RTSP, carries control traffic over ENet on UDP, and sends video as RTP packets with forward error correction and encryption. It encodes on NVIDIA, AMD, and Intel GPUs. ([Sunshine documentation](https://docs.lizardbyte.dev/_/downloads/sunshine/en/v0.22.2/pdf/), [overview of Sunshine's stream transport](https://deepwiki.com/SunshineStream/Sunshine/2.2-rtsp-and-stream-transport))
-
-Its LAN latency is the reference point for gaming. The protocol has no ICE or relays, so internet use depends on port forwarding, UPnP, or a VPN. The Apollo fork adds per-client virtual displays through SudoVDA, which ships with a project certificate. ([VDD driver comparison](https://github.com/VirtualDrivers/Virtual-Display-Driver#comparison-with-other-idds))
+A WebSocket reaches every browser and needs little code. TCP delivers in order, so one lost packet holds back all later video, audio, and input until its retransmission arrives. It also leaves NAT traversal and relays to DesktopArc.
 
 ## Custom UDP or QUIC transport
 
@@ -70,18 +46,18 @@ A custom protocol over UDP gives full control over packetization, FEC, and pacin
 
 ## Comparison
 
-| Criterion | screen-relay | WebRTC with libwebrtc | WebRTC with str0m | Moonlight and Sunshine | Custom UDP or QUIC |
-| --- | --- | --- | --- | --- | --- |
-| NAT traversal and relays | Missing | Built in | ICE built in, TURN client missing | Missing | To build |
-| End-to-end encryption | TLS to the engine | DTLS-SRTP | DTLS-SRTP | Built in | To build |
-| Loss recovery | TCP retransmission | NACK, RTX, FEC, PLI | NACK, RTX, PLI | FEC | To build |
-| Congestion control | Acknowledgement-based | Google congestion control | Estimator based on transport-wide feedback | Bitrate chosen by the client | To build |
-| Same code in Windows and macOS hosts and clients | Hosts on both, browser viewer only | Yes, with LiveKit's prebuilt binaries | Yes, Rust only | Separate host and client code bases | Yes |
-| DesktopArc's GPU encoders | Engine changes | Custom encoder factory | Encoded frames passed in | Built-in encoders | Yes |
-| Several displays per session | One | Yes | Yes | One | Yes |
-| Audio | No | Yes | Opus frames from DesktopArc | Yes | To build |
-| MPL 2.0 fit | Engine links GPL x264 | Yes | Yes | GPL-3.0 | Yes |
-| Effort | Low to start, high to grow | Medium, heavy build | Medium | High to adapt | Highest |
+| Criterion | WebRTC with libwebrtc | WebRTC with str0m | Custom UDP or QUIC |
+| --- | --- | --- | --- |
+| NAT traversal and relays | Built in | ICE built in, TURN client missing | To build |
+| End-to-end encryption | DTLS-SRTP | DTLS-SRTP | To build |
+| Loss recovery | NACK, RTX, FEC, PLI | NACK, RTX, PLI | To build |
+| Congestion control | Google congestion control | Estimator based on transport-wide feedback | To build |
+| Same code in Windows and macOS hosts and clients | Yes, with LiveKit's prebuilt binaries | Yes, Rust only | Yes |
+| DesktopArc's GPU encoders | Custom encoder factory | Encoded frames passed in | Yes |
+| Several displays per session | Yes | Yes | Yes |
+| Audio | Yes | Opus frames from DesktopArc | To build |
+| MPL 2.0 fit | Yes | Yes | Yes |
+| Effort | Medium, heavy build | Medium | Highest |
 
 ## Recommendation
 
