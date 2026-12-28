@@ -74,6 +74,11 @@ class Video {
             capture.set_rate(pacer.feedback_log.kbps, now);
         }
     }
+    void configure(const pb::StreamSettings &settings) {
+        pacer.feedback_log.desired(1000. * desired_kbps(settings));
+        capture.set_rate(pacer.feedback_log.kbps, Clock::now());
+        rate = 0;
+    }
     const rtp::Feedback &estimate() const { return pacer.feedback_log; }
     void update(rtc::PeerConnection &connection, const pb::DisplayStatus &layout, std::function<void()> notify) {
         if (layout.displays().empty() || layout.displays_size() > max_displays)
@@ -167,13 +172,13 @@ class Video {
             next_report = now + 500ms;
         }
         auto &estimate = pacer.feedback_log;
-        const auto kbps = uint32_t(estimate.kbps * (1 - estimate.reserve()));
+        const auto kbps = estimate.kbps;
         bool hold = capture.poll(now) || pacer.stalled(now);
         const bool changed = reporting || paused != hold || std::abs(double(kbps) - rate) > rate * 0.05;
         for (auto &[number, screen] : screens) {
             if (changed || screen.refresh)
                 report(uint8_t(number), std::exchange(screen.refresh, false), kbps, hold, rtt.value_or(0ms),
-                       float(estimate.loss.value_or(0)));
+                       float(estimate.loss.value_or(0)), estimate.reserve());
         }
         if (changed) {
             paused = hold;

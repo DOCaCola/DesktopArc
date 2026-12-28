@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "audio_rate.hpp"
 #include <opus/opus_multistream.h>
 #include <array>
 #include <atomic>
@@ -20,9 +21,6 @@ struct Layout {
     static Layout stereo() { return {2, 1, 1, {0, 1}}; }
     static Layout mono() { return {1, 1, 0, {0}}; }
 };
-constexpr unsigned host_kbps(unsigned channels, bool high) {
-    return (channels == 8 ? 448 : channels == 6 ? 320 : 128) + (high ? 128 : 0);
-}
 std::vector<float> stereo(std::span<const float> samples, unsigned channels);
 std::array<int, 8> speaker_order(unsigned source, unsigned speakers);
 

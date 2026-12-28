@@ -449,7 +449,7 @@ TransportSocket::control(const desktoparc::v1::ControlMessage *message, bool for
     return result;
 }
 bool TransportSocket::video_feedback(uint8_t display, bool keyframe, uint32_t bitrate_kbps, bool paused,
-                                     std::chrono::milliseconds rtt, float loss) {
+                                     std::chrono::milliseconds rtt, float loss, double reserve) {
     Request request;
     auto feedback = request.mutable_video_feedback();
     feedback->set_display(display);
@@ -458,6 +458,7 @@ bool TransportSocket::video_feedback(uint8_t display, bool keyframe, uint32_t bi
     feedback->set_paused(paused);
     feedback->set_round_trip_us(uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(rtt).count()));
     feedback->set_loss_fraction(loss);
+    feedback->set_reserve(reserve);
     auto reply = stream->call(std::move(request));
     check(reply.has_accepted());
     return reply.accepted();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "diagnostic.hpp"
 #include "worker.hpp"
+#include "audio_rate.hpp"
 #include <algorithm>
 #include <limits>
 #include <set>
@@ -261,6 +262,7 @@ void Worker::stop_sound() noexcept {
     command.set_stop_audio(true);
     console->enqueue(std::move(command));
     capture.reset();
+    events.sound_rate(0);
 }
 void Worker::refresh_sound() {
     if (!console)
@@ -287,10 +289,13 @@ void Worker::refresh_sound() {
     // Always request an internal layout. Only peers advertising their
     // channel count receive that record, including in a mixed session.
     start->set_max_channels(wanted->channels);
-    if (console->enqueue(std::move(command)))
+    if (console->enqueue(std::move(command))) {
         capture = std::move(wanted);
-    else
+        events.sound_rate(audio::host_kbps(capture->channels, capture->quality));
+    } else {
         capture.reset();
+        events.sound_rate(0);
+    }
 }
 void Worker::recover(ConnectionId id, Connection &connection, ServiceResponse response) {
     for (auto &message : response.messages)
@@ -637,6 +642,7 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         const bool allowed = connection.session.stage() == Stage::Active &&
                              connection.pending == Connection::Pending::None && connection.feedback &&
                              feedback.loss_fraction() >= 0 && feedback.loss_fraction() <= 1 &&
+                             feedback.reserve() >= 0 && feedback.reserve() <= 1 &&
                              connection.feed && feedback.display() < connection.feed->video.size() &&
                              connection.feed->video.test(feedback.display());
         if (allowed)

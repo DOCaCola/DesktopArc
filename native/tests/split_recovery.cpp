@@ -43,7 +43,7 @@ void producer(std::string suffix, DWORD pid, unsigned attempt) {
     const auto selected = attempt == 4 ? pb::CODEC_AV1 : pb::CODEC_H264;
     require(start.stream_id() == attempt && start.encoder().codec() == selected);
     if (attempt > 1) {
-        require(start.encoder().bitrate_kbps() == 3200 && start.encoder().frame_rate_limit() == 47);
+        require(start.encoder().bitrate_kbps() == (attempt == 4 ? 3072 : 3200) && start.encoder().frame_rate_limit() == 47);
         require(receive().has_pause_capture());
     }
     require(link.push({pipe::Kind::Video, 0, true, uint8_t(selected), attempt, attempt, attempt, attempt == 4 ? av1 : picture})
@@ -181,7 +181,7 @@ void client(TransportSocket &socket) {
         }
         require(!socket.offer_pending());
         if (attempt == 1) {
-            require(socket.video_feedback(0, false, 3200, false, 12ms, 0));
+            require(socket.video_feedback(0, false, 3200, false, 12ms, 0, 0));
             require(socket.input(arc::Input{arc::Input::KeyDown, 0, 4}.encode()));
         }
         socket.send("picture");

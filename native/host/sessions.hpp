@@ -23,10 +23,10 @@ class Sessions final : public ServiceEvents {
         bool interrupted = false;
         bool offered = false;
         bool failed = false;
-        uint32_t rate = 4500;
+        uint32_t rate = 5000;
+        double reserve = .1;
         uint32_t round_trip_us = 0;
         float loss_fraction = 0;
-        uint32_t share() const;
     };
     std::map<ConnectionId, Viewer> viewers;
     std::optional<ConnectionId> streaming;
@@ -43,11 +43,14 @@ class Sessions final : public ServiceEvents {
     ServiceResponse start(ConnectionId id, pb::DisplayRequest request, SelectionOrigin = SelectionOrigin::Client);
     void feedback(Viewer &, const ipc::VideoFeedback &);
     void pause(const Screen &);
+    unsigned sound_kbps = 0;
+    uint32_t share(const Viewer &, unsigned count) const;
     void rates(const Viewer &);
 
   public:
     AgentMedia media;
     void console_changed(std::shared_ptr<AgentCommands>, const pb::AgentReady &) override;
+    void sound_rate(unsigned) override;
     ServiceResponse resume(ConnectionId) override;
     ServiceResponse reselect(ConnectionId) override;
     ServiceResponse dispatch(ConnectionId, pb::ControlMessage) override;

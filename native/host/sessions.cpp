@@ -12,14 +12,6 @@ ServiceResponse unavailable(std::string reason, pb::ErrorCode code = pb::ERROR_C
     message.mutable_error()->set_message(std::move(reason));
     return {{std::move(message)}, {}};
 }
-uint32_t bitrate(const pb::StreamSettings &settings, uint32_t estimate) {
-    auto limit = settings.bandwidth_kbps();
-    if (limit && settings.bandwidth_mode() == pb::BANDWIDTH_MODE_FIXED)
-        estimate = limit;
-    if (limit && settings.bandwidth_mode() == pb::BANDWIDTH_MODE_AUTOMATIC_WITH_LIMIT)
-        estimate = std::min(limit, estimate);
-    return std::clamp(estimate, 300u, 200000u);
-}
 } // namespace
 
 ServiceResponse offline() {
@@ -291,7 +283,7 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
     encoder->set_chroma(codec.chroma());
     encoder->set_bit_depth(codec.bit_depth());
     encoder->set_quality(viewer.settings.quality());
-    encoder->set_bitrate_kbps(display_target(bitrate(viewer.settings, viewer.rate), 0, unsigned(active.count())));
+    encoder->set_bitrate_kbps(share(viewer, unsigned(active.count())));
     encoder->set_frame_rate_limit(viewer.settings.frame_rate_limit());
     std::map<uint32_t, Screen> screens;
     for (auto [number, monitor] : selected) {
@@ -355,14 +347,23 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
                std::to_string(id) + " stream " + std::to_string(stream_id));
     return response;
 }
-uint32_t Sessions::Viewer::share() const {
-    return display_target(bitrate(settings, rate), 0, unsigned(screens.size()));
+uint32_t Sessions::share(const Viewer &viewer, unsigned count) const {
+    auto target = session_target(viewer.settings, viewer.rate, viewer.reserve);
+    return display_target(target, viewer.settings.audio_enabled() ? sound_kbps : 0, count);
+}
+void Sessions::sound_rate(unsigned kbps) {
+    if (std::exchange(sound_kbps, kbps) == kbps || !streaming)
+        return;
+    auto &viewer = viewers.at(*streaming);
+    if (!viewer.failed && viewer.settings.audio_enabled())
+        rates(viewer);
 }
 void Sessions::rates(const Viewer &viewer) {
+    const auto target = share(viewer, unsigned(viewer.screens.size()));
     for (const auto &[number, screen] : viewer.screens) {
         pb::AgentCommand rate;
         rate.mutable_set_bitrate()->set_display(number);
-        rate.mutable_set_bitrate()->set_bitrate_kbps(viewer.share());
+        rate.mutable_set_bitrate()->set_bitrate_kbps(target);
         send(std::move(rate));
     }
 }
@@ -387,9 +388,10 @@ void Sessions::feedback(Viewer &viewer, const ipc::VideoFeedback &report) {
     }
     viewer.round_trip_us = report.round_trip_us();
     viewer.loss_fraction = report.loss_fraction();
-    const auto previous = viewer.share();
+    const auto previous = share(viewer, unsigned(viewer.screens.size()));
     viewer.rate = report.bitrate_kbps();
-    if (previous != viewer.share())
+    viewer.reserve = report.reserve();
+    if (previous != share(viewer, unsigned(viewer.screens.size())))
         rates(viewer);
     if (report.keyframe()) {
         pb::AgentCommand refresh;
@@ -521,7 +523,7 @@ std::optional<pb::HostStatistics> Sessions::statistics(ConnectionId id, const pb
     report.set_frame_rate(sample.frames());
     report.set_encode_p50_us(sample.encode_p50_us());
     report.set_encode_p95_us(sample.encode_p95_us());
-    report.set_target_kbps(viewer.share());
+    report.set_target_kbps(share(viewer, unsigned(viewer.screens.size())));
     report.set_estimate_kbps(viewer.rate);
     report.set_round_trip_us(viewer.round_trip_us);
     report.set_loss_fraction(viewer.loss_fraction);

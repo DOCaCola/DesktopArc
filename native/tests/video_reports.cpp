@@ -150,6 +150,14 @@ void multiple_displays() {
         display->set_mid("screen-" + std::to_string(number));
     }
     direct::Video video(host);
+    desktoparc::v1::StreamSettings preferences;
+    preferences.set_bandwidth_mode(desktoparc::v1::BANDWIDTH_MODE_AUTOMATIC_WITH_LIMIT);
+    preferences.set_bandwidth_kbps(1800);
+    video.configure(preferences);
+    check(video.estimate().kbps <= 1800, "apply desired bandwidth to path estimator");
+    preferences.set_bandwidth_kbps(500);
+    video.configure(preferences);
+    check(video.estimate().kbps == 1000, "apply minimum desired bandwidth after settings change");
     video.update(host, layout, [] {});
     auto exchange = [](auto &a, auto &b, rtc::Description::Type type) {
         a.setLocalDescription(type);

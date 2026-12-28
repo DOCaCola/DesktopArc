@@ -61,6 +61,7 @@ void session(TransportSocket &stream, ice::Ports ports) {
         wait();
 
     std::unique_ptr<Video> video;
+    pb::StreamSettings preferences;
     std::shared_ptr<rtc::Track> sound;
     auto forward_input = [&] {
         bool received = false;
@@ -93,6 +94,11 @@ void session(TransportSocket &stream, ice::Ports ports) {
                 throw std::invalid_argument("malformed control message");
         }
         if (restoring || command.body_case() != pb::ControlMessage::BODY_NOT_SET) {
+            if (command.has_stream_settings()) {
+                preferences = command.stream_settings();
+                if (video)
+                    video->configure(preferences);
+            }
             if (restoring)
                 stream.resume_display(true);
             else
@@ -104,8 +110,10 @@ void session(TransportSocket &stream, ice::Ports ports) {
                 if (!layout)
                     throw std::invalid_argument("missing video layout");
                 const bool continuing = bool(video);
-                if (!video)
+                if (!video) {
                     video = std::make_unique<Video>(connection);
+                    video->configure(preferences);
+                }
                 video->update(connection, *layout, notify);
                 if (!sound) {
                     rtc::Description::Audio audio("sound", rtc::Description::Direction::SendRecv);

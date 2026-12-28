@@ -236,6 +236,24 @@ void displays() {
     auto again = sessions.dispatch(1, request({0, 1}));
     check(!reduced.media && !again.media && again.messages.at(0).display_status().displays(1).mid() ==
           pair.displays(1).mid(), "reactivate idle negotiated track without new offer");
+    sessions.sound_rate(256);
+    settings.mutable_stream_settings()->set_audio_enabled(true);
+    settings.mutable_stream_settings()->set_bandwidth_kbps(100);
+    sessions.dispatch(1, settings);
+    stats.set_display(0);
+    auto target = [&] { return sessions.statistics(1, stats, arc::Clock::now())->target_kbps(); };
+    check(target() == 372, "fixed minimum less stereo high quality, divided over two tracks");
+    settings.mutable_stream_settings()->set_bandwidth_mode(pb::BANDWIDTH_MODE_AUTOMATIC);
+    sessions.dispatch(1, settings);
+    ipc::VideoFeedback feedback;
+    feedback.set_bitrate_kbps(100000);
+    feedback.set_reserve(.1);
+    both.feedback(feedback);
+    check(target() == (50000 - 256) / 2, "automatic ceiling less sound");
+    feedback.set_bitrate_kbps(10000);
+    feedback.set_reserve(.12);
+    both.feedback(feedback);
+    check(target() == (8800 - 256) / 2, "standing queue reserve before sound");
     replacement->close();
     std::vector<pb::AgentCommand> commands;
     replacement->forward([&](auto frame) { commands.push_back(arc::unframe<pb::AgentCommand>(frame)); });

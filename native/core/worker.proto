@@ -88,6 +88,8 @@ message VideoFeedback {
   bool paused = 4;
   uint32 round_trip_us = 5;
   float loss_fraction = 6;
+  // Share of the raw path estimate reserved by congestion control.
+  double reserve = 7;
 }
 
 message Request {

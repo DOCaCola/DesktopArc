@@ -63,6 +63,7 @@ struct ServiceEvents {
     // Serialized on the service thread, including agent replacement while
     // a connection still owns its negotiated tracks.
     virtual void console_changed(std::shared_ptr<AgentCommands>, const pb::AgentReady &) {}
+    virtual void sound_rate(unsigned) {}
     virtual ServiceResponse resume(ConnectionId) { return {}; }
     virtual ServiceResponse reselect(ConnectionId) { return {}; }
     virtual std::optional<pb::DisplayStatus> stream_started(ConnectionId, const pb::StreamStarted &) {
