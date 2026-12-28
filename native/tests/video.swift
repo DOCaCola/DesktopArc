@@ -200,7 +200,7 @@ private final class Decoders: Sendable {
             case .signInFailed: sequence.append("retry")
             case .awaitingApproval:
                 preconditionFailure("Unexpected sign-in result")
-            case .participants, .partnerPointer, .cursor, .cursorHash, .cursorPosition, .hostLog,
+            case .displayOffer, .participants, .partnerPointer, .cursor, .cursorHash, .cursorPosition, .hostLog,
                  .endWarning, .statistics, .interrupted, .hostError, .consoleSignInResult:
                 preconditionFailure("Unexpected session update during the single-frame fixture")
             case .sharing:

@@ -40,6 +40,7 @@ struct TrackBuffer {
 } // namespace
 struct MediaTracks::Inbox {
     std::mutex mutex;
+    rtp::ArrivalLog arrivals;
     std::map<std::string, TrackBuffer> tracks;
     std::string audio_mid;
     std::set<std::string> retired;
@@ -54,7 +55,8 @@ struct MediaTracks::Sound {
     uint32_t timestamp = 0;
 };
 struct MediaTracks::Display {
-    uint32_t index;
+    uint32_t index; // Consecutive local decoder slot.
+    uint32_t number; // Host display number, also used for RTCP.
     pb::Codec codec;
     std::shared_ptr<rtc::Track> track;
     std::unique_ptr<rtp::VideoReceiver> receiver;
@@ -63,7 +65,8 @@ struct MediaTracks::Display {
     std::optional<rtp::Time> resumed;
     std::optional<int64_t> capture_ticks;
     Remote remote;
-    Display(uint32_t index, pb::Codec codec) : index(index), codec(codec) {}
+    Display(uint32_t slot, const pb::StreamedDisplay &stream)
+        : index(slot), number(stream.display()), codec(stream.codec()) {}
 };
 
 MediaTracks::MediaTracks(EncodedSink &media, rtc::PeerConnection &connection,
@@ -98,8 +101,20 @@ MediaTracks::MediaTracks(EncodedSink &media, rtc::PeerConnection &connection,
             auto &packet = std::get<rtc::binary>(message);
             std::lock_guard lock(box->mutex);
             auto it = box->tracks.find(mid);
-            if (it == box->tracks.end() || it->second.track != origin.lock() || !it->second.subscribed)
+            if (it == box->tracks.end() || it->second.track != origin.lock())
                 return;
+            // Transport numbers span tracks. Record them before any layout
+            // change, queue overflow or pause can discard the payload.
+            bool idle = !box->arrivals.size();
+            if (packet.size() >= 2 && (unsigned(packet[1]) < 192 || unsigned(packet[1]) > 223)) {
+                if (auto parsed = rtp::Packet::parse(packet); parsed && parsed->twcc)
+                    box->arrivals.add(*parsed->twcc, now);
+            }
+            if (!it->second.subscribed) {
+                if (idle && box->arrivals.size())
+                    wake->notify();
+                return;
+            }
             auto &queue = it->second.queue;
             const auto had_work = queue.ready();
             queue.push(now, std::move(packet));
@@ -157,19 +172,28 @@ void MediaTracks::negotiate(rtc::Description offer) {
 
 void MediaTracks::update(const pb::DisplayStatus &status) {
     std::map<std::string, std::unique_ptr<Display>> next;
-    for (const auto &stream : status.displays()) {
+    for (int i = 0; i < status.displays_size(); ++i) {
+        const auto &stream = status.displays(i);
         wire_codec(stream.codec());
-        if (stream.display() != next.size() || stream.mid().empty() || next.contains(stream.mid()))
+        if (stream.display() >= max_displays || (i && status.displays(i - 1).display() >= stream.display()) ||
+            stream.mid().empty() || next.contains(stream.mid()))
             throw std::invalid_argument("invalid display track mapping");
-        next.emplace(stream.mid(), std::make_unique<Display>(stream.display(), stream.codec()));
+        next.emplace(stream.mid(), std::make_unique<Display>(i, stream));
     }
     for (auto &[mid, prior] : displays) {
         auto found = next.find(mid);
-        if (found != next.end() && prior->index == found->second->index &&
-            prior->codec == found->second->codec)
-            found->second = std::move(prior);
-        else
-            media.loss(prior->index);
+        if (found != next.end()) {
+            auto &current = found->second;
+            if (prior->index == current->index && prior->number == current->number &&
+                prior->codec == current->codec) {
+                current = std::move(prior);
+                continue;
+            }
+            // A surviving track can move to a new decoder slot without
+            // restarting capture. Ask for the keyframe that decoder needs.
+            current->reactivated = true;
+        }
+        media.loss(prior->index);
     }
     // A host can retain an idle track and reactivate the same MID later
     // without another offer. Keep the track but retire its packet queue.
@@ -230,7 +254,7 @@ void MediaTracks::bind(Display &display, const rtc::Description::Media &descript
     display.primary = *primary;
     display.capture_ticks.reset();
     display.receiver = std::make_unique<rtp::VideoReceiver>(
-        route, codec.codec, 999 + display.index, arrivals, Clock::now(),
+        route, codec.codec, 999 + display.number, inbox->arrivals, Clock::now(),
         [this, &display](rtc::binary packet) { send_feedback(display, std::move(packet)); },
         [this, &display](rtp::Frame frame) {
             auto &ticks = display.capture_ticks;
@@ -289,8 +313,6 @@ void MediaTracks::poll_audio() {
         if (!p || p->ssrc != sound->source || p->pt != sound->pt)
             continue;
         last_media = std::max(last_media, item.arrived);
-        if (p->twcc)
-            arrivals.add(*p->twcc, item.arrived);
         if (p->payload.empty())
             continue;
         auto &sequence = sound->sequence;
@@ -376,12 +398,11 @@ rtp::Time MediaTracks::poll() {
                 display.receiver->control(p, item.arrived);
             else if (auto packet = rtp::Packet::parse(p)) {
                 last_media = std::max(last_media, item.arrived);
-                if (paused.test(display.index) || (display.resumed && item.arrived < *display.resumed)) {
-                    if (packet->twcc)
-                        arrivals.add(*packet->twcc, item.arrived);
-                } else {
-                    display.receiver->receive(*packet, item.arrived);
-                }
+                if (paused.test(display.index) || (display.resumed && item.arrived < *display.resumed))
+                    continue;
+                // The inbox already recorded this packet under its lock.
+                packet->twcc.reset();
+                display.receiver->receive(*packet, item.arrived);
             }
         }
         display.resumed.reset();
@@ -393,15 +414,36 @@ rtp::Time MediaTracks::poll() {
         due = std::min(due, display.receiver->due());
     }
     auto now = Clock::now();
-    if (feedback && arrivals.size() && now >= next_report) {
-        while (arrivals.size())
-            send_feedback(*feedback, arrivals.report(feedback->primary));
-        next_report = now + 50ms;
+    if (feedback) {
+        std::vector<rtc::binary> reports;
+        {
+            std::lock_guard lock(inbox->mutex);
+            auto &arrivals = inbox->arrivals;
+            if (now >= next_report && arrivals.size()) {
+                while (arrivals.size())
+                    reports.push_back(arrivals.report(feedback->primary));
+                next_report = now + 50ms;
+            } else if (arrivals.size())
+                due = std::min(due, next_report);
+        }
+        // Never call the transport with the inbox locked.
+        for (auto &report : reports)
+            send_feedback(*feedback, std::move(report));
     }
     // Pending microphone input must pass the ownership check before retry.
     if (!sound || !sound->sender || !sound->sender->waiting())
         resume_writes();
-    return feedback && arrivals.size() ? std::min(due, next_report) : due;
+    return due;
+}
+
+void MediaTracks::agent_stopped() {
+    // The host keeps the negotiated tracks. Start a new decoding sequence
+    // on each without changing which displays the user has paused.
+    auto now = Clock::now();
+    for (auto &[mid, state] : displays) {
+        state->remote.reset();
+        state->resumed = now;
+    }
 }
 
 void MediaTracks::pause(uint32_t display, bool value) {

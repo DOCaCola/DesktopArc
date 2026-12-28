@@ -312,9 +312,48 @@ template <class Message, class Handler> bool receive_update(rtc::DataChannel &ch
     handler(std::move(value));
     return true;
 }
-bool receive_pointers(const Channels &channels, const Participants &participants, SessionEvents *events) {
-    auto valid = [](auto &point) {
-        return point.display() < max_displays && point.x() <= UINT16_MAX && point.y() <= UINT16_MAX;
+// The host keeps the original display numbers when only some encoders
+// start. The decoder and its window use consecutive slots in layout order.
+struct DisplayLayout {
+    std::vector<uint8_t> host;
+    std::bitset<max_displays> host_paused;
+    void assign(pb::DisplayStatus &status) {
+        host.clear();
+        for (auto &stream : *status.mutable_displays()) {
+            auto id = stream.display();
+            stream.set_display(uint32_t(host.size()));
+            host.push_back(uint8_t(id));
+        }
+    }
+    // A window can keep its pause while its host display number changes.
+    void sync_pauses(std::bitset<max_displays> paused, const auto &send) {
+        std::bitset<max_displays> next;
+        for (size_t i = 0; i < host.size(); ++i)
+            next.set(host[i], paused.test(i));
+        if (next == host_paused)
+            return;
+        for (uint32_t id = 0; id < max_displays; ++id) {
+            if (next.test(id) == host_paused.test(id))
+                continue;
+            pb::ControlMessage request;
+            request.mutable_video_pause()->set_display(id);
+            request.mutable_video_pause()->set_paused(next.test(id));
+            send(request);
+        }
+        host_paused = next;
+    }
+    bool local(auto &message) const {
+        auto it = std::ranges::find(host, message.display());
+        if (it == host.end())
+            return false;
+        message.set_display(uint32_t(it - host.begin()));
+        return true;
+    }
+};
+bool receive_pointers(const Channels &channels, const Participants &participants, SessionEvents *events,
+                      const DisplayLayout &layout) {
+    auto valid = [&](auto &point) {
+        return layout.local(point) && point.x() <= UINT16_MAX && point.y() <= UINT16_MAX;
     };
     bool read = receive_update<pb::CursorMessage>(*channels[4], [&](auto message) {
         if (events && (message.has_shape_hash() || (message.has_shape() && valid_shape(message.shape()))))
@@ -347,7 +386,7 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
     std::optional<MediaTracks> video;
     if (media)
         video.emplace(*media, connection, wake);
-    std::atomic_bool requested{false};
+    std::atomic_bool media_requested{false};
     auto channels = open_channels(connection);
     auto control = channels.front();
     auto notify = [wake] { wake->notify(); };
@@ -373,6 +412,8 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
         channel->onBufferedAmountLow(notify);
     connection.setLocalDescription(rtc::Description::Type::Offer);
     bool listening = false;
+    DisplayLayout layout;
+    std::bitset<max_displays> starting;
     auto check = [&] {
         if (stop.stop_requested())
             throw std::runtime_error("session stopped");
@@ -400,7 +441,7 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
     std::stop_source finish;
     Signals signals{guard, finish, std::async(std::launch::async, [&, token = finish.get_token()] {
                         try {
-                            signaling(link, connection, direct::Peer::host(peer), key, requested,
+                            signaling(link, connection, direct::Peer::host(peer), key, media_requested,
                                       video ? &*video : nullptr, *wake, token);
                         } catch (...) {
                             wake->fail(std::current_exception());
@@ -437,7 +478,11 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
         }
         return message;
     };
-    bool offered = false, streaming = false;
+    bool offered = false, requested = false, streaming = false;
+    uint64_t frames_before_offer = 0;
+    std::optional<uint64_t> interrupted_at;
+    std::string agent_notice;
+    auto input_mode = DirectInput::Mode::Waiting;
     auto request_displays = [&] {
         pb::ControlMessage message;
         auto request = message.mutable_display_request();
@@ -445,9 +490,20 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
             *request = config.preferences->take_displays(!requested);
         else
             request->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
-        if (!requested && deadline == Deadline::max())
+        if (!streaming && !interrupted_at && deadline == Deadline::max())
             deadline = Clock::now() + config.timeout;
+        if (!streaming) {
+            // The request numbers displays in selection order, independently
+            // of the monitor indices. No indices selects one primary display.
+            auto count = request->mode() == pb::DISPLAY_MODE_HOST_DISPLAYS
+                             ? std::max(1, request->host_monitor_indexes_size())
+                             : request->virtual_displays_size();
+            starting.reset();
+            for (int id = 0; id < count; ++id)
+                starting.set(id);
+        }
         requested = true;
+        media_requested = true;
         resume.display_selected = true;
         send(message);
     };
@@ -484,17 +540,11 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
         auto due = deadline;
         if (input && result.signed_in) {
             auto requests = input->drain(writer);
-            for (uint32_t display = 0; display < max_displays; ++display) {
-                if (!requests.changed_pauses.test(display))
-                    continue;
-                bool paused = requests.paused.test(display);
-                video->pause(display, paused);
-                pb::ControlMessage request;
-                request.mutable_video_pause()->set_display(display);
-                request.mutable_video_pause()->set_paused(paused);
-                send(request);
-            }
-            if (!streaming && requests.display_count) {
+            for (uint32_t display = 0; display < max_displays; ++display)
+                if (requests.changed_pauses.test(display))
+                    video->pause(display, requests.paused.test(display));
+            layout.sync_pauses(requests.paused, send);
+            if (!streaming && !interrupted_at && requests.display_count) {
                 // All pictures can be intentionally suspended across a resume.
                 // Keep the host activity timer independent of frame delivery.
                 if (requests.paused.count() == requests.display_count) {
@@ -564,13 +614,17 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
             due = std::min(due, next_share);
         }
         auto sent = writer.flush(Clock::now());
-        if (requested) {
+        if (media_requested) {
             auto media_deadline = video->poll();
-            if (video->delivered() && !streaming) {
+            if ((!streaming || interrupted_at) && video->delivered() > interrupted_at.value_or(frames_before_offer)) {
+                interrupted_at.reset();
+                agent_notice.clear();
                 streaming = true;
+                starting.reset();
                 if (!input)
                     return result;
-                owns_input = input->ownership(owns_input, true);
+                input_mode = DirectInput::Mode::Display;
+                owns_input = input->ownership(owns_input, input_mode);
                 due = Clock::now(); // Drain controller arrivals queued by ownership.
                 if (guard)
                     guard->connected();
@@ -590,12 +644,12 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
         }
         auto message = control->receive();
         if (!message) {
-            if (requested && microphone) {
+            if (media_requested && microphone) {
                 microphone->sync(owns_input, video->microphone_ready(), *video, send);
                 microphone->flush(*video);
             }
             if (input && result.signed_in) {
-                bool pointers = receive_pointers(channels, participants, config.events);
+                bool pointers = receive_pointers(channels, participants, config.events, layout);
                 if (auto packet = gamepad->receive()) {
                     auto &bytes = std::get<rtc::binary>(*packet);
                     auto feedback =
@@ -617,6 +671,9 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
         pb::ControlMessage reply;
         if (bytes.size() > 256 * 1024 || !reply.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())))
             throw std::runtime_error("invalid host control message");
+        const bool display_failure = reply.has_error() &&
+                                     (reply.error().code() == pb::ERROR_CODE_ENCODER_FAILED ||
+                                      reply.error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE);
         if (reply.has_hello() && !result.welcome) {
             auto &hello = reply.hello();
             if (hello.protocol_major() != protocol_major)
@@ -685,34 +742,61 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
                 activity.received(Clock::now());
             }
             send(settings_message());
-        } else if (result.signed_in && reply.has_display_offer() && !offered) {
+        } else if (result.signed_in && reply.has_display_offer()) {
+            // An offer replaces the inventory when no layout is running.
+            // Retire video subscriptions but keep negotiated tracks and sound.
+            if (!layout.host.empty()) {
+                video->update({});
+                layout = {};
+                if (input) {
+                    input->displays({});
+                    input_mode = DirectInput::Mode::Keyboard;
+                    owns_input = input->ownership(owns_input, input_mode);
+                }
+            }
+            requested = streaming = false;
+            starting.reset();
+            frames_before_offer = video->delivered();
+            const auto &offer = reply.display_offer();
+            bool choose = config.choose_displays &&
+                          (!resume.display_selected || offered || offer.monitors().empty());
             offered = true;
+            interrupted_at.reset();
+            agent_notice.clear();
             if (config.preferences)
-                config.preferences->offer(reply.display_offer());
-            if (config.events && !resume.reported_login) {
-                config.events->signed_in(*result.signed_in, *result.welcome, reply.display_offer());
+                config.preferences->offer(offer);
+            if (config.events && (!resume.reported_login || choose)) {
+                config.events->display_offer(*result.signed_in, *result.welcome, offer, resume.reported_login);
                 resume.reported_login = true;
             }
-            if (config.choose_displays && !resume.display_selected) {
+            if (choose || (input && offer.monitors().empty())) {
                 if (guard)
                     guard->connected();
                 deadline = Deadline::max();
             } else {
-                auto &modes = reply.display_offer().modes();
+                const auto &modes = offer.modes();
                 if (!config.preferences &&
                     std::ranges::find(modes, pb::DISPLAY_MODE_HOST_DISPLAYS) == modes.end())
                     throw std::runtime_error("host display mode unavailable");
                 request_displays();
             }
         } else if (requested && reply.has_display_status()) {
-            auto &status = reply.display_status();
+            auto &status = *reply.mutable_display_status();
             if ((status.mode() != pb::DISPLAY_MODE_HOST_DISPLAYS &&
                  status.mode() != pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY) ||
                 status.displays_size() < 1 || status.displays_size() > (input ? max_displays : 1))
                 throw std::runtime_error("unexpected host display layout");
+            // Bind feedback to the host numbers before mapping the layout to
+            // the decoder slots used by the window.
             video->update(status);
+            layout.assign(status);
+            if (!streaming) {
+                starting.reset();
+                for (auto id : layout.host)
+                    starting.set(id);
+            }
             if (input)
-                input->displays(status.displays_size());
+                input->displays(layout.host);
             if (config.preferences)
                 config.preferences->layout(status);
             if (config.events)
@@ -720,7 +804,7 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
         } else if (result.signed_in && reply.has_input_ownership()) {
             owns_input = reply.input_ownership().owns_input();
             if (input)
-                owns_input = input->ownership(owns_input, streaming);
+                owns_input = input->ownership(owns_input, input_mode);
             if (sharing)
                 sharing->control(owns_input && (result.signed_in->role == pb::ROLE_CONTROLLER ||
                                                 result.signed_in->role == pb::ROLE_OWNER));
@@ -741,7 +825,7 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
                 writer.arrived(*sent, clock.host_receive_us());
             }
         } else if (result.signed_in && reply.has_statistics()) {
-            if (config.events && reply.statistics().display() < max_displays) {
+            if (config.events && layout.local(*reply.mutable_statistics())) {
                 auto report = video->reception.report(std::move(*reply.mutable_statistics()), Clock::now());
                 report.route = selected_route(connection);
                 config.events->host_update(std::move(report));
@@ -795,6 +879,47 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
             microphone->sync(owns_input, false, *video, send);
             if (config.events)
                 config.events->microphone_unavailable(reply.error().message());
+        } else if (result.signed_in && input && reply.has_error() &&
+                   (reply.error().code() == pb::ERROR_CODE_AGENT_UNAVAILABLE ||
+                    (!requested && display_failure))) {
+            // The service stays connected and still answers clock probes. A
+            // console change can outlast setup, but not the host silence rule.
+            if (guard)
+                guard->connected();
+            deadline = Deadline::max();
+            if (reply.error().code() == pb::ERROR_CODE_AGENT_UNAVAILABLE) {
+                if (!interrupted_at || input_mode != DirectInput::Mode::Waiting) {
+                    interrupted_at = video->delivered();
+                    input_mode = DirectInput::Mode::Waiting;
+                    writer.discard_input();
+                    input->agent_stopped();
+                    video->agent_stopped();
+                }
+            } else if (interrupted_at) {
+                input_mode = DirectInput::Mode::Keyboard;
+                owns_input = input->ownership(owns_input, input_mode);
+            }
+            if (config.events && agent_notice != reply.error().message()) {
+                agent_notice = reply.error().message();
+                config.events->host_update(std::move(*reply.mutable_error()));
+            }
+        } else if (requested && reply.has_error() && (display_failure || !reply.error().displays().empty())) {
+            const auto &error = reply.error();
+            for (auto id : error.displays()) {
+                if (id >= max_displays)
+                    throw std::runtime_error("invalid failed display number");
+                starting.reset(id);
+            }
+            if (!streaming && (error.displays().empty() || starting.none()))
+                throw std::runtime_error(error.message());
+            if (input && interrupted_at && display_failure) {
+                // A replacement agent can accept keys to wake a monitor.
+                // Keep coordinates disabled until a fresh picture arrives.
+                input_mode = DirectInput::Mode::Keyboard;
+                owns_input = input->ownership(owns_input, input_mode);
+            }
+            if (config.events)
+                config.events->host_update(std::move(*reply.mutable_error()));
         } else if (reply.has_error() && result.signed_in && input && config.events && streaming) {
             config.events->host_update(std::move(*reply.mutable_error()));
         } else if (reply.has_error())

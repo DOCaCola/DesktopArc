@@ -30,8 +30,8 @@ struct SessionAccess {
 struct SessionEvents {
     virtual ~SessionEvents() = default;
     virtual void host_update(const HostUpdate &) = 0;
-    virtual void signed_in(const SessionAccess &, const desktoparc::v1::Hello &,
-                           const desktoparc::v1::DisplayOffer &) = 0;
+    virtual void display_offer(const SessionAccess &, const desktoparc::v1::Hello &,
+                           const desktoparc::v1::DisplayOffer &, bool renewed) = 0;
     virtual void streaming(const desktoparc::v1::DisplayStatus &) = 0;
     virtual void audio_endpoints(const desktoparc::v1::AudioEndpoints &) = 0;
     virtual void gamepad_status(const desktoparc::v1::GamepadStatus &) = 0;

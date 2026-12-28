@@ -34,6 +34,8 @@ typedef struct ArcLogin {
     bool keeps_after_disconnect;
     ArcVirtualAbsence absence;
     bool pen_input, touch_input, gamepad_input, host_chooses_codec, console_sign_in;
+    // A replacement inventory before the first layout keeps the same login.
+    bool renewed_offer;
 } ArcLogin;
 typedef struct ArcStreamedDisplay {
     uint32_t display, monitor_index, codec, width, height, refresh_mhz;

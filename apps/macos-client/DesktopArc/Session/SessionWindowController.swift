@@ -689,7 +689,17 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         case .interrupted(let silent):
             showConnectionInterrupted(silent)
         case .hostError(let message):
-            showMessage(message)
+            // The sign-in sheet stays up until the host offers its displays.
+            if let signInModel {
+                signInModel.isAwaitingAnswer = false
+                signInModel.message = message
+            } else {
+                if !menuState.isStreaming {
+                    showStatus(message)
+                }
+                // A surviving display can hide the status panel immediately.
+                showMessage(message)
+            }
         case .consoleSignInResult(let signedIn, let message):
             showConsoleSignInResult(signedIn: signedIn, message: message)
         case .sharing:
@@ -733,20 +743,24 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             computer.hostChoosesCodec = hostChoosesCodec
             menuState.isPaired = computer.isPaired
             saveSignIn()
-            menuState.virtualDisplayOffer = virtualDisplay
             menuState.hostTakesPen = penInput
             updatePenInput()
             menuState.hostSignsInAtConsole = consoleSignIn
-            showMonitors(monitors)
-            if menuState.display.mode == .virtualDisplay, let virtualDisplayAbsence {
-                showMessage(Self.explanation(of: virtualDisplayAbsence))
-            }
+            showOffer(monitors, virtualDisplay, virtualDisplayAbsence)
+        case .displayOffer(let monitors, let virtualDisplay, let virtualDisplayAbsence):
+            menuState.isStreaming = false
+            menuState.shownMonitors = []
+            streamedDisplays = []
+            virtualDisplays = []
+            updateStatisticsOverlay()
+            showOffer(monitors, virtualDisplay, virtualDisplayAbsence)
         case .streaming(let displays, let monitors, let virtualDisplays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
             // A resumed session reports no sign-in, only the stream.
             activity = .connected
             guard !displays.isEmpty else { return }
             hideStatus()
+            let previousMonitors = Set(menuState.allMonitorIndexes)
             listMonitors(monitors)
             if virtualDisplays {
                 displayPopUp.selectItem(withTag: Self.virtualDisplayTag)
@@ -771,28 +785,36 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             streamFormats = Dictionary(uniqueKeysWithValues: displays.map { ($0.display, Self.formatTitle($0)) })
             placeDisplays(count: displays.count)
             updateSessionAudio()
-            // Input reaches the host only while video runs.
+            // Assigning a session clears the view's held modifiers. A layout
+            // update on the same connection must leave those keys alone.
+            let attaching = videoView.session !== session
             for (position, view) in arrangementView.videoViews.enumerated() {
                 if position < displays.count {
                     view.display = displays[position].display
                     view.videoSize = CGSize(width: Int(displays[position].width), height: Int(displays[position].height))
-                    view.session = session
+                    if view.session !== session {
+                        view.session = session
+                    }
                 } else {
                     view.session = nil
                 }
             }
-            window?.makeFirstResponder(videoView)
-            if window?.isKeyWindow == true {
-                sendFocusCapsLock()
+            if attaching {
+                window?.makeFirstResponder(videoView)
+                if window?.isKeyWindow == true {
+                    sendFocusCapsLock()
+                }
             }
             if !notice.isEmpty {
                 showMessage(notice)
             }
             followAppResolution(displays)
             updateVideoPause()
-            // A host monitor came back or was plugged in while the user shows all of them.
+            // Retry All Displays only for a newly available monitor. A failed
+            // encoder leaves its monitor listed while the others keep streaming.
+            let addedMonitors = Set(menuState.allMonitorIndexes).subtracting(previousMonitors)
             if !virtualDisplays, menuState.showsAllDisplays,
-               !Set(menuState.allMonitorIndexes).isSubset(of: displays.map(\.monitorIndex)) {
+               !addedMonitors.isSubset(of: displays.map(\.monitorIndex)) {
                 selectDisplays(menuState.allMonitorIndexes)
             }
         case .reconnecting(let attempt, let reason):
@@ -1778,8 +1800,17 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         signInModel = nil
     }
 
-    /// Lists the host's monitors and streams a virtual display when the
-    /// settings ask for one and the host offers it, else the primary monitor.
+    /// A new inventory can replace a failed layout. Preserve the user's
+    /// choice of All Displays even if only one monitor is available now.
+    private func showOffer(_ monitors: [HostMonitorInfo], _ virtualDisplay: VirtualDisplayOffer?,
+                           _ absence: VirtualDisplayAbsence?) {
+        menuState.virtualDisplayOffer = virtualDisplay
+        if menuState.display.mode == .virtualDisplay, let absence {
+            showMessage(Self.explanation(of: absence))
+        }
+        showMonitors(monitors)
+    }
+
     private func showMonitors(_ monitors: [HostMonitorInfo]) {
         listMonitors(monitors)
         showStatus("Starting the stream…")
@@ -1791,7 +1822,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showStatus("\(computer.name) has no active display.")
             return
         }
-        selectDisplays([monitor.index])
+        selectDisplays(menuState.showsAllDisplays ? menuState.allMonitorIndexes : [monitor.index])
     }
 
     /// Fills the Display menus with the host's monitors. Selects nothing.

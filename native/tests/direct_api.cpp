@@ -20,6 +20,8 @@ void check(bool valid) {
 struct State {
     std::string frame;
     ArcStream *resume;
+    std::string replacement;
+    std::string_view mode;
     std::atomic_uint delivered{0};
     std::atomic_bool invalid{false};
 };
@@ -27,9 +29,19 @@ struct State {
 void receive(void *context, uint32_t display, uint32_t codec, bool key, uint64_t time, const uint8_t *bytes,
              size_t count) {
     auto &state = *static_cast<State *>(context);
-    auto expected = state.resume ? 0u : state.delivered % 2;
-    if (display != expected || codec != 1 || !key || time != 100000 * (state.delivered + 1) ||
-        std::string_view(reinterpret_cast<const char *>(bytes), count) != state.frame)
+    // The codec tests send a full train on the first track before retirement.
+    if (state.mode.starts_with("live-codec") && codec == 1 && time > 100000) {
+        if (display != 0 || !key || std::string_view(reinterpret_cast<const char *>(bytes), count) != state.frame)
+            state.invalid = true;
+        return;
+    }
+    bool switched = state.delivered == 1 && !state.replacement.empty();
+    auto expected = state.resume || switched || state.mode == "live-status" || state.mode == "live-select" ||
+                            state.mode == "live-reoffer"
+                        ? 0u : state.delivered % 2;
+    auto format = switched && state.mode.starts_with("live-codec") ? 3u : 1u;
+    if (display != expected || codec != format || !key || time != 100000 * (state.delivered + 1) ||
+        std::string_view(reinterpret_cast<const char *>(bytes), count) != (switched ? state.replacement : state.frame))
         state.invalid = true;
     ++state.delivered;
     if (state.resume) {
@@ -62,10 +74,15 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
         std::atomic_bool granted{false};
         std::atomic_uint locks{0}, hints{0};
         std::atomic_uint members{0}, logs{0}, updates{0}, reports{0};
-        unsigned cursor_count = 0, warning_count = 0;
+        unsigned cursor_count = 0, warning_count = 0, offers = 0;
         std::atomic_bool refused{false};
     } events;
-    events.monitors = mode == "interactive" ? 2 : 1;
+    const bool failure = mode.starts_with("display-");
+    const bool restart = mode.starts_with("agent-");
+    const bool live = mode.starts_with("live-");
+    const bool wake = mode.starts_with("agent-wake");
+    const bool running = mode == "agent-running" || wake;
+    events.monitors = mode == "live-sparse" ? 3 : mode == "interactive" || failure || mode == "live-select" ? 2 : 1;
     events.pin = pin;
     events.mode = mode;
     const bool prompt = mode.starts_with("auth-");
@@ -124,11 +141,32 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
         [](void *p) { static_cast<Events *>(p)->sequence += "C"; },
         [](void *p, const ArcLogin *login) {
             auto &state = *static_cast<Events *>(p);
-            state.sequence += "S";
+            state.valid &= login->renewed_offer == (state.offers++ != 0);
+            state.sequence += login->renewed_offer ? "O" : "S";
             state.valid &= std::string_view(login->account) == "Test" && login->adapter_count == 1 &&
                            std::string_view(login->adapters[0]) == "00:1a:2b:3c:4d:ef" &&
-                           login->monitor_count == state.monitors && login->monitors[0].x == -320 &&
+                           login->monitor_count == (state.mode == "agent-empty" && !login->renewed_offer ? 0 : state.monitors) &&
+                           (!login->monitor_count || login->monitors[0].x == -320) &&
                            login->pen_input && login->touch_input;
+            if (state.mode.starts_with("agent-offer-"))
+                state.valid &= state.reports == 1;
+            if (state.mode == "agent-empty") {
+                if (login->monitor_count)
+                    state.valid &= arc_stream_host_displays(state.session, &login->monitors[0].index, 1);
+            } else if (state.mode == "live-reoffer" && login->renewed_offer) {
+                state.valid &= login->monitors[0].index == 12 && state.reports == 1;
+                state.valid &= !arc_stream_pointer(state.session, 0, 10, 20);
+                state.valid &= arc_stream_host_displays(state.session, &login->monitors[0].index, 1);
+            } else if (state.mode == "live-sparse") {
+                uint32_t ids[]{7, 12, 16};
+                state.valid &= arc_stream_host_displays(state.session, ids, 3);
+            } else if (state.mode.starts_with("agent-") || state.mode.starts_with("live-"))
+                state.valid &= arc_stream_host_displays(state.session, nullptr, 0);
+            if (state.mode.starts_with("display-")) {
+                uint32_t ids[]{7, 12};
+                bool one = state.mode == "display-only" || state.mode == "display-late";
+                state.valid &= arc_stream_host_displays(state.session, ids, one ? 0 : 2);
+            }
             if (state.mode == "auth-account") {
                 state.valid &= login->max_virtual_displays == 1 && login->keeps_after_disconnect &&
                                login->max_width == 4096 && login->max_height == 2160 &&
@@ -140,13 +178,33 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
         [](void *p, const ArcLayout *layout) {
             auto &state = *static_cast<Events *>(p);
             state.sequence += "L";
-            size_t count = state.monitors == 2 ? 1 + state.layouts % 2 : 1;
-            state.valid &= layout->display_count == count && layout->displays[0].codec == 1 &&
-                           layout->displays[0].monitor_index == 7 &&
-                           layout->monitor_count == state.monitors && layout->monitors[0].index == 7 &&
-                           std::string_view(layout->notice) == "Fixture layout";
+            const bool sparse = state.mode == "live-sparse";
+            const bool changed = state.mode == "live-status" && state.layouts == 3;
+            const bool added = state.mode == "live-status" && state.layouts == 2;
+            const bool shifted = sparse && state.layouts == 1;
+            const bool replaced = state.mode == "live-reoffer" && state.layouts == 1;
+            const bool selecting = state.mode == "live-select";
+            const bool second = state.mode == "display-first" || state.mode == "display-duplicate" ||
+                                (selecting && state.layouts > 0);
+            const bool av1 = state.mode.starts_with("live-codec") && state.layouts == 1;
+            const auto &screen = layout->displays[0];
+            size_t count = sparse && !shifted ? 2 : state.mode == "interactive" ? 1 + state.layouts % 2 : 1;
+            state.valid &= layout->display_count == count && screen.codec == (av1 ? 3u : 1u) &&
+                           screen.display == 0 && screen.monitor_index == (shifted ? 16u : second || changed || replaced ? 12u : 7u) &&
+                           layout->monitor_count == (added ? 2 : state.monitors) &&
+                           layout->monitors[0].index == (changed || replaced ? 12u : 7u) &&
+                           std::string_view(layout->notice) ==
+                               (changed ? "Monitor removed, showing second panel" : "Fixture layout");
+            if (state.mode == "live-status") {
+                state.valid &= screen.refresh_mhz == (changed || added ? 120000u : 60000u);
+                state.valid &= screen.width == (changed ? 640u : 320u) && screen.height == (changed ? 384u : 192u);
+            }
+            if (state.mode == "agent-running" || state.mode.starts_with("agent-wake"))
+                state.valid &= screen.width == (state.layouts ? 640u : 320u) &&
+                               screen.height == (state.layouts ? 384u : 192u);
             if (layout->display_count == 2)
-                state.valid &= layout->displays[1].monitor_index == 12 && layout->displays[1].display == 1;
+                state.valid &= layout->displays[1].monitor_index == (sparse ? 16u : 12u) &&
+                               layout->displays[1].display == 1;
             state.valid &= layout->virtual_displays == (state.mode == "auth-account") &&
                            layout->displays[0].is_virtual == layout->virtual_displays;
             if (state.mode == "auth-account" && state.layouts == 0)
@@ -220,7 +278,8 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
                 state.valid &= !old && !key;
             }
             if (error) {
-                auto expected = state.mode == "auth-swap" || state.mode == "changed-resume"
+                auto expected = state.mode.starts_with("display-") ? ARC_SESSION_FAILED
+                                : state.mode == "auth-swap" || state.mode == "changed-resume"
                                     ? ARC_HOST_KEY_CHANGED
                                 : state.mode == "restarted" ? ARC_HOST_RESTARTED
                                                             : ARC_CONNECTION_LOST;
@@ -285,7 +344,26 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
         [](void *p, bool) { static_cast<Events *>(p)->valid = false; },
         [](void *p, const char *message) {
             auto &state = *static_cast<Events *>(p);
-            state.valid &= std::string_view(message) == "Log unavailable";
+            std::string_view expected = "Log unavailable";
+            bool awake = state.mode.starts_with("agent-wake") && state.reports == 1;
+            if (state.mode == "live-select")
+                expected = "Selection refused";
+            else if (state.mode.starts_with("display-") || state.mode == "live-sparse" || state.mode == "live-reoffer")
+                expected = "Encoder failed";
+            else if (state.mode == "agent-offer-monitors" || (awake && state.mode == "agent-wake"))
+                expected = "No monitors";
+            else if (state.mode == "agent-offer-encoder" || awake)
+                expected = "No encoder";
+            else if (state.mode == "agent-start" || state.mode == "agent-running" ||
+                     state.mode.starts_with("agent-wake") || state.mode == "live-codec")
+                expected = "Restarting agent";
+            else if (state.mode.starts_with("agent-"))
+                expected = "No agent";
+            state.valid &= std::string_view(message) == expected;
+            if (!awake && (state.mode.starts_with("agent-") || state.mode == "live-codec")) {
+                uint32_t stale[]{'x'};
+                state.valid &= !arc_stream_key(state.session, 5, true) && !arc_stream_text(state.session, stale, 1);
+            }
             ++state.reports;
         },
         [](void *p, bool signed_in, const char *message) {
@@ -304,7 +382,7 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
                              0,
                              ARC_KEY_MAC,
                              prompt ? &sign_in : nullptr,
-                             mode == "auth-account"};
+                             mode == "auth-account" || failure || restart || live};
     auto create = [&] {
         return std::unique_ptr<ArcStream, decltype(&arc_stream_destroy)>(
             arc_stream_create(&profile, &callbacks), arc_stream_destroy);
@@ -324,9 +402,13 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
     bool sharing = mode == "sharing", viewer = mode == "status";
     if (sharing)
         events.sharing.prepare(session);
-    bool single = mode == "auth-approval" || mode == "auth-pair";
+    bool single = mode == "auth-approval" || mode == "auth-pair" || failure || restart || live;
     State state{arc::test::read(frame),
-                mode == "interactive" || sharing || viewer || single ? nullptr : session};
+                mode == "interactive" || sharing || viewer || single ? nullptr : session,
+                {}, mode};
+    if (running || mode == "live-status" || mode.starts_with("live-codec"))
+        state.replacement = arc::test::read(std::filesystem::path(frame).parent_path() /
+                                           (mode.starts_with("live-codec") ? "frame.av1" : "frame-640x384.h264"));
     check(!arc_stream_key(session, 4, true));
     if (mode == "interactive") {
         ArcKeyRemap remap{7, 1};
@@ -384,6 +466,131 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
             check(std::chrono::steady_clock::now() < deadline);
         }
     };
+    if (live) {
+        wait([&] { return state.delivered == 1 && arc_stream_key(session, 4, true); });
+        if (mode == "live-reoffer") {
+            wait([&] {
+                return state.delivered == 2 && events.layouts == 2 && arc_stream_pointer(session, 0, 70, 80);
+            });
+        } else if (mode == "live-select") {
+            uint32_t next = 12, refused = 7;
+            check(arc_stream_host_displays(session, &next, 1));
+            wait([&] { return events.layouts == 2 && state.delivered == 2; });
+            check(arc_stream_button(session, 0, 50, 60, 1, true));
+            check(arc_stream_host_displays(session, &refused, 1));
+            wait([&] { return events.layouts == 3 && events.reports == 1 && state.delivered == 3; });
+            check(arc_stream_button(session, 0, 50, 60, 1, false));
+            check(arc_stream_pointer(session, 0, 70, 80));
+        } else if (mode == "live-sparse") {
+            arc_stream_request_keyframe(session, 0);
+            wait([&] { return state.delivered == 2; });
+            arc_stream_request_keyframe(session, 1);
+            wait([&] { return events.locks == 2; });
+            check(arc_stream_pointer(session, 1, 50, 60));
+            check(arc_stream_video_paused(session, 1, true));
+            wait([&] { return events.locks == 3; });
+            check(arc_stream_video_paused(session, 1, false));
+            wait([&] { return events.layouts == 2 && state.delivered == 3; });
+            check(arc_stream_pointer(session, 0, 70, 80));
+        } else if (mode.starts_with("live-codec")) {
+            auto audio = [&](float sign) {
+                std::array<float, 960> stereo;
+                wait([&] {
+                    return arc_client_read_audio(id, stereo.data(), stereo.size() / 2, 2) == 480 &&
+                           std::ranges::any_of(stereo, [&](float value) { return value * sign > 0.05f; });
+                });
+            };
+            audio(1);
+            bool restart_agent = mode == "live-codec";
+            check(arc_stream_button(session, 0, 50, 60, 1, true));
+            wait([&] { return state.delivered == 2 && events.layouts == 2 && events.reports == unsigned(restart_agent); });
+            audio(-1);
+            if (restart_agent)
+                wait([&] { return arc_stream_key(session, 4, true); });
+            else
+                check(arc_stream_button(session, 0, 50, 60, 1, false));
+        } else
+            wait([&] { return state.delivered == 2 && events.layouts == 4; });
+        check(arc_stream_key(session, 4, false));
+        check(arc_stream_video_settings(session, ARC_RATE_AUTOMATIC, 0, ARC_SMOOTHNESS, 30));
+        wait([&] { return events.locks == (mode == "live-sparse" ? 4u : 2u); });
+        arc_stream_stop(session);
+        check(worker.wait_for(2s) == std::future_status::ready && !worker.get());
+        check(events.valid && !state.invalid && events.offers == (mode == "live-reoffer" ? 2u : 1u) && events.error.empty());
+        return;
+    }
+    if (restart) {
+        if (running) {
+            wait([&] { return state.delivered == 1 && arc_stream_key(session, 4, true); });
+            check(arc_stream_button(session, 0, 50, 60, 1, true));
+        }
+        auto reports = wake ? 2u : mode == "agent-empty" ? 0u : 1u;
+        wait([&] { return events.reports == reports; });
+        if (wake) {
+            ArcTouchContact finger{0, 20, 30, 2};
+            check(!arc_stream_pointer(session, 0, 10, 20));
+            check(!arc_stream_pen(session, {0, 120, 255, 1024, 270, -3, 9, true, false, true}));
+            check(!arc_stream_touch(session, &finger, 1));
+            check(arc_stream_key(session, 4, true) && arc_stream_key(session, 4, false));
+            uint32_t fresh[]{0x754c};
+            check(arc_stream_text(session, fresh, 1));
+        }
+        if (mode == "agent-start") {
+            check(arc_stream_video_paused(session, 0, true));
+            wait([&] { return events.layouts == 2; });
+            check(arc_stream_video_paused(session, 0, false));
+        }
+        wait([&] { return state.delivered == (running ? 2u : 1u) && arc_stream_key(session, 4, true); });
+        check(arc_stream_key(session, 4, false));
+        wait([&] { return events.locks == 2; });
+        arc_stream_stop(session);
+        check(worker.wait_for(2s) == std::future_status::ready && !worker.get());
+        check(events.valid && !state.invalid && events.reports == reports && events.error.empty() &&
+              events.offers == (mode == "agent-empty" || mode == "agent-reoffer" ? 2u : 1u) &&
+              events.layouts == (running || mode == "agent-start" ? 2u : 1u));
+        return;
+    }
+    if (failure) {
+        if (mode == "display-only" || mode == "display-both" || mode == "display-refused" ||
+            mode == "display-unnamed") {
+            check(worker.wait_for(2s) == std::future_status::ready);
+            auto error = worker.get();
+            check(error && events.valid && !state.delivered && events.error == error &&
+                  events.reports == (mode == "display-both" ? 1u : 0u) &&
+                  events.error == (mode == "display-both" ? "Monitor removed"
+                                   : mode == "display-refused" ? "Request refused" : "Encoder failed"));
+            return;
+        }
+        wait([&] { return state.delivered == 1 && arc_stream_pointer(session, 0, 50, 60); });
+        check(!arc_stream_pointer(session, 1, 50, 60));
+        arc_stream_request_keyframe(session, 0);
+        wait([&] { return events.locks == 2; });
+        if (mode == "display-late") {
+            check(arc_stream_key(session, 4, true));
+            check(arc_stream_button(session, 0, 50, 60, 1, true));
+        }
+        check(arc_stream_video_paused(session, 0, true));
+        wait([&] { return events.reports == (mode == "display-duplicate" ? 2u : 1u); });
+        if (mode == "display-late") {
+            // Held input must be releasable while the display is unavailable.
+            check(arc_stream_key(session, 4, false));
+            check(arc_stream_button(session, 0, 50, 60, 1, false));
+            check(arc_stream_pen_leave(session, 0));
+            check(arc_stream_touch(session, nullptr, 0));
+            check(arc_stream_key(session, 5, true));
+            check(arc_stream_key(session, 5, false));
+            uint32_t text[]{0x754c};
+            check(arc_stream_text(session, text, 1));
+            check(arc_stream_release_input(session));
+        }
+        uint32_t monitor = mode == "display-first" || mode == "display-duplicate" ? 7 : 12;
+        check(arc_stream_host_displays(session, &monitor, 1));
+        wait([&] { return events.locks == 3; });
+        arc_stream_stop(session);
+        check(worker.wait_for(2s) == std::future_status::ready && !worker.get());
+        check(events.valid && !state.invalid && events.layouts == 1 && events.updates == 1 && events.error.empty());
+        return;
+    }
     if (single) {
         wait([&] { return state.delivered == 1; });
         check(!arc_stream_sign_in_paired(session) && !events.granted);

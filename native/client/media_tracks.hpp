@@ -7,7 +7,8 @@
 
 namespace arc::client {
 // Display status and the signed offer arrive on independent channels.
-// Apply both on the session worker. RTC callbacks only enqueue datagrams.
+// Apply both on the session worker. RTC callbacks record transport arrivals
+// and enqueue datagrams for the subscribed tracks.
 class MediaTracks {
     struct Inbox;
     struct Display;
@@ -19,7 +20,6 @@ class MediaTracks {
     EncodedSink &media;
     std::shared_ptr<SessionWake> session;
     std::shared_ptr<Inbox> inbox;
-    rtp::ArrivalLog arrivals;
     std::map<std::string, std::unique_ptr<Display>> displays;
     std::bitset<max_displays> paused;
     rtp::Time next_report{};
@@ -44,6 +44,7 @@ class MediaTracks {
     bool microphone_ready() const;
     void service_microphone(bool enabled);
     void send_microphone(std::span<const uint8_t> packet);
+    void agent_stopped();
     void pause(uint32_t display, bool value);
     void request_keyframe(uint32_t display);
 };

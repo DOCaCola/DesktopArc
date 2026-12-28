@@ -190,18 +190,18 @@ void participants() {
     DirectInput input(keys::Platform::Mac);
     input.attach(std::make_shared<SessionWake>());
     input.access(pb::ROLE_VIEWER);
-    input.displays(1);
-    input.ownership(false, true);
+    input.displays({0});
+    input.ownership(false, DirectInput::Mode::Display);
     require(!input.request_logs() && !input.pointer({0, 1, 2}));
     input.participants(true);
     require(input.pointer({0, 1, 2}) && input.pointer_left(0) && !input.key(4, true));
     try {
-        input.ownership(true, true);
+        input.ownership(true, DirectInput::Mode::Display);
         require(false);
     } catch (const std::invalid_argument &) {
     }
     input.access(pb::ROLE_OWNER);
-    input.ownership(true, true);
+    input.ownership(true, DirectInput::Mode::Display);
     require(!input.pointer_left(0));
     require(input.request_logs());
     input.detach();
@@ -216,27 +216,27 @@ void pause_transitions() {
     ChannelWriter writer(connection, open_channels(connection));
     DirectInput input(keys::Platform::Mac);
     input.attach(std::make_shared<SessionWake>());
-    input.displays(2);
+    input.displays({0, 1});
     require(input.pause(1, true));
     require(input.drain(writer).changed_pauses.to_ulong() == 2);
     input.detach();
     input.attach(std::make_shared<SessionWake>());
     require(input.drain(writer).changed_pauses.none());
-    input.displays(2);
+    input.displays({0, 1});
     auto resumed = input.drain(writer);
     require(resumed.changed_pauses.to_ulong() == 2 && resumed.paused.to_ulong() == 2);
     require(input.drain(writer).changed_pauses.none());
-    input.displays(1);
+    input.displays({0});
     auto removed = input.drain(writer);
     require(removed.changed_pauses.none() && removed.paused.none());
-    input.displays(2);
+    input.displays({0, 1});
     require(input.drain(writer).paused.none());
     require(input.pause(1, true));
     require(input.drain(writer).paused.test(1));
     input.detach();
     require(input.pause(1, false));
     input.attach(std::make_shared<SessionWake>());
-    input.displays(2);
+    input.displays({0, 1});
     require(input.drain(writer).changed_pauses.none());
     input.detach();
 }

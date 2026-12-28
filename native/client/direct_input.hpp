@@ -21,7 +21,7 @@ class DirectInput {
     bool point_at(Point point, bool visible);
     // A quick view-only / control toggle must still release held keys on the host.
     bool release_pending = false, acquire_pending = false;
-    bool owns = false, pen_enabled = false, touch_enabled = false;
+    bool typing = false, owns = false, pen_enabled = false, touch_enabled = false;
     keys::Platform client;
     keys::Keyboard keyboard;
     std::optional<keys::Profile> chosen;
@@ -42,15 +42,16 @@ class DirectInput {
     void pad_changes(Gamepads::Changes changes);
     void pad_state(Message);
     std::bitset<max_displays> keyframes, paused, reported_pauses;
-    uint32_t count = 0;
+    std::vector<uint8_t> host_displays;
     void append(Message);
     void actions(const keys::Actions &);
     void attention();
     void revoke();
 
-    template <class F> bool submit(F encode, uint32_t display = 0) {
+    template <class F> bool submit(F encode, std::optional<uint32_t> display) {
         std::lock_guard lock(mutex);
-        if (!owns || display >= count || reliable.size() >= text_limit + 1024 || !encode())
+        bool enabled = display ? owns && *display < host_displays.size() : typing;
+        if (!enabled || reliable.size() >= text_limit + 1024 || !encode())
             return false;
         wake->notify();
         return true;
@@ -66,14 +67,16 @@ class DirectInput {
     bool status(const desktoparc::v1::GamepadStatus &status);
     std::optional<desktoparc::v1::GamepadFeedback> feedback(std::string_view packet);
     void welcome(const desktoparc::v1::Hello &);
-    void displays(uint32_t size);
+    void displays(const std::vector<uint8_t> &ids);
+    void agent_stopped();
     void access(desktoparc::v1::Role role);
     void participants(bool multiple);
     bool request_logs();
     bool remove_access();
     bool pointer_left(uint32_t display);
     void observe(bool value);
-    bool ownership(bool value, bool streaming);
+    enum class Mode { Waiting, Keyboard, Display };
+    bool ownership(bool value, Mode mode);
     void configure(keys::Profile);
     bool key(uint16_t code, bool down);
     bool combination(std::span<const uint16_t>);

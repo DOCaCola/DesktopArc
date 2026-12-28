@@ -9,7 +9,7 @@ void DirectInput::attach(std::shared_ptr<SessionWake> next) {
     wake = std::move(next);
     release_pending = observing;
     acquire_pending = false;
-    count = 0;
+    host_displays.clear();
     keyframes.reset();
     reported_pauses.reset();
     encoder = InputEncoder{};
@@ -22,7 +22,7 @@ std::bitset<max_gamepads> DirectInput::detach() {
     presence = {};
     revoke();
     removed.reset();
-    count = 0;
+    host_displays.clear();
     return std::exchange(stop_motors, {});
 }
 void DirectInput::welcome(const pb::Hello &hello) {
@@ -36,11 +36,11 @@ void DirectInput::welcome(const pb::Hello &hello) {
     gamepad_enabled = hello.gamepad_input();
     console_enabled = hello.console_sign_in();
 }
-void DirectInput::displays(uint32_t size) {
+void DirectInput::displays(const std::vector<uint8_t> &ids) {
     std::lock_guard lock(mutex);
-    count = size;
+    host_displays = ids;
     presence = {};
-    for (auto i = count; i < max_displays; ++i) {
+    for (auto i = host_displays.size(); i < max_displays; ++i) {
         keyframes.reset(i);
         paused.reset(i);
         reported_pauses.reset(i);
@@ -48,7 +48,7 @@ void DirectInput::displays(uint32_t size) {
     pointer_record.reset();
 }
 void DirectInput::revoke() {
-    owns = false;
+    typing = owns = false;
     pad_changes(gamepads.set_active(false));
     states = {};
     next_repeat = Clock::time_point::max();
@@ -56,6 +56,15 @@ void DirectInput::revoke() {
     pointer_record.reset();
     keyboard.reset();
     encoder.reset_held();
+}
+void DirectInput::agent_stopped() {
+    std::lock_guard lock(mutex);
+    // Never replay keys or text into a different console. Keep the grant
+    // in the session until the replacement agent responds.
+    bool release = typing;
+    revoke();
+    if (release)
+        append(encoder.release_all());
 }
 void DirectInput::observe(bool value) {
     std::lock_guard lock(mutex);
@@ -68,18 +77,19 @@ void DirectInput::observe(bool value) {
     if (wake)
         wake->notify();
 }
-bool DirectInput::ownership(bool value, bool streaming) {
+bool DirectInput::ownership(bool value, Mode mode) {
     std::lock_guard lock(mutex);
     if (value && access_role != pb::ROLE_CONTROLLER && access_role != pb::ROLE_OWNER)
         throw std::invalid_argument("input granted to a viewer");
     bool granted = value && !observing && !release_pending;
-    watching = streaming && !value;
+    watching = mode == Mode::Display && !value;
     if (!watching)
         presence = {};
     if (!granted)
         revoke();
     else {
-        owns = streaming;
+        typing = mode != Mode::Waiting;
+        owns = mode == Mode::Display;
         pad_changes(gamepads.set_active(owns && gamepad_enabled));
     }
     return granted;
@@ -166,13 +176,13 @@ bool DirectInput::key(uint16_t code, bool down) {
     return submit([&] {
         actions(keyboard.key(code, down));
         return true;
-    });
+    }, std::nullopt);
 }
 bool DirectInput::combination(std::span<const uint16_t> chord) {
     return submit([&] {
         actions(keyboard.combination(chord));
         return true;
-    });
+    }, std::nullopt);
 }
 bool DirectInput::console_sign_in(const char *user, const char *password) {
     return submit([&] {
@@ -187,13 +197,13 @@ bool DirectInput::console_sign_in(const char *user, const char *password) {
         // An ownership change discards this command along with held input.
         append({channels[0], message.SerializeAsString()});
         return true;
-    });
+    }, 0);
 }
 bool DirectInput::secure_attention() {
     return submit([&] {
         attention();
         return true;
-    });
+    }, 0);
 }
 bool DirectInput::focus_caps_lock(bool enabled) {
     return submit([&] {
@@ -201,7 +211,7 @@ bool DirectInput::focus_caps_lock(bool enabled) {
         message.mutable_focus_lock_keys()->set_caps_lock(enabled);
         append({channels[0], message.SerializeAsString()});
         return true;
-    });
+    }, 0);
 }
 bool DirectInput::text(std::span<const uint32_t> scalars) {
     return submit([&] {
@@ -212,7 +222,7 @@ bool DirectInput::text(std::span<const uint32_t> scalars) {
         for (auto scalar : scalars)
             append(encoder.text(scalar));
         return true;
-    });
+    }, std::nullopt);
 }
 void DirectInput::access(pb::Role role) {
     std::lock_guard lock(mutex);
@@ -242,8 +252,9 @@ void DirectInput::participants(bool multiple) {
 }
 bool DirectInput::point_at(Point point, bool visible) {
     std::lock_guard lock(mutex);
-    if (point.display >= count)
+    if (point.display >= host_displays.size())
         return false;
+    point.display = host_displays[point.display];
     if (owns && visible)
         pointer_record = Record{encoder.pointer(point), Clock::now()};
     else if (shared && watching)
@@ -261,9 +272,9 @@ bool DirectInput::pointer_left(uint32_t display) {
 }
 bool DirectInput::move(uint8_t display, int32_t dx, int32_t dy) {
     std::lock_guard lock(mutex);
-    if (!owns || display >= count)
+    if (!owns || display >= host_displays.size())
         return false;
-    pointer_record = Record{encoder.move(display, dx, dy), Clock::now()};
+    pointer_record = Record{encoder.move(host_displays[display], dx, dy), Clock::now()};
     wake->notify();
     return true;
 }
@@ -272,6 +283,7 @@ bool DirectInput::button(Point point, uint16_t number, bool down) {
         [&] {
             if (down)
                 actions(keyboard.button_down());
+            point.display = host_displays[point.display];
             append(encoder.button(point, number, down));
             return true;
         },
@@ -280,7 +292,7 @@ bool DirectInput::button(Point point, uint16_t number, bool down) {
 bool DirectInput::wheel(uint8_t display, uint16_t axis, int32_t delta) {
     return submit(
         [&] {
-            append(encoder.wheel(display, axis, delta));
+            append(encoder.wheel(host_displays[display], axis, delta));
             return true;
         },
         display);
@@ -290,6 +302,7 @@ bool DirectInput::pen(Pen state) {
         [&] {
             if (!pen_enabled)
                 return false;
+            state.point.display = host_displays[state.point.display];
             append(encoder.pen(state));
             return true;
         },
@@ -300,7 +313,7 @@ bool DirectInput::pen_leave(uint8_t display) {
         [&] {
             if (!pen_enabled)
                 return false;
-            append(encoder.pen_leave(display));
+            append(encoder.pen_leave(host_displays[display]));
             return true;
         },
         display);
@@ -310,25 +323,29 @@ bool DirectInput::touch(std::span<const Contact> fingers) {
         if (!touch_enabled)
             return false;
         std::bitset<Input::max_contacts> ids;
-        for (auto &finger : fingers) {
-            if (finger.point.display >= count || finger.id >= ids.size() || ids.test(finger.id))
+        std::array<Contact, Input::max_contacts> mapped;
+        size_t used = 0;
+        for (auto finger : fingers) {
+            if (finger.point.display >= host_displays.size() || finger.id >= ids.size() || ids.test(finger.id))
                 return false;
             ids.set(finger.id);
+            finger.point.display = host_displays[finger.point.display];
+            mapped[used++] = finger;
         }
-        append(encoder.touch(fingers));
+        append(encoder.touch({mapped.data(), used}));
         return true;
-    });
+    }, 0);
 }
 bool DirectInput::release() {
     return submit([&] {
         keyboard.reset();
         append(encoder.release_all());
         return true;
-    });
+    }, std::nullopt);
 }
 bool DirectInput::pause(uint32_t display, bool value) {
     std::lock_guard lock(mutex);
-    if (display >= max_displays || (value && display >= count))
+    if (display >= max_displays || (value && display >= host_displays.size()))
         return false;
     // The window can become visible while reconnecting. Allow it to
     // withdraw a remembered pause before a fresh display offer arrives.
@@ -339,7 +356,7 @@ bool DirectInput::pause(uint32_t display, bool value) {
 }
 void DirectInput::request_keyframe(uint32_t display) {
     std::lock_guard lock(mutex);
-    if (display < count) {
+    if (display < host_displays.size()) {
         keyframes.set(display);
         wake->notify();
     }
@@ -390,14 +407,14 @@ DirectInput::Pending DirectInput::drain(ChannelWriter &writer) {
     // A resumed login can drain control messages before the host announces
     // its new tracks. Keep the requested pauses until those indices exist.
     std::bitset<max_displays> changes;
-    if (count) {
+    if (!host_displays.empty()) {
         changes = paused ^ reported_pauses;
         reported_pauses = paused;
     }
     return {std::exchange(keyframes, {}),
             paused,
             changes,
-            count,
+            uint32_t(host_displays.size()),
             std::exchange(release_pending, false),
             std::exchange(acquire_pending, false),
             std::exchange(logs, false),

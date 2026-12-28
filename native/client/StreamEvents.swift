@@ -93,6 +93,8 @@ enum StreamEvent: Sendable {
     case signedIn(account: String, role: AccessRole, monitors: [HostMonitorInfo], macAddresses: [String],
                   virtualDisplay: VirtualDisplayOffer?, virtualDisplayAbsence: VirtualDisplayAbsence?,
                   penInput: Bool, touchInput: Bool, gamepadInput: Bool, hostChoosesCodec: Bool, consoleSignIn: Bool)
+    case displayOffer(monitors: [HostMonitorInfo], virtualDisplay: VirtualDisplayOffer?,
+                      virtualDisplayAbsence: VirtualDisplayAbsence?)
     case streaming(displays: [StreamedDisplayInfo], monitors: [HostMonitorInfo], virtualDisplays: Bool, notice: String)
     case audioEndpoints([HostAudioEndpoint], HostMicrophoneCable?)
     case inputOwnership(Bool)
@@ -253,6 +255,11 @@ final class StreamEvents: Sendable {
             maxDisplays: value.max_virtual_displays, maxWidth: value.max_width, maxHeight: value.max_height,
             defaultScalePercent: value.default_scale_percent, keepsAfterDisconnect: value.keeps_after_disconnect)
         let monitors = UnsafeBufferPointer(start: value.monitors, count: value.monitor_count)
+        if value.renewed_offer {
+            deliver(.displayOffer(monitors: monitors.map(HostMonitorInfo.init), virtualDisplay: offer,
+                                  virtualDisplayAbsence: absence))
+            return
+        }
         let macs = UnsafeBufferPointer(start: value.adapters, count: value.adapter_count)
         deliver(.signedIn(
             account: String(cString: value.account), role: role, monitors: monitors.map(HostMonitorInfo.init),

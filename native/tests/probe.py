@@ -76,7 +76,13 @@ with tempfile.TemporaryDirectory() as work:
     api = "--api" in sys.argv[3:]
     if api:
         modes = ("interactive", "interactive", "sharing", "status", "resume", "restarted", "expired", "changed-resume",
-                 "auth-cancel", "auth-swap", "auth-account", "auth-approval", "auth-pair")
+                 "auth-cancel", "auth-swap", "auth-account", "auth-approval", "auth-pair",
+                 "display-only", "display-first", "display-last", "display-both", "display-late",
+                 "agent-empty", "agent-start", "agent-running", "agent-reoffer",
+                 "agent-offer-offline", "agent-offer-monitors", "agent-offer-encoder",
+                 "display-refused", "display-unnamed", "display-duplicate", "agent-wake",
+                 "agent-wake-encoder", "live-sparse", "live-status", "live-codec", "live-codec-switch", "live-select",
+                 "live-reoffer")
     if swift:
         modes = (*codecs, "resume", "auth-account")
     for mode in modes:

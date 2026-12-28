@@ -7,6 +7,7 @@
 #include "signals.hpp"
 #include "signin.hpp"
 #include "video_source.hpp"
+#include "reports.hpp"
 #include "temp.hpp"
 #include "sharing_peer.hpp"
 #include "test_signer.hpp"
@@ -111,7 +112,12 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
     const bool attended = mode == "auth-approval";
     const bool prompted = account_login || attended || mode == "auth-pair";
     const bool sharing = mode == "sharing";
-    const bool controller = interactive || sharing;
+    const bool failure = mode.starts_with("display-");
+    const bool multiple = failure && mode != "display-only" && mode != "display-late";
+    const bool restart = mode.starts_with("agent-");
+    const bool live = mode.starts_with("live-");
+    const bool sparse = mode == "live-sparse";
+    const bool controller = interactive || sharing || failure || restart || live;
     const bool reconnect = interrupt || generation;
     const bool video = prompted || mode == "status" || controller || reconnect || mode == "h264" ||
                        mode == "hevc" || mode == "av1" || mode == "bad-offer" || mode == "bad-codec" ||
@@ -119,9 +125,20 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
     auto peer = Peer::accept(link.receive(), Role::Client, client.public_key().fingerprint());
     auto offer = peer.verify(Kind::Offer, link.receive());
     const bool relay = settings.policy == ice::Policy::RelayOnly;
-    rtc::PeerConnection connection(settings.configuration());
+    auto configuration = settings.configuration();
+    const bool check_receiver = failure || sparse || mode == "live-reoffer";
+    if (check_receiver)
+        configuration.pacedWritable = [] {}; // Send reference replies through the host's paced writer.
+    rtc::PeerConnection connection(configuration);
     auto feedback = std::make_shared<rtp::FeedbackInbox>();
-    if (interrupt || interactive)
+    const bool survivor = mode == "display-first" || mode == "display-duplicate";
+    if (check_receiver) {
+        std::vector<rtp::FeedbackInbox::Route> routes{{100, survivor ? 1000u : 999u}};
+        if (sparse)
+            routes.push_back({102, 1001});
+        feedback = std::make_shared<rtp::FeedbackInbox>(std::move(routes), [] {});
+    }
+    if (interrupt || interactive || check_receiver || mode.starts_with("live-codec"))
         connection.setMediaHandler(feedback);
     auto control = std::make_shared<std::shared_ptr<rtc::DataChannel>>();
     auto input = std::make_shared<std::shared_ptr<rtc::DataChannel>>();
@@ -330,6 +347,17 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
     pb::ControlMessage locks;
     locks.mutable_lock_keys()->set_caps_lock(true);
     locks.mutable_lock_keys()->set_scroll_lock(true);
+    auto third = second;
+    third.set_index(16);
+    auto notice = [&](pb::ErrorCode code, const char *why, std::initializer_list<uint32_t> ids = {}) {
+        pb::ControlMessage report;
+        report.mutable_error()->set_code(code);
+        report.mutable_error()->set_message(why);
+        for (auto id : ids)
+            report.mutable_error()->add_displays(id);
+        send(report);
+    };
+    pb::ControlMessage available;
     if (video) {
         auto settings = process();
         check(settings.has_stream_settings());
@@ -349,13 +377,25 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
         check(limited == swift_profile);
         if (interactive || reconnect)
             check(settings.stream_settings().audio_enabled());
-        pb::ControlMessage offer;
-        offer.mutable_display_offer()->add_modes(mode == "no-monitor" ? pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY
-                                                                      : pb::DISPLAY_MODE_HOST_DISPLAYS);
-        auto capabilities = offer.mutable_display_offer();
+        // Stream settings can arrive before the service has an inventory.
+        if (mode == "agent-offer-offline")
+            notice(pb::ERROR_CODE_AGENT_UNAVAILABLE, "No agent");
+        if (mode == "agent-offer-monitors")
+            notice(pb::ERROR_CODE_DISPLAY_UNAVAILABLE, "No monitors");
+        if (mode == "agent-offer-encoder")
+            notice(pb::ERROR_CODE_ENCODER_FAILED, "No encoder");
+        auto capabilities = available.mutable_display_offer();
+        capabilities->add_modes(mode == "no-monitor" ? pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY
+                                                     : pb::DISPLAY_MODE_HOST_DISPLAYS);
+        if (mode == "agent-empty") {
+            capabilities->set_virtual_display_absence(pb::VIRTUAL_DISPLAY_ABSENCE_TURNED_OFF);
+            send(available);
+        }
         *capabilities->add_monitors() = monitor;
-        if (interactive)
+        if (interactive || failure || sparse || mode == "live-select")
             *capabilities->add_monitors() = second;
+        if (sparse)
+            *capabilities->add_monitors() = third;
         if (account_login) {
             capabilities->add_modes(pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY);
             capabilities->set_max_virtual_displays(1);
@@ -365,7 +405,7 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
             capabilities->set_keeps_virtual_displays(true);
         } else
             capabilities->set_virtual_display_absence(pb::VIRTUAL_DISPLAY_ABSENCE_TURNED_OFF);
-        send(offer);
+        send(available);
         pb::ControlMessage endpoints;
         auto audio = endpoints.mutable_audio_endpoints();
         auto output = audio->add_endpoints();
@@ -397,8 +437,41 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
             check(size.width_px() == 1920 && size.height_px() == 1080 && size.refresh_mhz() == 120000 &&
                   size.scale_percent() == 150);
         };
-        check(request.has_display_request() && request.display_request().host_monitor_indexes().empty() &&
-              session.controls() == controller);
+        check(request.has_display_request() && session.controls() == controller);
+        const auto &indexes = request.display_request().host_monitor_indexes();
+        if (sparse)
+            check(indexes.size() == 3 && indexes[0] == 7 && indexes[1] == 12 && indexes[2] == 16);
+        else if (mode == "agent-empty")
+            check(indexes.size() == 1 && indexes[0] == 7);
+        else if (multiple)
+            check(indexes.size() == 2 && indexes[0] == 7 && indexes[1] == 12);
+        else
+            check(indexes.empty());
+        if (mode == "agent-reoffer") {
+            notice(pb::ERROR_CODE_AGENT_UNAVAILABLE, "No agent");
+            send(available);
+            check(process().has_display_request());
+        }
+        if (sparse)
+            notice(pb::ERROR_CODE_ENCODER_FAILED, "Encoder failed", {1});
+        if (failure && mode != "display-late") {
+            if (mode == "display-refused")
+                notice(pb::ERROR_CODE_DISPLAY_UNAVAILABLE, "Request refused", {0, 1});
+            else if (mode == "display-unnamed")
+                notice(pb::ERROR_CODE_ENCODER_FAILED, "Encoder failed");
+            else {
+                notice(pb::ERROR_CODE_ENCODER_FAILED, "Encoder failed", {mode == "display-last" ? 1u : 0u});
+                if (mode == "display-both")
+                    notice(pb::ERROR_CODE_DISPLAY_UNAVAILABLE, "Monitor removed", {1});
+                if (mode == "display-duplicate")
+                    notice(pb::ERROR_CODE_ENCODER_FAILED, "Encoder failed", {0});
+            }
+            if (mode == "display-only" || mode == "display-both" || mode == "display-refused" ||
+                mode == "display-unnamed") {
+                disconnected();
+                return;
+            }
+        }
         if (account_login)
             virtual_request(request.display_request(), false, generation != 0);
         else
@@ -411,10 +484,14 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
         display->set_is_virtual(account_login);
         monitor.set_is_virtual(account_login);
         *layout->add_monitors() = monitor;
-        if (interactive)
+        if (interactive || failure || sparse || mode == "live-select")
             *layout->add_monitors() = second;
+        if (sparse)
+            *layout->add_monitors() = third;
         layout->set_notice(limited ? "Limited layout" : "Fixture layout");
-        display->set_monitor_index(monitor.index());
+        display->set_monitor_index(survivor ? second.index() : monitor.index());
+        // When the first monitor fails the second keeps its original display ID.
+        display->set_display(survivor ? 1 : 0);
         display->set_encoder_name("Fixture encoder");
         display->set_refresh_mhz(60000);
         display->set_chroma(pb::CHROMA_FORMAT_420);
@@ -425,6 +502,13 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
         display->set_codec(mode == "hevc" || mode == "bad-codec" ? pb::CODEC_HEVC
                            : mode == "av1"                       ? pb::CODEC_AV1
                                                                  : pb::CODEC_H264);
+        if (sparse) {
+            auto other = layout->add_displays();
+            *other = *display;
+            other->set_display(2);
+            other->set_monitor_index(16);
+            other->set_mid("third");
+        }
         if (mode != "hevc" && mode != "bad-codec")
             send(status);
         if (account_login && !generation) {
@@ -447,7 +531,16 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
         desc.addExtMap({3, "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"});
         desc.rtpMap(96)->addFeedback("transport-cc");
         track = connection.addTrack(desc);
-        if (interactive || swift_profile) {
+        std::shared_ptr<rtc::Track> extra;
+        if (sparse) {
+            rtc::Description::Video added("third", rtc::Description::Direction::SendOnly);
+            added.addH264Codec(96);
+            added.addSSRC(102, "third", "third", "third");
+            added.addRtxCodec(120, 96, 90000);
+            added.addRtxSSRC(102, 302, "third");
+            extra = connection.addTrack(added);
+        }
+        if (interactive || swift_profile || mode.starts_with("live-codec")) {
             rtc::Description::Audio audio("sound", rtc::Description::Direction::SendRecv);
             audio.addOpusCodec(111);
             audio.addSSRC(200, "sound", "sound", "sound");
@@ -480,7 +573,288 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
                         track->send(pacer.take(Clock::now()).value().second);
                     }
                 };
+                auto packet = [&](const auto &inbox) {
+                    std::shared_ptr<rtc::DataChannel> stream;
+                    while (!(stream = std::atomic_load(inbox.get())))
+                        tick();
+                    std::optional<rtc::message_variant> message;
+                    while (!(message = stream->receive()))
+                        tick();
+                    return std::get<rtc::binary>(std::move(*message));
+                };
+                auto receive = [&](const auto &inbox) {
+                    auto data = packet(inbox);
+                    return Input::decode({reinterpret_cast<const uint8_t *>(data.data()), data.size()});
+                };
+                auto statistics = [&] {
+                    pb::ControlMessage statistics;
+                    auto sample = statistics.mutable_statistics();
+                    sample->set_display(display->display());
+                    sample->set_encoder_name("Fixture");
+                    sample->set_frame_rate(60);
+                    sample->set_actual_kbps(18000);
+                    sample->set_round_trip_us(35000);
+                    sample->set_loss_fraction(.125f);
+                    send(statistics);
+                };
+                if (mode == "agent-start") {
+                    notice(pb::ERROR_CODE_AGENT_UNAVAILABLE, "Restarting agent");
+                    // Wait for the client to acknowledge the notice by pausing
+                    // the track, then resume on the original negotiation.
+                    auto pause = process();
+                    check(pause.has_video_pause() && pause.video_pause().paused());
+                    send(status);
+                    auto resume = process();
+                    check(resume.has_video_pause() && !resume.video_pause().paused());
+                }
+                auto expect_keyframe_request = [&](uint32_t ssrc, uint32_t number) {
+                    const auto receiver = 999 + number;
+                    bool requested = false, answered = false;
+                    rtp::Reports reports(ssrc);
+                    while (!requested || !answered) {
+                        for (auto &item : feedback->take()) {
+                            const auto &packet = item.packet;
+                            if (rtp::rtcp_kind(packet) == 0x81ce && rtp::get32(packet, 8) == ssrc) {
+                                if (rtp::get32(packet, 4) != receiver)
+                                    throw std::runtime_error("keyframe request uses the wrong receiver SSRC");
+                                requested = true;
+                            }
+                            if (unsigned(packet[1]) == 207 && rtp::get32(packet, 4) == receiver &&
+                                reports.handle_feedback(packet, item.arrival)) {
+                                auto &out = ssrc == 100 ? track : extra;
+                                check(reports.flush(*out, Clock::now()));
+                                answered = true;
+                            }
+                        }
+                        tick();
+                    }
+                };
                 transmit(9000 * (generation + 1));
+                if (restart) {
+                    if (mode == "agent-running" || mode == "agent-wake" || mode == "agent-wake-encoder") {
+                        check(receive(input).kind == Input::KeyDown);
+                        check(receive(input).kind == Input::ButtonDown);
+                        notice(pb::ERROR_CODE_AGENT_UNAVAILABLE, "Restarting agent");
+                        check(receive(input).kind == Input::ReleaseAll);
+                        if (mode != "agent-running") {
+                            if (mode == "agent-wake")
+                                notice(pb::ERROR_CODE_DISPLAY_UNAVAILABLE, "No monitors");
+                            else
+                                notice(pb::ERROR_CODE_ENCODER_FAILED, "No encoder", {0});
+                            check(receive(input).kind == Input::KeyDown);
+                            check(receive(input).kind == Input::KeyUp);
+                            auto text = receive(input);
+                            check(text.kind == Input::Text && text.value == 0x754c);
+                        }
+                        // Same MID and codec. The replacement console has a
+                        // different native resolution and sends a fresh IDR.
+                        display->set_width_px(640);
+                        display->set_height_px(384);
+                        layout->mutable_monitors(0)->set_width_px(640);
+                        layout->mutable_monitors(0)->set_height_px(384);
+                        send(status);
+                        frame = test::read(fixtures / "frame-640x384.h264");
+                        bytes = std::as_bytes(std::span(frame));
+                        transmit(18000);
+                    }
+                    check(receive(input).kind == Input::KeyDown);
+                    check(receive(input).kind == Input::KeyUp);
+                    send(locks);
+                }
+                if (live) {
+                    check(receive(input).kind == Input::KeyDown);
+                    auto send_track = [&](auto &out, uint32_t ssrc, auto format, const std::string &name,
+                                          const std::string &picture) {
+                        while (!out->isOpen())
+                            tick();
+                        rtp::VideoSource next(pacer, {ssrc, 96, rtp::VideoRoute::Repair{302, 120}}, format, name);
+                        auto data = std::as_bytes(std::span(picture));
+                        next.enqueue(rtc::binary(data.begin(), data.end()), 18000, true);
+                        while (!pacer.empty()) {
+                            std::this_thread::sleep_until(pacer.due());
+                            out->send(pacer.take(Clock::now()).value().second);
+                        }
+                    };
+                    if (mode == "live-reoffer") {
+                        notice(pb::ERROR_CODE_ENCODER_FAILED, "Encoder failed", {0});
+                        second.set_x(-320);
+                        second.set_primary(true);
+                        *available.mutable_display_offer()->mutable_monitors(0) = second;
+                        send(available);
+                        auto selection = process();
+                        const auto &ids = selection.display_request().host_monitor_indexes();
+                        check(ids.size() == 1 && ids[0] == second.index());
+                        *layout->mutable_monitors(0) = second;
+                        display->set_monitor_index(second.index());
+                        send(status);
+                        // A keyframe sent before the status reached the client
+                        // could be discarded while the track was retired.
+                        expect_keyframe_request(100, 0);
+                        transmit(18000);
+                        auto point = receive(pointer);
+                        check(point.display == 0 && point.x == 70 && point.y == 80);
+                    } else if (mode == "live-select") {
+                        auto selected = [&](uint32_t monitor) {
+                            auto message = process();
+                            const auto &ids = message.display_request().host_monitor_indexes();
+                            check(ids.size() == 1 && ids[0] == monitor);
+                        };
+                        selected(12);
+                        display->set_monitor_index(12);
+                        send(status);
+                        transmit(18000);
+                        check(receive(input).kind == Input::ButtonDown);
+                        selected(7);
+                        // Slot zero in the refused request is also the number of
+                        // the running track. The full status keeps monitor 12.
+                        notice(pb::ERROR_CODE_DISPLAY_UNAVAILABLE, "Selection refused", {0});
+                        send(status);
+                        transmit(27000);
+                        check(receive(input).kind == Input::ButtonUp);
+                        auto point = receive(pointer);
+                        check(point.display == 0 && point.x == 70 && point.y == 80);
+                    } else if (sparse) {
+                        expect_keyframe_request(100, display->display());
+                        rtp::VideoSource third_source(pacer, {102, 96, rtp::VideoRoute::Repair{302, 120}}, codec, "third");
+                        auto send_third = [&](uint32_t time) {
+                            third_source.enqueue(rtc::binary(bytes.begin(), bytes.end()), time, true);
+                            while (!pacer.empty()) {
+                                std::this_thread::sleep_until(pacer.due());
+                                extra->send(pacer.take(Clock::now()).value().second);
+                            }
+                        };
+                        send_third(18000);
+                        expect_keyframe_request(102, 2);
+                        send(locks);
+                        auto point = receive(pointer);
+                        check(point.display == 2 && point.x == 50 && point.y == 60);
+                        for (bool paused : {true, false}) {
+                            auto change = process();
+                            check(change.has_video_pause() && change.video_pause().display() == 2 &&
+                                  change.video_pause().paused() == paused);
+                            if (paused)
+                                send(locks);
+                        }
+                        // Display 2 survives in local slot 0. Its reference
+                        // reports must still reach the same host sender.
+                        layout->mutable_displays()->DeleteSubrange(0, 1);
+                        send(status);
+                        expect_keyframe_request(102, 2);
+                        send_third(27000);
+                        point = receive(pointer);
+                        check(point.display == 2 && point.x == 70 && point.y == 80);
+                    } else if (mode.starts_with("live-codec")) {
+                        while (!sound->isOpen())
+                            tick();
+                        audio::Encoder encoder(2, 128);
+                        uint32_t timestamp = 0;
+                        auto tone = [&](float level) {
+                            std::vector<float> samples(4 * audio::frame_samples * 2, level);
+                            for (auto &packet : encoder.push(samples)) {
+                                auto data = std::as_bytes(std::span(packet));
+                                sound->sendFrame(rtc::binary(data.begin(), data.end()), rtc::FrameInfo(timestamp));
+                                timestamp += audio::frame_samples;
+                            }
+                        };
+                        tone(0.25f);
+                        check(receive(input).kind == Input::ButtonDown);
+                        // Transport sequence numbers belong to the connection.
+                        // Verify feedback past 1,000 packets and again on AV1.
+                        auto acknowledged = [&](uint16_t sequence) {
+                            for (;;) {
+                                for (auto &item : feedback->take())
+                                    if (rtp::rtcp_kind(item.packet) == 0x8fcd)
+                                        for (const auto &sample : rtp::decode_twcc(item.packet))
+                                            if (sample.sequence == sequence && sample.received_ticks)
+                                                return;
+                                tick();
+                            }
+                        };
+                        uint32_t time = 9000;
+                        while (pacer.feedback_log.next_sequence() < 1000) {
+                            time += 450;
+                            transmit(time);
+                        }
+                        auto first_av1 = pacer.feedback_log.next_sequence();
+                        acknowledged(uint16_t(first_av1 - 1));
+                        if (mode == "live-codec") {
+                            notice(pb::ERROR_CODE_AGENT_UNAVAILABLE, "Restarting agent");
+                            check(receive(input).kind == Input::ReleaseAll);
+                        }
+                        display->set_mid("av1");
+                        display->set_codec(pb::CODEC_AV1);
+                        auto retired = track->description();
+                        retired.markRemoved();
+                        track->setDescription(std::move(retired));
+                        track->close();
+                        send(status);
+                        rtc::Description::Video added("av1", rtc::Description::Direction::SendOnly);
+                        added.addAV1Codec(96);
+                        added.addExtMap({3, "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"});
+                        added.rtpMap(96)->addFeedback("transport-cc");
+                        added.addSSRC(102, "av1", "av1", "av1");
+                        added.addRtxCodec(120, 96, 90000);
+                        added.addRtxSSRC(102, 302, "av1");
+                        extra = connection.addTrack(added);
+                        connection.setLocalDescription(rtc::Description::Type::Offer);
+                        link.send(sign(host, Role::Host, Kind::Offer, std::string(connection.localDescription().value())));
+                        auto next_answer = peer.verify(Kind::Answer, link.receive());
+                        connection.setRemoteDescription(rtc::Description(next_answer, rtc::Description::Type::Answer));
+                        send_track(extra, 102, rtp::VideoCodec::AV1, "av1", test::read(fixtures / "frame.av1"));
+                        acknowledged(first_av1);
+                        tone(-0.25f);
+                        check(receive(input).kind == (mode == "live-codec" ? Input::KeyDown : Input::ButtonUp));
+                    } else {
+                        send(status);
+                        display->set_refresh_mhz(120000);
+                        *layout->add_monitors() = second;
+                        send(status);
+                        *layout->mutable_monitors(0) = second;
+                        layout->mutable_monitors()->RemoveLast();
+                        display->set_monitor_index(second.index());
+                        display->set_width_px(640);
+                        display->set_height_px(384);
+                        layout->mutable_monitors(0)->set_width_px(640);
+                        layout->mutable_monitors(0)->set_height_px(384);
+                        layout->set_notice("Monitor removed, showing second panel");
+                        send(status);
+                        frame = test::read(fixtures / "frame-640x384.h264");
+                        bytes = std::as_bytes(std::span(frame));
+                        transmit(18000);
+                    }
+                    check(receive(input).kind == Input::KeyUp);
+                    check(process().has_stream_settings());
+                    send(locks);
+                }
+                if (failure) {
+                    // The client pauses the survivor only after receiving its picture.
+                    auto point = receive(pointer);
+                    check(point.display == display->display() && point.x == 50 && point.y == 60);
+                    statistics();
+                    expect_keyframe_request(100, display->display());
+                    send(locks);
+                    auto pause = process();
+                    check(pause.has_video_pause() && pause.video_pause().paused() &&
+                          pause.video_pause().display() == display->display());
+                    if (mode == "display-late") {
+                        check(receive(input).kind == Input::KeyDown);
+                        check(receive(input).kind == Input::ButtonDown);
+                        notice(pb::ERROR_CODE_ENCODER_FAILED, "Encoder failed", {0});
+                        check(receive(input).kind == Input::KeyUp);
+                        check(receive(input).kind == Input::ButtonUp);
+                        check(receive(pen).kind == Input::PenLeave);
+                        check(receive(pen).kind == Input::TouchFrame);
+                        check(receive(input).kind == Input::KeyDown);
+                        check(receive(input).kind == Input::KeyUp);
+                        auto text = receive(input);
+                        check(text.kind == Input::Text && text.value == 0x754c);
+                        check(receive(input).kind == Input::ReleaseAll);
+                    }
+                    auto change = process();
+                    check(change.has_display_request() && change.display_request().host_monitor_indexes_size() == 1 &&
+                          change.display_request().host_monitor_indexes(0) == ((mode == "display-first" || mode == "display-duplicate") ? 7u : 12u));
+                    send(locks);
+                }
                 if (interrupt) {
                     // The client asks for a keyframe from the frame callback.
                     // Break the connection only once it has seen the picture.
@@ -527,14 +901,7 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
                     };
                     auto point = read_pointer();
                     check(point.visible() && point.display() == 0 && point.x() == 37 && point.y() == 65535);
-                    pb::ControlMessage statistics;
-                    auto sample = statistics.mutable_statistics();
-                    sample->set_encoder_name("Fixture");
-                    sample->set_frame_rate(60);
-                    sample->set_actual_kbps(18000);
-                    sample->set_round_trip_us(35000);
-                    sample->set_loss_fraction(.125f);
-                    send(statistics);
+                    statistics();
                     pb::ControlMessage warning;
                     auto end = warning.mutable_session_end_warning();
                     end->set_reason(pb::SESSION_END_REASON_IDLE_TIMEOUT);
@@ -612,19 +979,6 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
                         sound->sendFrame(rtc::binary(data.begin(), data.end()), rtc::FrameInfo(timestamp));
                         timestamp += audio::frame_samples;
                     }
-                    auto packet = [&](const auto &inbox) {
-                        std::shared_ptr<rtc::DataChannel> stream;
-                        while (!(stream = std::atomic_load(inbox.get())))
-                            tick();
-                        std::optional<rtc::message_variant> message;
-                        while (!(message = stream->receive()))
-                            tick();
-                        return std::get<rtc::binary>(std::move(*message));
-                    };
-                    auto receive = [&](const auto &inbox) {
-                        auto data = packet(inbox);
-                        return Input::decode({reinterpret_cast<const uint8_t *>(data.data()), data.size()});
-                    };
                     check(receive(input) == Input{1, 0, 4, 0, 0, 0, 0, 0, 1});
                     check(receive(input) == Input{2, 0, 4, 0, 0, 0, 0, 0, 2});
                     check(receive(pointer) == Input{3, 0, 0, 0, 123, 456, 0, 0, 1});

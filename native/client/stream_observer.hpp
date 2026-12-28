@@ -15,8 +15,8 @@ class StreamObserver final : public SessionEvents, public SharingSink {
     void sending_cancelled(uint64_t sequence) override;
     void connecting() { callbacks.connecting(callbacks.context); }
     void closed(ArcSessionEnd, const char *error, const std::optional<ChangedHost> &);
-    void signed_in(const SessionAccess &, const desktoparc::v1::Hello &,
-                   const desktoparc::v1::DisplayOffer &) override;
+    void display_offer(const SessionAccess &, const desktoparc::v1::Hello &,
+                   const desktoparc::v1::DisplayOffer &, bool renewed) override;
     void streaming(const desktoparc::v1::DisplayStatus &) override;
     void audio_endpoints(const desktoparc::v1::AudioEndpoints &) override;
     void gamepad_status(const desktoparc::v1::GamepadStatus &) override;

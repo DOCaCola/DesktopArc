@@ -223,9 +223,9 @@ struct ControllerEvents : arc::client::SessionEvents {
         running = true;
         finish();
     }
-    void signed_in(const arc::client::SessionAccess &, const pb::Hello &host,
-                   const pb::DisplayOffer &) override {
-        require(host.gamepad_input());
+    void display_offer(const arc::client::SessionAccess &, const pb::Hello &host,
+                       const pb::DisplayOffer &, bool renewed) override {
+        require(!renewed && host.gamepad_input());
     }
     void streaming(const pb::DisplayStatus &) override {}
     void audio_endpoints(const pb::AudioEndpoints &) override {}
@@ -321,7 +321,12 @@ struct Events : ServiceEvents {
         if (command.has_stream_settings()) {
             if (!offered.insert(id).second)
                 return {};
-            reply.mutable_display_offer()->add_modes(pb::DISPLAY_MODE_HOST_DISPLAYS);
+            auto offer = reply.mutable_display_offer();
+            offer->add_modes(pb::DISPLAY_MODE_HOST_DISPLAYS);
+            auto monitor = offer->add_monitors();
+            monitor->set_primary(true);
+            monitor->set_width_px(320);
+            monitor->set_height_px(192);
             return {{std::move(reply)}, {}};
         }
         require(command.has_display_request() &&

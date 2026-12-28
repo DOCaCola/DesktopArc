@@ -111,8 +111,8 @@ void StreamObserver::host_update(const HostUpdate &update) {
     }
 }
 
-void StreamObserver::signed_in(const SessionAccess &user, const pb::Hello &hello,
-                               const pb::DisplayOffer &offer) {
+void StreamObserver::display_offer(const SessionAccess &user, const pb::Hello &hello,
+                               const pb::DisplayOffer &offer, bool renewed) {
     auto screens = monitors(offer.monitors());
     std::vector<const char *> macs;
     for (auto &adapter : user.adapters)
@@ -135,7 +135,8 @@ void StreamObserver::signed_in(const SessionAccess &user, const pb::Hello &hello
                    hello.touch_input(),
                    hello.gamepad_input(),
                    hello.host_chooses_codec(),
-                   hello.console_sign_in()};
+                   hello.console_sign_in(),
+                   renewed};
     callbacks.signed_in(callbacks.context, &login);
 }
 
