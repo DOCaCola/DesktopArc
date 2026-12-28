@@ -176,6 +176,7 @@ void check_directory(const fs::path &data) {
 namespace setup {
 namespace {
 struct Windows final : Machine {
+    HKEY registry() override { return HKEY_LOCAL_MACHINE; }
     bool stop() override {
         using namespace std::chrono;
         Sc manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
@@ -314,6 +315,46 @@ void Record::save(const fs::path &data) const {
               {"service_installed", service_installed}, {"credential_provider_registered", credential_provider_registered}};
     state::publish(data / file, json.dump(2));
 }
+namespace {
+constexpr wchar_t policy[] = LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System)";
+constexpr wchar_t sas[] = L"SoftwareSASGeneration";
+
+void registry_result(LSTATUS result, const char *step) {
+    if (result != ERROR_SUCCESS)
+        fail(step, result);
+}
+void write_policy(HKEY hive, DWORD value) {
+    registry_result(RegSetKeyValueW(hive, policy, sas, REG_DWORD, &value, sizeof value), "set SAS policy");
+}
+void enable_sas(HKEY hive, Record &record) {
+    DWORD value = 0, bytes = sizeof value;
+    auto status = RegGetValueW(hive, policy, sas, RRF_RT_REG_DWORD, nullptr, &value, &bytes);
+    if (status != ERROR_FILE_NOT_FOUND)
+        registry_result(status, "read SAS policy");
+    constexpr DWORD services = 1;
+    if (value & services)
+        return;
+    write_policy(hive, value | services);
+    if (!record.sas_changed) {
+        record.sas_previous = status == ERROR_SUCCESS ? std::optional<DWORD>(value) : std::nullopt;
+        record.sas_changed = true;
+    }
+}
+void restore_sas(HKEY hive, Record &record) {
+    if (!record.sas_changed)
+        return;
+    if (record.sas_previous) {
+        write_policy(hive, *record.sas_previous);
+    } else {
+        auto result = RegDeleteKeyValueW(hive, policy, sas);
+        if (result != ERROR_FILE_NOT_FOUND)
+            registry_result(result, "clear SAS policy");
+    }
+    record.sas_changed = false;
+    record.sas_previous.reset();
+}
+} // namespace
+
 Options options(std::span<const std::wstring_view> args) {
     Options opts;
     for (auto arg : args) {
@@ -357,6 +398,8 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
                     added.push_back(name);
             }
         }
+        std::clog << "SAS policy" << std::endl;
+        enable_sas(os.registry(), record);
         std::clog << "Host service" << std::endl;
         os.configure(root, created);
         record.service_installed = true;
@@ -375,6 +418,8 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
                 record.service_installed = false;
             });
         }
+        if (!before.sas_changed)
+            errors.attempt("restore SAS policy", [&] { restore_sas(os.registry(), record); });
         for (auto name : added)
             errors.attempt("remove new firewall rule", [&] {
                 os.firewall(name, nullptr);
@@ -405,6 +450,7 @@ void uninstall(Machine &os, const fs::path &data) {
         os.remove_service();
         record.service_installed = false;
     });
+    errors.attempt("restore SAS policy", [&] { restore_sas(os.registry(), record); });
     if (present)
         errors.attempt("account removal", [&] { os.account(data, false); });
     for (auto name : {ice, tcp, mdns})

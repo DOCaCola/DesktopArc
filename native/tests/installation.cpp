@@ -20,7 +20,24 @@ std::string rejected(auto action) {
     }
     throw std::runtime_error("expected rejection");
 }
+struct Scratch {
+    std::wstring name = L"Software\\DesktopArc-Installer-Test-" + std::to_wstring(GetCurrentProcessId());
+    HKEY key = nullptr;
+    Scratch() {
+        DWORD disposition;
+        auto code = RegCreateKeyExW(HKEY_CURRENT_USER, name.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr,
+                                    &key, &disposition);
+        require(code == ERROR_SUCCESS && disposition == REG_CREATED_NEW_KEY, "new scratch registry root");
+    }
+    ~Scratch() {
+        RegCloseKey(key);
+        if (RegDeleteTreeW(HKEY_CURRENT_USER, name.c_str()) != ERROR_SUCCESS)
+            std::terminate();
+    }
+};
 struct Fake : Machine {
+    Scratch scratch;
+    HKEY registry() override { return scratch.key; }
     bool running = false, service = false, fail_start = false, fail_remove = false;
     int stops = 0, starts = 0, removed = 0;
     std::set<std::wstring> rules;
@@ -68,6 +85,40 @@ void programs(const fs::path &root) {
     for (auto program : {"arc-host.exe", "arc-network.exe", "arc-agent.exe", "arc-user.exe"})
         std::ofstream(root / program) << "fixture";
 }
+void policy() {
+    constexpr auto path = LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System)";
+    constexpr auto value = L"SoftwareSASGeneration";
+    for (int previous : {-1, 0, 1, 2, 3}) {
+        arc::test::Temp temp;
+        const auto &data = temp.root;
+        programs(data);
+        Fake os;
+        auto hive = os.registry();
+        if (previous >= 0)
+            require(!RegSetKeyValueW(hive, path, value, REG_DWORD, &previous, sizeof previous), "prior SAS");
+        auto read = [&] {
+            int result = 0;
+            DWORD size = sizeof result;
+            auto status = RegGetValueW(hive, path, value, RRF_RT_REG_DWORD, nullptr, &result, &size);
+            if (status == ERROR_FILE_NOT_FOUND)
+                return -1;
+            require(!status, "read policy");
+            return result;
+        };
+        os.fail_start = true;
+        rejected([&] { install(os, data, data, {}); });
+        require(read() == previous, "rollback SAS");
+        install(os, data, data, {});
+        install(os, data, data, {});
+        auto saved = Record::load(data);
+        bool changed = previous == -1 || !(previous & 1);
+        require(read() == (previous < 0 ? 1 : previous | 1) && saved.sas_changed == changed, "service bit");
+        if (changed && previous >= 0)
+            require(saved.sas_previous == DWORD(previous), "preserve prior policy");
+        uninstall(os, data);
+        require(read() == previous && !Record::load(data).sas_changed, "uninstall SAS");
+    }
+}
 void test() {
     arc::test::Temp temp;
     auto data = temp.root;
@@ -114,6 +165,7 @@ void test() {
 } // namespace
 int main() try {
     test();
+    policy();
     std::cout << "Installer checks passed" << std::endl;
 } catch (const std::exception &error) {
     std::cerr << error.what() << std::endl;

@@ -26,6 +26,7 @@ struct Record {
 // Only the Windows operations are substituted in the installer tests.
 struct Machine {
     virtual ~Machine() = default;
+    virtual HKEY registry() = 0;
     virtual bool stop() = 0;
     virtual void prepare_display_directory() = 0;
     virtual void account(const fs::path &data, bool install) = 0;
