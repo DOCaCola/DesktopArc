@@ -45,6 +45,8 @@ ConnectionId Worker::open(identity::PublicKey peer, const pb::Hello &policy,
     auto id = allocate();
     auto greeting = policy;
     greeting.set_gamepad_input(enable_gamepads(policy));
+    if (events.audit)
+        events.audit->begin(id, peer.fingerprint(), address.value_or("local"));
     connections.try_emplace(id, std::move(peer), access, greeting, signer.public_key().fingerprint(),
                             std::move(address));
     return id;
@@ -80,6 +82,8 @@ void Worker::disconnect(ConnectionId id, Time now, bool lost) {
     if (entry != connections.end()) {
         entry->second.session.finish(now);
         connections.erase(entry);
+        if (events.audit)
+            events.audit->end(id, lost ? "Connection lost" : "Client disconnected");
         events.ending(id, lost, now);
     }
     if (auto socket = direct.extract(id); !socket.empty())
@@ -97,6 +101,8 @@ void Worker::retire(ConnectionId id, ipc::Departure reason) {
     connections.erase(id);
     refresh_clipboard();
     refresh_sound();
+    if (events.audit)
+        events.audit->end(id, ipc::Departure_Name(reason));
     events.ending(id, reason == ipc::REPLACED, Clock::now());
     if (auto link = direct.find(id); link != direct.end()) {
         link->second.departure = reason;
@@ -443,6 +449,8 @@ void Worker::stream_event(AgentCommands &source, const pb::AgentEvent &event, Ti
             if (clipboard_barriers)
                 --clipboard_barriers;
         } else if (clipboard_owner && !clipboard_barriers && message.ByteSizeLong() <= max_channel_message) {
+            if (events.audit && message.has_request())
+                events.audit->clipboard_request(clipboard_owner, false, message);
             notice(clipboard_owner).set_clipboard(message.SerializeAsString());
         }
         return;
@@ -682,6 +690,8 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
             auto &encoded = request.identify().public_key();
             require(link.upgraded && it == connections.end() && encoded.size() <= 128);
             auto key = identity::PublicKey::parse(encoded);
+            if (events.audit)
+                events.audit->begin(id, key.fingerprint(), link.endpoint->origin);
             connections.try_emplace(id, std::move(key), access, link.policy,
                                     signer.public_key().fingerprint(), std::move(link.address));
             link.endpoint->identified();
@@ -810,6 +820,8 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         auto message = command.mutable_clipboard();
         if (request.has_clipboard()) {
             current = current && message->ParseFromString(request.clipboard()) && clipboard_allowed(*message);
+            if (current && events.audit && message->has_request())
+                events.audit->clipboard_request(id, true, *message);
         } else {
             current = current && request.clipboard_consumed() && !clipboard_barriers;
         }
@@ -909,6 +921,8 @@ void Worker::stop() noexcept {
         auto id = connections.begin()->first;
         // An abrupt worker exit removes the session's active resume grant.
         connections.erase(connections.begin());
+        if (events.audit)
+            events.audit->end(id, "Network worker stopped");
         events.release(id);
     }
 }

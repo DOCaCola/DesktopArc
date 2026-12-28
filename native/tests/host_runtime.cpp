@@ -102,11 +102,28 @@ broker_account = "fixture"
         auto &result = std::get<pb::ControlMessage>(accepted.at(0)).sign_in_result();
         check(result.success() && result.role() == pb::ROLE_OWNER && session.controls(), "paired reconnect failed");
         host.audit.lifecycle(true);
+        host.audit.begin(2, peer, "test");
+        host.audit.end(2, "invalid handshake");
+        host.audit.begin(1, peer, "test");
+        host.audit.connected(1, "Laptop");
+        Approval prompt{};
+        prompt.requester = "Guest";
+        host.audit.action(1, prompt);
+        host.audit.approval(1, "declined");
+        host.audit.action(1, accepted.back());
+        host.audit.owner(1);
+        host.audit.secure_attention(1);
+        pb::ClipboardMessage clipboard;
+        clipboard.mutable_request()->add_mimes("text/plain");
+        host.audit.clipboard_request(1, true, clipboard);
+        host.audit.clipboard_request(1, false, clipboard);
+        host.audit.restore();
         host.audit.action(1, Denied{pb::SignIn::kHostAccount, {pb::SIGN_IN_FAILURE_WRONG_CREDENTIALS, "private"}});
         pb::FileTransferReport report;
         report.set_message("private");
         report.set_total_bytes(123);
         host.audit.file(1, report);
+        host.audit.end(1, "test completed");
         host.audit.lifecycle(false);
     }
     bool refused = false;
@@ -126,9 +143,20 @@ broker_account = "fixture"
         auto json = nlohmann::json::parse(row);
         check(json.contains("event") && json.contains("time") && row.find("private") == std::string::npos,
               "unsafe audit row");
+        auto event = json.at("event");
+        if (event != "host_started" && event != "host_stopped")
+            check(json.at("device") == peer.hex() && json.at("origin") == "test", "lost audit origin");
+        if (event == "sign_in")
+            check(json.at("role") == "Owner" && json.at("method") == "PairedDevice", "sign-in labels");
+        if (event == "sign_in_failed")
+            check(json.at("failure") == "SIGN_IN_FAILURE_WRONG_CREDENTIALS", "failure label");
+        if (event == "session_end")
+            check(json.at("seconds") == 0 && json.at("reason") == "test completed", "missing end details");
+        if (event == "clipboard")
+            check(json.at("formats").at(0) == "text/plain" && json.contains("direction"), "missing formats");
         ++rows;
     }
-    check(rows == 8, "missing audit entry");
+    check(rows == 32, "missing audit entry");
 }
 } // namespace
 int main() try {

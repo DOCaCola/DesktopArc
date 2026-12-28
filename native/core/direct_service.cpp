@@ -194,6 +194,9 @@ struct DirectService::State::Client final : DirectEndpoint, std::enable_shared_f
             if (error)
                 return self->cancel();
             self->deadline();
+            auto address = peer.address().to_string();
+            self->origin = (peer.address().is_v6() ? "[" + address + "]" : address) +
+                           ":" + std::to_string(peer.port());
             self->connection = self->owner.bridge.attach(self, self->owner.policy, peer.address().to_string(),
                                                          pipe_deadline());
         });

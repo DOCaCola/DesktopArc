@@ -290,6 +290,8 @@ void Sessions::restored(bool success) {
 }
 void Sessions::topology_event(const pb::AgentEvent &event) {
     if (event.has_local_restore_requested()) {
+        if (audit)
+            audit->restore();
         if (desktop.phase != Phase::Idle)
             restore_layout("The local restore shortcut returned the session to the primary monitor.");
         return;

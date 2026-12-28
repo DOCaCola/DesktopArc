@@ -31,42 +31,115 @@ void Audit::append(std::string row) {
 void Audit::lifecycle(bool started) {
     append(line(started ? "host_started" : "host_stopped", Json::object()));
 }
-void Audit::end(uint64_t client, bool lost) {
-    append(line("disconnected", {{"client", client}, {"lost", lost}}));
+namespace {
+Json fields(const auto &peer) {
+    return {{"device", peer.device}, {"origin", peer.origin}, {"device_name", peer.name}};
 }
-void Audit::file(uint64_t client, const pb::FileTransferReport &report) {
-    // Peer-supplied errors can contain absolute file names.
-    append(line("file_transfer", {{"client", client}, {"sending", report.sending()}, {"stage", int(report.stage())},
-                                   {"transfer", report.transfer()}, {"items", report.items()},
-                                   {"total_bytes", report.total_bytes()}}));
+const char *method_name(Method method) {
+    switch (method) {
+    case pb::SignIn::kHostAccount: return "HostAccount";
+    case pb::SignIn::kPairedDevice: return "PairedDevice";
+    case pb::SignIn::kResumeToken: return "ResumeToken";
+    case pb::SignIn::kAttended: return "AttendedApproval";
+    default: return "Unknown";
+    }
 }
-void Audit::action(uint64_t client, const Action &action) {
-    Json fields{{"client", client}};
+} // namespace
+void Audit::begin(uint64_t id, const Fingerprint &key, std::string origin) {
+    peers.emplace(id, Peer{key.hex(), std::move(origin), {}, {}, Time::clock::now()});
+}
+void Audit::connected(uint64_t id, const std::string &name) {
+    auto &peer = peers.at(id);
+    peer.connected = true;
+    peer.name = name;
+    append(line("connection", fields(peer)));
+}
+void Audit::owner(uint64_t id) {
+    if (controller == id)
+        return;
+    auto row = fields(peers.at(id ? id : controller));
+    row["from_device"] = controller ? Json(peers.at(controller).device) : Json(nullptr);
+    row["to_device"] = id ? Json(peers.at(id).device) : Json(nullptr);
+    controller = id;
+    append(line("input_owner", std::move(row)));
+}
+void Audit::end(uint64_t id, std::string_view reason) {
+    if (controller == id)
+        owner(0);
+    auto entry = peers.extract(id);
+    if (!entry)
+        return;
+    auto &peer = entry.mapped();
+    auto row = fields(peer);
+    row["reason"] = reason;
+    if (peer.connected)
+        row["seconds"] = std::chrono::duration_cast<std::chrono::seconds>(Time::clock::now() - peer.started).count();
+    append(line(peer.connected ? "session_end" : "connection_refused", std::move(row)));
+}
+void Audit::approval(uint64_t id, std::string_view outcome) {
+    auto row = fields(peers.at(id));
+    row["answer"] = outcome;
+    append(line("approval_answer", std::move(row)));
+}
+void Audit::secure_attention(uint64_t id) {
+    auto &peer = peers.at(id);
+    auto row = fields(peer);
+    row["account"] = peer.account;
+    append(line("secure_attention", std::move(row)));
+}
+void Audit::restore() {
+    append(line("local_restore", controller ? fields(peers.at(controller)) : Json::object()));
+}
+void Audit::clipboard_request(uint64_t id, bool to_client, const pb::ClipboardMessage &message) {
+    auto row = fields(peers.at(id));
+    row["direction"] = to_client ? "to_client" : "to_host";
+    row["formats"] = message.request().mimes();
+    append(line("clipboard", std::move(row)));
+}
+void Audit::file(uint64_t id, const pb::FileTransferReport &report) {
+    auto row = fields(peers.at(id));
+    row["direction"] = report.sending() ? "host_to_client" : "client_to_host";
+    row["stage"] = pb::FileTransferStage_Name(report.stage());
+    row["transfer"] = report.transfer();
+    row["items"] = report.items();
+    row["bytes"] = report.total_bytes();
+    // Helper errors can include the user's absolute paths.
+    row["message"] = report.message().empty() ? "" : "File transfer reported an error";
+    append(line("file_transfer", std::move(row)));
+}
+void Audit::action(uint64_t id, const Action &action) {
+    auto &peer = peers.at(id);
+    Json row = fields(peer);
     const char *event;
     if (auto login = std::get_if<SignedIn>(&action)) {
-        event = "signed_in";
-        fields["account"] = login->account.name;
-        fields["role"] = int(login->account.role);
-        fields["method"] = int(login->method);
-        fields["device_name"] = login->client_hello.device_name();
+        event = "sign_in";
+        peer.account = login->account.name;
+        row["account"] = peer.account;
+        row["role"] = login->account.role == pb::ROLE_OWNER ? "Owner" :
+                      login->account.role == pb::ROLE_CONTROLLER ? "Controller" : "Viewer";
+        row["method"] = method_name(login->method);
     } else if (auto denial = std::get_if<Denied>(&action)) {
         event = "sign_in_failed";
-        fields["reason"] = int(denial->reason.code);
-        fields["method"] = int(denial->method);
+        row["failure"] = pb::SignInFailure_Name(denial->reason.code);
+        row["reason"] = row["failure"];
+        row["method"] = method_name(denial->method);
     } else if (auto request = std::get_if<Approval>(&action)) {
-        event = "approval_requested";
-        fields["control"] = request->control;
-    } else if (std::holds_alternative<InputReleased>(action))
-        event = "input_released";
-    else if (std::holds_alternative<MicrophoneStarted>(action))
-        event = "microphone_started";
-    else if (std::holds_alternative<LogsRead>(action))
+        event = "approval_request";
+        row["requester"] = request->requester;
+        row["control"] = request->control;
+    } else if (auto mic = std::get_if<MicrophoneStarted>(&action)) {
+        event = "microphone_on";
+        row["account"] = mic->account;
+        row["endpoint"] = mic->endpoint;
+    } else if (auto logs = std::get_if<LogsRead>(&action)) {
         event = "logs_read";
-    else if (std::holds_alternative<AccessRemoved>(action))
+        row["account"] = logs->account;
+    } else if (std::holds_alternative<AccessRemoved>(action)) {
         event = "access_removed";
-    else
+        row["saved"] = true;
+    } else
         return;
-    append(line(event, std::move(fields)));
+    append(line(event, std::move(row)));
 }
 InstalledHost::InstalledHost(const std::filesystem::path &data, Verify verify, Open open)
     : config(HostConfig::load(data)), identity(open(data)), access(load_pairings(data, std::move(verify))),

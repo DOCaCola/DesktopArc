@@ -17,6 +17,12 @@ void recovery() {
     codec->set_chroma(pb::CHROMA_FORMAT_420);
     codec->set_bit_depth(8);
     sessions.action(1, viewer);
+    unsigned attention = 0;
+    sessions.attention = [&] { ++attention; };
+    pb::ControlMessage special;
+    special.mutable_secure_attention();
+    sessions.dispatch(1, special);
+    check(attention == 1, "service secure attention callback");
     pb::ControlMessage settings, request, paused;
     settings.mutable_stream_settings()->set_frame_rate_limit(60);
     request.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);

@@ -1,20 +1,36 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "config.hpp"
+#include "session_audit.hpp"
+#include <map>
 #include "host_identity.hpp"
 #include "paired.hpp"
 #include <fstream>
 
 namespace arc::host {
-class Audit {
+class Audit final : public SessionAudit {
+    struct Peer {
+        std::string device, origin, name, account;
+        Time started;
+        bool connected = false;
+    };
+    std::map<uint64_t, Peer> peers;
+    uint64_t controller = 0;
     std::ofstream output;
     void append(std::string);
 
   public:
     explicit Audit(const std::filesystem::path &data);
-    void action(uint64_t client, const Action &);
-    void file(uint64_t client, const pb::FileTransferReport &);
-    void end(uint64_t client, bool lost);
+    void begin(uint64_t, const Fingerprint &, std::string origin) override;
+    void connected(uint64_t, const std::string &name) override;
+    void end(uint64_t, std::string_view reason) override;
+    void owner(uint64_t) override;
+    void approval(uint64_t, std::string_view outcome) override;
+    void clipboard_request(uint64_t, bool to_client, const pb::ClipboardMessage &) override;
+    void secure_attention(uint64_t) override;
+    void restore() override;
+    void action(uint64_t, const Action &) override;
+    void file(uint64_t, const pb::FileTransferReport &) override;
     void lifecycle(bool started);
 };
 

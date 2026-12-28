@@ -462,7 +462,13 @@ void Sessions::feedback(Viewer &viewer, const ipc::VideoFeedback &report) {
 }
 ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) {
     auto &viewer = viewers.at(id);
-    if (message.has_stream_settings()) {
+    if (message.has_secure_attention()) {
+        if (attention) {
+            if (audit)
+                audit->secure_attention(id);
+            attention();
+        }
+    } else if (message.has_stream_settings()) {
         viewer.settings = message.stream_settings();
         if (!viewer.offered) {
             viewer.offered = true;
@@ -505,7 +511,7 @@ ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) 
     return {};
 }
 void Sessions::action(ConnectionId id, Action action) {
-    if (audit)
+    if (audit && !std::holds_alternative<Approval>(action))
         audit->action(id, action);
     if (auto login = std::get_if<SignedIn>(&action)) {
         viewers[id].hello = std::move(login->client_hello);
@@ -640,8 +646,6 @@ void Sessions::release(ConnectionId id) noexcept {
     log::attempt([&] { ending(id, false, Clock::now()); });
 }
 void Sessions::ending(ConnectionId id, bool lost, Time now) {
-    if (audit && viewers.contains(id))
-        audit->end(id, lost);
     if (desktop.owner == id) {
         desktop.owner.reset();
         desktop.selection.reset();

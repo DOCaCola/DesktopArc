@@ -94,7 +94,7 @@ class Sessions final : public ServiceEvents {
     void rates(const Viewer &);
 
   public:
-    Audit *audit = nullptr;
+    std::function<void()> attention;
     Time local_activity = Time::min();
     void file_report(ConnectionId id, const pb::FileTransferReport &report) override {
         if (audit)

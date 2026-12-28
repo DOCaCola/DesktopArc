@@ -49,8 +49,14 @@ void Worker::changed(ConnectionId id, Stage before, bool controlled, Actions act
                      ipc::Controls &response) {
     auto &connection = connections.at(id);
     auto &session = connection.session;
+    if (events.audit && before == Stage::Hello && session.stage() == Stage::SignIn)
+        events.audit->connected(id, session.device_name());
     if (before != Stage::Approval && session.stage() == Stage::Approval) {
+        if (events.audit)
+            events.audit->action(id, actions.front());
         if (prompt) {
+            if (events.audit)
+                events.audit->approval(id, "busy");
             actions = session.answer(Deny::Busy, context);
         } else {
             if (last_prompt == std::numeric_limits<uint64_t>::max())
@@ -60,8 +66,11 @@ void Worker::changed(ConnectionId id, Stage before, bool controlled, Actions act
             auto account = helper ? helper->unlocked_user() : std::nullopt;
             if (!events.attended_helper || (account && ask(request, context.now)))
                 prompt = Prompt{id, request.id, request.deadline, account.value_or("")};
-            else
+            else {
+                if (events.audit)
+                    events.audit->approval(id, "no one present");
                 actions = session.answer(Deny::Absent, context);
+            }
         }
     }
     bool joined = session.stage() == Stage::Active && before != Stage::Active;
@@ -100,6 +109,8 @@ void Worker::changed(ConnectionId id, Stage before, bool controlled, Actions act
     }
     bool removed = !actions.empty() && std::holds_alternative<AccessRemoved>(actions.front());
     controls(id, std::move(actions), response);
+    if (events.audit && controlled != session.controls())
+        events.audit->owner(session.controls() ? id : 0);
     refresh_clipboard();
     if (joined && endpoint_message)
         response.add_messages(*endpoint_message);
@@ -116,10 +127,21 @@ bool Worker::answer(ApprovalId token, std::variant<Allow, Deny> decision, Contex
     if (!prompt || prompt->id != token)
         return false;
     auto id = prompt->connection;
+    if (context.now >= prompt->deadline)
+        decision = Deny::Timeout;
     close_prompt();
     auto &session = connections.at(id).session;
     if (std::holds_alternative<Allow>(decision) && !may_join(id, context))
         decision = Deny::Busy;
+    if (events.audit) {
+        if (auto allow = std::get_if<Allow>(&decision))
+            events.audit->approval(id, allow->control ? "allowed" : "allowed view only");
+        else {
+            auto deny = std::get<Deny>(decision);
+            events.audit->approval(id, deny == Deny::Timeout ? "not answered" : deny == Deny::Busy ? "busy" :
+                                   deny == Deny::Absent ? "the user signed out" : "declined");
+        }
+    }
     ipc::Controls response;
     changed(id, Stage::Approval, false, session.answer(std::move(decision), context), context, response);
     *notice(id).mutable_control() = std::move(response);

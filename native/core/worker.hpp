@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "signin.hpp"
+#include "session_audit.hpp"
 #include "gamepad_host.hpp"
 #include "worker.pb.h"
 #include "worker_channel.hpp"
@@ -60,6 +61,7 @@ struct UserCommands {
     virtual bool enqueue(ipc::UserPacket) = 0;
 };
 struct ServiceEvents {
+    SessionAudit *audit = nullptr;
     pb::UserFilePolicy files;
     bool attended_helper = false;
     virtual void file_report(ConnectionId, const pb::FileTransferReport &) {}
@@ -95,6 +97,7 @@ struct ServiceEvents {
 // All operations and completions run on the service owner thread. A read
 // or write completes later with the original request header.
 struct DirectEndpoint {
+    std::string origin;
     virtual ~DirectEndpoint() = default;
     virtual void read(ipc::Header) = 0;
     virtual void write(ipc::Header, std::string) = 0;

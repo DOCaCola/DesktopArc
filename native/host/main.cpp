@@ -15,6 +15,7 @@
 #include "installation.hpp"
 #include "advertise.hpp"
 #include "auth.hpp"
+#include <sas.h>
 #include <iostream>
 #endif
 #include <atomic>
@@ -240,6 +241,20 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
     // including the orphan recovery path.
     Sessions sessions = preview ? Sessions{} : Sessions(config, logs.parent_path(), VirtualDriver::find);
     sessions.audit = audit;
+#ifndef ARC_PREVIEW
+    sessions.attention = [] {
+        auto library = LoadLibraryExW(L"sas.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (library) {
+            auto send = reinterpret_cast<decltype(&SendSAS)>(GetProcAddress(library, "SendSAS"));
+            if (send)
+                send(FALSE);
+            FreeLibrary(library);
+            if (send)
+                return;
+        }
+        log::write(log::Level::Error, "Windows secure attention is unavailable");
+    };
+#endif
     sessions.log_directory = logs;
     sessions.clipboard = config.clipboard(!preview);
     sessions.attended_helper = !preview && config.attended_approval;
