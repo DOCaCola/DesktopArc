@@ -99,7 +99,6 @@ void Sessions::topology_attached() {
 }
 void Sessions::topology_lost() {
     desktop.missing = Time::max();
-    desktop.saving_failure = false;
     // All outstanding replies die with their command queue. A running
     // desktop belongs to the service, independently of the console process.
     if (desktop.phase == Phase::Running || desktop.phase == Phase::Resizing) {
@@ -112,109 +111,132 @@ void Sessions::topology_lost() {
     }
     if (desktop.phase == Phase::Idle || desktop.phase == Phase::Refreshing)
         return;
-    if (desktop.owner && desktop.phase != Phase::Restoring) {
-        desktop.selection = primary();
-        desktop.error = "The console restarted during a display change.";
-        desktop.notice = "Returning to the primary monitor.";
-    }
+    if (desktop.phase != Phase::Restoring)
+        fallback("Returning to the primary monitor.", "The console restarted during a display change.");
     desktop.phase = Phase::Idle;
     desktop.recovering = true;
     desktop.expires = Time::max();
     desktop.cancel = desktop.keep = false;
     desktop.catalog.reset();
 }
-ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &request, SelectionOrigin origin) {
-    if (!commands && !request.fit_running_modes())
-        return resume(id);
-    if (desktop.stopping)
-        return error("The host is stopping.");
-    if (request.host_monitor_indexes_size() > max_displays || request.virtual_displays_size() > max_displays)
-        return error("Too many displays requested.", pb::ERROR_CODE_INVALID_MESSAGE);
-    if (origin == SelectionOrigin::Client && signed_in.front() != id) {
-        if (streaming == id)
+ServiceResponse Sessions::display_request(ConnectionId id, const pb::DisplayRequest &request) {
+    auto &viewer = viewers.at(id);
+    auto accept = [&]() -> ServiceResponse {
+        if (desktop.stopping)
+            return error("The host is stopping.");
+        if (request.host_monitor_indexes_size() > max_displays || request.virtual_displays_size() > max_displays)
+            return error("Too many displays requested.", pb::ERROR_CODE_INVALID_MESSAGE);
+        display::VirtualLayout layout;
+        if (request.mode() == pb::DISPLAY_MODE_HOST_DISPLAYS) {
+            if (request.virtual_displays_size() || request.fit_running_modes())
+                return error("Invalid host display request.", pb::ERROR_CODE_INVALID_MESSAGE);
+        } else {
+            discover();
+            if (!desktop.available())
+                return error("Virtual displays are unavailable.");
+            if (request.host_monitor_indexes_size() || !pb::VirtualDisplaySizing_IsValid(request.sizing()))
+                return error("Invalid virtual display request.", pb::ERROR_CODE_INVALID_MESSAGE);
+            std::vector<pb::ClientScreen> screens(viewer.hello.screens().begin(), viewer.hello.screens().end());
+            try {
+                layout = display::VirtualLayout::plan(request, screens);
+            } catch (const std::invalid_argument &reason) {
+                return error(reason.what(), pb::ERROR_CODE_INVALID_MESSAGE);
+            }
+            if (request.fit_running_modes()) {
+                if (signed_in.front() != id || !viewer.choice ||
+                    viewer.choice->request.mode() != pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY)
+                    return watching(viewer) ? resume(id) : ServiceResponse{};
+                viewer.pending_fit = std::move(layout);
+                return fit_pending();
+            }
+        }
+        viewer.choice = Choice{request, std::move(layout), next_revision++};
+        viewer.pending_fit.reset();
+        viewer.pending = signed_in.front() == id;
+        viewer.notice.clear();
+        if (desktop.owner == id)
+            desktop.error.clear();
+        if (!commands)
             return resume(id);
-        viewers.at(id).wanted = request;
-        return follow(id, true);
+        return reselect(id);
+    };
+    auto response = accept();
+    if (response.messages.size() == 1 && response.messages.front().has_error()) {
+        auto reason = response.messages.front().mutable_error();
+        if (reason->code() != pb::ERROR_CODE_AGENT_UNAVAILABLE && reason->displays().empty()) {
+            const int count = std::max({1, request.host_monitor_indexes_size(), request.virtual_displays_size()});
+            for (int i = 0; i < count; ++i)
+                reason->add_displays(i);
+            if (streaming == id && !viewer.failed) {
+                auto current = status(viewer);
+                if (!current.displays().empty())
+                    *response.messages.emplace_back().mutable_display_status() = std::move(current);
+            }
+        }
     }
-    const bool returning = origin == SelectionOrigin::Client && streaming && *streaming != id;
-    if (returning && (desktop.busy() || desktop.selection || desktop.waiting || desktop.missing != Time::max())) {
-        viewers.at(id).wanted = request;
-        return {};
-    }
-    const bool restoring = desktop.phase == Phase::Restoring || desktop.phase == Phase::Refreshing;
-    auto defer = [&] {
-        desktop.owner = id;
-        viewers.at(id).pending_fit.reset();
-        desktop.waiting = request;
-        desktop.selection.reset();
-        return ServiceResponse{};
+    return response;
+}
+
+ServiceResponse Sessions::select(ConnectionId id) {
+    auto &viewer = viewers.at(id);
+    const auto &request = viewer.choice->request;
+    const bool running = streaming && !viewers.at(*streaming).failed;
+    auto capture = [&](bool same) {
+        viewer.pending = false;
+        ServiceResponse response;
+        if (same && running && streaming != id) {
+            response = reclaim(id, request);
+        } else if (same && running && streaming == id) {
+            take_layout(id);
+            viewer.active = request;
+            auto layout = status(viewer);
+            for (auto &display : layout.displays())
+                response.input_displays.set(display.display());
+            response.stream_id = viewer.stream;
+            *response.messages.emplace_back().mutable_display_status() = std::move(layout);
+            fit_pending();
+        } else {
+            response = start(id, request);
+        }
+        if (!response.stream_id) {
+            if (desktop.phase == Phase::Running && !running)
+                restore_layout("The virtual display could not be streamed.");
+            else if (inventory.monitors().empty())
+                viewer.pending = true;
+        }
+        return response;
     };
     if (request.mode() == pb::DISPLAY_MODE_HOST_DISPLAYS) {
-        if (request.virtual_displays_size() || request.fit_running_modes())
-            return error("Invalid host display request.", pb::ERROR_CODE_INVALID_MESSAGE);
-        if (restoring)
-            return defer();
-        if (desktop.busy())
-            return error("A display change is in progress.");
-        viewers.at(id).pending_fit.reset();
-        if (desktop.phase == Phase::Idle) {
-            if (returning) {
-                auto &lead = viewers.at(*streaming);
-                auto &monitors = inventory.monitors();
-                size_t count = std::max(1, request.host_monitor_indexes_size());
-                bool same = !lead.failed && count == lead.screens.size();
-                for (auto &[slot, screen] : lead.screens) {
-                    auto monitor = std::ranges::find(monitors, screen.device, &pb::HostMonitor::device_name);
-                    if (monitor == monitors.end() || slot >= count ||
-                        (request.host_monitor_indexes_size() ? request.host_monitor_indexes(slot) != monitor->index()
-                                                             : !monitor->primary()))
-                        same = false;
-                }
-                if (same)
-                    return reclaim(id, request);
-            }
-            desktop.selection.reset();
-            desktop.owner.reset();
-            return start(id, request, origin);
-        }
-        desktop.owner = id;
-        desktop.selection = request;
-        restore_layout();
-        return {};
-    }
-    discover();
-    if (!desktop.available())
-        return error("Virtual displays are unavailable.");
-    if (request.host_monitor_indexes_size() || !pb::VirtualDisplaySizing_IsValid(request.sizing()))
-        return error("Invalid virtual display request.", pb::ERROR_CODE_INVALID_MESSAGE);
-    auto &viewer = viewers.at(id);
-    std::vector<pb::ClientScreen> screens(viewer.hello.screens().begin(), viewer.hello.screens().end());
-    display::VirtualLayout layout;
-    try {
-        layout = display::VirtualLayout::plan(request, screens);
-    } catch (const std::invalid_argument &reason) {
-        return error(reason.what(), pb::ERROR_CODE_INVALID_MESSAGE);
-    }
-    if (request.fit_running_modes()) {
-        // A fit refines the client's selection. It cannot replace a pending
-        // switch or be answered with an inventory without streamed displays.
-        if (!desktop.holds_layout() && !desktop.waiting) {
-            if (streaming == id && !viewer.failed && !desktop.busy())
-                return resume(id);
+        if (desktop.phase == Phase::Running) {
+            desktop.owner = id;
+            desktop.revision = viewer.choice->revision;
+            restore_layout();
             return {};
         }
-        viewer.pending_fit = std::move(layout);
-        return fit_pending();
+        bool same = false;
+        if (running) {
+            auto &lead = viewers.at(*streaming);
+            auto &monitors = inventory.monitors();
+            size_t count = std::max(1, request.host_monitor_indexes_size());
+            same = lead.active.mode() == request.mode() && count == lead.screens.size();
+            for (auto &[slot, screen] : lead.screens) {
+                auto monitor = std::ranges::find(monitors, screen.device, &pb::HostMonitor::device_name);
+                if (monitor == monitors.end() || slot >= count ||
+                    (request.host_monitor_indexes_size() ? request.host_monitor_indexes(slot) != monitor->index()
+                                                         : !monitor->primary()))
+                    same = false;
+            }
+        }
+        return capture(same);
     }
-    if (restoring)
-        return defer();
-    if (desktop.busy())
-        return error("A display change is in progress.");
-    if (returning && desktop.phase == Phase::Running && !viewers.at(*streaming).failed &&
+
+    std::vector<pb::ClientScreen> screens(viewer.hello.screens().begin(), viewer.hello.screens().end());
+    const auto &layout = viewer.choice->layout;
+    if (desktop.phase == Phase::Running && desktop.owner && !desktop.targets.empty() &&
         std::ranges::equal(layout.displays, desktop.layout.displays, [](auto &a, auto &b) {
             return a.SerializeAsString() == b.SerializeAsString();
         }))
-        return reclaim(id, request);
+        return capture(true);
     std::error_code ec;
     const bool save_needed = desktop.phase == Phase::Idle && !std::filesystem::exists(desktop.journal, ec);
     if (ec)
@@ -223,14 +245,12 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
     if (!reuse)
         desktop.catalog = display::VirtualCatalog::build(layout, screens);
     desktop.owner = id;
+    desktop.revision = viewer.choice->revision;
+    desktop.targets.clear();
     desktop.missing = desktop.expires = Time::max();
     desktop.confirm_physical = false;
-    viewer.pending_fit.reset();
-    desktop.selection.reset();
-    desktop.notice.clear();
     desktop.error.clear();
-    desktop.layout = std::move(layout);
-    desktop.request = request;
+    desktop.layout = layout;
     desktop.keep = desktop.keep_allowed && request.keep_after_disconnect();
     viewer.offered = true;
     if (save_needed) {
@@ -243,14 +263,15 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
     }
     return {};
 }
-
 void Sessions::stop_capture() {
     if (!streaming)
         return;
     pb::AgentCommand stop;
     stop.set_stop_stream(true);
     send(std::move(stop));
-    viewers.at(*streaming).failed = true;
+    auto &carrier = viewers.at(*streaming);
+    carrier.failed = true;
+    carrier.interrupted = false;
 }
 void Sessions::apply_layout(bool reuse) {
     desktop.phase = Phase::Applying;
@@ -260,7 +281,7 @@ void Sessions::apply_layout(bool reuse) {
             desktop.device->start(*desktop.catalog);
         pb::AgentCommand command;
         auto change = command.mutable_apply_topology();
-        change->set_mode(desktop.request.mode());
+        change->set_mode(pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY);
         change->set_vdd_instance_id(utf8(adapter()));
         change->set_restore_file(utf8(desktop.journal));
         for (auto &spec : desktop.layout.displays)
@@ -274,18 +295,29 @@ void Sessions::apply_layout(bool reuse) {
     restore_layout("The virtual adapter could not start.");
 }
 
+void Sessions::fallback(std::string notice, std::string error) {
+    if (!desktop.owner)
+        return;
+    auto &viewer = viewers.at(*desktop.owner);
+    // A reply from a superseded operation must not discard a newer choice.
+    if (viewer.pending && viewer.choice->revision != desktop.revision)
+        return;
+    viewer.choice = Choice{primary(), {}, next_revision++};
+    viewer.pending = true;
+    viewer.pending_fit.reset();
+    viewer.notice = std::move(notice);
+    desktop.error = std::move(error);
+}
+
 void Sessions::restore_layout(std::string notice) {
     desktop.missing = desktop.expires = Time::max();
     desktop.keep = false;
     desktop.resizing.reset();
-    if (desktop.owner)
-        viewers.at(*desktop.owner).pending_fit.reset();
+
     if (desktop.phase == Phase::Restoring || desktop.phase == Phase::Refreshing)
         return;
-    if (desktop.owner && !notice.empty()) {
-        desktop.selection = primary();
-        desktop.notice = std::move(notice);
-    }
+    if (!notice.empty())
+        fallback(std::move(notice));
     if (desktop.busy()) {
         // Commands are ordered. Wait for this reply before admitting a
         // restore reply, including failures without a transaction ID.
@@ -316,7 +348,7 @@ void Sessions::restored(bool success) {
     } else {
         log::write(log::Level::Warning, "Display recovery unconfirmed. Keeping the restore file.");
         if (desktop.owner)
-            desktop.notice = "Windows could not restore the saved layout. Using the available monitors.";
+            viewers.at(*desktop.owner).notice = "Windows could not restore the saved layout. Using the available monitors.";
     }
     desktop.phase = Phase::Idle;
     if (commands && (!desktop.stopping || desktop.confirm_physical)) {
@@ -344,18 +376,12 @@ void Sessions::topology_event(const pb::AgentEvent &event) {
     if (previous != Phase::Saving && previous != Phase::Applying && previous != Phase::Resizing)
         return;
     const bool cancel = std::exchange(desktop.cancel, false);
-    const bool restart = std::exchange(desktop.saving_failure, false);
     if (previous == Phase::Saving && !event.topology_saved()) {
         desktop.phase = Phase::Idle;
         desktop.catalog.reset();
-        desktop.selection.reset();
         desktop.keep = false;
         desktop.expires = Time::max();
-        if (desktop.owner) {
-            desktop.error = "Windows could not save the physical desktop.";
-            if (restart && streaming == desktop.owner)
-                desktop.selection = viewers.at(*streaming).request;
-        }
+        fallback("Returning to the primary monitor.", "Windows could not save the physical desktop.");
         return;
     }
     desktop.phase = Phase::Running;
@@ -382,11 +408,10 @@ void Sessions::topology_event(const pb::AgentEvent &event) {
     }
     if (desktop.owner) {
         if (inventory.encoders().empty()) {
-            desktop.error = "No encoder is available on the virtual desktop.";
-            restore_layout("The virtual desktop has no available encoder.");
+            fallback("Returning to the primary monitor.", "No encoder is available on the virtual desktop.");
+            restore_layout();
             return;
         }
-        desktop.selection = desktop.request;
         desktop.targets.clear();
         for (auto &target : result.targets()) {
             auto found = std::ranges::find(inventory.monitors(), target.device_name(), &pb::HostMonitor::device_name);
@@ -401,10 +426,10 @@ void Sessions::topology_event(const pb::AgentEvent &event) {
 
 ServiceResponse Sessions::fit_pending() {
     if (!commands || desktop.phase != Phase::Running || !desktop.owner || desktop.owner != streaming ||
-        desktop.selection || desktop.waiting || desktop.missing != Time::max() || !desktop.catalog)
+        desktop.missing != Time::max() || !desktop.catalog)
         return {};
     auto &viewer = viewers.at(*streaming);
-    if (!viewer.pending_fit || viewer.failed || viewer.interrupted)
+    if (viewer.pending || !viewer.pending_fit || viewer.failed || viewer.interrupted)
         return {};
     auto current = status(viewer);
     if (current.displays().empty() || size_t(current.displays_size()) != desktop.layout.displays.size())
@@ -426,7 +451,7 @@ ServiceResponse Sessions::fit_pending() {
     return {{std::move(reply)}, {}};
 }
 void Sessions::update_modes() {
-    if (!desktop.owner || desktop.owner != streaming || desktop.selection)
+    if (!desktop.owner || desktop.owner != streaming || viewers.at(*streaming).failed)
         return;
     auto &viewer = viewers.at(*desktop.owner);
     for (auto &[number, screen] : viewer.screens) {
@@ -448,7 +473,7 @@ void Sessions::check_outputs() {
     const auto &monitors = inventory.monitors();
     bool present = std::ranges::count_if(monitors, &pb::HostMonitor::is_virtual) >=
                    int(desktop.layout.displays.size());
-    if (present && desktop.owner && desktop.owner == streaming && !desktop.selection) {
+    if (present && desktop.owner && desktop.owner == streaming && !viewers.at(*streaming).failed) {
         for (auto &[slot, screen] : viewers.at(*streaming).screens) {
             auto match = std::ranges::find(monitors, screen.device, &pb::HostMonitor::device_name);
             if (match == monitors.end() || !match->is_virtual()) {

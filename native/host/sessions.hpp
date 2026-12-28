@@ -14,12 +14,20 @@ class Sessions final : public ServiceEvents {
         bool paused = false;
         std::optional<Time> statistics_at;
     };
+    struct Choice {
+        pb::DisplayRequest request;
+        display::VirtualLayout layout;
+        uint64_t revision;
+    };
     struct Viewer {
         pb::Hello hello;
         pb::StreamSettings settings;
         std::optional<display::VirtualLayout> pending_fit;
-        pb::DisplayRequest request;
-        std::optional<pb::DisplayRequest> wanted;
+        // Only explicit requests and an announced fallback change choice.
+        // active describes the tracks received, including another viewer's layout.
+        std::optional<Choice> choice;
+        pb::DisplayRequest active;
+        bool pending = false;
         uint64_t stream = 0;
         Time signed_in_at{};
         std::map<uint32_t, Screen> screens;
@@ -47,9 +55,8 @@ class Sessions final : public ServiceEvents {
         Phase phase = Phase::Idle;
         bool keep_allowed = false, keep = false, stopping = false, cancel = false;
         bool attached = false, recovering = false, confirm_physical = false;
-        std::optional<pb::DisplayRequest> waiting;
+        uint64_t revision = 0;
         Time expires = Time::max(), missing = Time::max();
-        bool saving_failure = false;
         bool holds_layout() const {
             return phase == Phase::Saving || phase == Phase::Applying ||
                    phase == Phase::Running || phase == Phase::Resizing;
@@ -58,10 +65,8 @@ class Sessions final : public ServiceEvents {
         std::optional<display::VirtualCatalog> catalog;
         display::VirtualLayout layout;
         std::optional<pb::VirtualDisplaySpec> resizing;
-        pb::DisplayRequest request;
         std::vector<std::string> targets;
-        std::optional<pb::DisplayRequest> selection;
-        std::string notice, error;
+        std::string error;
         bool busy() const { return phase != Phase::Idle && phase != Phase::Running; }
     } desktop;
     void discover();
@@ -77,25 +82,24 @@ class Sessions final : public ServiceEvents {
     ServiceResponse fit_pending();
     void update_modes();
     void check_outputs();
-    enum class SelectionOrigin { Client, Recovery, Reselect, Layout, Reclaim };
-    ServiceResponse display_request(ConnectionId, const pb::DisplayRequest &, SelectionOrigin);
-    ServiceResponse select(ConnectionId, const pb::DisplayRequest &, SelectionOrigin = SelectionOrigin::Client);
+    enum class SelectionOrigin { Client, Recovery, Reselect };
+    enum class Step { Wait, Offer, Select, Follow, Recover, Show };
+    Step reconcile(ConnectionId) const;
+    void schedule();
+    void fallback(std::string notice, std::string error = {});
+    ServiceResponse display_request(ConnectionId, const pb::DisplayRequest &);
+    ServiceResponse select(ConnectionId);
+    uint64_t next_revision = 1;
     std::map<ConnectionId, Viewer> viewers;
     // The earliest sign-in chooses new layouts. A later viewer may
     // still carry the stream or need to finish an accepted layout.
     std::vector<ConnectionId> signed_in;
     std::optional<ConnectionId> streaming;
-    bool follower(ConnectionId id) const {
-        return signed_in.front() != id && streaming != id && desktop.owner != id;
-    }
     struct Sample { Time at; uint64_t bytes; };
     std::map<uint32_t, Sample> samples;
     ServiceResponse follow(ConnectionId, bool negotiate);
     void take_layout(ConnectionId);
     ServiceResponse reclaim(ConnectionId, const pb::DisplayRequest &);
-    ServiceResponse finish_selection(ConnectionId);
-    void advance_selection();
-    void update_followers(ConnectionId);
     bool watching(const Viewer &) const;
     void quality(const Viewer &);
     uint64_t next_stream = 1;

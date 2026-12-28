@@ -1,139 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-#include "sessions.hpp"
-#include "temp.hpp"
-#include <fstream>
-#include <iostream>
+#include "virtual_fixture.hpp"
 
-using namespace arc::host;
-using namespace std::chrono_literals;
-void check(bool ok, const char *why) {
-    if (!ok)
-        throw std::runtime_error(why);
-}
-struct Commands final : AgentCommands {
-    std::vector<pb::AgentCommand> sent;
-    bool enqueue(pb::AgentCommand command) noexcept override {
-        sent.push_back(std::move(command));
-        return true;
-    }
-    const auto &last() const { return sent.at(sent.size() - 1); }
-    int starts() const { return int(std::ranges::count_if(sent, &pb::AgentCommand::has_start_stream)); }
-};
-struct Device final : VirtualDevice {
-    std::filesystem::path journal;
-    std::wstring name = L"test";
-    int starts = 0, stops = 0;
-    bool fail = false, enabled = false;
-    bool disabled() const override { return !enabled; }
-    explicit Device(std::filesystem::path file) : journal(std::move(file)) {}
-    const std::wstring &instance_id() const override { return name; }
-    void start(const arc::display::VirtualCatalog &) override {
-        check(exists(journal), "driver before save");
-        ++starts;
-        enabled = true;
-        if (fail)
-            throw std::runtime_error("driver failure");
-    }
-    void stop() override { ++stops; enabled = false; }
-};
-pb::ControlMessage request(unsigned width = 1920, bool fit = false) {
-    pb::ControlMessage message;
-    auto change = message.mutable_display_request();
-    change->set_mode(pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY);
-    change->set_sizing(pb::VIRTUAL_DISPLAY_SIZING_FIXED);
-    change->set_fit_running_modes(fit);
-    auto screen = change->add_virtual_displays();
-    screen->set_width_px(width);
-    screen->set_height_px(width * 9 / 16);
-    screen->set_refresh_mhz(60000);
-    for (auto size : {1280u, 1600u}) {
-        auto anticipated = change->add_anticipated_sizes();
-        *anticipated = *screen;
-        anticipated->set_width_px(size);
-        anticipated->set_height_px(size * 9 / 16);
-    }
-    return message;
-}
-struct Fixture {
-    arc::test::Temp temp;
-    std::filesystem::path journal = temp.root / "display-restore.json";
-    std::shared_ptr<Device> device = std::make_shared<Device>(journal);
-    Sessions sessions;
-    std::shared_ptr<Commands> agent = std::make_shared<Commands>();
-    pb::AgentReady ready;
-    SignedIn viewer{};
-    explicit Fixture(bool allow = true, bool leftover = false, bool orphan = false)
-        : sessions([&] { HostConfig config; config.keep_virtual_displays = allow; return config; }(),
-                   temp.root, [this] { return device; }) {
-        auto codec = viewer.client_hello.add_codecs();
-        codec->set_codec(pb::CODEC_H264);
-        codec->set_chroma(pb::CHROMA_FORMAT_420);
-        codec->set_bit_depth(8);
-        device->enabled = orphan;
-        if (leftover)
-            std::ofstream(journal) << "original";
-        sessions.console_changed(agent, ready);
-        sessions.action(1, viewer);
-    }
-    void monitor(unsigned width, bool virt) {
-        ready.Clear();
-        *ready.add_encoders() = viewer.client_hello.codecs(0);
-        auto display = ready.add_monitors();
-        display->set_device_name(virt ? "virtual" : "physical");
-        display->set_is_virtual(virt);
-        display->set_primary(true);
-        display->set_width_px(width);
-        display->set_height_px(width * 9 / 16);
-        display->set_refresh_mhz(60000);
-        sessions.console_changed(agent, ready);
-    }
-    void begin(bool keep = false) {
-        pb::ControlMessage settings;
-        settings.mutable_stream_settings();
-        auto reply = sessions.dispatch(1, settings);
-        auto &offer = reply.messages.at(0).display_offer();
-        check(offer.modes_size() == 1 && offer.modes(0) == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY, "headless offer");
-        auto message = request();
-        message.mutable_display_request()->set_keep_after_disconnect(keep);
-        check(sessions.dispatch(1, message).messages.empty(), "save requested");
-        check(agent->last().has_save_topology() && device->starts == 0, "save comes first");
-    }
-    void saved() {
-        std::ofstream(journal) << "original";
-        pb::AgentEvent done;
-        done.set_topology_saved(true);
-        sessions.topology_event(done);
-    }
-    void applied(unsigned width) {
-        monitor(width, true);
-        pb::AgentEvent result;
-        auto applied = result.mutable_topology_applied();
-        *applied->mutable_monitors() = ready.monitors();
-        auto target = applied->add_targets();
-        target->set_device_name("virtual");
-        target->set_width_px(width);
-        target->set_height_px(width * 9 / 16);
-        sessions.topology_event(result);
-    }
-    void running(bool keep = false) {
-        begin(keep);
-        saved();
-        check(agent->last().has_apply_topology() && device->starts == 1, "apply after driver");
-        applied(1920);
-        auto selection = sessions.resume(1).reselect;
-        check(selection && selection->host_monitor_indexes().empty() &&
-              selection->mode() == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY,
-              "keep resolved monitor indexes out of the virtual request");
-        auto start = sessions.reselect(1);
-        check(start.media && start.stream_id && agent->starts() == 1, "start virtual stream");
-    }
-    void restored(bool ok = true) {
-        pb::AgentEvent event;
-        event.set_topology_restored(ok);
-        sessions.topology_event(event);
-        check(exists(journal) != ok && device->stops, "restore journal lifetime");
-    }
-};
+using namespace virtual_test;
 
 void ownership() {
     for (bool allowed : {false, true}) {
@@ -475,6 +343,22 @@ void faults() {
     check(saving.sessions.resume(1).reselect && saving.sessions.reselect(1).stream_id,
           "failed save restarts failed physical stream");
 
+    for (bool restart : {false, true}) {
+        Fixture f;
+        f.begin();
+        check(f.sessions.dispatch(1, host).messages.empty(), "accept new choice during save");
+        if (restart) {
+            f.sessions.console_changed({}, {});
+            f.agent = std::make_shared<Commands>();
+        } else {
+            f.sessions.topology_event(refused);
+        }
+        f.monitor(1600, false);
+        auto reply = f.sessions.resume(1);
+        check(reply.messages.empty() && reply.reselect && f.sessions.reselect(1).stream_id,
+              "failure of superseded save must not end the session before the first picture");
+    }
+
     for (bool replace : {true, false}) {
         Fixture f;
         f.running();
@@ -618,9 +502,15 @@ void shared_layout() {
     check(f.agent->starts() == 1 && !f.device->stops &&
           !std::ranges::any_of(f.agent->sent, &pb::AgentCommand::has_stop_stream),
           "keep capture and adapter on lead departure");
-    host.dispatch(2, request(1280, true));
-    check(f.agent->last().has_resize_virtual_displays(), "successor owns virtual layout");
+    check(host.layout_updates.contains(2), "wake successor for its stored choice");
+    host.reselect(2);
+    check(f.agent->last().apply_topology().virtual_displays(0).width_px() == 1280,
+          "a follower's fit never replaces its explicit choice");
     f.applied(1280);
+    check(host.reselect(2).stream_id, "successor streams its choice");
+    host.dispatch(2, request(1600, true));
+    check(f.agent->last().has_resize_virtual_displays(), "successor owns virtual layout");
+    f.applied(1600);
     host.release(2);
     check(f.agent->last().has_restore_topology(), "last viewer restores the desktop");
     f.restored();
@@ -770,13 +660,8 @@ void pending_primary(Primary outcome) {
         check(next.reselect->mode() == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY,
               "an inherited primary must not replace the lead's queued virtual selection");
     } else {
-        check(!host.resume(2).reselect && host.resume(3).reselect, "finish the pending primary first");
-        auto result = host.reselect(3);
-        if (outcome == Primary::Missing)
-            check(!result.stream_id && result.messages.at(0).has_error(), "primary unavailable");
-        else
-            check(result.stream_id, "resume the available primary");
-        check(host.layout_updates.contains(2), "wake the queued lead on either primary result");
+        check(host.resume(2).reselect && !host.resume(3).reselect, "lead supersedes pending primary");
+        check(!host.reselect(3).stream_id, "stale wake cannot start an obsolete fallback");
     }
     auto before = f.agent->starts();
     host.reselect(2);
@@ -852,12 +737,15 @@ void restore_while_choosing(bool shortcut, bool early_request) {
     f.monitor(1920, false);
     pb::ControlMessage physical;
     physical.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+    ServiceResponse lead, restored;
     if (early_request) {
-        check(!host.dispatch(2, physical).stream_id, "wait for the pending primary selection");
-        check(!host.resume(2).reselect, "do not retry until the stream is ready");
+        lead = host.dispatch(2, physical);
+        check(lead.media && host.layout_updates.contains(3), "lead starts directly after restore");
+        restored = host.reselect(3);
+    } else {
+        check(host.resume(3).reselect.has_value(), "current viewer must complete the restoration");
+        restored = host.reselect(3);
     }
-    check(host.resume(3).reselect.has_value(), "current viewer must complete the restoration");
-    auto restored = host.reselect(3);
     check(restored.stream_id && !restored.media && f.agent->starts() == 2 &&
           restored.messages.at(0).display_status().mode() == pb::DISPLAY_MODE_HOST_DISPLAYS,
           "current viewer resumes on the physical monitor");
@@ -865,11 +753,10 @@ void restore_while_choosing(bool shortcut, bool early_request) {
                                       &pb::AgentCommand::has_start_stream);
     auto &encoder = start->start_stream().encoder();
     check(encoder.frame_rate_limit() == 30, "recovery uses the lead's frame rate");
-    check(encoder.bitrate_kbps() == 1300, "include the recovering viewer's bandwidth");
+    check(encoder.bitrate_kbps() == (early_request ? 8000 : 1300), "budget only starting viewers");
     check(!host.resume(3).reselect, "consume the pending selection once");
-    if (early_request)
-        check(host.layout_updates.contains(2), "wake the waiting lead after restore");
-    auto lead = early_request ? host.reselect(2) : host.dispatch(2, physical);
+    if (!early_request)
+        lead = host.dispatch(2, physical);
     check(lead.media && lead.stream_id == restored.stream_id && f.agent->starts() == 2,
           "earlier sign-in reclaims the physical stream");
     host.dispatch(2, request());
@@ -894,10 +781,10 @@ void resume_during_restore() {
     check(!host.dispatch(2, physical).stream_id, "lead returns during restoration");
     f.restored();
     f.monitor(1920, false);
-    check(host.resume(1).reselect && !host.resume(2).reselect, "only the accepted request is ready");
-    auto restored = host.reselect(1);
-    check(restored.stream_id && host.layout_updates.contains(2), "finish deferred selection after lead change");
-    check(host.reselect(2).stream_id == restored.stream_id, "returning lead takes restored stream");
+    check(host.resume(2).reselect && !host.resume(1).reselect, "returning lead directs recovery");
+    auto restored = host.reselect(2);
+    check(restored.stream_id && host.layout_updates.contains(1), "wake the previous owner after lead change");
+    check(host.reselect(1).stream_id == restored.stream_id, "previous owner follows restored stream");
 }
 
 void resume_lead(bool virt, bool within_window) {

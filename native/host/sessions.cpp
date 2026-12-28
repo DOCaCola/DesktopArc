@@ -94,133 +94,105 @@ ServiceResponse Sessions::offer() {
     *offer->mutable_monitors() = inventory.monitors();
     return {{std::move(reply)}, {}};
 }
+// The service owns the choices. A worker notification is only a wakeup:
+// when it comes back it may describe an already superseded topology.
+Sessions::Step Sessions::reconcile(ConnectionId id) const {
+    const auto &viewer = viewers.at(id);
+    if (!commands || desktop.stopping || desktop.busy())
+        return Step::Wait;
+    if (!viewer.choice)
+        return viewer.offered ? Step::Offer : Step::Wait;
+
+    auto lead = signed_in.front();
+    auto owner = viewers.at(lead).choice ? lead : streaming.value_or(desktop.owner.value_or(lead));
+    if (owner == id && viewer.pending)
+        return Step::Select;
+    if (desktop.missing != Time::max())
+        return Step::Wait;
+    if (streaming == id) {
+        if (viewer.interrupted)
+            return Step::Recover;
+        if (!viewer.failed)
+            return Step::Show;
+    } else if (streaming && !viewers.at(*streaming).failed) {
+        return Step::Follow;
+    }
+    return owner == id && viewer.offered && !viewer.pending && (viewer.failed || !viewer.stream)
+        ? Step::Offer : Step::Wait;
+}
+
+void Sessions::schedule() {
+    for (auto &[id, viewer] : viewers) {
+        auto step = reconcile(id);
+        if (step == Step::Select || step == Step::Recover ||
+            (step == Step::Follow && viewer.stream != viewers.at(*streaming).stream))
+            layout_updates.insert(id);
+    }
+}
+
 ServiceResponse Sessions::resume(ConnectionId id) {
     if (!commands)
         return offline();
     auto &viewer = viewers.at(id);
-    if (follower(id) && viewer.wanted)
-        return follow(id, false);
+    auto step = reconcile(id);
+    ServiceResponse response;
     if (desktop.owner == id && !desktop.error.empty()) {
-        auto response = unavailable(std::exchange(desktop.error, {}));
-        if (!desktop.busy() && desktop.selection)
-            response.reselect = desktop.selection;
-        if (desktop.phase == Phase::Idle && !desktop.selection && !desktop.waiting)
-            desktop.owner.reset();
+        response = unavailable(std::exchange(desktop.error, {}));
+        if (step == Step::Select)
+            response.reselect = viewer.choice->request;
         return response;
     }
-    if (desktop.busy() || desktop.stopping || desktop.missing != Time::max())
-        return {};
-    if (desktop.selection || desktop.waiting) {
-        // Only the owner completes the pending change. The lead may be waiting for it.
-        if (desktop.owner != id)
-            return {};
-        ServiceResponse response;
-        response.reselect = desktop.waiting ? desktop.waiting : desktop.selection;
-        return response;
+    switch (step) {
+    case Step::Select:
+        response.reselect = viewer.choice->request;
+        break;
+    case Step::Follow:
+        return follow(id, false);
+    case Step::Recover:
+        response = start(id, viewer.active, SelectionOrigin::Recovery);
+        if (desktop.owner == id && desktop.phase == Phase::Running && !response.stream_id && !response.reselect)
+            restore_layout("The virtual displays could not be resumed.");
+        break;
+    case Step::Show: {
+        auto layout = status(viewer);
+        if (!layout.displays().empty())
+            *response.messages.emplace_back().mutable_display_status() = std::move(layout);
+        break;
     }
-    if (viewer.wanted && signed_in.front() == id && streaming != id) {
-        ServiceResponse response;
-        response.reselect = viewer.wanted;
-        return response;
-    }
-    if (streaming == id) {
-        if (viewer.interrupted) {
-            auto result = start(id, viewer.request, SelectionOrigin::Recovery);
-            if (desktop.owner == id && desktop.phase == Phase::Running && !result.stream_id && !result.reselect)
-                restore_layout("The virtual displays could not be resumed.");
-            return result;
-        }
-        if (!viewer.failed) {
-            pb::ControlMessage update;
-            auto layout = status(viewer);
-            if (layout.displays().empty())
-                return {}; // Await the capture thread's removal timeout.
-            *update.mutable_display_status() = std::move(layout);
-            return {{std::move(update)}, {}};
-        }
-    }
-    if (viewer.offered)
+    case Step::Offer:
         return offer();
-    return {};
-}
-
-ServiceResponse Sessions::reselect(ConnectionId id) {
-    auto &viewer = viewers.at(id);
-    if (desktop.busy() || desktop.stopping || desktop.missing != Time::max())
-        return {};
-    layout_updates.erase(id);
-    if (follower(id))
-        return follow(id, true);
-    if (desktop.owner == id && (desktop.waiting || desktop.selection)) {
-        auto result = finish_selection(id);
-        advance_selection();
-        return result;
+    case Step::Wait:
+        break;
     }
-    if (viewer.wanted && streaming != id) {
-        auto request = std::exchange(viewer.wanted, {});
-        return select(id, *request);
-    }
-    if (streaming != id || !viewer.interrupted)
-        return {};
-    return start(id, viewer.request, SelectionOrigin::Reselect);
-}
-
-ServiceResponse Sessions::finish_selection(ConnectionId id) {
-    auto &viewer = viewers.at(id);
-    if (desktop.waiting) {
-        auto request = std::exchange(desktop.waiting, {});
-        desktop.selection.reset();
-        // This selection was accepted before any fit queued during restore.
-        auto fit = std::exchange(viewer.pending_fit, {});
-        auto result = display_request(id, *request, SelectionOrigin::Layout);
-        if (desktop.holds_layout())
-            viewer.pending_fit = std::move(fit);
-        return result;
-    }
-    viewer.wanted.reset();
-    auto request = std::move(*desktop.selection);
-    desktop.selection.reset();
-    viewer.notice = std::exchange(desktop.notice, {});
-    auto response = start(id, std::move(request), SelectionOrigin::Layout);
-    if (desktop.phase == Phase::Idle)
-        desktop.owner.reset();
-    else if (!response.stream_id)
-        restore_layout("The virtual display could not be streamed.");
     return response;
 }
 
-// A pending selection may finish with a picture, an error, or the loss
-// of its owner. Only inherit it if the successor has no request of its own.
-void Sessions::advance_selection() {
-    const bool transfer = desktop.owner && !viewers.contains(*desktop.owner);
-    if (transfer) {
-        desktop.owner = streaming;
-        if (!desktop.owner && !signed_in.empty())
-            desktop.owner = signed_in.front();
-        if (!desktop.owner || viewers.at(*desktop.owner).wanted) {
-            desktop.selection.reset();
-            desktop.waiting.reset();
-            desktop.error.clear();
-            desktop.notice.clear();
-            // The old topology command can still reply. A deferred request
-            // takes precedence over the selection produced by that reply.
-            if (desktop.owner)
-                desktop.waiting = std::exchange(viewers.at(*desktop.owner).wanted, {});
-        }
+ServiceResponse Sessions::reselect(ConnectionId id) {
+    layout_updates.erase(id);
+    auto &viewer = viewers.at(id);
+    switch (reconcile(id)) {
+    case Step::Select:
+        return select(id);
+    case Step::Follow:
+        return follow(id, true);
+    case Step::Recover:
+        return start(id, viewer.active, SelectionOrigin::Reselect);
+    case Step::Show: {
+        // Worker suspended delivery when it sent the wakeup. A handoff
+        // can make that wakeup obsolete while the tracks are still live.
+        ServiceResponse response;
+        response.stream_id = viewer.stream;
+        for (auto &[slot, screen] : viewer.screens)
+            response.input_displays.set(slot);
+        return response;
     }
-    if (signed_in.empty() || desktop.busy() || desktop.stopping || desktop.missing != Time::max())
-        return;
-    if (desktop.selection || desktop.waiting) {
-        if (transfer)
-            layout_updates.insert(*desktop.owner);
-    } else if (viewers.at(signed_in.front()).wanted) {
-        layout_updates.insert(signed_in.front());
+    default:
+        return {};
     }
 }
-
 pb::DisplayStatus Sessions::status(Viewer &viewer) const {
     pb::DisplayStatus layout;
-    layout.set_mode(viewer.request.mode());
+    layout.set_mode(viewer.active.mode());
     *layout.mutable_monitors() = inventory.monitors();
     for (const auto &[number, screen] : viewer.screens) {
         const auto &monitors = inventory.monitors();
@@ -287,43 +259,32 @@ bool Sessions::watching(const Viewer &viewer) const {
 }
 
 void Sessions::take_layout(ConnectionId id) {
-    if (streaming && *streaming != id) {
-        auto &previous = viewers.at(*streaming);
-        previous.wanted = previous.request;
-    }
     streaming = id;
-    viewers.at(id).wanted.reset();
-    if (desktop.owner)
+    auto &viewer = viewers.at(id);
+    viewer.pending = false;
+    if (desktop.phase == Phase::Running) {
         desktop.owner = id;
+        desktop.revision = viewer.choice->revision;
+        desktop.keep = desktop.keep_allowed && viewer.choice->request.keep_after_disconnect();
+    } else if (desktop.phase == Phase::Idle) {
+        desktop.owner.reset();
+    }
 }
 
 ServiceResponse Sessions::reclaim(ConnectionId id, const pb::DisplayRequest &request) {
     auto &viewer = viewers.at(id);
-    viewer.wanted = request;
     auto response = follow(id, true);
-    if (response.stream_id) {
-        if (streaming != id) {
-            take_layout(id);
-            quality(viewer);
-        }
-        viewer.request = request;
-        if (desktop.owner == id) {
-            desktop.request = request;
-            desktop.keep = desktop.keep_allowed && request.keep_after_disconnect();
-        }
+    if (response.stream_id && streaming != id) {
+        take_layout(id);
+        quality(viewer);
+        viewer.active = request;
+        schedule();
     }
     return response;
 }
-void Sessions::update_followers(ConnectionId lead) {
-    for (auto &[id, viewer] : viewers)
-        if (id != lead && viewer.wanted)
-            layout_updates.insert(id);
-}
-
 ServiceResponse Sessions::follow(ConnectionId id, bool negotiate) {
     auto &viewer = viewers.at(id);
-    if (!viewer.wanted || !commands || !streaming || desktop.busy() || desktop.selection ||
-        desktop.waiting || desktop.missing != Time::max())
+    if (!viewer.choice || !commands || !streaming || desktop.busy() || desktop.missing != Time::max())
         return {};
     auto &lead = viewers.at(*streaming);
     if (lead.failed || lead.interrupted || lead.screens.empty())
@@ -331,7 +292,7 @@ ServiceResponse Sessions::follow(ConnectionId id, bool negotiate) {
     bool changed = viewer.stream != lead.stream;
     if (changed && !negotiate) {
         ServiceResponse response;
-        response.reselect = *viewer.wanted;
+        response.reselect = viewer.choice->request;
         return response;
     }
 
@@ -347,7 +308,7 @@ ServiceResponse Sessions::follow(ConnectionId id, bool negotiate) {
         encoding.set_bit_depth(track.bit_depth());
         if (!display::choose(std::span(&encoding, 1), decoders, {}, track.width_px(), track.height_px())) {
             if (signed_in.front() == id)
-                return start(id, *viewer.wanted, SelectionOrigin::Reclaim);
+                return start(id, viewer.choice->request, SelectionOrigin::Client);
             viewer.failed = true;
             return unavailable("This client cannot decode the shared desktop at its current resolution.",
                                pb::ERROR_CODE_ENCODER_FAILED);
@@ -368,7 +329,7 @@ ServiceResponse Sessions::follow(ConnectionId id, bool negotiate) {
         else
             offer = true;
     }
-    viewer.request = lead.request;
+    viewer.active = lead.active;
     viewer.screens = std::move(screens);
     auto layout = status(viewer);
     if (layout.displays().empty())
@@ -376,7 +337,7 @@ ServiceResponse Sessions::follow(ConnectionId id, bool negotiate) {
     ServiceResponse response;
     if (offer) {
         if (!negotiate) {
-            response.reselect = *viewer.wanted;
+            response.reselect = viewer.choice->request;
             return response;
         }
         viewer.negotiated.clear();
@@ -385,6 +346,7 @@ ServiceResponse Sessions::follow(ConnectionId id, bool negotiate) {
         response.media = media.attach(active, true);
         response.feedback = [this, id](const auto &report) { feedback(viewers.at(id), report); };
     }
+    viewer.pending = false;
     viewer.stream = lead.stream;
     viewer.interrupted = viewer.failed = false;
     response.input_displays = active;
@@ -430,11 +392,11 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
         }
         return unchanged(std::move(result));
     };
-    if (streaming && !existing && signed_in.front() != id && origin != SelectionOrigin::Layout)
+    if (streaming && !existing && signed_in.front() != id)
         return refused("Only the lead can change the running displays.");
     const bool managed = request.mode() == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY &&
                          desktop.phase == Phase::Running &&
-                         (desktop.owner == id || origin == SelectionOrigin::Reclaim);
+                         (desktop.owner == id || signed_in.front() == id);
     if (!managed && (request.mode() != pb::DISPLAY_MODE_HOST_DISPLAYS || request.virtual_displays_size()))
         return refused("choose host monitors");
     if (count > max_displays)
@@ -575,10 +537,7 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
     take_layout(id);
     viewer.stream = stream_id;
     samples.clear();
-    update_followers(id);
-    if (origin == SelectionOrigin::Client)
-        viewer.notice.clear();
-    viewer.request = std::move(request);
+    viewer.active = std::move(request);
     viewer.screens = std::move(screens);
     viewer.failed = false;
     viewer.interrupted = false;
@@ -597,6 +556,7 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
     *response.messages.emplace_back().mutable_display_status() = status(viewer);
     if (managed)
         fit_pending();
+    schedule();
     log::write(log::Level::Info, std::string(response.media ? "media offer for connection " : "resuming connection ") +
                std::to_string(id) + " stream " + std::to_string(stream_id));
     return response;
@@ -675,26 +635,6 @@ void Sessions::quality(const Viewer &viewer) {
     send(std::move(quality));
     send(std::move(limit));
 }
-ServiceResponse Sessions::display_request(ConnectionId id, const pb::DisplayRequest &request, SelectionOrigin origin) {
-    auto &viewer = viewers.at(id);
-    auto response = select(id, request, origin);
-    // Preflight can fail before start() chooses any monitors. Scope
-    // these refusals to the requested slots just like encoder failures.
-    if (response.messages.size() == 1 && response.messages.front().has_error()) {
-        auto reason = response.messages.front().mutable_error();
-        if (reason->code() != pb::ERROR_CODE_AGENT_UNAVAILABLE && reason->displays().empty()) {
-            const int count = std::max({1, request.host_monitor_indexes_size(), request.virtual_displays_size()});
-            for (int i = 0; i < count; ++i)
-                reason->add_displays(i);
-            if (streaming == id && !viewer.failed) {
-                auto current = status(viewer);
-                if (!current.displays().empty())
-                    *response.messages.emplace_back().mutable_display_status() = std::move(current);
-            }
-        }
-    }
-    return response;
-}
 ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) {
     auto &viewer = viewers.at(id);
     if (message.has_secure_attention()) {
@@ -715,7 +655,7 @@ ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) 
                 quality(viewer);
         }
     } else if (message.has_display_request()) {
-        return display_request(id, message.display_request(), SelectionOrigin::Client);
+        return display_request(id, message.display_request());
     } else if (message.has_video_pause() && viewer.stream) {
         if (auto it = viewer.screens.find(message.video_pause().display()); it != viewer.screens.end()) {
             it->second.paused = message.video_pause().paused();
@@ -805,7 +745,6 @@ ServiceResponse Sessions::stream_failed(ConnectionId id, const pb::AgentError &e
     }
     if (desktop.phase == Phase::Saving) {
         // The old physical stream is still the active selection until save succeeds.
-        desktop.saving_failure = true;
         viewers.at(id).failed = true;
         return {};
     }
@@ -896,13 +835,16 @@ void Sessions::ending(ConnectionId id, bool lost, Time now) {
         auto next = signed_in.front();
         if (was_streaming) {
             auto active = std::ranges::find_if(signed_in, [&](auto other) { return watching(viewers.at(other)); });
-            if (active != signed_in.end()) {
+            if (active != signed_in.end())
                 streaming = *active;
-                viewers.at(*active).wanted.reset();
-            }
         }
-        if (was_lead && streaming == next)
-            quality(viewers.at(next));
+        if (was_lead) {
+            auto &lead = viewers.at(next);
+            lead.pending = lead.choice && (!watching(lead) ||
+                lead.choice->request.SerializeAsString() != lead.active.SerializeAsString());
+            if (streaming == next)
+                quality(lead);
+        }
     }
     if (streaming == id) {
         streaming.reset();
@@ -916,8 +858,19 @@ void Sessions::ending(ConnectionId id, bool lost, Time now) {
     }
     bool subscribed = viewers.at(id).stream != 0;
     viewers.erase(id);
-    if (was_lead || desktop.owner == id || was_streaming)
-        advance_selection();
+    if (desktop.owner == id) {
+        desktop.owner = streaming;
+        if (!desktop.owner && !signed_in.empty())
+            desktop.owner = signed_in.front();
+        desktop.error.clear();
+        // Keep the announced physical fallback available if no remaining
+        // viewer has made a selection yet.
+        if (desktop.owner && !viewers.at(*desktop.owner).choice &&
+            (desktop.phase == Phase::Restoring || desktop.phase == Phase::Refreshing))
+            fallback("Returning to the primary monitor.");
+    }
+    if (was_lead || was_streaming)
+        schedule();
     if (subscribed && streaming && !viewers.at(*streaming).failed) {
         auto &lead = viewers.at(*streaming);
         rates(lead);
