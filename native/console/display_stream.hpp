@@ -23,7 +23,11 @@ struct Screens {
     virtual ~Screens() = default;
     // Throws capture::NoOutput without a display of this name, and another
     // error while the display is not available.
-    virtual std::unique_ptr<capture::Capture> open(const std::string &device, bool hdr) = 0;
+    struct Opened {
+        std::unique_ptr<capture::Capture> capture;
+        uint32_t refresh_mhz, scale_percent;
+    };
+    virtual Opened open(const std::string &device, bool hdr) = 0;
     // In the order of preference
     virtual std::vector<encode::Candidate> encoders(const capture::Capture &) = 0;
 };
@@ -53,7 +57,7 @@ class DisplayStream {
     const uint64_t stream_id;
     const desktoparc::v1::StreamTarget target;
     const desktoparc::v1::EncoderSettings settings;
-    const uint32_t refresh_mhz, scale_percent;
+    uint32_t refresh_mhz = 0, scale_percent = 0;
     const StreamSink sink;
 
     std::mutex mutex;
@@ -86,7 +90,7 @@ class DisplayStream {
 
   public:
     DisplayStream(uint64_t stream_id, desktoparc::v1::StreamTarget target, desktoparc::v1::EncoderSettings settings,
-                  uint32_t refresh_mhz, uint32_t scale_percent, OpenScreens screens, StreamSink sink);
+                  OpenScreens screens, StreamSink sink);
     ~DisplayStream();
     void set_bitrate(uint32_t kbps) {
         update([&] { schedule.set_bitrate(kbps); });

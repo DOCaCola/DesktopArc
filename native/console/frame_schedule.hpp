@@ -32,6 +32,10 @@ class FrameSchedule {
 
     void set_bitrate(unsigned value) { kbps = value; }
     void set_quality(desktoparc::v1::QualityPreference value) { quality = value; }
+    void set_refresh(uint32_t mhz) {
+        refresh = mhz < 500 ? 60 : (mhz + 500) / 1000;
+        due.reset();
+    }
     // Zero follows the display.
     void set_limit(unsigned value) {
         limit = value;

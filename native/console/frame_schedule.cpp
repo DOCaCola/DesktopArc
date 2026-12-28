@@ -21,8 +21,9 @@ unsigned quality_frame_rate(pb::QualityPreference quality, unsigned kbps, uint64
     return unsigned(std::clamp<double>(kbps * 1000. / (double(pixels) * bits_per_pixel), lowest, full_rate));
 }
 FrameSchedule::FrameSchedule(const pb::EncoderSettings &settings, uint32_t refresh_mhz)
-    : refresh(refresh_mhz < 500 ? 60 : (refresh_mhz + 500) / 1000), limit(settings.frame_rate_limit()),
-      kbps(settings.bitrate_kbps()), quality(settings.quality()) {}
+    : limit(settings.frame_rate_limit()), kbps(settings.bitrate_kbps()), quality(settings.quality()) {
+    set_refresh(refresh_mhz);
+}
 unsigned FrameSchedule::paced_rate() const {
     return quality_frame_rate(quality, kbps, pixels, full_rate());
 }

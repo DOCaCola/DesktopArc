@@ -24,10 +24,10 @@ uint32_t scale(int32_t position, uint32_t size) {
 }
 } // namespace
 
-DisplayStream::DisplayStream(uint64_t id, pb::StreamTarget display, pb::EncoderSettings encoder, uint32_t refresh, uint32_t percent,
+DisplayStream::DisplayStream(uint64_t id, pb::StreamTarget display, pb::EncoderSettings encoder,
                              OpenScreens screens, StreamSink receiver)
-    : stream_id(id), target(std::move(display)), settings(std::move(encoder)), refresh_mhz(refresh), scale_percent(percent),
-      sink(std::move(receiver)), schedule(settings, refresh), encode_times(kept_times) {
+    : stream_id(id), target(std::move(display)), settings(std::move(encoder)),
+      sink(std::move(receiver)), schedule(settings, 0), encode_times(kept_times) {
     thread = std::thread([this, screens = std::move(screens)] { run(screens); });
 }
 DisplayStream::~DisplayStream() {
@@ -65,7 +65,12 @@ std::unique_ptr<capture::Capture> DisplayStream::open(Screens &screens) {
     std::optional<Clock::time_point> missing;
     for (;;) {
         try {
-            return screens.open(target.device_name(), settings.bit_depth() > 8);
+            auto opened = screens.open(target.device_name(), settings.bit_depth() > 8);
+            refresh_mhz = opened.refresh_mhz;
+            scale_percent = opened.scale_percent;
+            std::lock_guard lock(mutex);
+            schedule.set_refresh(refresh_mhz);
+            return std::move(opened.capture);
         } catch (const capture::NoOutput &) {
             if (!missing)
                 missing = Clock::now();

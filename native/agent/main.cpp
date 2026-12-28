@@ -27,21 +27,23 @@ void report(std::exception_ptr error) {
     }
 }
 
-pb::AgentReady inventory(std::wstring_view instance, const encode::Catalog &catalog) {
+pb::AgentReady identity() {
     pb::AgentReady ready;
     DWORD session;
     ipc::win::check(ProcessIdToSessionId(GetCurrentProcessId(), &session), "identify console session");
     ready.set_session_id(session);
     ready.set_process_id(GetCurrentProcessId());
+    return ready;
+}
+pb::AgentReady inventory(std::wstring_view instance, const encode::Catalog &catalog) {
+    auto ready = identity();
     auto screens = display::monitors(instance);
     if (!screens.empty()) {
         auto primary = std::ranges::find_if(screens, &pb::HostMonitor::primary);
         const auto &name = (primary == screens.end() ? screens.front() : *primary).device_name();
-        log::attempt([&] {
-            auto adapter = capture::adapter_of(std::wstring(name.begin(), name.end()));
-            for (auto &candidate : catalog.find(adapter))
-                *ready.add_encoders() = std::move(candidate.capability);
-        });
+        auto adapter = capture::adapter_of(std::wstring(name.begin(), name.end()));
+        for (auto &candidate : catalog.find(adapter))
+            *ready.add_encoders() = std::move(candidate.capability);
     }
     for (auto &monitor : screens)
         *ready.add_monitors() = std::move(monitor);
@@ -69,9 +71,9 @@ class Console {
         pb::AgentEvent event;
         // An initially headless agent has no adapter to probe until a
         // monitor arrives. Refresh capabilities with the monitor list.
-        *event.mutable_ready() = inventory(instance, catalog);
         {
             std::lock_guard lock(layout_mutex);
+            *event.mutable_ready() = inventory(instance, catalog);
             std::map<uint8_t, Area> areas;
             const auto &monitors = event.ready().monitors();
             for (const auto &[id, name] : input_targets) {
@@ -83,22 +85,30 @@ class Console {
         }
         events.publish(std::move(event));
     }
-    void watch(std::stop_token stop) try {
+    void watch(std::stop_token stop, bool changed) try {
         DesktopWatch watch([this](auto event) { events.publish(std::move(event)); });
         // A hidden top-level window receives broadcast display notifications.
         HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
                                       GetModuleHandleW(nullptr), nullptr);
         ipc::win::check(window != nullptr, "create display notification window");
+        auto retry = Clock::time_point::min();
         while (!stop.stop_requested()) {
             MSG message;
-            bool changed = false;
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 if (message.message == WM_DISPLAYCHANGE)
                     changed = true;
                 DispatchMessageW(&message);
             }
-            if (changed)
-                log::attempt([&] { monitors_changed(); });
+            // Windows can announce the mode before DXGI exposes its output.
+            // Only a complete snapshot, including a real empty catalog, clears the change.
+            if (changed && Clock::now() >= retry) {
+                retry = Clock::now() + 500ms;
+                log::attempt([&] {
+                    monitors_changed();
+                    changed = false;
+                    retry = Clock::time_point::min();
+                });
+            }
             const auto state = desktop_state();
             if (state.cursor)
                 suppressed = state.cursor->suppressed;
@@ -116,25 +126,28 @@ class Console {
         input_targets.clear();
         input.set_displays({});
     }
+    void failed(uint64_t stream, uint32_t display, const std::exception &error) {
+        pb::AgentEvent failure;
+        auto reason = failure.mutable_error();
+        reason->set_stream_id(stream);
+        reason->set_display(display);
+        reason->set_code(stream ? pb::ERROR_CODE_DISPLAY_UNAVAILABLE : pb::ERROR_CODE_INVALID_MESSAGE);
+        reason->set_message(arc::diagnostic(error));
+        events.publish(std::move(failure));
+    }
     void start(const pb::StartStream &request) {
         if (!request.stream_id() || !request.has_encoder() || !request.targets_size() || request.targets_size() > max_displays)
             throw std::invalid_argument("invalid display stream request");
-        auto monitors = display::monitors(instance);
+        stop_streams();
+        std::lock_guard lock(layout_mutex);
+        const auto monitors = display::monitors(instance);
         std::map<uint8_t, Area> areas;
-        std::vector<const pb::HostMonitor *> selected;
-        for (const auto &target : request.targets()) {
+        for (const auto &target : request.targets()) try {
             auto monitor = std::ranges::find(monitors, target.device_name(), &pb::HostMonitor::device_name);
             if (monitor == monitors.end())
                 throw std::runtime_error("requested monitor is unavailable");
-            if (target.display() >= max_displays || areas.contains(uint8_t(target.display())))
+            if (target.display() >= max_displays || streams.contains(target.display()))
                 throw std::invalid_argument("invalid display number");
-            areas[uint8_t(target.display())] = bounds(*monitor);
-            selected.push_back(&*monitor);
-        }
-        stop_streams();
-        std::map<uint32_t, std::unique_ptr<DisplayStream>> next;
-        for (int i = 0; i < request.targets_size(); ++i) {
-            const auto &target = request.targets(i);
             auto output = sink;
             output.video = [write = sink.video, id = request.stream_id(), first = true](const auto &frame) mutable {
                 const auto result = write(frame);
@@ -145,17 +158,15 @@ class Console {
                 }
                 return result;
             };
-            next.emplace(target.display(), std::make_unique<DisplayStream>(
-                request.stream_id(), target, request.encoder(), selected[i]->refresh_mhz(), selected[i]->scale_percent(),
+            streams.emplace(target.display(), std::make_unique<DisplayStream>(
+                request.stream_id(), target, request.encoder(),
                 [this] { return open_screens(catalog); }, std::move(output)));
+            areas[uint8_t(target.display())] = bounds(*monitor);
+            input_targets.emplace(uint8_t(target.display()), target.device_name());
+        } catch (const std::exception &error) {
+            failed(request.stream_id(), target.display(), error);
         }
-        {
-            std::lock_guard lock(layout_mutex);
-            for (const auto &target : request.targets())
-                input_targets.emplace(uint8_t(target.display()), target.device_name());
-            input.set_displays(std::move(areas));
-        }
-        streams = std::move(next);
+        input.set_displays(std::move(areas));
     }
     void dispatch(const pb::AgentCommand &command) {
         using Command = pb::AgentCommand;
@@ -212,10 +223,15 @@ class Console {
                ipc::now_micros} {}
     void run() {
         pb::AgentEvent event;
-        *event.mutable_ready() = inventory(instance, catalog);
+        bool pending = true;
+        *event.mutable_ready() = identity();
+        log::attempt([&] {
+            *event.mutable_ready() = inventory(instance, catalog);
+            pending = false;
+        });
         events.publish(std::move(event));
         std::jthread devices([this](std::stop_token stop) { audio.run(stop); });
-        std::jthread desktop([this](std::stop_token stop) { watch(stop); });
+        std::jthread desktop([this, pending](std::stop_token stop) { watch(stop, pending); });
         for (;;) {
             auto command = events.receive();
             if (command.has_shutdown())
@@ -223,13 +239,12 @@ class Console {
             try {
                 dispatch(command);
             } catch (const std::exception &error) {
-                pb::AgentEvent failure;
-                failure.mutable_error()->set_code(command.has_start_stream() ? pb::ERROR_CODE_DISPLAY_UNAVAILABLE
-                                                                            : pb::ERROR_CODE_INVALID_MESSAGE);
-                if (command.has_start_stream())
-                    failure.mutable_error()->set_stream_id(command.start_stream().stream_id());
-                failure.mutable_error()->set_message(arc::diagnostic(error));
-                events.publish(std::move(failure));
+                if (command.has_start_stream()) {
+                    for (const auto &target : command.start_stream().targets())
+                        failed(command.start_stream().stream_id(), target.display(), error);
+                } else {
+                    failed(0, 0, error);
+                }
             }
         }
     }

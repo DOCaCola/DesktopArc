@@ -237,7 +237,7 @@ if(WIN32)
   target_link_libraries(arc-encoders PUBLIC arc-proto PRIVATE arc-ipc arc-log Threads::Threads bcrypt d3d11 dxgi
     mfplat mfuuid ole32 strmiids)
   target_sources(arc-console-video PRIVATE console/hints_windows.cpp console/screens_windows.cpp)
-  target_link_libraries(arc-console-video PRIVATE arc-capture arc-console-input arc-encoders arc-log arc-priority ole32)
+  target_link_libraries(arc-console-video PRIVATE arc-topology arc-capture arc-console-input arc-encoders arc-log arc-priority ole32)
 endif()
 if(BUILD_TESTING)
   foreach(suite IN ITEMS hints frame_schedule display_stream)

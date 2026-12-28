@@ -5,6 +5,7 @@
 #include "encoders.hpp"
 #include "log.hpp"
 #include "priority.hpp"
+#include "topology.hpp"
 #include "wasapi.hpp"
 
 namespace arc::console {
@@ -19,12 +20,16 @@ class WindowsScreens : public Screens {
         log::attempt([] { raise_thread(THREAD_PRIORITY_ABOVE_NORMAL); });
         log::attempt([&] { resolution.emplace(); });
     }
-    std::unique_ptr<capture::Capture> open(const std::string &device, bool hdr) override {
+    Opened open(const std::string &device, bool hdr) override {
         capture::attach_to_input_desktop();
         // The names of Windows for its displays are ASCII.
         auto screen = std::make_unique<capture::Duplicator>(std::wstring(device.begin(), device.end()), hdr);
         log::attempt([&] { raise_gpu_thread(screen->device()); });
-        return screen;
+        const auto monitors = display::monitors({});
+        auto current = std::ranges::find(monitors, device, &desktoparc::v1::HostMonitor::device_name);
+        if (current == monitors.end())
+            throw capture::NoOutput("display disappeared while opening capture");
+        return {std::move(screen), current->refresh_mhz(), current->scale_percent()};
     }
     std::vector<encode::Candidate> encoders(const capture::Capture &screen) override {
         return catalog.find(static_cast<const capture::Duplicator &>(screen).adapter());

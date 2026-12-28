@@ -45,7 +45,7 @@ struct Computer {
     std::deque<ID3D11Texture2D> pictures;
     std::optional<capture::PointerPosition> position;
     std::optional<capture::CursorImage> shape;
-    uint32_t width = 1920, height = 1080;
+    uint32_t width = 1920, height = 1080, refresh = 60'000, scale = 150;
     bool access_lost = false, missing = false, device_lost = false;
     int displays_opened = 0;
 
@@ -190,7 +190,7 @@ class TestEncoder : public encode::Encoder {
 struct TestScreens : console::Screens {
     Computer &computer;
     explicit TestScreens(Computer &computer) : computer(computer) {}
-    std::unique_ptr<capture::Capture> open(const std::string &device, bool hdr) override {
+    Opened open(const std::string &device, bool hdr) override {
         require(device == "\\\\.\\DISPLAY1" && !hdr, "the display to open");
         return computer.update([&] {
             if (computer.missing)
@@ -198,7 +198,7 @@ struct TestScreens : console::Screens {
             ++computer.displays_opened;
             if (std::exchange(computer.device_lost, false))
                 computer.broken.clear();
-            return std::make_unique<Display>(computer);
+            return Opened{std::make_unique<Display>(computer), computer.refresh, computer.scale};
         });
     }
     std::vector<encode::Candidate> encoders(const capture::Capture &) override {
@@ -230,7 +230,7 @@ std::unique_ptr<DisplayStream> Computer::stream(pb::EncoderSettings settings) {
     target.set_display(3);
     target.set_device_name("\\\\.\\DISPLAY1");
     return std::make_unique<DisplayStream>(
-        42, target, settings, 60'000, 150, [this] { return std::make_unique<TestScreens>(*this); },
+        42, target, settings, [this] { return std::make_unique<TestScreens>(*this); },
         console::StreamSink{[this](pb::AgentEvent event) { update([&] { events.push_back(std::move(event)); }); },
                             [this](const ipc::Frame &frame) {
                                 return update([&] {
@@ -406,10 +406,19 @@ void broken_encoder() {
             "both encoders");
     computer.finish();
     // The first one stays out after the display opened again.
-    computer.update([&] { computer.access_lost = true; });
+    computer.update([&] {
+        computer.access_lost = true;
+        computer.refresh = 120'000;
+        computer.scale = 200;
+        computer.shape = capture::CursorImage{.hash = 9, .width = 1, .height = 1, .argb = {255, 1, 2, 3}};
+    });
     job = computer.next_job();
     require(job.encoder == "second" && computer.displays_opened == 2 && computer.encoders.size() == 3,
             "the encoder after a desktop switch");
+    require(computer.encoders.back().settings.frame_rate == 120 &&
+                computer.next_event(pb::AgentEvent::kStreamStarted).stream_started().refresh_mhz() == 120'000 &&
+                computer.next_event(pb::AgentEvent::kCursor).cursor().scale_percent() == 200,
+            "refresh and pointer scale follow the new display mode");
     computer.finish();
     computer.update([&] { computer.broken = "second"; });
     const auto error = computer.next_event(pb::AgentEvent::kError).error();
