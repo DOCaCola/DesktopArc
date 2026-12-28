@@ -12,7 +12,6 @@ class Sessions final : public ServiceEvents {
         std::string device;
         pb::StreamedDisplay track;
         bool paused = false;
-        bool network_paused = false;
         std::optional<Time> statistics_at;
     };
     struct Viewer {
@@ -25,6 +24,7 @@ class Sessions final : public ServiceEvents {
         std::map<uint32_t, Screen> screens;
         std::map<uint32_t, pb::StreamedDisplay> negotiated;
         std::string notice;
+        bool network_paused = false;
         bool interrupted = false;
         bool offered = false;
         bool failed = false;

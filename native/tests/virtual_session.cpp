@@ -577,7 +577,17 @@ void shared_layout() {
     check(f.agent->last().pause_capture().paused(), "pause when everyone paused");
     pause.mutable_video_pause()->set_paused(false);
     host.dispatch(2, pause);
-    check(!f.agent->last().pause_capture().paused(), "participant resumed");
+    check(f.agent->last().has_request_keyframe() &&
+          !f.agent->sent.at(f.agent->sent.size() - 2).pause_capture().paused(), "resume with keyframe");
+    host.dispatch(1, pause);
+    check(f.agent->last().has_request_keyframe(), "resume needs keyframe even with another viewer");
+    feedback.set_paused(true);
+    joined.feedback(feedback);
+    check(f.agent->last().pause_capture().paused(), "one congested viewer pauses the capture");
+    feedback.set_paused(false);
+    joined.feedback(feedback);
+    check(f.agent->last().has_pause_capture() && !f.agent->last().pause_capture().paused(),
+          "congestion cleared");
 
     auto now = arc::Clock::now();
     pb::EncoderStatistics stats;
@@ -593,6 +603,14 @@ void shared_layout() {
     check(!denied.media && denied.messages.at(0).error().code() == pb::ERROR_CODE_ENCODER_FAILED,
           "do not replace the lead's codec for another client");
     host.release(3);
+    host.action(4, f.viewer);
+    auto blocked = host.dispatch(4, request());
+    feedback.set_paused(true);
+    blocked.feedback(feedback);
+    check(f.agent->last().pause_capture().paused(), "new viewer congested");
+    host.release(4);
+    check(f.agent->last().has_pause_capture() && !f.agent->last().pause_capture().paused(),
+          "blocked viewer departure resumes capture");
     host.release(1);
     check(f.agent->starts() == 1 && !f.device->stops &&
           !std::ranges::any_of(f.agent->sent, &pb::AgentCommand::has_stop_stream),

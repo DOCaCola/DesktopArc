@@ -468,7 +468,6 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
         track.set_display(number);
         if (auto old = viewer.screens.find(number); old != viewer.screens.end()) {
             screen.paused = old->second.paused;
-            screen.network_paused = old->second.network_paused;
         }
         if (reuse(number))
             track.set_mid(viewer.negotiated.at(number).mid());
@@ -552,32 +551,28 @@ void Sessions::rates(const Viewer &viewer) {
 void Sessions::pause(const Screen &screen) {
     pb::AgentCommand command;
     command.mutable_pause_capture()->set_display(screen.track.display());
-    bool paused = true;
+    bool hidden = true, blocked = false;
     for (auto &[id, viewer] : viewers) {
         if (!watching(viewer))
             continue;
+        blocked |= viewer.network_paused;
         auto other = viewer.screens.find(screen.track.display());
-        if (other != viewer.screens.end() && !other->second.paused && !other->second.network_paused) {
-            paused = false;
-            break;
-        }
+        if (other != viewer.screens.end() && !other->second.paused)
+            hidden = false;
     }
-    command.mutable_pause_capture()->set_paused(paused);
+    command.mutable_pause_capture()->set_paused(blocked || hidden);
     send(std::move(command));
 }
 void Sessions::feedback(Viewer &viewer, const ipc::VideoFeedback &report) {
     auto it = viewer.screens.find(report.display());
     if (it == viewer.screens.end())
         return;
-    auto &screen = it->second;
-    if (!watching(viewer)) {
-        screen.network_paused = report.paused();
+    const bool changed = std::exchange(viewer.network_paused, report.paused()) != report.paused();
+    if (!watching(viewer))
         return;
-    }
-    if (screen.network_paused != report.paused()) {
-        screen.network_paused = report.paused();
-        pause(screen);
-    }
+    if (changed)
+        for (auto &[number, screen] : viewers.at(*streaming).screens)
+            pause(screen);
     viewer.round_trip_us = report.round_trip_us();
     viewer.loss_fraction = report.loss_fraction();
     const auto previous = share(unsigned(viewer.screens.size()));
@@ -639,8 +634,14 @@ ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) 
     } else if (message.has_video_pause() && viewer.stream) {
         if (auto it = viewer.screens.find(message.video_pause().display()); it != viewer.screens.end()) {
             it->second.paused = message.video_pause().paused();
-            if (watching(viewer))
+            if (watching(viewer)) {
                 pause(it->second);
+                if (!it->second.paused) {
+                    pb::AgentCommand refresh;
+                    refresh.mutable_request_keyframe()->set_display(it->first);
+                    send(std::move(refresh));
+                }
+            }
         }
     }
     return {};
@@ -739,7 +740,7 @@ ServiceResponse Sessions::stream_failed(ConnectionId id, const pb::AgentError &e
     }
     viewer.failed = true;
     viewer.interrupted = lost;
-    screen->second.network_paused = false;
+    viewer.network_paused = false;
     // The client may have lost its picture before it could send any ups.
     pb::AgentCommand release;
     release.set_release_all_input(true);
