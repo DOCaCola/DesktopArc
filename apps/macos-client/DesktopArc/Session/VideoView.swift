@@ -74,7 +74,6 @@ final class VideoView: NSView {
             if session == nil {
                 setCapturesMouse(false)
             }
-            hostModifierKeys = []
             updateKeyMonitor()
             updateSystemShortcutTap()
             updateHostCursor()
@@ -145,11 +144,11 @@ final class VideoView: NSView {
     private var panAnchor = CGPoint(x: 0.5, y: 0.5)
     private var keyMonitor: Any?
     private var systemShortcutTap: SystemShortcutTap?
+    /// An open menu has the keyboard, although its window stays key.
+    private var isMenuOpen = false
     /// The button that the current press of the left button sends, and the
     /// modifier that the host does not see while it is down.
     private var leftPress: (button: UInt16, hiddenModifier: NSEvent.ModifierFlags) = (1, [])
-    /// Key codes of the modifier keys the host holds down.
-    private var hostModifierKeys: Set<UInt16> = []
     private var trackingArea: NSTrackingArea?
     /// Wheel motion below one unit, kept for the next scroll event.
     private var wheelRemainder = CGVector.zero
@@ -227,6 +226,8 @@ final class VideoView: NSView {
         addSubview(inputTrail)
         addSubview(sharedPointers)
         configureMarkedTextOverlay()
+        NotificationCenter.default.addObserver(self, selector: #selector(menuOpened), name: NSMenu.didBeginTrackingNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(menuClosed), name: NSMenu.didEndTrackingNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(
             self,
             selector: #selector(inputSourceChanged),
@@ -347,10 +348,13 @@ final class VideoView: NSView {
         session?.requestKeyframe(display: display)
     }
 
-    /// Releases every key and button on the host.
+    /// Releases every key and button on the host. The Mac may report the
+    /// release of keys held now to another window or not at all.
     func releaseAll() {
         session?.releaseAll()
-        hostModifierKeys = []
+        session?.heldModifierKeys = []
+        inputMethodKeys = []
+        postedTextKeys = []
     }
 
     // MARK: - Cursor
@@ -463,6 +467,18 @@ final class VideoView: NSView {
         }
     }
 
+    /// The menu takes the key-up events of keys that the host holds down.
+    @objc private func menuOpened(_ notification: Notification) {
+        isMenuOpen = true
+        if handlesKeyboard, window?.isKeyWindow == true {
+            releaseAll()
+        }
+    }
+
+    @objc private func menuClosed(_ notification: Notification) {
+        isMenuOpen = false
+    }
+
     /// Installs the event tap for system shortcuts while a session runs in
     /// the key window, and removes it otherwise. The window's controller
     /// calls this when the window becomes or stops being key.
@@ -483,7 +499,7 @@ final class VideoView: NSView {
     /// Sends a key event from the local monitor or the event tap to the
     /// host, and returns whether it did.
     private func handleKeyEvent(_ event: NSEvent) -> Bool {
-        guard let session, let window, window.isKeyWindow, window.attachedSheet == nil else {
+        guard let session, let window, window.isKeyWindow, window.attachedSheet == nil, !isMenuOpen else {
             return false
         }
         if event.type == .keyDown, performAppShortcut(event) {
@@ -492,7 +508,7 @@ final class VideoView: NSView {
             // Command key released on its own from reaching a Windows host
             // as the Windows key.
             session.releaseAll()
-            hostModifierKeys = Self.heldModifierKeys(in: event.modifierFlags)
+            session.heldModifierKeys = Self.heldModifierKeys(in: event.modifierFlags)
             return true
         }
         switch event.type {
@@ -586,13 +602,13 @@ final class VideoView: NSView {
     /// which sent no flagsChanged event to this window.
     private func syncModifiers(_ flags: NSEvent.ModifierFlags, to session: StreamSession) {
         let keysDown = Self.heldModifierKeys(in: flags)
-        for keyCode in hostModifierKeys.subtracting(keysDown) {
+        for keyCode in session.heldModifierKeys.subtracting(keysDown) {
             sendKey(keyCode, down: false, to: session)
         }
-        for keyCode in keysDown.subtracting(hostModifierKeys) {
+        for keyCode in keysDown.subtracting(session.heldModifierKeys) {
             sendKey(keyCode, down: true, to: session)
         }
-        hostModifierKeys = keysDown
+        session.heldModifierKeys = keysDown
     }
 
     private func sendKey(_ keyCode: UInt16, down: Bool, to session: StreamSession) {

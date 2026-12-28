@@ -805,8 +805,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             streamFormats = Dictionary(uniqueKeysWithValues: displays.map { ($0.display, Self.formatTitle($0)) })
             placeDisplays(count: displays.count)
             updateSessionAudio()
-            // Assigning a session clears the view's held modifiers. A layout
-            // update on the same connection must leave those keys alone.
             let attaching = videoView.session !== session
             for (position, view) in arrangementView.videoViews.enumerated() {
                 if position < displays.count {
@@ -849,6 +847,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             activity = .reconnecting
             // The last frame stays visible under the message. The core
             // resets the host's input when it reconnects.
+            session?.heldModifierKeys = []
             menuState.isStreaming = false
             updateStatisticsOverlay()
             for view in arrangementView.videoViews {
@@ -1060,8 +1059,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     /// Captures or releases the mouse for the menu. The keyboard may be with
-    /// the toolbar in full screen or with another display's window, and a
-    /// capture needs it in this one.
+    /// another display's window, and a capture needs it in this one.
     func setCapturesMouse(_ captures: Bool) {
         if captures {
             window!.makeKeyAndOrderFront(nil)

@@ -21,6 +21,9 @@ final class StreamSession: GameControllerSession, @unchecked Sendable {
     let handle: OpaquePointer
     private let events: StreamEvents
     let id: UInt64
+    /// Key codes of the modifier keys the host holds down. All displays of
+    /// the session share the host's keyboard.
+    @MainActor var heldModifierKeys: Set<UInt16> = []
     var feedbackStats: ArcFeedbackStats { arc_stream_feedback_stats(handle) }
 
     init(deviceName: String = ProcessInfo.processInfo.hostName,
