@@ -35,9 +35,8 @@ pb::AgentReady identity() {
     ready.set_process_id(GetCurrentProcessId());
     return ready;
 }
-pb::AgentReady inventory(std::wstring_view instance, const encode::Catalog &catalog) {
+pb::AgentReady inventory(std::vector<pb::HostMonitor> screens, const encode::Catalog &catalog) {
     auto ready = identity();
-    auto screens = display::monitors(instance);
     if (!screens.empty()) {
         auto primary = std::ranges::find_if(screens, &pb::HostMonitor::primary);
         const auto &name = (primary == screens.end() ? screens.front() : *primary).device_name();
@@ -71,11 +70,11 @@ class Console {
         pb::AgentEvent event;
         // An initially headless agent has no adapter to probe until a
         // monitor arrives. Refresh capabilities with the monitor list.
+        std::vector<pb::HostMonitor> monitors;
         {
             std::lock_guard lock(layout_mutex);
-            *event.mutable_ready() = inventory(instance, catalog);
+            monitors = display::monitors(instance);
             std::map<uint8_t, Area> areas;
-            const auto &monitors = event.ready().monitors();
             for (const auto &[id, name] : input_targets) {
                 auto screen = std::ranges::find(monitors, name, &pb::HostMonitor::device_name);
                 if (screen != monitors.end())
@@ -83,6 +82,9 @@ class Console {
             }
             input.set_displays(std::move(areas));
         }
+        // Probing a newly active adapter can take longer than a frame.
+        // Never block the input and command thread on this lookup.
+        *event.mutable_ready() = inventory(std::move(monitors), catalog);
         events.publish(std::move(event));
     }
     void watch(std::stop_token stop, bool changed) try {
@@ -226,7 +228,7 @@ class Console {
         bool pending = true;
         *event.mutable_ready() = identity();
         log::attempt([&] {
-            *event.mutable_ready() = inventory(instance, catalog);
+            *event.mutable_ready() = inventory(display::monitors(instance), catalog);
             pending = false;
         });
         events.publish(std::move(event));
