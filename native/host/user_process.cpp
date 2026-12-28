@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "user_process.hpp"
 #include "user_link.hpp"
+#include "process_exit.hpp"
 #include "supervisor.hpp"
 #include "log.hpp"
 #include <bcrypt.h>
@@ -113,19 +114,10 @@ struct Child {
     }
 };
 
-void run(const std::filesystem::path &program, DirectService &service, uint32_t session, HANDLE token,
-         std::stop_token cancel) {
-    Permissions acl(token);
-    uint64_t nonce;
-    if (BCryptGenRandom(nullptr, PUCHAR(&nonce), sizeof nonce, BCRYPT_USE_SYSTEM_PREFERRED_RNG))
-        throw std::runtime_error("create helper pipe name");
-    std::optional<Child> child;
-    auto sender = std::make_shared<Sender>(session);
-    std::stop_callback stop(cancel, [&] { sender->interrupt(); });
-    Pipe commands(user_pipe(nonce) + L"-commands", true, &acl.security);
-    Pipe events(user_pipe(nonce) + L"-events", false, &acl.security);
-    child.emplace(program, token, nonce);
-    auto process = child->process.get();
+// Runs until the helper or the console session ends. The pipes stay open, so
+// the caller can tell a helper that ended by itself.
+void serve(Pipe &commands, Pipe &events, HANDLE process, const std::shared_ptr<Sender> &sender,
+           DirectService &service, std::stop_token cancel, bool &greeted) {
     auto until = Clock::now() + 10s;
     auto pid = GetProcessId(process);
     commands.accept(process, pid, until);
@@ -133,8 +125,9 @@ void run(const std::filesystem::path &program, DirectService &service, uint32_t 
     auto ready = receive_user(events, sender->cancelled(), until);
     pb::UserEvent event;
     if (!ready.has_event() || !event.ParseFromString(ready.event()) || !event.has_ready() ||
-        event.ready().session_id() != session || event.ready().process_id() != pid)
+        event.ready().session_id() != sender->session || event.ready().process_id() != pid)
         throw std::runtime_error("invalid user helper greeting");
+    greeted = true;
     std::jthread writer([&](std::stop_token close) {
         try {
             sender->forward(commands, close);
@@ -158,6 +151,29 @@ void run(const std::filesystem::path &program, DirectService &service, uint32_t 
         throw;
     }
     service.user_event(sender, {});
+}
+
+void run(const std::filesystem::path &program, DirectService &service, uint32_t session, HANDLE token,
+         std::stop_token cancel) {
+    Permissions acl(token);
+    uint64_t nonce;
+    if (BCryptGenRandom(nullptr, PUCHAR(&nonce), sizeof nonce, BCRYPT_USE_SYSTEM_PREFERRED_RNG))
+        throw std::runtime_error("create helper pipe name");
+    std::optional<Child> child;
+    auto sender = std::make_shared<Sender>(session);
+    std::stop_callback stop(cancel, [&] { sender->interrupt(); });
+    Pipe commands(user_pipe(nonce) + L"-commands", true, &acl.security);
+    Pipe events(user_pipe(nonce) + L"-events", false, &acl.security);
+    child.emplace(program, token, nonce);
+    auto process = child->process.get();
+    bool greeted = false;
+    try {
+        serve(commands, events, process, sender, service, cancel, greeted);
+    } catch (...) {
+        if (!cancel.stop_requested())
+            log_exit("arc-user.exe", process, greeted ? " after its greeting" : " before its greeting");
+        throw;
+    }
 }
 } // namespace
 

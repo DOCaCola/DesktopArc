@@ -3,6 +3,7 @@
 #include "installation.hpp"
 #include "advertise.hpp"
 #include "auth.hpp"
+#include "process_exit.hpp"
 #include <windows.h>
 #include "temp.hpp"
 #include <iostream>
@@ -190,9 +191,35 @@ broker_account = "fixture"
     }
     check(rows == 32, "missing audit entry");
 }
+void exit_code() {
+    std::wstring path(32768, 0);
+    path.resize(GetModuleFileNameW(nullptr, path.data(), DWORD(path.size())));
+    auto args = L"\"" + path + L"\" --exit";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION child{};
+    check(CreateProcessW(path.c_str(), args.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &child),
+          "start exiting process");
+    CloseHandle(child.hThread);
+    arc::test::Temp temp;
+    {
+        arc::log::Writer writer(temp.root, "host.log");
+        log_exit("arc-user.exe", child.hProcess, " before its greeting");
+        log_exit("arc-host.exe", GetCurrentProcess());
+    }
+    CloseHandle(child.hProcess);
+    std::string text;
+    for (auto &file : std::filesystem::directory_iterator(temp.root))
+        text += arc::test::read(file.path());
+    check(text.find("arc-user.exe exited before its greeting with 0x2\n") != text.npos, "missing exit code");
+    check(text.find("arc-host.exe") == text.npos, "running process reported as exited");
+}
 } // namespace
-int main() try {
+int main(int argc, char **argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--exit")
+        return 2;
     startup();
+    exit_code();
 } catch (const std::exception &error) {
     std::cerr << error.what() << std::endl;
     return 1;

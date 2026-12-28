@@ -11,6 +11,7 @@
 #include "win_pipe.hpp"
 #include "worker_process.hpp"
 #include "user_process.hpp"
+#include "process_exit.hpp"
 #include "installation.hpp"
 #ifndef ARC_PREVIEW
 #include "advertise.hpp"
@@ -164,15 +165,6 @@ pb::Hello greeting() {
         throw std::runtime_error("generate service instance identifier");
     hello.set_instance_id(instance);
     return hello;
-}
-
-void log_exit(const char *process, HANDLE handle) {
-    DWORD code;
-    if (WaitForSingleObject(handle, 1000) == WAIT_OBJECT_0 && GetExitCodeProcess(handle, &code)) {
-        std::ostringstream line;
-        line << process << " exited with 0x" << std::hex << code;
-        log::write(log::Level::Error, line.str());
-    }
 }
 
 void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, DirectService &service,
