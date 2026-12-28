@@ -165,7 +165,22 @@ int command(int argc, char **argv) {
     });
     if (result.at("type") == "failed")
         throw std::runtime_error(result.at("message").get<std::string>());
-    std::cout << result.dump() << std::endl;
+    if (result.at("type") == "left") {
+        std::cout << "This host left its account. Remove it on the account's web page as well." << std::endl;
+    } else if (result.at("type") == "enrolled") {
+        std::cout << "This host now belongs to " << result.at("display_name").get<std::string>()
+                  << " (" << result.at("email").get<std::string>() << "), device ID "
+                  << result.at("device_id").get<std::string>() << "." << std::endl;
+    } else {
+        if (result.at("broker") == "")
+            std::cout << "This host is not enrolled." << std::endl;
+        else
+            std::cout << "This host is enrolled with " << result.at("broker").get<std::string>()
+                      << " as " << result.at("email").get<std::string>() << ", device ID "
+                      << result.at("device_id").get<std::string>() << "." << std::endl;
+        if (result.at("pending").get<bool>())
+            std::cout << "Enrollment is in progress." << std::endl;
+    }
     return 0;
 }
 } // namespace arc::host::admin

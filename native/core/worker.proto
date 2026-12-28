@@ -52,7 +52,14 @@ message EnrollmentResult {
     SLOW_DOWN = 2;
     DENIED = 3;
     EXPIRED = 4;
+    INVALID_ADDRESS = 5;
+    CONNECTION = 6;
+    PROXY = 7;
+    CERTIFICATE = 8;
+    TIMEOUT = 9;
+    HTTP = 10;
   }
+  uint32 http_status = 4;
   oneof result {
     ApprovalCode code = 1;
     Enrollment enrolled = 2;
@@ -96,6 +103,7 @@ enum Departure {
   TIME_LIMIT = 3;
   ACCESS_REMOVED = 4;
   HOST_SHUTDOWN = 5;
+  BROKER_ACCOUNT_CHANGED = 6;
 }
 
 // Only the service can announce a live TLS connection. The transport

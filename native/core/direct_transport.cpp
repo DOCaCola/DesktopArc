@@ -45,6 +45,8 @@ TransportSocket::Departure departure(rpc::Departure reason) {
         return signal("idle_timeout", "The session was idle for too long");
     case rpc::HOST_SHUTDOWN:
         return signal("shutdown", "The host is shutting down");
+    case rpc::BROKER_ACCOUNT_CHANGED:
+        return signal("ended", "The host's account changed");
     case rpc::ACCESS_REMOVED:
         return signal("access_removed", "This device removed its access");
     case rpc::TIME_LIMIT:

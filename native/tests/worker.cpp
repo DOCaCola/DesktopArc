@@ -1600,6 +1600,24 @@ void broker_reconfiguration() {
     challenge->set_origin(url);
     challenge->set_nonce(arc::broker::challenge());
     check(s.send(worker, request).has_broker_authentication());
+    auto lost = [&](bool via_broker) {
+        auto key = Device::generate();
+        auto id = worker.open(key.public_key(), s.policy, {}, via_broker ? std::optional(link) : std::nullopt);
+        s.verify(worker, id, key);
+        pb::ControlMessage hello, resume;
+        hello.mutable_hello()->set_protocol_major(arc::protocol_major);
+        check(f.control(id, hello).size() == 2);
+        auto result = f.login(id, "owner");
+        resume.mutable_sign_in()->set_resume_token(result.at(0).sign_in_result().resume_token());
+        worker.disconnect(id, s.context.now);
+        return [&, key, resume] {
+            auto joined = f.control(f.connect(key), resume);
+            return joined.at(0).sign_in_result();
+        };
+    };
+    auto lost_broker = lost(true);
+    auto lost_direct = lost(false);
+    s.released.clear();
     auto brokered = open();
     s.verify(worker, brokered);
     pb::ControlMessage hello, resume;
@@ -1617,12 +1635,16 @@ void broker_reconfiguration() {
     auto events = worker.take_notices();
     std::set<ConnectionId> closed;
     for (auto &event : events)
-        if (event.has_closed())
+        if (event.has_departure()) {
+            check(event.departure() == ipc::BROKER_ACCOUNT_CHANGED);
             closed.insert(event.header().connection());
+        }
     check(closed == std::set<ConnectionId>{brokered, pending} && events.back().has_broker_open());
     check(s.send(worker, s.next(brokered)).has_closed());
     check(f.control(direct, resume).at(0).sign_in_result().failure() == pb::SIGN_IN_FAILURE_RESUME_EXPIRED);
     check(f.login(direct, "owner").at(0).sign_in_result().success());
+    check(lost_broker().failure() == pb::SIGN_IN_FAILURE_RESUME_EXPIRED);
+    check(lost_direct().success());
 }
 void faults() {
     for (int test = 0; test < 10; ++test) {

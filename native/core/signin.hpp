@@ -39,6 +39,7 @@ class Access {
         std::string participant;
         Time start;
         std::optional<Time> until;
+        bool brokered;
     };
     std::map<std::string, Grant> grants;
     std::map<std::string, Attempts> attempts;
@@ -61,6 +62,7 @@ class Access {
     void restore(std::string_view);
     bool pending(Time) const;
     void purge(Time);
+    void forget_broker_grants();
 };
 enum class Stage { Hello, SignIn, Approval, Active, Ended };
 struct ApprovalId {
@@ -136,6 +138,7 @@ class Session {
     pb::Hello client_hello;
     Account account{"", pb::ROLE_UNSPECIFIED};
     bool owns_input = false;
+    bool via_broker;
     std::optional<Approval> approval;
     Actions login(const pb::SignIn &, Context);
     Actions accept(Method, const Account &, std::string participant, Time, Context);
@@ -146,7 +149,8 @@ class Session {
 
   public:
     Session(Access &, pb::Hello host, std::vector<std::string> macs, Fingerprint host_id,
-            identity::PublicKey client, std::optional<std::string> address);
+            identity::PublicKey client, std::optional<std::string> address, bool brokered = false);
+    bool brokered() const { return via_broker; }
     ~Session();
     Session(const Session &) = delete;
     Session &operator=(const Session &) = delete;

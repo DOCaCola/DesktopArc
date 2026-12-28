@@ -2,6 +2,10 @@
 #include "enrollment.hpp"
 #include "host_dial.hpp"
 #include "session.hpp"
+#include <boost/asio/ssl/error.hpp>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <windows.h>
 
 namespace arc::broker {
 namespace {
@@ -45,19 +49,37 @@ Result exchange_post(HostDial &dial, const EnrollmentPost &request) {
 void serve_enrollment(ipc::WorkerChannel &channel, const BrokerOpen &target) {
     // The service owns this job exclusively for one approval. Its 30 s
     // request deadline includes discovery, CONNECT, TLS, headers and body.
-    HostDial dial(Address::parse(target.url()), target.proxy_url(), {});
+    std::optional<HostDial> dial;
     for (;;) {
         auto request = unframe<EnrollmentPost>(channel.receive_next(5s));
         Result result;
         try {
-            result = exchange_post(dial, request);
+            if (!dial)
+                dial.emplace(Address::parse(target.url()), target.proxy_url(), std::stop_token{});
+            result = exchange_post(*dial, request);
         } catch (const Refused &failure) {
             View error = failure.what();
             result.set_error(error == "authorization_pending" ? Result::PENDING
                              : error == "slow_down"           ? Result::SLOW_DOWN
                              : error == "access_denied"       ? Result::DENIED
                              : error == "expired_token"       ? Result::EXPIRED
-                                                              : Result::FAILED);
+                                                              : Result::HTTP);
+            result.set_http_status(failure.status);
+        } catch (const ProxyRefused &) {
+            result.set_error(Result::PROXY);
+        } catch (const std::invalid_argument &) {
+            result.set_error(Result::INVALID_ADDRESS);
+        } catch (const boost::system::system_error &failure) {
+            auto ec = failure.code();
+            if (ec == boost::asio::error::timed_out)
+                result.set_error(Result::TIMEOUT);
+            else if (ec.category() == boost::asio::error::get_ssl_category() &&
+                     ERR_GET_REASON(ec.value()) == SSL_R_CERTIFICATE_VERIFY_FAILED)
+                result.set_error(Result::CERTIFICATE);
+            else
+                result.set_error(Result::CONNECTION);
+        } catch (const std::system_error &failure) {
+            result.set_error(failure.code().value() == ERROR_TIMEOUT ? Result::TIMEOUT : Result::CONNECTION);
         } catch (const std::exception &) {
             result.set_error(Result::FAILED);
         }

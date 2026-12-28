@@ -3,6 +3,7 @@
 #include "turn.hpp"
 #include "installation.hpp"
 #include "admin.hpp"
+#include "log.hpp"
 #include "enrollment.hpp"
 #include "rtc_loop.hpp"
 #include "temp.hpp"
@@ -330,7 +331,7 @@ struct Registration {
     Server server;
     arc::identity::Device identity = arc::identity::Device::generate();
     const std::string origin = "https://media.example.test";
-    const std::string url = origin + "#sha256=" + server.pin();
+    std::string url = origin + "#sha256=" + server.pin();
     const std::filesystem::path file = temp.root / "host.toml";
     std::atomic_int changes{0};
     const std::wstring name = std::wstring(admin::pipe_name) + L"-test-" + std::to_wstring(GetCurrentProcessId());
@@ -409,6 +410,40 @@ struct Registration {
 void registrations(Registration &r) {
     check(r.call("status").at("broker") == "");
     auto initial = arc::test::read(r.file);
+    auto failed = [&](std::string_view expected) {
+        auto result = r.call("enroll", {}, true);
+        check(result.at("type") == "failed" && result.at("message").get<std::string>().find(expected) != View::npos &&
+              result.dump().find("private-error") == View::npos && !r.changes && arc::test::read(r.file) == initial);
+    };
+    auto target = r.url;
+    r.url = "http://invalid.test";
+    failed("Invalid broker address");
+    r.url = target;
+    {
+        Listener offline;
+        offline.server.close();
+        std::ofstream(r.file) << "proxy_url = '" << offline.url << "'\n";
+        auto result = r.call("enroll", {}, true);
+        check(result.at("type") == "failed" && result.at("message").get<std::string>().find("connect") != View::npos);
+        std::ofstream(r.file, std::ios::binary) << initial;
+    }
+    auto proxy = std::async(std::launch::async, [&] {
+        auto socket = r.proxy.accept();
+        check(header(socket) == "CONNECT media.example.test:443");
+        write(socket, "HTTP/1.1 407 private-error\r\nContent-Length: 0\r\n\r\n");
+    });
+    failed("proxy refused");
+    proxy.get();
+    r.url = r.origin + "#sha256=" + std::string(64, '0');
+    auto cert = std::async(std::launch::async, [&] {
+        serve(r.proxy.accept(), r.server, "media.example.test", false, false);
+    });
+    failed("certificate");
+    cert.get();
+    r.url = target;
+    auto reject = std::async(std::launch::async, [&] { r.respond(enroll_path, {{"error", "private-error"}}); });
+    failed("HTTP 400");
+    reject.get();
     for (bool oversized : {true, false}) {
         auto serve = std::async(std::launch::async, [&] { r.respond(enroll_path, r.grant, oversized); });
         auto reply = r.call("enroll", {}, true);
@@ -468,10 +503,10 @@ void registrations(Registration &r) {
 
         auto stall = std::async(std::launch::async, [&] { r.respond(enroll_path, nullptr); });
         auto start = Clock::now();
-        auto failed = r.call("enroll", {}, true);
+        auto timeout = r.call("enroll", {}, true);
         stall.get();
         auto elapsed = Clock::now() - start;
-        check(failed.at("type") == "failed" && elapsed >= 29900ms && elapsed < 35s && r.changes == 4);
+        check(timeout.at("message") == "Broker request timed out." && elapsed >= 29900ms && elapsed < 35s && r.changes == 4);
         std::cout << "Stalled HTTPS request terminated in "
                   << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms" << std::endl;
     }
@@ -495,7 +530,17 @@ int main(int argc, char **argv) try {
     if (argc == 1) {
         run(std::cout);
         Registration local(local_worker, false);
-        registrations(local);
+        arc::test::Temp logs;
+        {
+            arc::log::Writer writer(logs.root, "enrollment.log");
+            registrations(local);
+        }
+        std::string lines;
+        for (auto &file : std::filesystem::directory_iterator(logs.root))
+            lines += arc::test::read(file.path());
+        check(lines.find("Enrolled with broker origin=https://media.example.test device_id=fixture-id") != lines.npos &&
+              lines.find("Left broker origin=https://media.example.test device_id=fixture-id") != lines.npos &&
+              lines.find("fixture-token") == lines.npos && lines.find("private-error") == lines.npos);
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--service") {

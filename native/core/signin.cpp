@@ -104,6 +104,9 @@ bool Access::pending(Time now) const {
         return until && now <= *until;
     });
 }
+void Access::forget_broker_grants() {
+    std::erase_if(grants, [](const auto &entry) { return entry.second.brokered; });
+}
 void Access::purge(Time now) {
     std::erase_if(grants, [&](const auto &entry) {
         auto until = entry.second.until;
@@ -115,10 +118,10 @@ void Access::purge(Time now) {
     });
 }
 Session::Session(Access &access, Hello host, std::vector<std::string> macs, Fingerprint host_id,
-                 identity::PublicKey client, std::optional<std::string> address)
+                 identity::PublicKey client, std::optional<std::string> address, bool brokered)
     : access(access), host(std::move(host)), macs(std::move(macs)), host_id(host_id),
       client(std::move(client)), device(this->client.fingerprint()), limits{"key/" + device.hex()},
-      challenge(random_bytes()) {
+      challenge(random_bytes()), via_broker(brokered) {
     this->host.set_protocol_major(protocol_major);
     this->host.set_protocol_minor(protocol_minor);
     if (address)
@@ -172,7 +175,7 @@ Actions Session::accept(Method method, const Account &user, std::string particip
     if (!valid(user.role))
         throw std::invalid_argument("invalid account role");
     token = resume_token();
-    if (!access.grants.emplace(token, Access::Grant{device, user, participant, start, {}}).second)
+    if (!access.grants.emplace(token, Access::Grant{device, user, participant, start, {}, via_broker}).second)
         throw std::runtime_error("duplicate resume token");
     account = user;
     participant_name = std::move(participant);

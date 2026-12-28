@@ -11,6 +11,9 @@ namespace arc::broker {
 using Dial = std::function<boost::asio::ip::tcp::socket(boost::asio::io_context &, const Address &)>;
 boost::asio::ip::tcp::socket connect_tcp(boost::asio::io_context &, const Address &);
 void open_tunnel(boost::asio::ip::tcp::socket &, const std::string &request, std::stop_token);
+struct ProxyRefused : std::runtime_error {
+    ProxyRefused() : std::runtime_error("broker proxy refused CONNECT") {}
+};
 class Refused : public std::runtime_error {
   public:
     unsigned status;

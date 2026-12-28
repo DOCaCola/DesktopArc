@@ -418,7 +418,7 @@ if(WIN32)
   target_link_libraries(arc-install PUBLIC arc-host-state arc-ipc PRIVATE advapi32 bcrypt netapi32
     shell32 ole32 oleaut32 uuid crypt32)
   add_library(arc-admin STATIC host/admin.cpp host/admin_pipe.cpp)
-  target_link_libraries(arc-admin PUBLIC arc-host-state arc-broker-protocol arc-worker-proto arc-ipc PRIVATE advapi32)
+  target_link_libraries(arc-admin PUBLIC arc-host-state arc-broker-protocol arc-worker-proto arc-ipc PRIVATE advapi32 arc-log)
   add_executable(arc-host host/main.cpp host/user_process.cpp)
   target_link_libraries(arc-host PRIVATE arc-admin)
   target_link_libraries(arc-host PRIVATE arc-host-sessions arc-direct-service arc-log arc-build-info arc-install arc-advertise

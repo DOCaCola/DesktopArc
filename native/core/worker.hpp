@@ -131,7 +131,6 @@ class Worker {
         bool operator==(const Sound &) const = default;
     };
     struct Connection {
-        bool brokered = false;
         identity::PublicKey peer;
         Session session;
         HostGamepads pads;
@@ -164,7 +163,7 @@ class Worker {
         size_t offset = 0, outstanding = 0;
         std::bitset<256> displays;
         Connection(identity::PublicKey, Access &, const pb::Hello &, Fingerprint, std::optional<std::string>,
-                   std::vector<std::string>);
+                   std::vector<std::string>, bool brokered = false);
     };
     struct BrokerAttempt;
     std::unique_ptr<BrokerAttempt> broker_attempt;

@@ -39,7 +39,7 @@ void open_tunnel(Tcp::socket &socket, const std::string &request, std::stop_toke
     response.skip(true);
     dial_step(socket, stop, 10s, [&](auto done) { http::async_read_header(socket, data, response, std::move(done)); });
     if (response.get().result_int() != 200 || data.size())
-        throw std::runtime_error("broker proxy refused CONNECT");
+        throw ProxyRefused();
 }
 
 namespace {
@@ -110,8 +110,9 @@ Json post(const Address &broker, const char *path, const Json &data, const Dial 
     http::read(stream, buffer, parser);
     auto response = parser.release();
     if (response.result_int() == 400) {
-        auto error = Json::parse(response.body());
-        throw Refused(400, error.at("error").get<std::string>());
+        auto error = Json::parse(response.body(), nullptr, false);
+        if (error.is_object() && error.contains("error") && error.at("error").is_string())
+            throw Refused(400, error.at("error").get<std::string>());
     }
     if (response.result_int() != 200)
         throw Refused(response.result_int(), "broker HTTP failure");

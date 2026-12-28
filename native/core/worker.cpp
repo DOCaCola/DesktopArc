@@ -26,8 +26,9 @@ void append(ipc::Controls &out, pb::ControlMessage &message, uint64_t stream) {
 }
 } // namespace
 Worker::Connection::Connection(identity::PublicKey client, Access &access, const pb::Hello &policy,
-                               Fingerprint host, std::optional<std::string> address, std::vector<std::string> macs)
-    : peer(std::move(client)), session(access, policy, std::move(macs), host, peer, std::move(address)) {
+                               Fingerprint host, std::optional<std::string> address, std::vector<std::string> macs,
+                               bool brokered)
+    : peer(std::move(client)), session(access, policy, std::move(macs), host, peer, std::move(address), brokered) {
 }
 struct Worker::BrokerAttempt {
     ConnectionId id;
@@ -38,13 +39,14 @@ struct Worker::BrokerAttempt {
 void Worker::set_broker(std::string_view configured_url, std::string host_name, std::string proxy_url) {
     // A settings change withdraws all sessions admitted under that account,
     // including sessions whose signaling link has since disconnected.
+    access.forget_broker_grants();
     bool retired = false;
     for (auto it = connections.begin(); it != connections.end();) {
         auto &[id, connection] = *it++;
-        if (connection.brokered) {
+        if (connection.session.brokered()) {
             if (prompt && prompt->connection == id)
                 close_prompt();
-            retire(id, ipc::ACCESS_REMOVED);
+            retire(id, ipc::BROKER_ACCOUNT_CHANGED);
             retired = true;
         }
     }
@@ -101,8 +103,8 @@ ConnectionId Worker::open(identity::PublicKey peer, const pb::Hello &policy,
     if (events.audit)
         events.audit->begin(id, peer.fingerprint(), address.value_or("local"));
     connections.try_emplace(id, std::move(peer), access, greeting, signer.public_key().fingerprint(),
-                            std::move(address), events.wake_addresses ? events.wake_addresses() : std::vector<std::string>{});
-    connections.at(id).brokered = broker_link.has_value();
+                            std::move(address), events.wake_addresses ? events.wake_addresses() : std::vector<std::string>{},
+                            broker_link.has_value());
     return id;
 }
 ConnectionId Worker::allocate() {
@@ -176,6 +178,8 @@ void Worker::retire(ConnectionId id, ipc::Departure reason) {
         auto &end = notice(id);
         end.mutable_header()->set_request(link->second.endpoint->ending());
         end.set_departure(reason);
+    } else if (reason == ipc::BROKER_ACCOUNT_CHANGED) {
+        notice(id).set_departure(reason);
     } else {
         notice(id).mutable_closed();
     }

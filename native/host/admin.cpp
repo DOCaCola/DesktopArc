@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "admin.hpp"
+#include "log.hpp"
 #include "session.hpp"
 #include "worker.pb.h"
+#include <windows.h>
 #include <algorithm>
 #include <condition_variable>
 
@@ -28,7 +30,12 @@ void active(std::stop_token stop) {
 
 Enrollment enroll(const Launch &launch, const broker::Profile &profile, const std::string &url,
                   const std::string &proxy, const Json &token, std::stop_token stop, const Reply &show) {
-    auto address = broker::Address::parse(url);
+    broker::Address address;
+    try {
+        address = broker::Address::parse(url);
+    } catch (const std::invalid_argument &) {
+        throw Failure("Invalid broker address. Use an HTTPS URL and check the certificate pin.");
+    }
     active(stop);
     // This channel owns an independent, kill-on-close network job. A single
     // budget covers each request even if a platform lookup never returns.
@@ -59,7 +66,15 @@ Enrollment enroll(const Launch &launch, const broker::Profile &profile, const st
             case Result::PENDING:
                 check(op == EnrollmentPost::POLL);
                 break;
-            default: throw Failure("Broker request failed.");
+            case Result::INVALID_ADDRESS: throw Failure("Invalid broker or proxy address.");
+            case Result::CONNECTION: throw Failure("Could not resolve the name or connect to the broker or proxy.");
+            case Result::PROXY: throw Failure("The proxy refused the connection to the broker.");
+            case Result::CERTIFICATE: throw Failure("The broker certificate is not trusted. Check the name and pin.");
+            case Result::TIMEOUT: throw Failure("Broker request timed out.");
+            case Result::HTTP:
+                check(result.http_status() >= 100 && result.http_status() <= 599);
+                throw Failure("The broker refused the request (HTTP " + std::to_string(result.http_status()) + ").");
+            default: throw Failure("Invalid or oversized broker response.");
             }
         }
         return result;
@@ -121,7 +136,16 @@ Json Account::handle(const Json &request, std::stop_token stop, const Reply &sho
     if (type == "leave") {
         if (approval)
             approval->request_stop();
+        auto previous = HostConfig::load(directory);
+        std::string origin;
+        try {
+            origin = broker::Address::parse(previous.broker_url).origin;
+        } catch (const std::invalid_argument &) {
+            origin = previous.broker_url.empty() ? "none" : "invalid";
+        }
         changed(HostConfig::update_broker(directory, {}, {}, {}));
+        log::write(log::Level::Info, "Left broker origin=" + origin + " device_id=" +
+                   (text(previous.broker_device_id) ? previous.broker_device_id : "none"));
         return {{"type", "left"}};
     }
     if (type != "enroll")
@@ -149,10 +173,18 @@ Json Account::handle(const Json &request, std::stop_token stop, const Reply &sho
     // Re-read after approval. Leave and publication are serialized under
     // this lock so that a late response cannot resurrect a removed account.
     changed(HostConfig::update_broker(directory, url, result.device_id(), result.email()));
+    log::write(log::Level::Info, "Enrolled with broker origin=" + broker::Address::parse(url).origin +
+               " device_id=" + result.device_id());
     return {{"type", "enrolled"}, {"email", result.email()}, {"display_name", result.display_name()},
             {"device_id", result.device_id()}};
 } catch (const Failure &error) {
     return {{"type", "failed"}, {"message", error.what()}};
+} catch (const std::system_error &error) {
+    return {{"type", "failed"}, {"message", error.code() == std::errc::timed_out ||
+                                           (error.code().category() == std::system_category() &&
+                                            error.code().value() == ERROR_TIMEOUT)
+                                               ? "Broker request timed out."
+                                               : "Could not access the host settings or network worker."}};
 } catch (const std::exception &) {
     // JSON/parser errors can include the token or other private fields.
     return {{"type", "failed"}, {"message", "Could not complete the broker request."}};
