@@ -133,6 +133,7 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
     const bool restoring = desktop.phase == Phase::Restoring || desktop.phase == Phase::Refreshing;
     auto defer = [&] {
         desktop.owner = id;
+        viewers.at(id).pending_fit.reset();
         desktop.waiting = request;
         desktop.selection.reset();
         return ServiceResponse{};
@@ -140,11 +141,11 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
     if (request.mode() == pb::DISPLAY_MODE_HOST_DISPLAYS) {
         if (request.virtual_displays_size() || request.fit_running_modes())
             return error("Invalid host display request.", pb::ERROR_CODE_INVALID_MESSAGE);
-        viewers.at(id).pending_fit.reset();
         if (restoring)
             return defer();
         if (desktop.busy())
             return error("A display change is in progress.");
+        viewers.at(id).pending_fit.reset();
         if (desktop.phase == Phase::Idle) {
             desktop.selection.reset();
             desktop.owner.reset();
@@ -171,6 +172,11 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
     if (request.fit_running_modes()) {
         // A fit refines the client's selection. It cannot replace a pending
         // switch or be answered with an inventory without streamed displays.
+        if (!desktop.holds_layout() && !desktop.waiting) {
+            if (streaming == id && !viewer.failed && !desktop.busy())
+                return resume(id);
+            return {};
+        }
         viewer.pending_fit = std::move(layout);
         return fit_pending();
     }
@@ -188,6 +194,7 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
     desktop.owner = id;
     desktop.missing = desktop.expires = Time::max();
     desktop.confirm_physical = false;
+    viewer.pending_fit.reset();
     desktop.selection.reset();
     desktop.notice.clear();
     desktop.error.clear();

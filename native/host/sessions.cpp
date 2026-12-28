@@ -142,7 +142,12 @@ ServiceResponse Sessions::reselect(ConnectionId id) {
         pb::ControlMessage message;
         *message.mutable_display_request() = std::move(*desktop.waiting);
         desktop.waiting.reset();
-        return dispatch(id, std::move(message));
+        // This selection was accepted before any fit queued during restore.
+        auto fit = std::exchange(viewer.pending_fit, {});
+        auto result = dispatch(id, std::move(message));
+        if (desktop.holds_layout())
+            viewer.pending_fit = std::move(fit);
+        return result;
     }
     if (desktop.owner == id && desktop.selection) {
         auto request = std::move(*desktop.selection);

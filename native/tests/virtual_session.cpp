@@ -352,6 +352,27 @@ void lifecycle() {
           !std::ranges::any_of(pending.agent->sent, &pb::AgentCommand::has_save_topology),
           "reuse unconfirmed journal");
 
+    Fixture physical;
+    physical.monitor(1920, false);
+    check(physical.sessions.dispatch(1, host).stream_id, "initial physical layout");
+    auto current = physical.sessions.dispatch(1, request(1280, true));
+    check(current.messages.at(0).display_status().displays_size() == 1 &&
+          !current.messages.at(0).display_status().displays(0).is_virtual(), "fit next to physical monitors");
+    physical.sessions.dispatch(1, request(1920));
+    physical.saved();
+    physical.applied(1920);
+    check(physical.sessions.reselect(1).stream_id &&
+          !physical.agent->last().has_resize_virtual_displays(), "physical fit overrode explicit virtual mode");
+
+    Fixture changed;
+    changed.running();
+    changed.monitor(1920, false);
+    check(changed.sessions.dispatch(1, request(1280, true)).messages.empty(), "fit while missing");
+    changed.sessions.dispatch(1, request(1600));
+    changed.applied(1600);
+    check(changed.sessions.reselect(1).stream_id &&
+          !changed.agent->last().has_resize_virtual_displays(), "stale fit overrode explicit resize");
+
     Fixture switching;
     switching.monitor(1920, false);
     check(switching.sessions.dispatch(1, host).stream_id, "initial physical stream");
