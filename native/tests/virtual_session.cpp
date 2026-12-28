@@ -120,7 +120,10 @@ struct Fixture {
         saved();
         check(agent->last().has_apply_topology() && device->starts == 1, "apply after driver");
         applied(1920);
-        check(sessions.resume(1).reselect.has_value(), "schedule first offer");
+        auto selection = sessions.resume(1).reselect;
+        check(selection && selection->host_monitor_indexes().empty() &&
+              selection->mode() == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY,
+              "keep resolved monitor indexes out of the virtual request");
         auto start = sessions.reselect(1);
         check(start.media && start.stream_id && agent->starts() == 1, "start virtual stream");
     }
@@ -710,7 +713,8 @@ void resume_lead(bool virt, bool within_window) {
 
 int main() try {
     ownership();
-    waiting_lead();    shared_layout();
+    waiting_lead();
+    shared_layout();
     for (bool virt : {false, true})
         for (bool resumed : {false, true})
             resume_lead(virt, resumed);

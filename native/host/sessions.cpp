@@ -424,6 +424,16 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
             selected[*missing.begin()] = &*primary;
             missing.erase(missing.begin());
         }
+    } else if (managed) {
+        // Virtual requests contain no host indexes. Resolve the devices
+        // returned by the topology change against the latest inventory.
+        for (size_t i = 0; i < desktop.targets.size(); ++i) {
+            auto monitor = std::ranges::find(monitors, desktop.targets[i], &pb::HostMonitor::device_name);
+            if (monitor == monitors.end() || !monitor->is_virtual())
+                missing.insert(i);
+            else
+                selected[i] = &*monitor;
+        }
     } else {
         std::set<uint32_t> indexes;
         for (int i = 0; i < count; ++i) {

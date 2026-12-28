@@ -59,6 +59,7 @@ class Sessions final : public ServiceEvents {
         display::VirtualLayout layout;
         std::optional<pb::VirtualDisplaySpec> resizing;
         pb::DisplayRequest request;
+        std::vector<std::string> targets;
         std::optional<pb::DisplayRequest> selection;
         std::string notice, error;
         bool busy() const { return phase != Phase::Idle && phase != Phase::Running; }

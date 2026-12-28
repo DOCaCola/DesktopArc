@@ -387,13 +387,14 @@ void Sessions::topology_event(const pb::AgentEvent &event) {
             return;
         }
         desktop.selection = desktop.request;
+        desktop.targets.clear();
         for (auto &target : result.targets()) {
             auto found = std::ranges::find(inventory.monitors(), target.device_name(), &pb::HostMonitor::device_name);
             if (found == inventory.monitors().end() || !found->is_virtual()) {
                 restore_layout("The virtual display disappeared.");
                 return;
             }
-            desktop.selection->add_host_monitor_indexes(found->index());
+            desktop.targets.push_back(found->device_name());
         }
     }
 }
