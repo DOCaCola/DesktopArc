@@ -104,6 +104,9 @@ void serve(TransportSocket &socket) {
             updates->media.set_value();
             return;
         }
+        // A retirement between two reads arrives here. The next read reports it too.
+        if (std::holds_alternative<TransportSocket::Departure>(event))
+            return;
         if (auto pointer = std::get_if<pb::ParticipantPointer>(&event)) {
             if (!pointer->visible() || pointer->x() != 500 || !pointer->participant())
                 updates->valid = false;
