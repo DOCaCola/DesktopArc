@@ -88,11 +88,13 @@ if [[ ! -f "$prefix/recipe" || "$(cat "$prefix/recipe")" != "$recipe" ]]; then
     rm -rf -- "$work/build-openssl"
     mkdir "$work/build-openssl"
     (
+        # OneCore avoids linking the restricted network worker to USER32
+        # through OpenSSL's fatal error dialog.
         # The makefile uses relative paths and settings that must stay as they are.
         export MSYS2_ARG_CONV_EXCL='*'
         cd "$work/build-openssl"
         perl ../openssl/Configure mingw64 --cross-compile-prefix="$target-" \
-            no-asm no-shared no-tests no-apps no-module --prefix='C:/DesktopArc'
+            -DOPENSSL_SYS_WIN_CORE no-shared no-tests no-apps no-module --prefix='C:/DesktopArc'
         make -j"$jobs" build_libs
     ) > "$prefix/openssl.log" 2>&1 || { tail -25 "$prefix/openssl.log"; exit 1; }
     cp -R "$work/openssl/include/openssl" "$prefix/include/"
