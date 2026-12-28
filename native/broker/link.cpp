@@ -240,8 +240,13 @@ void Link::dispatch(const std::function<std::optional<std::string>()> &next,
         }
         if (!writing) {
             if (final) {
-                if (final->empty())
+                if (final->empty()) {
+                    // Let the peer consume the final writes. The withdrawal
+                    // deadline also bounds an unresponsive closing handshake.
+                    socket.async_close(ws::close_code::normal, [&](auto) { io.stop(); });
+                    while (io.run_one()) {}
                     return;
+                }
                 outgoing = std::move(final->back());
                 final->pop_back();
                 writing = true;

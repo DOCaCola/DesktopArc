@@ -40,12 +40,13 @@ class BrokerPipe : public std::enable_shared_from_this<BrokerPipe> {
 class BrokerSessions {
     std::mutex mutex;
     std::map<std::string, std::shared_ptr<BrokerPipe>> sessions;
+    std::stop_token withdrawn;
     void reap();
   public:
     using Run = std::function<void(BrokerPipe &, desktoparc::worker::v1::BrokerAdmit, std::string)>;
     using Launch = std::function<void(std::function<void()>)>;
     using Packet = std::pair<std::shared_ptr<BrokerPipe>, std::string>;
-    void reconnect(std::function<void()> wake);
+    void reconnect(std::function<void()> wake, std::stop_token);
     std::vector<std::string> withdraw();
     std::optional<Packet> next();
     void receive(const wire::Json &message);

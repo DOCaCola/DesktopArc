@@ -124,14 +124,18 @@ void BrokerPipe::finish() {
     wake_link();
 }
 void BrokerSessions::reap() {
-    std::erase_if(sessions, [](auto &entry) {
+    std::erase_if(sessions, [this](auto &entry) {
         auto &pipe = *entry.second;
         std::lock_guard lock(pipe.mutex);
-        return pipe.done && pipe.output.empty();
+        // The service withdraws the link before it retires its sessions.
+        // A session thread can finish before the posted departure handler
+        // runs. Retain its ID for the final batch on that link.
+        return pipe.done && pipe.output.empty() && !withdrawn.stop_requested();
     });
 }
-void BrokerSessions::reconnect(std::function<void()> wake) {
+void BrokerSessions::reconnect(std::function<void()> wake, std::stop_token stop) {
     std::lock_guard lock(mutex);
+    withdrawn = stop;
     for (auto &[id, pipe] : sessions) {
         std::lock_guard guard(pipe->mutex);
         pipe->wake_link = wake;

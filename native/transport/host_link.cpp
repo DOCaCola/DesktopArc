@@ -67,7 +67,7 @@ static void run_link(const rpc::BrokerOpen &target, const Transport::BrokerChann
         if (auto active = weak.lock())
             active->wake();
     };
-    sessions.reconnect(wake);
+    sessions.reconnect(wake, stop);
     std::stop_source pending;
     struct Cancel {
         std::stop_source &source;

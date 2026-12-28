@@ -48,14 +48,19 @@ void limits() {
     jobs.at(0)();
     check(routes.next().has_value());
     auto first = routes.next()->second;
-    routes.reconnect([] {});
+    std::stop_source withdrawal;
+    routes.reconnect([] {}, withdrawal.get_token());
     check(routes.next()->second == first);
     for (int i = 0; i < 64; ++i) {
         auto item = routes.next().value();
         check(Json::parse(item.second).at("signal").at("candidate") == std::to_string(i));
         item.first->delivered();
     }
+    // Emulate the last session finishing while the service's withdrawal
+    // is in flight. The next write scan must not discard the final bye.
+    withdrawal.request_stop();
     check(!routes.next());
+    check(routes.withdraw() == std::vector<std::string>{"live"});
 }
 void deadlines() {
     BrokerSessions routes;
