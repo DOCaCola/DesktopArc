@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "user_process.hpp"
 #include "user_link.hpp"
+#include "paste_report.hpp"
 #include "process_exit.hpp"
 #include "supervisor.hpp"
 #include "log.hpp"
@@ -33,6 +34,7 @@ class Sender : public UserCommands {
     std::mutex mutex;
     std::condition_variable_any ready;
     std::deque<Packet> pending;
+    PasteReport paste;
     size_t bytes = 0;
     Handle stop = own(CreateEventW(nullptr, TRUE, FALSE, nullptr), "helper stop event");
   public:
@@ -58,10 +60,14 @@ class Sender : public UserCommands {
     HANDLE cancelled() const { return stop.get(); }
     void interrupt() { SetEvent(stop.get()); }
     bool enqueue(Packet packet) override {
-        auto size = packet.ByteSizeLong();
         pb::UserCommand command;
         bool bulk = packet.has_command() && command.ParseFromString(packet.command()) && command.has_files();
         std::lock_guard lock(mutex);
+        if (command.has_place_client_files())
+            paste.offer(packet);
+        if (command.has_file_policy() || command.has_session_ended() || command.has_cancel_files())
+            paste.cancel();
+        auto size = packet.ByteSizeLong();
         if (bulk && (pending.size() >= 256 || bytes + size > max_frame / 2))
             return false;
         if (pending.size() >= 512 || bytes + size > max_frame) {
@@ -72,6 +78,11 @@ class Sender : public UserCommands {
         bytes += size;
         ready.notify_one();
         return true;
+    }
+    void paste_failure(const Packet &packet) {
+        std::lock_guard lock(mutex);
+        if (auto message = paste.take(packet))
+            log::write(log::Level::Warning, *message);
     }
     void forward(Pipe &pipe, std::stop_token stop) {
         while (!stop.stop_requested()) {
@@ -139,6 +150,10 @@ void serve(Pipe &commands, Pipe &events, HANDLE process, const std::shared_ptr<S
     try {
         while (!cancel.stop_requested()) {
             auto packet = receive_user(events, sender->cancelled());
+            if (packet.has_paste_failure()) {
+                sender->paste_failure(packet);
+                continue;
+            }
             pb::UserEvent update;
             if (!packet.has_event() || !update.ParseFromString(packet.event()) || update.has_ready() ||
                 update.has_copied_files())

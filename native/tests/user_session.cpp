@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "session_windows.hpp"
+#include "../host/paste_report.hpp"
 #include "agent_fixture.hpp"
 #include "user_link.hpp"
 #include "temp.hpp"
@@ -16,6 +17,7 @@ void require(bool ok, const char *why) {
     if (!ok)
         throw std::runtime_error(why);
 }
+HRESULT WINAPI busy_clipboard(IDataObject *) { return CLIPBRD_E_CANT_OPEN; }
 // Exercise the real user loop over two local pipes, with a temporary menu
 // and download directory. No clipboard listener or attended dialog is enabled.
 void session() {
@@ -33,7 +35,7 @@ void session() {
     DWORD server_session;
     check(ProcessIdToSessionId(pid, &server_session), "identify test session");
     helper = std::async(std::launch::async, [&] {
-        run_session(pid, server_session, nonce, downloads, temp.root, cache);
+        run_session(pid, server_session, nonce, downloads, temp.root, cache, busy_clipboard);
     });
     commands.accept(nullptr, pid, until);
     events.accept(nullptr, pid, until);
@@ -69,6 +71,30 @@ void session() {
                 submit(data);
             }
     };
+    bool attempted = false;
+    auto placement = [&](const std::string &name, Packet::PasteFailure::Reason reason) {
+        pb::FileList list;
+        list.set_list(1);
+        list.add_entries()->set_path(name);
+        pb::UserCommand offer;
+        offer.set_place_client_files(list.SerializeAsString());
+        Packet outgoing;
+        outgoing.set_command(offer.SerializeAsString());
+        outgoing.set_grant(17);
+        arc::host::PasteReport reports;
+        reports.offer(outgoing);
+        send_user(commands, outgoing, nullptr);
+        auto reply = receive_user(events, nullptr, until);
+        require(reply.has_paste_failure() && reply.paste_failure().reason() == reason, "paste failure reason");
+        if (reason == Packet::PasteFailure::CLIPBOARD_BUSY)
+            require(reply.paste_failure().hresult() == uint32_t(CLIPBRD_E_CANT_OPEN), "clipboard HRESULT");
+        auto stale = reply;
+        stale.set_grant(18);
+        require(!reports.take(stale), "accepted stale grant");
+        require(reports.take(reply).has_value() && !reports.take(reply), "duplicate paste diagnostic");
+        reports.offer(outgoing);
+        require(!reports.take(reply), "accepted obsolete offer");
+    };
     auto drain = [&] {
         for (;;) {
             auto event = receive();
@@ -78,6 +104,13 @@ void session() {
                 require(event.report().stage() == pb::FILE_TRANSFER_STAGE_STARTED, "file transfer failed");
             } else {
                 require(event.has_files(), "unexpected transfer event");
+                if (!attempted) {
+                    // Hold the transfer open while two independent offers fail.
+                    attempted = true;
+                    placement(std::string(150, 'a') + "/" + std::string(150, 'b'),
+                              Packet::PasteFailure::NO_DESCRIPTORS);
+                    placement("item.txt", Packet::PasteFailure::CLIPBOARD_BUSY);
+                }
                 Packet ack;
                 ack.set_grant(17);
                 ack.set_consumed(true);
@@ -94,7 +127,7 @@ void session() {
     };
     wire(client.send({file}));
     drain();
-    require(arc::test::read(downloads / file.filename()) == bytes, "received file mismatch");
+    require(attempted && arc::test::read(downloads / file.filename()) == bytes, "received file mismatch");
     std::wstring name = file.native(), id = std::to_wstring(pid), grant = L"16";
     wchar_t *args[]{nullptr, nullptr, id.data(), grant.data(), name.data()};
     require(send_selection(5, args) == SendResult::stale, "old shortcut accepted");

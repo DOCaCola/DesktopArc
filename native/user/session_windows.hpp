@@ -10,7 +10,7 @@ inline uint64_t number(const wchar_t *text) {
     return value;
 }
 void run_session(DWORD service, DWORD server_session, uint64_t nonce, fs::path downloads, fs::path send_to,
-                 fs::path clipboard);
+                 fs::path clipboard, decltype(&OleSetClipboard) place = OleSetClipboard);
 enum class SendResult : LRESULT { unavailable, accepted, stale, denied, busy, invalid, too_large, unreadable, timeout };
 SendResult send_selection(int argc, wchar_t **argv);
 } // namespace arc::user

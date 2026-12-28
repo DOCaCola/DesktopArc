@@ -314,6 +314,20 @@ message FilePacket {
 
 // Private service-to-user framing. File paths never pass through the service.
 message UserPacket {
+  // A local placement attempt, unrelated to a file transfer ID. Only the
+  // service supplies offer numbers. No helper-provided text enters its log.
+  message PasteFailure {
+    enum Reason {
+      UNKNOWN = 0;
+      INVALID_OFFER = 1;
+      NO_DESCRIPTORS = 2;
+      CLIPBOARD_BUSY = 3;
+      PREPARATION_FAILED = 4;
+    }
+    Reason reason = 1;
+    fixed32 hresult = 2;
+  }
+  uint64 paste_offer = 7;
   uint64 grant = 1;
   bool watch_copies = 2;
   bool sync_sensitive = 6;
@@ -321,5 +335,6 @@ message UserPacket {
     bytes command = 3;
     bytes event = 4;
     bool consumed = 5;
+    PasteFailure paste_failure = 8;
   }
 }

@@ -60,6 +60,9 @@ class Session {
     UserFiles files;
     SendTo menu;
     Cache cache;
+    decltype(&OleSetClipboard) put;
+    uint64_t offer = 0;
+    using Failure = Packet::PasteFailure;
     Microsoft::WRL::ComPtr<IDataObject> placed;
     HWND window = nullptr;
     bool watch = false, waiting = false, fetching = false, replace = false;
@@ -111,6 +114,16 @@ class Session {
         } catch (const std::exception &) {
             SetEvent(stopped.get());
         }
+    }
+    void failed(uint64_t number, Failure::Reason reason, HRESULT status = S_OK) {
+        Packet packet;
+        packet.set_grant(grant);
+        packet.set_paste_offer(number);
+        auto failure = packet.mutable_paste_failure();
+        failure->set_reason(reason);
+        failure->set_hresult(uint32_t(status));
+        std::lock_guard lock(writing);
+        send_user(output, packet, stopped.get());
     }
     void publish(const pb::UserEvent &event, uint64_t owner) {
         Packet packet;
@@ -207,11 +220,14 @@ class Session {
                 try {
                     actions(files.command(message));
                 } catch (const std::invalid_argument &) {
-                    // Ignore a malformed offer without modifying the user's clipboard.
+                    if (message.has_place_client_files())
+                        failed(packet.paste_offer(), Failure::INVALID_OFFER);
                     return;
                 }
-                if (message.has_place_client_files())
+                if (message.has_place_client_files()) {
+                    offer = packet.paste_offer();
                     replace = true;
+                }
             }
         }
     }
@@ -262,10 +278,19 @@ class Session {
         cache.clear();
         if (!files.clipboard() || !desktop())
             return;
-        placed.Attach(virtual_files(*files.clipboard(), cache.allocate(),
-            [this](auto list, auto index, auto &path) { return fetch(list, index, path); }));
-        if (FAILED(OleSetClipboard(placed.Get())))
-            throw std::runtime_error("place virtual files");
+        Microsoft::WRL::ComPtr<IDataObject> next;
+        try {
+            next.Attach(virtual_files(*files.clipboard(), cache.allocate(),
+                [this](auto list, auto index, auto &path) { return fetch(list, index, path); }));
+        } catch (const std::invalid_argument &) {
+            return failed(offer, Failure::NO_DESCRIPTORS);
+        } catch (const std::exception &) {
+            return failed(offer, Failure::PREPARATION_FAILED);
+        }
+        auto status = put(next.Get());
+        if (FAILED(status))
+            return failed(offer, Failure::CLIPBOARD_BUSY, status);
+        placed = std::move(next);
     }
     void copy() {
         if (!watch || GetClipboardSequenceNumber() == last_copy)
@@ -336,10 +361,10 @@ class Session {
     }
   public:
     Session(DWORD service, DWORD server_session, uint64_t nonce, fs::path downloads, fs::path send_to,
-            fs::path clipboard)
+            fs::path clipboard, decltype(&OleSetClipboard) setter)
         : input(user_pipe(nonce) + L"-commands", false, service, server_session),
           output(user_pipe(nonce) + L"-events", true, service, server_session),
-          files(std::move(downloads)), menu(std::move(send_to)), cache(std::move(clipboard)) {}
+          files(std::move(downloads)), menu(std::move(send_to)), cache(std::move(clipboard)), put(setter) {}
     ~Session() {
         SetEvent(stopped.get());
         dialog.request_stop();
@@ -384,9 +409,9 @@ class Session {
 } // namespace
 
 void run_session(DWORD service, DWORD server_session, uint64_t nonce, fs::path downloads, fs::path send_to,
-                 fs::path clipboard) {
+                 fs::path clipboard, decltype(&OleSetClipboard) setter) {
     Ole ole;
-    Session(service, server_session, nonce, std::move(downloads), std::move(send_to), std::move(clipboard)).run();
+    Session(service, server_session, nonce, std::move(downloads), std::move(send_to), std::move(clipboard), setter).run();
 }
 
 SendResult send_selection(int argc, wchar_t **argv) {
