@@ -231,7 +231,38 @@ struct TestHost {
         check(incompatible.stage() == Stage::Ended);
     }
 };
+static void persistence() {
+    const auto id = Device::generate().public_key().fingerprint();
+    std::string file;
+    bool writable = true;
+    Access access({}, [&](std::string_view contents) {
+        if (!writable)
+            throw std::runtime_error("write denied");
+        file = contents;
+    });
+    access.pair(id, {{"owner", ROLE_OWNER}, "desktop", 123});
+    Access restored({});
+    restored.restore(file);
+    check(restored.paired(id) && restored.paired(id)->account.role == ROLE_OWNER);
+    writable = false;
+    auto rejected = [&](auto change) {
+        try {
+            change();
+        } catch (const std::runtime_error &) {
+            check(access.serialize() == file && access.paired(id)->account.role == ROLE_OWNER);
+            return;
+        }
+        check(false);
+    };
+    rejected([&] { access.revoke(id); });
+    rejected([&] { access.pair(id, {{"other", ROLE_VIEWER}, "test", 456}); });
+    writable = true;
+    access.revoke(id);
+    restored.restore(file);
+    check(!restored.paired(id));
+}
 int main() {
+    persistence();
     TestHost{}.paired();
     TestHost{}.reconnect();
     TestHost{}.attended();

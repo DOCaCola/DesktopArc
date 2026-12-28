@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "signin.hpp"
 #include <openssl/rand.h>
+#include <system_error>
 #include <nlohmann/json.hpp>
 
 namespace arc::host {
@@ -38,22 +39,38 @@ bool valid(Role role) {
     return role == ROLE_OWNER || role == ROLE_CONTROLLER || role == ROLE_VIEWER;
 }
 } // namespace
+// Do not change the active records or revoke resume grants until the
+// complete replacement file has been published successfully.
+void Access::commit(Records next) {
+    if (persist)
+        persist(serialize(next));
+    pairings.swap(next);
+}
 void Access::pair(Fingerprint id, Pairing record) {
     if (!valid(record.account.role))
         throw std::invalid_argument("invalid pairing role");
-    pairings.insert_or_assign(id.hex(), std::move(record));
+    auto next = pairings;
+    next.insert_or_assign(id.hex(), std::move(record));
+    commit(std::move(next));
 }
 const Pairing *Access::paired(Fingerprint id) const {
     auto it = pairings.find(id.hex());
     return it == pairings.end() ? nullptr : &it->second;
 }
 void Access::revoke(Fingerprint id) {
-    pairings.erase(id.hex());
+    if (pairings.contains(id.hex())) {
+        auto next = pairings;
+        next.erase(id.hex());
+        commit(std::move(next));
+    }
     std::erase_if(grants, [&](const auto &entry) { return entry.second.device == id; });
 }
 std::string Access::serialize() const {
+    return serialize(pairings);
+}
+std::string Access::serialize(const Records &records) {
     auto devices = Json::array();
-    for (auto &[hex, p] : pairings)
+    for (auto &[hex, p] : records)
         devices.push_back({{"fingerprint", hex},
                            {"account", p.account.name},
                            {"role", int(p.account.role)},
@@ -237,8 +254,13 @@ Actions Session::login(const SignIn &request, Context ctx) {
     if (auto failure = std::get_if<Failure>(&result))
         return reject(method, *failure, true, ctx.now);
     auto &verified = std::get<Account>(result);
-    if (creds.pair_device())
-        access.pair(device, {verified, name, ctx.unix_seconds});
+    if (creds.pair_device()) {
+        try {
+            access.pair(device, {verified, name, ctx.unix_seconds});
+        } catch (const std::system_error &) {
+            return fail(SIGN_IN_FAILURE_HOST_ERROR, "the host could not save the pairing");
+        }
+    }
     return accept(method, verified, verified.name, ctx.now, ctx);
 }
 Actions Session::answer(std::variant<Allow, Deny> answer, Context ctx) {
@@ -338,7 +360,11 @@ Actions Session::active(ControlMessage msg, Context ctx) {
     case ControlMessage::kVideoPause:
         break;
     case ControlMessage::kRemoveAccess:
-        access.revoke(device);
+        try {
+            access.revoke(device);
+        } catch (const std::system_error &) {
+            return error(ERROR_CODE_UNSPECIFIED, "the host could not remove this pairing");
+        }
         finish(ctx.now);
         return {AccessRemoved{device, name}};
     case ControlMessage::kInputOwnership:

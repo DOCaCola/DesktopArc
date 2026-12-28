@@ -41,12 +41,18 @@ class Access {
     };
     std::map<std::string, Grant> grants;
     std::map<std::string, Attempts> attempts;
-    std::map<std::string, Pairing> pairings;
+    using Records = std::map<std::string, Pairing>;
+    Records pairings;
+    static std::string serialize(const Records &);
+    void commit(Records);
+    std::function<void(std::string_view)> persist;
     Verify verify;
     friend class Session;
 
   public:
     explicit Access(Verify fn) : verify(std::move(fn)) {}
+    Access(Verify fn, std::function<void(std::string_view)> save)
+        : persist(std::move(save)), verify(std::move(fn)) {}
     void pair(Fingerprint, Pairing);
     void revoke(Fingerprint);
     const Pairing *paired(Fingerprint) const;
