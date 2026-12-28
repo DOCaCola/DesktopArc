@@ -8,7 +8,8 @@ automated checks run without changing the desktop.
 | --- | --- |
 | topology | Fake Windows configuration, headless marker, hotplug, boot change, save collision, rejected restore, source selection, sizes, scale and shortcut state |
 | virtual_session | Fake driver and console, first offer, recovery, ownership, resume, replacement, cancellation, application modes, refusal and live fit |
-| virtual_driver | Read-only adapter lookup and settings publication in a temporary directory |
+| virtual_driver | Read-only adapter lookup, settings publication in a temporary directory and refusal of a directory that everyone can change |
+| virtual_driver_directory | Permissions of a new settings directory, read access for the driver account, refusal of a link, a foreign owner and the default rights of the system drive. Requires LocalSystem and works in a temporary directory |
 | split_direct | One signaling reader across track offers and idle periods, explicit end, connection loss, socket close, session timeout and bounded service shutdown |
 | split_recovery | Console replacement across the service and restricted worker |
 

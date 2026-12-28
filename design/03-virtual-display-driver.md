@@ -44,6 +44,7 @@ These come from reading [Driver.cpp](https://github.com/VirtualDrivers/Virtual-D
 - A monitor count of zero becomes one, so an enabled device always shows at least one monitor.
 - The named pipe's security descriptor is `D:(A;;GA;;;WD)`, which grants every local user full access. Any process on the host can change the monitor count or the render GPU and reload the adapter during a session. Only the command that changes the static desktop re-encode count checks for administrator rights.
 - The settings path and registry key are fixed and shared with every other application that uses VDD, such as Virtual Driver Control, Sunshine, or Apollo.
+- The driver runs in a driver host process under LocalService and reads the settings when the adapter starts. The service creates the directory with full access for SYSTEM and Administrators and read access for LocalService. It refuses an existing directory that another account owns or can change, or that is a link, because the write runs as LocalSystem. The session then shows the host's monitors, and the host log names the cause.
 
 ## Session lifecycle
 

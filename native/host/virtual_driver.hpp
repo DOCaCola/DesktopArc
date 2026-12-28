@@ -23,6 +23,9 @@ class VirtualDriver final : public VirtualDevice {
     static std::unique_ptr<VirtualDriver> find();
     const std::wstring &instance_id() const override;
     bool disabled() const override;
+    // Creates the directory for SYSTEM and Administrators with read access for
+    // the driver. Refuses an existing one that anyone else owns or can change.
+    static void prepare_settings(const std::filesystem::path &directory);
     static void write_settings(const std::filesystem::path &directory, const display::VirtualCatalog &);
     // Only after the console has saved its physical topology.
     void start(const display::VirtualCatalog &) override;

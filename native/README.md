@@ -21,6 +21,7 @@ Run the following seven tests on an isolated Windows runner after each change to
 
 | CTest name | Executable relative to the build directory |
 | --- | --- |
+| `virtual_driver_directory` | `virtual-driver-test.exe --service` |
 | `worker_process` | `ipc/worker-process-test.exe` |
 | `worker_bridge` | `worker-bridge-test.exe` |
 | `split_direct` | `split-direct-test.exe` |
