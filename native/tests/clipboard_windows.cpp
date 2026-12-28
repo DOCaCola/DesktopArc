@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "clipboard_formats.hpp"
+#include "clipboard_content.hpp"
 #include <iostream>
 #include <windows.h>
 #include <objbase.h>
@@ -10,6 +11,27 @@ void check(bool valid) {
         throw std::runtime_error("clipboard conversion failed");
 }
 int main() try {
+    arc::agent::ClipboardContent state;
+    state.begin({7, {text, png}, false}, false);
+    state.publish();
+    state.ready({7, text, "complete"});
+    state.cancel(7);
+    check(!state.receiving(7) && state.owned->formats.at(text) == "complete");
+    state.disconnect();
+    state.ready({7, png, "late"});
+    check(state.owned->formats.size() == 1 && state.owned->formats.at(text) == "complete");
+    state.begin({7, {text}, false}, false);
+    state.ready({7, text, "next owner"});
+    check(state.owned->formats.at(text) == "complete");
+    state.owned.reset(); // WM_DESTROYCLIPBOARD during EmptyClipboard
+    state.publish();
+    check(state.owned->formats.at(text) == "next owner");
+    state.begin({8, {text, png}, false}, false);
+    state.ready({8, text, "partial"});
+    state.cancel(8);
+    state.owned.reset();
+    state.publish();
+    check(!state.receiving(8) && state.owned->formats.at(text) == "partial");
     check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)));
     const std::string wire = "Grüße" + std::string(1, char(10)) + "東京 🦊";
     auto unicode = to_unicode(wire);

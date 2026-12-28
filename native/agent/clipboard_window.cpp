@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "clipboard_window.hpp"
 #include "clipboard_formats.hpp"
+#include "clipboard_content.hpp"
 #include "desktop.hpp"
 #include "log.hpp"
 #include "session.hpp"
@@ -79,10 +80,8 @@ struct ClipboardWindow::Window {
         {rtf, clip::rtf}, {png, clip::png}, {CF_DIBV5, clip::png}};
     clip::Settings policy{false, false};
     clip::Sync sync{policy};
-    std::optional<uint64_t> placed;
-    clip::Formats available;
+    ClipboardContent contents;
     bool listening = false, rendering = false, secure = true, outstanding = false;
-    std::optional<clip::PlaceDelayed> delayed;
     explicit Window(ClipboardWindow &queue) : owner(queue) {}
     void send(clip::Message message) {
         pb::AgentEvent event;
@@ -99,9 +98,7 @@ struct ClipboardWindow::Window {
     }
     void clear() {
         sync.reset();
-        delayed.reset();
-        placed.reset();
-        available.clear();
+        contents.disconnect();
     }
     void desktop() {
         bool blocked = true;
@@ -112,8 +109,8 @@ struct ClipboardWindow::Window {
         }
         if (secure != blocked) {
             secure = blocked;
-            if (secure)
-                clear();
+            if (!secure)
+                produce();
         }
     }
     void local(const pb::ClipboardFileList *files = nullptr) {
@@ -159,12 +156,11 @@ struct ClipboardWindow::Window {
         actions(sync.changed(std::move(content)));
     }
     void place() {
-        if (rendering || !delayed)
+        if (rendering || secure || !contents.pending)
             return;
-        auto transfer = std::move(*std::exchange(delayed, {}));
         Open open(hwnd);
         require(EmptyClipboard(), "replace clipboard");
-        placed = transfer.sequence;
+        auto transfer = contents.publish();
         for (auto &[id, mime] : formats)
             if (std::ranges::find(transfer.mimes, mime) != transfer.mimes.end())
                 SetClipboardData(id, nullptr);
@@ -179,30 +175,22 @@ struct ClipboardWindow::Window {
             if (auto message = std::get_if<clip::Message>(&entry))
                 send(std::move(*message));
             else if (auto update = std::get_if<clip::PlaceDelayed>(&entry)) {
-                placed = update->sequence;
-                available.clear();
-                if (std::ranges::find(update->mimes, clip::files) != update->mimes.end()) {
-                    delayed.reset();
-                    actions(sync.needed(update->sequence, clip::files));
-                } else {
-                    delayed = std::move(*update);
+                bool files = std::ranges::find(update->mimes, clip::files) != update->mimes.end();
+                contents.begin(std::move(*update), files);
+                if (files)
+                    actions(sync.needed(*contents.files, clip::files));
+                else
                     place();
-                }
             } else if (auto data = std::get_if<clip::FormatReady>(&entry)) {
-                if (placed != data->sequence)
-                    continue;
-                if (data->mime == clip::files && data->data.size() <= max_channel_message) {
+                if (data->mime == clip::files && data->sequence == contents.files &&
+                    !secure && data->data.size() <= max_channel_message) {
                     pb::AgentEvent event;
                     event.set_client_file_list(std::move(data->data));
                     owner.publish(std::move(event));
                 } else
-                    available[data->mime] = std::move(data->data);
+                    contents.ready(std::move(*data));
             } else if (auto cancel = std::get_if<clip::TransferCancelled>(&entry)) {
-                if (placed == cancel->sequence) {
-                    placed.reset();
-                    available.clear();
-                    delayed.reset();
-                }
+                contents.cancel(cancel->sequence);
             }
         }
         produce();
@@ -234,20 +222,21 @@ struct ClipboardWindow::Window {
         if (message.body_case() == clip::Message::BODY_NOT_SET) {
             outstanding = false;
             produce();
-        } else if (!secure) {
+        } else if (!secure || message.has_chunk() || message.has_cancel()) {
             actions(sync.receive(message));
         }
     }
     void render(UINT id, bool wait) {
         auto format = formats.find(id);
-        if (!placed || format == formats.end() || secure || !policy.receive)
+        if (!contents.owned || format == formats.end() || secure)
             return;
-        auto sequence = *placed;
+        auto sequence = contents.owned->sequence;
         auto &mime = format->second;
-        if (!available.contains(mime) && wait) {
+        if (wait && contents.receiving(sequence) && !contents.owned->formats.contains(mime)) {
             actions(sync.needed(sequence, mime));
             const auto deadline = Clock::now() + 10s;
-            while (sequence == placed && !available.contains(mime) && Clock::now() < deadline) {
+            while (!secure && contents.receiving(sequence) && !contents.owned->formats.contains(mime) &&
+                   Clock::now() < deadline) {
                 auto packet = owner.next(100);
                 if (packet)
                     command(*packet);
@@ -256,9 +245,10 @@ struct ClipboardWindow::Window {
                 desktop();
             }
         }
-        if (sequence != placed || !available.contains(mime))
+        if (secure || !contents.owned || contents.owned->sequence != sequence ||
+            !contents.owned->formats.contains(mime))
             return;
-        auto &data = available.at(mime);
+        auto &data = contents.owned->formats.at(mime);
         if (id == CF_UNICODETEXT)
             put(id, clip::to_unicode(data));
         else if (id == html)
@@ -282,11 +272,10 @@ struct ClipboardWindow::Window {
             Open open(hwnd);
             if (GetClipboardOwner() == hwnd)
                 for (auto &[native, mime] : formats)
-                    if (available.contains(mime))
+                    if (contents.owned && contents.owned->formats.contains(mime))
                         log::attempt([&] { render(native, false); });
         } else if (id == WM_DESTROYCLIPBOARD) {
-            placed.reset();
-            available.clear();
+            contents.owned.reset();
         }
     }
     static LRESULT CALLBACK proc(HWND window, UINT id, WPARAM w, LPARAM l) {
