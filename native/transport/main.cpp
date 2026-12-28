@@ -153,8 +153,13 @@ struct Video {
             auto packet = pacer.send(now, [&](uint32_t) -> rtc::Track & { return *track; });
             if (pacer.waiting_for_socket())
                 capture.set_blocked(true, Clock::now());
-            if (packet && packet->blocked)
-                capture.set_blocked(false, packet->dropped ? Clock::now() : packet->accepted);
+            if (packet && (packet->blocked || packet->dropped)) {
+                const auto finished = packet->dropped ? Clock::now() : packet->accepted;
+                if (packet->blocked)
+                    capture.set_blocked(false, finished);
+                if (auto bytes = packet->refund_bytes())
+                    capture.refund(bytes, finished);
+            }
             if (packet && packet->original && !packet->dropped)
                 reports.sent(packet->timestamp, packet->payload, packet->accepted);
         }

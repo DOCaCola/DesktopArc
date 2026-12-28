@@ -17,6 +17,8 @@ class Pacer {
         Time due, attempted, accepted;
         unsigned blocked = 0;
         bool dropped = false;
+        // Only original payload was charged to the capture budget.
+        size_t refund_bytes() const { return original && dropped ? payload : 0; }
     };
     struct Credit {
         double payload, discount;

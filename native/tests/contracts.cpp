@@ -120,6 +120,20 @@ void budget_test() {
     require(held.resume_at() > t + 1100ms && held.resume_at() < t + 1101ms,
             "resume at the latest rate only after a successful write");
     require(held.poll(t + 1100ms) && !held.poll(t + 1101ms), "repay the entire blocked capture debt");
+    SendBudget local(8000, t);
+    local.spend(51000, t);
+    local.set_blocked(true, t);
+    require(local.poll(t + 70ms), "a blocked report grants no capture credit");
+    Pacer::Transmission packet{};
+    packet.payload = 1000;
+    packet.original = true;
+    require(!packet.refund_bytes(), "sent bytes are charged");
+    packet.dropped = true;
+    local.set_blocked(false, t + 70ms);
+    local.refund(packet.refund_bytes(), t + 70ms);
+    packet.original = false;
+    require(!packet.refund_bytes(), "unsent repairs cannot refund capture");
+    require(local.poll(t + 119ms) && !local.poll(t + 120ms), "only a dropped original is refunded");
     SendBudget returned(8000, t);
     returned.spend(90000, t);
     returned.refund(89999, t);
