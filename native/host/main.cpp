@@ -6,6 +6,7 @@
 #include "sessions.hpp"
 #include "win_pipe.hpp"
 #include "worker_process.hpp"
+#include <atomic>
 #include <bcrypt.h>
 #include <ctime>
 #include <sstream>
@@ -117,6 +118,15 @@ pb::Hello greeting(const pb::AgentReady &ready) {
     return hello;
 }
 
+void log_exit(const char *process, HANDLE handle) {
+    DWORD code;
+    if (WaitForSingleObject(handle, 1000) == WAIT_OBJECT_0 && GetExitCodeProcess(handle, &code)) {
+        std::ostringstream line;
+        line << process << " exited with 0x" << std::hex << code;
+        log::write(log::Level::Error, line.str());
+    }
+}
+
 void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint viewer,
            DirectService::Endpoint endpoint) {
     Agent agent(root / "arc-agent.exe", logs);
@@ -147,12 +157,15 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
     auto console = service.attach_console(commands);
     auto interrupted = own(CreateEventW(nullptr, TRUE, FALSE, nullptr), "agent reader shutdown");
     std::stop_callback stop(stopping.get_token(), [&] { service.stop(); });
+    std::atomic<bool> interrupted_by_shutdown = false;
     auto supervise = [&](auto work) {
         try {
             work();
         } catch (const std::exception &error) {
-            if (!stopping.stop_requested())
+            if (!stopping.stop_requested() && !interrupted_by_shutdown.load()) {
                 log::write(log::Level::Error, error.what());
+                log_exit("arc-agent.exe", agent.process.get());
+            }
             service.stop();
         }
     };
@@ -175,7 +188,13 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
     });
     log::write(log::Level::Info, "preview public fingerprint " + device.public_key().fingerprint().hex());
     status(SERVICE_RUNNING);
-    service.run(worker);
+    try {
+        service.run(worker);
+    } catch (...) {
+        interrupted_by_shutdown = true;
+        log_exit("arc-network.exe", worker->process());
+        throw;
+    }
     pb::AgentCommand shutdown;
     shutdown.set_shutdown(true);
     commands->enqueue(std::move(shutdown));

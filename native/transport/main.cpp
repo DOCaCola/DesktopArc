@@ -249,6 +249,9 @@ int main(int argc, char **argv) try {
         }
     });
     return 0;
+} catch (const std::system_error &error) {
+    std::cerr << error.what() << std::endl;
+    return error.code().value();
 } catch (const std::exception &error) {
     std::cerr << error.what() << std::endl;
     return 1;
