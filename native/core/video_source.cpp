@@ -2,44 +2,95 @@
 #include "video_source.hpp"
 #include "annex_b.hpp"
 namespace arc::rtp {
+bool FeedbackInbox::handles(Bytes part) const {
+    const auto type = unsigned(part[1]);
+    if (type == 205 || type == 206) {
+        if (!video || part.size() < 12)
+            return true;
+        // Transport-wide feedback and FIR can have a zero media SSRC.
+        const auto target = get32(part, 8);
+        return !target || target == video->source;
+    }
+    if (!video || part.size() < 8)
+        return false;
+    // A standalone reference time report identifies the receiver, not a
+    // local track. Receiver report blocks instead identify the sender.
+    if (type == 207)
+        return get32(part, 4) == video->receiver;
+    if (type == 201) {
+        const auto blocks = unsigned(part[0]) & 31;
+        for (size_t i = 0; i < blocks && 8 + 24 * (i + 1) <= part.size(); ++i)
+            if (get32(part, 8 + 24 * i) == video->source)
+                return true;
+    }
+    return false;
+}
 void FeedbackInbox::incoming(rtc::message_vector &messages, const rtc::message_callback &) {
-    auto now = Clock::now();
+    const auto arrival = Clock::now();
+    bool notify = false;
     std::erase_if(messages, [&](const auto &message) {
         if (message->type != rtc::Message::Control)
             return false;
         Bytes bytes = *message;
         // Validate the entire compound before delivering any of its parts.
-        bool found = false;
+        std::vector<Bytes> selected;
+        binary remaining;
         while (!bytes.empty()) {
             if (bytes.size() < 4)
                 return true;
-            auto length = 4 * (1 + get16(bytes, 2));
-            if (length > bytes.size() || rtcp_content(bytes.first(length)).empty())
+            const size_t length = 4 * (1 + get16(bytes, 2));
+            if (length > bytes.size())
                 return true;
-            found |= bytes[1] == byte{205} || bytes[1] == byte{206};
+            auto part = bytes.first(length);
+            auto content = rtcp_content(part);
+            if (content.empty())
+                return true;
+            if (handles(content)) {
+                selected.push_back(part);
+                // One RR may acknowledge video and audio together. Reports
+                // filters its own source. Retain the other blocks for audio.
+                if (content[1] == byte{201}) {
+                    const auto count = unsigned(content[0]) & 31;
+                    const auto start = remaining.size();
+                    unsigned kept = 0;
+                    for (size_t i = 0; i < count && 8 + 24 * (i + 1) <= content.size(); ++i) {
+                        auto block = content.subspan(8 + 24 * i, 24);
+                        if (get32(block, 0) == video->source)
+                            continue;
+                        if (!kept++)
+                            remaining.insert(remaining.end(), content.begin(), content.begin() + 8);
+                        remaining.insert(remaining.end(), block.begin(), block.end());
+                    }
+                    if (kept) {
+                        remaining[start] = byte(0x80 | kept);
+                        put16(remaining, start + 2, 1 + 6 * kept);
+                    }
+                }
+            } else {
+                remaining.insert(remaining.end(), part.begin(), part.end());
+            }
             bytes = bytes.subspan(length);
         }
-        if (!found)
+        if (selected.empty())
             return false;
-        binary remaining;
-        bytes = *message;
-        std::lock_guard guard(lock);
-        while (!bytes.empty()) {
-            auto part = bytes.first(4 * (1 + get16(bytes, 2)));
-            if (part[1] == byte{205} || part[1] == byte{206}) {
-                if (packets.size() >= 4096)
+        {
+            std::lock_guard guard(lock);
+            notify |= packets.empty();
+            for (auto part : selected) {
+                if (packets.size() >= 4096) {
                     overflow = true;
-                else
-                    packets.push_back({now, binary(part.begin(), part.end())});
-            } else
-                remaining.insert(remaining.end(), part.begin(), part.end());
-            bytes = bytes.subspan(part.size());
+                    break;
+                }
+                packets.push_back({arrival, binary(part.begin(), part.end())});
+            }
         }
         if (remaining.empty())
             return true;
         message->swap(remaining);
         return false;
     });
+    if (notify && wake)
+        wake();
 }
 std::deque<FeedbackInbox::Datagram> FeedbackInbox::take() {
     std::lock_guard guard(lock);

@@ -88,18 +88,18 @@ struct Video {
                 pacer.feedback_log.update(item.packet, item.arrival);
             else if (kind == 0x81cd)
                 key |= pacer.nack(item.packet, item.arrival, reports.rtt.value_or(100ms)).has_value();
-            else if (keyframes.accept(item.packet))
-                key |= pacer.keyframe_requested(primary).has_value();
-        }
-        while (auto packet = track->receive()) {
-            auto &data = std::get<rtc::binary>(*packet);
-            reports.handle_feedback(data, now);
+            else if (kind == 0x81ce || kind == 0x84ce) {
+                if (keyframes.accept(item.packet))
+                    key |= pacer.keyframe_requested(primary).has_value();
+            } else {
+                reports.handle_feedback(item.packet, item.arrival);
+            }
         }
         if (now >= next_report) {
             reports.request_report();
             if (reports.rtt)
                 pacer.feedback_log.round_trip(*reports.rtt, now);
-            next_report = now + 1s;
+            next_report = now + 500ms;
         }
         auto &estimate = pacer.feedback_log;
         const auto kbps = uint32_t(estimate.kbps * (1 - estimate.reserve()));
@@ -142,7 +142,7 @@ void session(TransportSocket &stream) {
     auto config = settings.configuration();
     config.pacedWritable = [wake] { wake->signal_writable(); };
     rtc::PeerConnection connection(config);
-    auto feedback = std::make_shared<rtp::FeedbackInbox>();
+    auto feedback = std::make_shared<rtp::FeedbackInbox>(Video::primary, 999, notify);
     connection.setMediaHandler(feedback);
     connection.onDataChannel([data, wake](auto channel) { data->add(channel, wake); });
     connection.onGatheringStateChange([notify](auto) { notify(); });
@@ -186,7 +186,6 @@ void session(TransportSocket &stream) {
                     throw std::invalid_argument("expected an initial single display");
                 video = std::make_unique<Video>(connection, layout->displays(0));
                 video->track->onOpen(notify);
-                video->track->onAvailable(notify);
                 rtc::Description::Audio audio("sound", rtc::Description::Direction::SendRecv);
                 audio.addOpusCodec(111);
                 audio.addSSRC(200, "sound", "sound", "sound");

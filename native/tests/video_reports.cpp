@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "reports.hpp"
+#include "session_wake.hpp"
+#include "video_source.hpp"
+#include <iostream>
+#include <thread>
+
+namespace {
+using namespace arc;
+using namespace arc::rtp;
+void check(bool ok, const char *why) {
+    if (!ok)
+        throw std::runtime_error(why);
+}
+void compound() {
+    unsigned wakes = 0;
+    FeedbackInbox inbox(100, 999, [&] { ++wakes; });
+    auto video = feedback(1, 201, 100, 32);
+    auto audio = feedback(1, 201, 200, 32);
+    auto reference = Reports(999).receiver_reference(Clock::now());
+    binary packet = video;
+    packet.insert(packet.end(), audio.begin(), audio.end());
+    packet.insert(packet.end(), reference.begin(), reference.end());
+    auto control = rtc::make_message(packet.begin(), packet.end(), rtc::Message::Control);
+    rtc::message_vector datagrams{control};
+    inbox.incoming(datagrams, {});
+    check(datagrams.size() == 1 && *datagrams.front() == audio, "audio report stayed on its track");
+    auto mixed = video;
+    mixed.insert(mixed.end(), audio.begin() + 8, audio.end());
+    mixed[0] = byte{0x82};
+    put16(mixed, 2, 13);
+    datagrams = {rtc::make_message(mixed.begin(), mixed.end(), rtc::Message::Control)};
+    inbox.incoming(datagrams, {});
+    check(datagrams.size() == 1 && *datagrams.front() == audio, "preserve audio block in shared report");
+    auto parts = inbox.take();
+    check(parts.size() == 3 && parts.back().packet == mixed, "video in shared report");
+    parts.pop_back();
+    check(wakes == 1 && parts.size() == 2 && parts[0].packet == video && parts[1].packet == reference &&
+              parts[0].arrival == parts[1].arrival, "ordered compound with one arrival time");
+}
+
+template <class Ready> void until(Ready ready, const char *why) {
+    auto limit = Clock::now() + 5s;
+    while (!ready()) {
+        check(Clock::now() < limit, why);
+        std::this_thread::sleep_for(2ms);
+    }
+}
+void loopback() {
+    rtc::Configuration config;
+    config.bindAddress = "127.0.0.1";
+    config.disableAutoNegotiation = true;
+    config.pacedWritable = [] {};
+    rtc::PeerConnection host(config), client(config);
+    auto wake = std::make_shared<SessionWake>();
+    auto inbox = std::make_shared<FeedbackInbox>(100, 999, [wake] { wake->notify(); });
+    host.setMediaHandler(inbox);
+    auto screen = std::make_shared<std::shared_ptr<rtc::Track>>();
+    auto sound = std::make_shared<std::shared_ptr<rtc::Track>>();
+    client.onTrack([screen, sound](auto track) {
+        std::atomic_store(track->description().type() == "audio" ? sound.get() : screen.get(), track);
+    });
+    rtc::Description::Video video("screen", rtc::Description::Direction::SendOnly);
+    video.addAV1Codec(96);
+    video.addSSRC(100, "screen", "screen", "screen");
+    auto track = host.addTrack(video);
+    rtc::Description::Audio audio("sound", rtc::Description::Direction::SendRecv);
+    audio.addOpusCodec(111);
+    audio.addSSRC(200, "sound", "sound", "sound");
+    auto speaker = host.addTrack(audio);
+    auto exchange = [](auto &a, auto &b, rtc::Description::Type type) {
+        a.setLocalDescription(type);
+        until([&] { return a.gatheringState() == rtc::PeerConnection::GatheringState::Complete; }, "ICE");
+        b.setRemoteDescription(rtc::Description(std::string(a.localDescription().value()), type));
+    };
+    exchange(host, client, rtc::Description::Type::Offer);
+    until([&] { return std::atomic_load(screen.get()) && std::atomic_load(sound.get()); }, "remote tracks");
+    exchange(client, host, rtc::Description::Type::Answer);
+    auto peer = std::atomic_load(screen.get());
+    until([&] { return track->isOpen() && peer->isOpen() && speaker->isOpen(); }, "tracks open");
+    auto feedback_packet = [&](binary bytes) {
+        rtc::PendingRtp pending(bytes);
+        check(peer->trySendRtp(pending) == rtc::RtpWrite::Accepted, "feedback sent");
+        check(wake->wait(Clock::now() + 2s), "feedback wake");
+        auto received = inbox->take();
+        check(received.size() == 1 && received.front().packet == bytes, "feedback before track dispatch");
+        return received.front().arrival;
+    };
+    feedback_packet(feedback(1, 205, 100, 16));
+    feedback_packet(feedback(1, 206, 100, 12));
+    auto receive = [&] {
+        std::optional<rtc::message_variant> message;
+        until([&] { return (message = peer->receive()).has_value(); }, "client RTCP");
+        return std::get<binary>(std::move(*message));
+    };
+    Reports sender(100), viewer(999);
+    auto start = Clock::now();
+    sender.sent(9000, 1000, start);
+    viewer.arrival(1, 9000, start);
+    sender.request_report();
+    check(sender.flush(*track, start), "sender report");
+    auto report = receive();
+    auto rr = viewer.process(report, Clock::now(), 100);
+    check(!rr.empty(), "receiver report");
+    sender.handle_feedback(rr, feedback_packet(rr));
+    check(sender.rtt.has_value(), "host RTT with audio");
+    auto xr = viewer.receiver_reference(Clock::now());
+    check(sender.handle_feedback(xr, feedback_packet(xr)), "standalone receiver reference");
+    check(sender.flush(*track, Clock::now()), "reference reply");
+    auto reply = receive();
+    viewer.process(reply, Clock::now(), 100);
+    check(viewer.rtt.has_value(), "client RTT with audio");
+}
+} // namespace
+
+int main() try {
+    compound();
+    loopback();
+} catch (const std::exception &error) {
+    std::cerr << error.what() << std::endl;
+    return 1;
+}

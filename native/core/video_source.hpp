@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "pacer.hpp"
+#include <functional>
 #include <mutex>
 namespace arc::rtp {
 // The peer connection is the owner of the transport feedback sequence
 // space. Consume each feedback datagram once, before per-track dispatch.
-// Leave audio RTP, video RTP and non-feedback reports to their handlers.
+// Route video receiver reports here as well when the sender owns a video source.
 class FeedbackInbox final : public rtc::MediaHandler {
   public:
+    FeedbackInbox() = default;
+    FeedbackInbox(uint32_t source, uint32_t receiver, std::function<void()> notify)
+        : video(Route{source, receiver}), wake(std::move(notify)) {}
     struct Datagram {
         Time arrival;
         binary packet;
@@ -16,6 +20,12 @@ class FeedbackInbox final : public rtc::MediaHandler {
     std::deque<Datagram> take();
 
   private:
+    struct Route {
+        uint32_t source, receiver;
+    };
+    std::optional<Route> video;
+    std::function<void()> wake;
+    bool handles(Bytes) const;
     std::mutex lock;
     std::deque<Datagram> packets;
     bool overflow = false;
