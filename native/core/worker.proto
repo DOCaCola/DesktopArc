@@ -169,6 +169,24 @@ message BrokerOpen {
     RELAY_ONLY = 2;
   }
   Mode mode = 3;
+  bool port_mapping = 4;
+  uint64 configuration = 5; // First link ID of this account in this worker generation.
+}
+
+// Only public identity and the signed offer fingerprint cross into the service.
+// TURN credentials and the rest of the SDP stay in the network worker.
+message BrokerAdmit {
+  string session_id = 1;
+  string account_name = 2;
+  string client_key = 3;
+  string hello_key = 4;
+  uint32 protocol_major = 5;
+  string fingerprint = 6;
+  string signature = 7;
+}
+message BrokerAccepted {
+  uint64 connection = 1;
+  uint64 negotiation = 2;
 }
 
 message BrokerEvent {
@@ -236,6 +254,7 @@ message Request {
     MappingNotice mapping_notice = 35;
     BrokerChallenge broker_challenge = 36;
     BrokerEvent broker_event = 39;
+    BrokerAdmit broker_admit = 42;
   }
 }
 
@@ -282,6 +301,7 @@ message Reply {
     bytes broker_authentication = 38;
     BrokerSnapshot broker_snapshot = 40;
     BrokerPresence broker_presence = 41;
+    BrokerAccepted broker_accepted = 43;
   }
 }
 

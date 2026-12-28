@@ -62,6 +62,19 @@ static void run_link(const rpc::BrokerOpen &target, const Transport::BrokerChann
     roster->link = link;
     service.subscribe([roster](rpc::BrokerPresence value) { roster->update(std::move(value)); });
     auto snapshot = service.report(rpc::BrokerEvent::WELCOME, link->registration().at("device_id").get<std::string>());
+    auto &sessions = service.sessions;
+    auto wake = [weak = std::weak_ptr(link)] {
+        if (auto active = weak.lock())
+            active->wake();
+    };
+    sessions.reconnect(wake);
+    std::stop_source pending;
+    struct Cancel {
+        std::stop_source &source;
+        ~Cancel() { source.request_stop(); }
+    } cancel{pending};
+    std::shared_ptr<BrokerPipe> sending;
+    std::deque<std::string> rejections;
     std::deque<std::string> outgoing;
     outgoing.push_back(Json{{"type", "resume"},
                             {"session_ids", std::vector<std::string>(snapshot.session_ids().begin(),
@@ -71,25 +84,50 @@ static void run_link(const rpc::BrokerOpen &target, const Transport::BrokerChann
         if (outgoing.empty())
             if (auto change = roster->take())
                 outgoing.push_back(presence(*change));
-        if (outgoing.empty())
+        if (!outgoing.empty())
+            return outgoing.front();
+        if (auto packet = sessions.next()) {
+            sending = std::move(packet->first);
+            return std::move(packet->second);
+        }
+        if (rejections.empty())
             return {};
-        return outgoing.front();
-    }, [&] { outgoing.pop_front(); }, [&](Json message) {
+        return rejections.front();
+    }, [&] {
+        if (sending)
+            std::exchange(sending, {})->delivered();
+        else if (!outgoing.empty())
+            outgoing.pop_front();
+        else
+            rejections.pop_front();
+    }, [&](Json message) {
         if (message.at("type") == "unknown_device") {
             service.report(rpc::BrokerEvent::UNKNOWN_DEVICE, {});
             return;
         }
+        if (message.at("type") == "signal" || message.at("type") == "session_ended")
+            return sessions.receive(message);
         if (message.at("type") != "incoming")
             return;
-        const auto &mode = message.at("mode");
-        bool incompatible = (target.mode() == rpc::BrokerOpen::DIRECT_ONLY && mode == "relay_only") ||
-                            (target.mode() == rpc::BrokerOpen::RELAY_ONLY && mode == "direct_only");
-        if (outgoing.size() >= 64)
-            throw std::runtime_error("broker signal queue full");
-        auto reason = incompatible ? "The host and client require incompatible direct and relay modes."
-                                   : "The host cannot accept brokered sessions yet.";
-        outgoing.push_back(wire::broker_signal(message.at("session_id").get<std::string>(),
-                            {{"type", "bye"}, {"reason", "error"}, {"message", reason}}));
+        using broker::Mode;
+        auto host = target.mode() == rpc::BrokerOpen::DIRECT_ONLY ? Mode::Direct
+                    : target.mode() == rpc::BrokerOpen::RELAY_ONLY ? Mode::Relay : Mode::Automatic;
+        auto &mode = message.at("mode");
+        auto client = mode == "direct_only" ? Mode::Direct : mode == "relay_only" ? Mode::Relay : Mode::Automatic;
+        auto settings = broker::ice_settings(host, client, message.at("relays"), dial->selected_proxy(),
+                                             target.port_mapping());
+        auto reason = settings ? sessions.incoming(message, std::move(*settings), wake, pending.get_token(),
+                                                   service.launch, service.run)
+                               : std::optional<std::string>("The host and client require incompatible direct and relay modes.");
+        if (reason && rejections.size() < 64 && message.at("session_id").get_ref<const std::string &>().size() <= 256)
+            rejections.push_back(wire::broker_signal(message.at("session_id").get<std::string>(),
+                               {{"type", "bye"}, {"reason", "error"}, {"message", *reason}}));
+    }, [&] {
+        std::vector<std::string> byes;
+        for (auto &id : sessions.withdraw())
+            byes.push_back(wire::broker_signal(id, {{"type", "bye"}, {"reason", "ended"},
+                                                     {"message", "The host's account changed"}}));
+        return byes;
     });
 }
 void host_link(const rpc::BrokerOpen &target, const Transport::BrokerChannel &service, std::stop_token stop) {

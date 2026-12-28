@@ -26,6 +26,7 @@ struct Service : ServiceEvents {
     Context context{arc::Clock::now(), 100};
     std::vector<ConnectionId> released, revoked;
     std::vector<ApprovalId> prompts;
+    std::string requester;
     std::vector<MicrophoneStarted> microphones;
     std::vector<arc::Input> inputs;
     unsigned authenticated = 0;
@@ -67,8 +68,10 @@ struct Service : ServiceEvents {
     void action(ConnectionId id, Action value) override {
         if (auto start = std::get_if<MicrophoneStarted>(&value))
             microphones.push_back(*start);
-        if (auto prompt = std::get_if<Approval>(&value))
+        if (auto prompt = std::get_if<Approval>(&value)) {
             prompts.push_back(prompt->id);
+            requester = prompt->requester;
+        }
         if (std::holds_alternative<InputReleased>(value))
             revoked.push_back(id);
         if (auto login = std::get_if<SignedIn>(&value)) {
@@ -1626,6 +1629,20 @@ void broker_reconfiguration() {
             return joined.at(0).sign_in_result();
         };
     };
+    auto guest = worker.open(s.client.public_key(), s.policy, {}, BrokerSession{link, "guest", "Broker name"});
+    s.verify(worker, guest);
+    pb::ControlMessage greeting, approval;
+    greeting.mutable_hello()->set_protocol_major(arc::protocol_major);
+    check(f.control(guest, greeting).size() == 2);
+    approval.mutable_sign_in()->mutable_attended()->set_requester_name("Unverified");
+    check(f.control(guest, approval).empty() && s.requester == "Broker name");
+    check(worker.answer(s.prompts.back(), Allow{"owner", false}, s.context));
+    auto roster = worker.take_notices();
+    check(std::ranges::any_of(roster, [](auto &message) {
+        return message.has_broker_presence() && message.broker_presence().users_size() == 1 &&
+               message.broker_presence().users(0) == "Broker name";
+    }));
+    worker.disconnect(guest, s.context.now);
     auto lost_broker = lost(true);
     auto lost_direct = lost(false);
     s.released.clear();
@@ -1713,8 +1730,26 @@ void broker_lifecycle() {
         lose(delay);
     authenticate();
     check(event(ipc::BrokerEvent::WELCOME).broker_snapshot().presence().count() == 0);
-    auto session = worker.open(s.client.public_key(), s.policy, {}, BrokerSession{link, "resume-id"});
-    s.verify(worker, session);
+    s.context.policy = &s.policy;
+    auto admit = [&](std::string hello, std::string signature) {
+        auto proof = s.proof(link, 1).answer();
+        auto request = s.next(link);
+        auto offer = request.mutable_broker_admit();
+        offer->set_protocol_major(arc::protocol_major);
+        offer->set_session_id("resume-id");
+        offer->set_client_key(s.client.public_key().encode());
+        offer->set_hello_key(hello);
+        offer->set_fingerprint(proof.peer_fingerprint());
+        offer->set_signature(signature.empty() ? proof.peer_signature() : signature);
+        return s.send(worker, request);
+    };
+    auto key = s.client.public_key().encode();
+    check(!admit(Device::generate().public_key().encode(), {}).has_broker_accepted());
+    check(!admit(key, "bad signature").has_broker_accepted());
+    auto decision = admit(key, {}).broker_accepted();
+    auto session = decision.connection();
+    check(session > link && !admit(key, {}).has_broker_accepted());
+    check(s.send(worker, s.proof(session, decision.negotiation())).has_answer_signature());
     s.login(worker, session, "owner");
     worker.select_displays(session, std::array<uint8_t, 1>{1});
     auto updates = worker.take_notices();

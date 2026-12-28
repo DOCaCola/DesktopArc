@@ -12,12 +12,7 @@
 #include "temp.hpp"
 #include "agent_fixture.hpp"
 #include "windows_policy.hpp"
-#include <boost/asio/read.hpp>
-#include <boost/asio/write.hpp>
-#include <boost/asio/ssl.hpp>
-#include <boost/beast/core.hpp>
-#include <boost/beast/websocket.hpp>
-#include <boost/beast/websocket/ssl.hpp>
+#include "broker_fixture.hpp"
 #include <future>
 #include <iostream>
 #include <source_location>
@@ -25,45 +20,8 @@
 #include <thread>
 
 namespace {
-namespace net = boost::asio;
-namespace ssl = net::ssl;
-namespace beast = boost::beast;
-using Tcp = net::ip::tcp;
-using namespace std::chrono_literals;
-using namespace arc::broker;
-using Clock = std::chrono::steady_clock;
+using namespace broker_fixture;
 HCERTCHAINENGINE engine = nullptr;
-void check(bool valid, std::source_location at = std::source_location::current()) {
-    if (!valid)
-        throw std::runtime_error("host dial test at line " + std::to_string(at.line()));
-}
-struct Listener {
-    net::io_context io;
-    Tcp::acceptor server{io, {net::ip::address_v4::loopback(), 0}};
-    std::string url = "http://127.0.0.1:" + std::to_string(server.local_endpoint().port());
-    Tcp::socket accept() {
-        io.restart();
-        Tcp::socket socket(io);
-        std::optional<boost::system::error_code> status;
-        server.async_accept(socket, [&](auto error) { status = error; });
-        io.run_for(9s);
-        check(status && !*status);
-        const DWORD timeout = 6000;
-        for (auto option : {SO_SNDTIMEO, SO_RCVTIMEO})
-            check(!setsockopt(socket.native_handle(), SOL_SOCKET, option,
-                              reinterpret_cast<const char *>(&timeout), sizeof timeout));
-        return socket;
-    }
-};
-std::string header(Tcp::socket &socket) {
-    beast::flat_buffer data;
-    beast::http::request<beast::http::empty_body> request;
-    beast::http::read(socket, data, request);
-    return std::string(request.method_string()) + " " + std::string(request.target());
-}
-void write(Tcp::socket &socket, const std::string &message) {
-    net::write(socket, net::buffer(message));
-}
 void selection() {
     auto address = Address::parse("https://media.example.test");
     unsigned auto_calls = 0, defaults = 0;
@@ -101,7 +59,7 @@ void selection() {
             check(request.get() == "http://127.0.0.1:8123" && defaults == 1);
         } else {
             try {
-                request.get();
+                (void)request.get();
                 check(false);
             } catch (const std::invalid_argument &) {
                 check(failure_kind(std::current_exception(), true) == desktoparc::worker::v1::BrokerEvent::PROXY);
@@ -184,23 +142,9 @@ void cancellation(std::ostream &out) {
     }
 }
 
-struct Server {
-    ssl::context context{ssl::context::tls_server};
-    Server() {
-        const std::string name = "media.example.test";
-        arc::identity::Device::generate().configure_server(context.native_handle(), {&name, 1});
-    }
-    X509 *leaf() { return SSL_CTX_get0_certificate(context.native_handle()); }
-    std::string pin() {
-        arc::identity::Fingerprint digest;
-        unsigned length;
-        check(X509_digest(leaf(), EVP_sha256(), digest.bytes.data(), &length) && length == digest.bytes.size());
-        return digest.hex();
-    }
-};
 struct Roots {
     HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, nullptr);
-    explicit Roots(Server &server) {
+    explicit Roots(FixtureServer &server) {
         auto length = i2d_X509(server.leaf(), nullptr);
         check(store && length > 0);
         std::vector<unsigned char> bytes(length);
@@ -219,45 +163,6 @@ struct Roots {
         CertCloseStore(store, 0);
     }
 };
-using WebSocket = beast::websocket::stream<ssl::stream<Tcp::socket>, false>;
-void serve(Tcp::socket socket, Server &server, const std::string &name, bool turn, bool accept,
-           const std::function<void(WebSocket &, const Json &)> &exchange = {}) {
-    check(header(socket) == "CONNECT " + name + (turn ? ":5349" : ":443"));
-    write(socket, "HTTP/1.1 200 OK\r\n\r\n");
-    ssl::stream<Tcp::socket> stream(std::move(socket), server.context);
-    boost::system::error_code error;
-    stream.handshake(ssl::stream_base::server, error);
-    if (!accept) {
-        check(bool(error));
-        return;
-    }
-    if (error)
-        throw boost::system::system_error(error);
-    if (turn) {
-        std::array<char, 8> packet;
-        net::read(stream, net::buffer(packet));
-        net::write(stream, net::buffer(packet));
-        return;
-    }
-    beast::websocket::stream<ssl::stream<Tcp::socket>, false> ws(std::move(stream));
-    ws.accept();
-    ws.text(true);
-    auto nonce = challenge();
-    ws.write(net::buffer(Json{{"type", "challenge"}, {"nonce", nonce}}.dump()));
-    beast::flat_buffer data;
-    ws.read(data);
-    auto response = arc::wire::parse(arc::wire::Link::ToBroker, beast::buffers_to_string(data.data()));
-    auto key = arc::identity::PublicKey::parse(response.at("key").get<std::string>());
-    check(key.verify(arc::identity::Proof::broker("https://" + name, decode_nonce(nonce)),
-                     response.at("signature").get<std::string>()));
-    Json welcome{{"type", "welcome"}, {"device_id", "fixture"},
-                 {"account", {{"email", "fixture@example.test"}, {"display_name", "Fixture"}}},
-                 {"relays", relays_for({}, "fixture", 100)}};
-    if (exchange)
-        exchange(ws, welcome);
-    else
-        ws.write(net::buffer(welcome.dump()));
-}
 bool relay(const std::string &name, const std::string &proxy) {
     arc::RelayEndpoint endpoint{name, 5349, "test", "fixture", rtc::IceServer::RelayType::TurnTls,
                                 arc::http_proxy(proxy), {}};
@@ -280,7 +185,7 @@ bool relay(const std::string &name, const std::string &proxy) {
     throw std::runtime_error("TURN echo timed out");
 }
 void certificates() {
-    Server trusted, other;
+    FixtureServer trusted, other;
     Roots roots(trusted);
     for (bool turn : {false, true}) {
         for (auto mode : {"trusted", "wrong-name", "wrong-issuer", "pin", "wrong-pin"}) {
@@ -347,7 +252,7 @@ std::shared_ptr<arc::ipc::WorkerChannel> local_worker() {
 struct Registration {
     arc::test::Temp temp;
     Listener proxy;
-    Server server;
+    FixtureServer server;
     arc::identity::Device identity = arc::identity::Device::generate();
     const std::string origin = "https://media.example.test";
     std::string url = origin + "#sha256=" + server.pin();
@@ -554,7 +459,7 @@ void persistent(std::shared_ptr<arc::ipc::WorkerChannel> channel) {
         void release(ConnectionId) noexcept override {}
     } events;
     Listener proxy;
-    Server server;
+    FixtureServer server;
     const std::string name = "media.example.test";
     auto key = arc::identity::Device::generate();
     Access store({});
@@ -632,7 +537,7 @@ void persistent(std::shared_ptr<arc::ipc::WorkerChannel> channel) {
 // automatically send pong replies and keep the link alive.
 void silence() {
     Listener proxy;
-    Server server;
+    FixtureServer server;
     const std::string name = "media.example.test";
     auto address = Address::parse("https://" + name + "#sha256=" + server.pin());
     auto client = std::async(std::launch::async, [&] {

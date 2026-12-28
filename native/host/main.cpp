@@ -231,7 +231,7 @@ std::shared_ptr<BrokerState> broker_settings(const HostConfig &config) {
               : config.connection_mode == ConnectionMode::DirectOnly ? ipc::BrokerOpen::DIRECT_ONLY
                                                                       : ipc::BrokerOpen::AUTOMATIC;
     return std::make_shared<BrokerState>(config.broker_url, config.proxy_url, config.broker_device_id,
-                                         config.presence_names, mode);
+                                         config.presence_names, mode, config.port_mapping);
 }
 void run_transport(const fs::path &root, const fs::path &logs, const identity::Device &device,
                    Access &store, DirectService::Endpoint endpoint, const pb::Hello &hello,

@@ -129,7 +129,10 @@ struct DirectService::State {
             try {
                 auto command = channel->receive_next(5s);
                 asio::post(loop, [this, command = std::move(command)] {
-                    bridge.handle(command, context(), pipe_deadline());
+                    auto current = context();
+                    if (!stopping)
+                        current.policy = &policy;
+                    bridge.handle(command, current, pipe_deadline());
                     if (stopping)
                         stop();
                     schedule_deadline();

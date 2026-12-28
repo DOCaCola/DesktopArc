@@ -2,13 +2,16 @@
 #include "network_session.hpp"
 #include "host_channels.hpp"
 #include "video.hpp"
+#include "broker_ice.hpp"
 
 namespace arc::direct {
 namespace pb = desktoparc::v1;
 using namespace std::chrono_literals;
 
 
-void session(TransportSocket &stream, const ice::Options &settings) {
+void session(TransportSocket &stream, const ice::Options &defaults) {
+    auto route = stream.broker_settings();
+    auto settings = route ? broker::ice_options(*route, defaults.ports, defaults.bind) : defaults;
     auto wake = std::make_shared<SessionWake>();
     auto notify = [wake] { wake->notify(); };
     auto data = std::make_shared<RemoteChannels>();
@@ -20,7 +23,10 @@ void session(TransportSocket &stream, const ice::Options &settings) {
     connection.onGatheringStateChange([notify](auto) { notify(); });
     connection.onLocalCandidate([notify](auto) { notify(); });
     connection.onStateChange([notify](auto) { notify(); });
-    connection.setRemoteDescription(rtc::Description(std::string(stream.offer()), rtc::Description::Type::Offer));
+    ice::RemoteCandidates remote_candidates(connection);
+    if (route)
+        stream.on_candidate([&](auto line) { remote_candidates.receive(line); }, notify);
+    remote_candidates.install(rtc::Description(std::string(stream.offer()), rtc::Description::Type::Offer));
     connection.setLocalDescription(rtc::Description::Type::Answer);
     auto until = Clock::now() + 10s;
     auto wait = [&] {
@@ -30,7 +36,7 @@ void session(TransportSocket &stream, const ice::Options &settings) {
     // Keep the worker and its lease inside the lifetime of this ICE socket.
     // Send ordinary candidates immediately, even if the gateway is slow.
     std::optional<ice::LocalCandidates> candidates;
-    if (settings.mapping_gateway && settings.policy != ice::Policy::RelayOnly)
+    if (route || (settings.mapping_gateway && settings.policy != ice::Policy::RelayOnly))
         candidates.emplace(settings.mapping_gateway, notify);
     else
         while (connection.gatheringState() != rtc::PeerConnection::GatheringState::Complete)
@@ -55,6 +61,8 @@ void session(TransportSocket &stream, const ice::Options &settings) {
     std::optional<arc::Channels> opened;
     while (true) {
         update_mapping();
+        if (route)
+            stream.check_signaling();
         opened = data->ready();
         if (opened)
             break;

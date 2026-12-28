@@ -186,7 +186,8 @@ void Link::wake() {
     net::post(connection->tls.io, [] {});
 }
 void Link::dispatch(const std::function<std::optional<std::string>()> &next,
-                    const std::function<void()> &delivered, const std::function<void(Json)> &received) {
+                    const std::function<void()> &delivered, const std::function<void(Json)> &received,
+                    const std::function<std::vector<std::string>()> &departures) {
     using namespace std::chrono_literals;
     auto &io = connection->tls.io;
     auto &socket = connection->socket;
@@ -195,7 +196,19 @@ void Link::dispatch(const std::function<std::optional<std::string>()> &next,
     // No sync operations follow this call. Throwing out of run_one
     // retires this link, including any pending operations, as a unit.
     io.restart();
-    std::stop_callback withdraw(connection->stop, [&] { io.stop(); });
+    // On account withdrawal let the link thread finish its current write
+    // and send the byes. Never wait for the socket on the service reader.
+    net::steady_timer deadline(io);
+    std::optional<std::vector<std::string>> final;
+    std::stop_callback withdraw(connection->stop, [&] {
+        if (!departures)
+            return io.stop();
+        net::post(io, [&] {
+            deadline.expires_after(300ms);
+            deadline.async_wait([&](auto) { io.stop(); });
+            final = departures();
+        });
+    });
     socket.set_option(ws::stream_base::timeout{ws::stream_base::none(), 60s, false});
     net::steady_timer ping(io);
     bool reading = false, writing = false, scheduled = false, ping_due = false;
@@ -210,8 +223,9 @@ void Link::dispatch(const std::function<std::optional<std::string>()> &next,
                 auto text = beast::buffers_to_string(data.data());
                 data.consume(data.size());
                 reading = false;
-                if (auto message = wire::broker_update(text))
-                    received(std::move(*message));
+                if (!final)
+                    if (auto message = wire::broker_update(text))
+                        received(std::move(*message));
             });
         }
         if (!scheduled && !ping_due) {
@@ -225,7 +239,18 @@ void Link::dispatch(const std::function<std::optional<std::string>()> &next,
             });
         }
         if (!writing) {
-            if (ping_due) {
+            if (final) {
+                if (final->empty())
+                    return;
+                outgoing = std::move(final->back());
+                final->pop_back();
+                writing = true;
+                socket.async_write(net::buffer(outgoing), [&](boost::system::error_code ec, size_t) {
+                    if (ec)
+                        throw boost::system::system_error(ec);
+                    writing = false;
+                });
+            } else if (ping_due) {
                 ping_due = false;
                 writing = true;
                 socket.async_ping({}, [&](boost::system::error_code ec) {

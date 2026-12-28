@@ -59,6 +59,7 @@ struct Pending {
     Id connection;
     std::promise<Reply> response;
     std::function<void(TransportSocket::Update)> sink;
+    std::shared_ptr<BrokerPipe> admission;
 };
 // The read loop is the only consumer of replies. A slow TLS read leaves
 // room for other connections to submit commands and receive decisions.
@@ -68,6 +69,7 @@ class Router {
     Id generation = 0, serial = 0, latest = 0;
     std::map<Id, Pending> waiting;
     std::map<Id, std::stop_source> live;
+    std::map<Id, std::shared_ptr<BrokerPipe>> brokered;
     std::map<Id, std::function<void(std::string)>> feedback;
     using Sink = std::function<void(TransportSocket::Update)>;
     std::map<Id, Sink> updates;
@@ -77,6 +79,7 @@ class Router {
         updates.erase(id);
         feedback.erase(id);
         presence.erase(id);
+        brokered.erase(id);
         live.at(id).request_stop();
         live.erase(id);
         for (auto it = waiting.begin(); it != waiting.end();) {
@@ -95,7 +98,8 @@ class Router {
         while (!live.empty())
             closed(live.begin()->first);
     }
-    std::future<Reply> submit(Id id, Request request, bool forward = false) {
+    std::future<Reply> submit(Id id, Request request, bool forward = false,
+                              std::shared_ptr<BrokerPipe> admission = {}) {
         std::future<Reply> result;
         {
             std::lock_guard serialize(writer);
@@ -112,8 +116,8 @@ class Router {
             if (packet.size() > arc::ipc::worker_request_limit)
                 throw std::length_error("worker command too large");
             auto sink = forward ? updates.at(id) : Sink{};
-            result =
-                waiting.emplace(serial, Pending{id, {}, std::move(sink)}).first->second.response.get_future();
+            auto pending = Pending{id, {}, std::move(sink), std::move(admission)};
+            result = waiting.emplace(serial, std::move(pending)).first->second.response.get_future();
             lock.unlock();
             try {
                 channel.send(packet, Clock::now() + 5s);
@@ -196,6 +200,16 @@ class Router {
             check(reply.has_closed());
             return {};
         }
+        if (!h.request() && reply.has_departure() && brokered.contains(id)) {
+            // A session can be asleep awaiting a renegotiation. End it here
+            // even if the signaling link is down. Account withdrawal drains
+            // all live and waiting sessions together on the old link.
+            auto route = brokered.at(id);
+            if (reply.departure() != rpc::BROKER_ACCOUNT_CHANGED)
+                route->depart(departure(reply.departure()).signal);
+            closed(id);
+            return {};
+        }
         if (!h.request() &&
             (reply.has_control() || reply.has_participant_pointer() || reply.has_departure() ||
              reply.has_media_ready() || reply.has_clipboard() || reply.has_files() || reply.has_reselect())) {
@@ -254,6 +268,14 @@ class Router {
         check(!item.empty() && item.mapped().connection == id);
         if (reply.has_closed())
             closed(id);
+        if (reply.has_broker_accepted()) {
+            auto session = reply.broker_accepted().connection();
+            check(session > latest);
+            latest = session;
+            live.try_emplace(session);
+            check(bool(item.mapped().admission));
+            brokered.emplace(session, std::move(item.mapped().admission));
+        }
         auto &pending = item.mapped();
         if (pending.sink && reply.has_control()) {
             lock.unlock();
@@ -383,6 +405,9 @@ void beast_close_socket(Plaintext &pipe) {
 struct TransportSocket::Stream {
     asio::io_context io;
     beast::websocket::stream<Plaintext, false> ws;
+    BrokerPipe *route = nullptr;
+    std::stop_token stop;
+    std::function<void(std::optional<std::string_view>)> candidate;
     std::string remote_sdp, signature, local_fingerprint;
     std::optional<identity::PublicKey> peer;
     std::optional<rpc::Offer> pending;
@@ -395,7 +420,10 @@ struct TransportSocket::Stream {
     // and destroys its RTC connection. A read and a command can both be
     // interrupted by a service decision. A parked read permits this write.
     [[noreturn]] void finish(const Departure &end) {
-        ws.write(asio::buffer(end.signal));
+        if (route)
+            route->send(end.signal);
+        else
+            ws.write(asio::buffer(end.signal));
         auto &pipe = ws.next_layer();
         pipe.router.close(pipe.id);
         throw Terminated{};
@@ -420,6 +448,8 @@ struct TransportSocket::Stream {
     // One message can take several pipe reads. Its parser stays alive when
     // the time is up or the pump fails, and the next call continues it.
     std::optional<std::string> poll(Clock::time_point until, const std::function<void()> &progress = {}) try {
+        if (route)
+            return route->poll(until, stop, progress);
         if (!reading) {
             if (io.stopped())
                 io.restart();
@@ -456,6 +486,20 @@ struct TransportSocket::Stream {
     } catch (const Departure &end) {
         finish(end);
     }
+    void receive_candidate(const wire::Json &signal) {
+        check(signal.at("type") == "candidate");
+        if (candidate) {
+            if (signal.contains("candidate") && !signal.at("candidate").is_null())
+                candidate(signal.at("candidate").get_ref<const std::string &>());
+            else
+                candidate({});
+        }
+    }
+    Stream(Router &router, const rpc::BrokerAccepted &permit, BrokerPipe &pipe, const rpc::BrokerAdmit &offer,
+           std::string sdp)
+        : ws(Plaintext{io, router, permit.connection(), {}}), route(&pipe),
+          stop(router.close_token(permit.connection())), remote_sdp(std::move(sdp)), signature(offer.signature()),
+          peer(identity::PublicKey::parse(offer.client_key())), negotiation(permit.negotiation()) {}
     Stream(Router &router, Id id) : ws(Plaintext{io, router, id, {}}) {
         ws.read_message_max(max_frame);
         ws.text(true);
@@ -493,6 +537,15 @@ struct TransportSocket::Stream {
 TransportSocket::TransportSocket(std::unique_ptr<Stream> stream) : stream(std::move(stream)) {
 }
 TransportSocket::~TransportSocket() = default;
+const broker::Settings *TransportSocket::broker_settings() const {
+    return stream->route ? &stream->route->settings : nullptr;
+}
+void TransportSocket::on_candidate(std::function<void(std::optional<std::string_view>)> receive,
+                                   std::function<void()> wake) {
+    stream->candidate = std::move(receive);
+    if (stream->route)
+        stream->route->subscribe(std::move(wake));
+}
 std::string_view TransportSocket::offer() const {
     return stream->remote_sdp;
 }
@@ -558,6 +611,10 @@ std::string TransportSocket::negotiate(std::string_view sdp, const std::function
     stream->pending.reset();
     send(wire::Json{{"type", "offer"}, {"sdp", sdp}, {"signature", permit.signature()}}.dump());
     auto answer = wire::parse(wire::Link::Direct, stream->receive(progress));
+    while (answer.at("type") == "candidate") {
+        stream->receive_candidate(answer);
+        answer = wire::parse(wire::Link::Direct, stream->receive(progress));
+    }
     stream->check_end(answer);
     check(answer.at("type") == "answer");
     auto remote = answer.at("sdp").get<std::string>();
@@ -580,7 +637,7 @@ void TransportSocket::check_signaling(std::chrono::milliseconds timeout) {
         return;
     auto signal = wire::parse(wire::Link::Direct, *text);
     stream->check_end(signal);
-    check(signal.at("type") == "candidate");
+    stream->receive_candidate(signal);
 }
 std::string TransportSocket::receive() {
     return stream->receive();
@@ -588,7 +645,10 @@ std::string TransportSocket::receive() {
 void TransportSocket::send(std::string_view message) {
     if (message.size() > max_frame)
         throw std::length_error("direct signal too large");
-    stream->ws.write(asio::buffer(message.data(), message.size()));
+    if (stream->route)
+        stream->route->send(message);
+    else
+        stream->ws.write(asio::buffer(message.data(), message.size()));
 }
 std::vector<desktoparc::v1::ControlMessage>
 TransportSocket::control(const desktoparc::v1::ControlMessage &message) {
@@ -738,7 +798,8 @@ bool TransportSocket::media(const std::function<void(arc::ipc::Frame)> &consume,
     return true;
 }
 namespace {
-void broker_dial(Router &router, Id id, const rpc::BrokerOpen &target, const Transport::Broker &dial) {
+void broker_dial(Router &router, Id id, const rpc::BrokerOpen &target, const Transport::Broker &dial,
+                 BrokerSessions &sessions, BrokerSessions::Launch launch, BrokerSessions::Run run) {
     check(bool(dial));
     auto authenticate = [&router, id](const broker::Address &target, broker::View nonce) {
         Request request;
@@ -764,13 +825,25 @@ void broker_dial(Router &router, Id id, const rpc::BrokerOpen &target, const Tra
         check(reply.has_broker_snapshot());
         return std::move(*reply.mutable_broker_snapshot());
     };
-    dial(target, {authenticate, report, [&](auto deliver) { router.subscribe_presence(id, std::move(deliver)); }},
+    dial(target, {sessions, std::move(launch), std::move(run), authenticate, report,
+                  [&](auto deliver) { router.subscribe_presence(id, std::move(deliver)); }},
          router.close_token(id));
 }
 } // namespace
 
 void Transport::run(arc::ipc::WorkerChannel &channel, Session session, Failure fail, Broker dial) {
     Router router(channel);
+    // Join dialers before sessions, and sessions before destroying the router.
+    // Only the reader creates a new registry, once per account configuration.
+    std::mutex jobs_mutex;
+    std::vector<std::future<void>> jobs;
+    auto launch = [&](std::function<void()> job) {
+        std::lock_guard lock(jobs_mutex);
+        std::erase_if(jobs, [](auto &task) { return task.wait_for(0s) == std::future_status::ready; });
+        jobs.push_back(std::async(std::launch::async, std::move(job)));
+    };
+    Id configuration = 0;
+    std::shared_ptr<BrokerSessions> sessions;
     std::vector<std::future<void>> handlers;
     try {
         for (;;) {
@@ -786,9 +859,32 @@ void Transport::run(arc::ipc::WorkerChannel &channel, Session session, Failure f
             // Broker DNS, proxy and WebSocket I/O never run on the pipe reader
             // or on a direct session thread.
             if (open->broker) {
-                auto run = [&, key = open->id, target = std::move(*open->broker)] {
+                if (!sessions || configuration != open->broker->configuration()) {
+                    configuration = open->broker->configuration();
+                    sessions = std::make_shared<BrokerSessions>();
+                }
+                auto run = [&, sessions, key = open->id, target = std::move(*open->broker)] {
+                    auto admit = [&, key](BrokerPipe &pipe, rpc::BrokerAdmit offer, std::string sdp) {
+                        Request request;
+                        *request.mutable_broker_admit() = offer;
+                        auto decision = router.submit(key, std::move(request), false, pipe.shared_from_this()).get();
+                        check(decision.has_broker_accepted());
+                        auto &permit = decision.broker_accepted();
+                        pipe.waiting = false;
+                        try {
+                            TransportSocket socket(std::make_unique<TransportSocket::Stream>(
+                                router, permit, pipe, offer, std::move(sdp)));
+                            session(socket);
+                        } catch (const Terminated &) {
+                            return;
+                        } catch (...) {
+                            router.close(permit.connection());
+                            throw;
+                        }
+                        router.close(permit.connection());
+                    };
                     try {
-                        broker_dial(router, key, target, dial);
+                        broker_dial(router, key, target, dial, *sessions, launch, std::move(admit));
                     } catch (const Terminated &) {
                         return;
                     } catch (...) {

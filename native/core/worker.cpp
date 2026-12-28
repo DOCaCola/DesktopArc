@@ -65,6 +65,7 @@ void Worker::stop_broker() {
 }
 void Worker::start_broker(std::shared_ptr<BrokerState> state, std::string host_name) {
     broker_state = std::move(state);
+    broker_configuration = 0;
     broker_host = std::move(host_name);
     last_broker_failure.clear();
     broker_delay = std::chrono::seconds(1);
@@ -127,6 +128,10 @@ void Worker::dial_broker() {
     open->set_url(std::move(url));
     open->set_proxy_url(broker_state->proxy);
     open->set_mode(broker_state->mode);
+    open->set_port_mapping(broker_state->port_mapping);
+    if (!broker_configuration)
+        broker_configuration = id;
+    open->set_configuration(broker_configuration);
 }
 ipc::BrokerPresence Worker::broker_presence() const {
     ipc::BrokerPresence presence;
@@ -163,6 +168,30 @@ bool Worker::enable_gamepads(const pb::Hello &policy) {
     }
     return bool(gamepads);
 }
+void Worker::admit(const ipc::BrokerAdmit &offer, const pb::Hello &policy, ipc::Reply &reply) {
+    // Network input can reject one invitation, never the worker generation.
+    auto &id = offer.session_id();
+    if (id.empty() || id.size() > 256 || offer.account_name().size() > 512 ||
+        offer.protocol_major() != protocol_major || offer.client_key().size() > 128 ||
+        offer.hello_key() != offer.client_key() || offer.signature().size() > 128 ||
+        offer.fingerprint().size() > 128 || connections.size() >= 64 ||
+        std::ranges::any_of(id, [](unsigned char c) { return c < 32 || c == 127; }) ||
+        std::ranges::any_of(connections, [&](auto &entry) { return entry.second.broker_session_id == id; }))
+        return;
+    std::optional<identity::PublicKey> peer;
+    try {
+        peer = identity::PublicKey::parse(offer.client_key());
+        if (!peer->verify(dtls(identity::Role::Client, offer.fingerprint()), offer.signature()))
+            return;
+    } catch (const std::exception &) {
+        return;
+    }
+    auto connection = open(std::move(*peer), policy, {}, BrokerSession{broker_attempt->id, id, offer.account_name()});
+    connections.at(connection).admitted_fingerprint = offer.fingerprint();
+    auto accepted = reply.mutable_broker_accepted();
+    accepted->set_connection(connection);
+    accepted->set_negotiation(permit_answer(connection));
+}
 ConnectionId Worker::open(identity::PublicKey peer, const pb::Hello &policy,
                           std::optional<std::string> address, std::optional<BrokerSession> broker_link) {
     if (broker_link)
@@ -172,12 +201,16 @@ ConnectionId Worker::open(identity::PublicKey peer, const pb::Hello &policy,
     auto greeting = policy;
     greeting.set_gamepad_input(enable_gamepads(policy));
     if (events.audit)
-        events.audit->begin(id, peer.fingerprint(), address.value_or("local"));
+        events.audit->begin(id, peer.fingerprint(), broker_link ? "broker session " + broker_link->id
+                                                                  : address.value_or("local"));
     connections.try_emplace(id, std::move(peer), access, greeting, signer.public_key().fingerprint(),
                             std::move(address), events.wake_addresses ? events.wake_addresses() : std::vector<std::string>{},
                             broker_link.has_value());
-    if (broker_link)
-        connections.at(id).broker_session_id = std::move(broker_link->id);
+    if (broker_link) {
+        auto &connection = connections.at(id);
+        connection.broker_session_id = std::move(broker_link->id);
+        connection.broker_account = std::move(broker_link->account_name);
+    }
     return id;
 }
 ConnectionId Worker::allocate() {
@@ -237,6 +270,7 @@ void Worker::disconnect(ConnectionId id, Time now, bool lost, std::string_view r
 // Expiry or replacement revokes all authority, including the resume grant,
 // before notifying the worker. Only the bounded final signaling write remains.
 void Worker::retire(ConnectionId id, ipc::Departure reason) {
+    const bool brokered = connections.at(id).session.brokered();
     if (connections.at(id).session.controls())
         events.action(id, InputReleased{});
     connections.erase(id);
@@ -252,7 +286,7 @@ void Worker::retire(ConnectionId id, ipc::Departure reason) {
         auto &end = notice(id);
         end.mutable_header()->set_request(link->second.endpoint->ending());
         end.set_departure(reason);
-    } else if (reason == ipc::BROKER_ACCOUNT_CHANGED) {
+    } else if (brokered) {
         notice(id).set_departure(reason);
     } else {
         notice(id).mutable_closed();
@@ -809,6 +843,12 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
     require(id && id <= last_connection);
     if (broker_attempt && broker_attempt->id == id) {
         auto &attempt = *broker_attempt;
+        if (request.has_broker_admit()) {
+            reply.set_accepted(false);
+            if (attempt.connected && context.policy)
+                admit(request.broker_admit(), *context.policy, reply);
+            return reply;
+        }
         if (request.has_broker_event()) {
             auto &event = request.broker_event();
             if (event.kind() >= ipc::BrokerEvent::CONNECTION && event.kind() <= ipc::BrokerEvent::PROTOCOL) {
@@ -924,6 +964,7 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         const auto &answer = request.answer();
         require(connection.pending == Connection::Pending::Answer &&
                 answer.negotiation() == connection.negotiation && answer.peer_signature().size() <= 128);
+        require(connection.admitted_fingerprint.empty() || connection.admitted_fingerprint == answer.peer_fingerprint());
         require(connection.peer.verify(dtls(identity::Role::Client, answer.peer_fingerprint()),
                                        answer.peer_signature()));
         connection.pending = Connection::Pending::None;
@@ -970,12 +1011,18 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         pb::ControlMessage message;
         require(!bytes.empty() && bytes.size() <= 64 * 1024 && message.ParseFromString(bytes));
         auto &session = connection.session;
+        if (session.brokered() && message.has_sign_in() && message.sign_in().has_attended())
+            message.mutable_sign_in()->mutable_attended()->set_requester_name(connection.broker_account);
         auto before = session.stage();
         bool controlled = session.controls();
         auto actions = before == Stage::SignIn && message.has_sign_in() && !may_join(id, context)
                            ? session.busy(message.sign_in().method_case(), context.now)
                            : session.handle(std::move(message), context);
+        const bool brokered = session.brokered();
         changed(id, before, controlled, std::move(actions), context, *reply.mutable_control());
+        // Removing access retires the requester before this reply crosses IPC.
+        if (brokered && !connections.contains(id))
+            reply.mutable_closed();
         break;
     }
     case ipc::Request::kVideoFeedback: {

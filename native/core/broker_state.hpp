@@ -22,9 +22,11 @@ class BrokerState {
     const std::string url, proxy, device_id;
     const bool names;
     const Mode mode;
+    const bool port_mapping;
     BrokerState(std::string url, std::string proxy = {}, std::string device = {}, bool names = true,
-                Mode mode = desktoparc::worker::v1::BrokerOpen::AUTOMATIC)
-        : url(std::move(url)), proxy(std::move(proxy)), device_id(std::move(device)), names(names), mode(mode) {
+                Mode mode = desktoparc::worker::v1::BrokerOpen::AUTOMATIC, bool mapping = false)
+        : url(std::move(url)), proxy(std::move(proxy)), device_id(std::move(device)), names(names), mode(mode),
+          port_mapping(mapping) {
         if (this->url.empty())
             current = {BrokerStatus::Stopped, Clock::time_point::max(), "Not enrolled."};
     }

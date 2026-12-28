@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "worker_channel.hpp"
-#include "protocol.hpp"
+#include "broker_sessions.hpp"
 #include "worker.pb.h"
 #include "session.hpp"
 #include "ring.hpp"
@@ -24,6 +24,8 @@ class TransportSocket {
   public:
     ~TransportSocket();
     std::string_view offer() const;
+    const broker::Settings *broker_settings() const;
+    void on_candidate(std::function<void(std::optional<std::string_view>)>, std::function<void()> wake);
     void answer(std::string_view local_sdp);
     void candidate(std::optional<std::string>);
     void mapping_notice(bool renewal_failed, bool endpoint_changed);
@@ -83,6 +85,9 @@ class Transport {
         using Event = desktoparc::worker::v1::BrokerEvent;
         using Snapshot = desktoparc::worker::v1::BrokerSnapshot;
         using Presence = desktoparc::worker::v1::BrokerPresence;
+        BrokerSessions &sessions;
+        BrokerSessions::Launch launch;
+        BrokerSessions::Run run;
         broker::Authenticate authenticate;
         std::function<Snapshot(Event::Kind, std::string)> report;
         std::function<void(std::function<void(Presence)>)> subscribe;

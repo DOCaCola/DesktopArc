@@ -124,6 +124,7 @@ struct Context {
     bool input_available = true;
     bool session_joining = true;
     uint32_t idle_seconds = 0, session_seconds = 0;
+    const pb::Hello *policy = nullptr; // Current service policy for new broker admissions.
 };
 class Session {
     Access &access;

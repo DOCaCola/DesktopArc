@@ -118,7 +118,7 @@ struct DirectEndpoint {
 };
 struct BrokerSession {
     ConnectionId link;
-    std::string id;
+    std::string id, account_name;
 };
 class Worker {
     struct Direct {
@@ -138,7 +138,7 @@ class Worker {
     struct Connection {
         identity::PublicKey peer;
         Session session;
-        std::string broker_session_id;
+        std::string broker_session_id, broker_account, admitted_fingerprint;
         HostGamepads pads;
         std::optional<MicrophoneCable> microphone;
         void release_input();
@@ -177,6 +177,8 @@ class Worker {
     std::string broker_host, last_broker_failure;
     Time broker_retry = Time::max();
     std::chrono::seconds broker_delay{1};
+    ConnectionId broker_configuration = 0;
+    void admit(const ipc::BrokerAdmit &, const pb::Hello &, ipc::Reply &);
     void dial_broker();
     void broker_lost(Time, ipc::BrokerEvent::Kind = ipc::BrokerEvent::CONNECTION);
     ipc::BrokerPresence broker_presence() const;

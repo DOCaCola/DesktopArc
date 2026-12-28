@@ -38,7 +38,8 @@ class Link {
     // packet until a successful write calls delivered(). wake() is the
     // only call allowed from other threads while dispatch is running.
     void dispatch(const std::function<std::optional<std::string>()> &next,
-                  const std::function<void()> &delivered, const std::function<void(Json)> &received);
+                  const std::function<void()> &delivered, const std::function<void(Json)> &received,
+                  const std::function<std::vector<std::string>()> &departures = {});
     void wake();
     [[nodiscard]] CloseResult close();
 };
