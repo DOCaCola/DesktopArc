@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "session_windows.hpp"
+#include "log.hpp"
 
 int wmain(int argc, wchar_t **argv) {
     using namespace arc::user;
+    std::optional<arc::log::Writer> output;
     try {
+        auto app = folder(FOLDERID_LocalAppData) / L"DesktopArc";
+        auto logs = app / L"logs";
+        std::error_code error;
+        fs::create_directories(logs, error);
+        if (!error)
+            output.emplace(logs, "arc-user.log");
+        else
+            OutputDebugStringW(L"DesktopArc could not create the user log directory.");
         if (argc >= 2 && std::wstring_view(argv[1]) == L"send") {
             const wchar_t *reason = L"The DesktopArc file helper is unavailable.";
             switch (send_selection(argc, argv)) {
@@ -31,10 +41,12 @@ int wmain(int argc, wchar_t **argv) {
         } catch (const std::system_error &) {
             OutputDebugStringW(L"DesktopArc could not locate the Send To folder.");
         }
+        arc::log::write(arc::log::Level::Info, "File helper started");
         run_session(DWORD(pid), 0, number(argv[3]), folder(FOLDERID_Downloads) / L"DesktopArc", std::move(menu),
-                    folder(FOLDERID_LocalAppData) / L"DesktopArc" / L"Clipboard");
+                    app / L"Clipboard");
         return 0;
-    } catch (const std::exception &) {
+    } catch (const std::exception &error) {
+        arc::log::write(arc::log::Level::Error, arc::diagnostic(error));
         return 1;
     }
 }

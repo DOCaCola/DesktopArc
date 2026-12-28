@@ -438,13 +438,13 @@ std::string computer_name() {
     auto name = fs::path(buffer).u8string();
     return {name.begin(), name.end()};
 }
-void production(bool first_install = false) {
+void production(bool first_install, std::ostream *terminal) {
     require_system();
     auto root = program_directory(), data = host_directory();
     check_directory(data);
     auto logs = data / "logs";
     fs::create_directories(logs);
-    log::Writer output(logs, "arc-host.log");
+    log::Writer output(logs, "arc-host.log", terminal);
     log::write(log::Level::Info, "DesktopArc host " + std::string(version));
     try {
         InstalledHost host(data, windows_account, [first_install](const fs::path &directory) {
@@ -488,7 +488,7 @@ void WINAPI service_main(DWORD count, wchar_t **arguments) {
         return;
     status(SERVICE_START_PENDING);
     try {
-        production(count == 2 && std::wstring_view(arguments[1]) == first_install_argument);
+        production(count == 2 && std::wstring_view(arguments[1]) == first_install_argument, nullptr);
         status(SERVICE_STOPPED);
     } catch (const std::exception &) {
         status(SERVICE_STOPPED, ERROR_EXCEPTION_IN_SERVICE);
@@ -507,7 +507,7 @@ int command(std::string_view verb) {
     }
     if (verb == "console") {
         check(SetConsoleCtrlHandler(console_event, TRUE), "install console stop handler");
-        production();
+        production(false, &std::cerr);
     } else if (verb == "prepare-worker") {
         auto data = host_directory();
         check_directory(data);

@@ -5,6 +5,8 @@
 #include <iostream>
 #include <regex>
 #include <set>
+#include <sstream>
+#include <cstdlib>
 
 using namespace arc;
 static void require(bool value, const char *message) {
@@ -12,6 +14,30 @@ static void require(bool value, const char *message) {
         throw std::runtime_error(message);
 }
 int main() try {
+    require(log::threshold("DEBUG") == log::Level::Debug && log::threshold("off") == log::Level::Off &&
+            log::threshold("trace") == log::Level::Trace && log::threshold("unknown") == log::Level::Info,
+            "log levels");
+    auto level = [](const char *name) {
+#ifdef _WIN32
+        _putenv_s("DESKTOPARC_LOG", name);
+#else
+        setenv("DESKTOPARC_LOG", name, 1);
+#endif
+    };
+    level("warn");
+    {
+        const test::Temp temp;
+        std::ostringstream terminal;
+        {
+            log::Writer writer(temp.root, "console", &terminal);
+            log::write(log::Level::Info, "hidden");
+            log::write(log::Level::Warning, "visible");
+        }
+        auto lines = terminal.str();
+        require(lines.find("hidden") == lines.npos && lines.find("visible") != lines.npos &&
+                test::read(std::filesystem::directory_iterator(temp.root)->path()) == lines, "console level");
+    }
+    level("info");
     // Without a writer
     log::write(log::Level::Info, "nowhere");
 

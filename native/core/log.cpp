@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <utility>
 
@@ -29,12 +30,30 @@ std::string timestamp() {
     return {text.data(), size_t(size)};
 }
 std::string_view label(Level level) {
-    return level == Level::Error ? "ERROR" : level == Level::Warning ? " WARN" : " INFO";
+    constexpr std::string_view labels[]{"  OFF", "ERROR", " WARN", " INFO", "DEBUG", "TRACE"};
+    return labels[static_cast<size_t>(level)];
+}
+Level configured() {
+    auto value = std::getenv("DESKTOPARC_LOG");
+    return threshold(value ? value : "");
 }
 } // namespace
 
-Writer::Writer(std::filesystem::path folder, std::string prefix)
-    : directory(std::move(folder)), name(std::move(prefix)) {
+Level threshold(std::string_view value) {
+    std::string text(value);
+    for (auto &c : text)
+        if ('A' <= c && c <= 'Z')
+            c = char(c - 'A' + 'a');
+    if (text == "off") return Level::Off;
+    if (text == "error") return Level::Error;
+    if (text == "warn" || text == "warning") return Level::Warning;
+    if (text == "debug") return Level::Debug;
+    if (text == "trace") return Level::Trace;
+    return Level::Info;
+}
+
+Writer::Writer(std::filesystem::path folder, std::string prefix, std::ostream *terminal)
+    : directory(std::move(folder)), name(std::move(prefix)), limit(configured()), terminal(terminal) {
     thread = std::thread([this] { run(); });
     current = this;
 }
@@ -48,6 +67,8 @@ Writer::~Writer() {
     thread.join();
 }
 void Writer::write(Level level, std::string_view message) {
+    if (level > limit || level == Level::Off)
+        return;
     auto time = timestamp();
     Line line{time.substr(0, 10), std::move(time)};
     line.text.append(" ").append(label(level)).append(" ").append(message);
@@ -83,10 +104,14 @@ void Writer::run() {
                 file = std::ofstream(directory / (name + "." + day), std::ios::app | std::ios::binary);
             }
             file << line.text;
+            if (terminal)
+                *terminal << line.text;
         }
         if (missing)
             file << timestamp() << label(Level::Warning) << "  " << missing << " lines are missing here\n";
         file.flush();
+        if (terminal)
+            terminal->flush();
         lock.lock();
     }
 }

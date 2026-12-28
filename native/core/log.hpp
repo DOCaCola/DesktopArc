@@ -12,7 +12,8 @@
 #include <vector>
 
 namespace arc::log {
-enum class Level { Error, Warning, Info };
+enum class Level { Off, Error, Warning, Info, Debug, Trace };
+Level threshold(std::string_view value);
 
 // Writes the lines of the process to a file per day, such as
 // arc-agent.log.2026-12-25, on a thread of its own. Create it first in the
@@ -20,6 +21,8 @@ enum class Level { Error, Warning, Info };
 class Writer {
     const std::filesystem::path directory;
     const std::string name;
+    const Level limit;
+    std::ostream *terminal;
     std::mutex mutex;
     std::condition_variable changed;
     struct Line {
@@ -32,7 +35,7 @@ class Writer {
     void run();
 
   public:
-    Writer(std::filesystem::path directory, std::string name);
+    Writer(std::filesystem::path directory, std::string name, std::ostream *terminal = nullptr);
     // Writes the lines that wait.
     ~Writer();
     Writer(const Writer &) = delete;
