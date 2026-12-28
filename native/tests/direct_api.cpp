@@ -457,6 +457,8 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
         return;
     }
     auto deadline = std::chrono::steady_clock::now() + 8s;
+    // The client accepts positions shortly after it has handed the picture
+    // over, so the first position on a new picture belongs in the condition.
     auto wait = [&](auto ready) {
         while (!ready()) {
             if (worker.wait_for(1ms) == std::future_status::ready) {
@@ -475,8 +477,9 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
         } else if (mode == "live-select") {
             uint32_t next = 12, refused = 7;
             check(arc_stream_host_displays(session, &next, 1));
-            wait([&] { return events.layouts == 2 && state.delivered == 2; });
-            check(arc_stream_button(session, 0, 50, 60, 1, true));
+            wait([&] {
+                return events.layouts == 2 && state.delivered == 2 && arc_stream_button(session, 0, 50, 60, 1, true);
+            });
             check(arc_stream_host_displays(session, &refused, 1));
             wait([&] { return events.layouts == 3 && events.reports == 1 && state.delivered == 3; });
             check(arc_stream_button(session, 0, 50, 60, 1, false));
@@ -490,8 +493,9 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
             check(arc_stream_video_paused(session, 1, true));
             wait([&] { return events.locks == 3; });
             check(arc_stream_video_paused(session, 1, false));
-            wait([&] { return events.layouts == 2 && state.delivered == 3; });
-            check(arc_stream_pointer(session, 0, 70, 80));
+            wait([&] {
+                return events.layouts == 2 && state.delivered == 3 && arc_stream_pointer(session, 0, 70, 80);
+            });
         } else if (mode.starts_with("live-codec")) {
             auto audio = [&](float sign) {
                 std::array<float, 960> stereo;
@@ -502,7 +506,7 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
             };
             audio(1);
             bool restart_agent = mode == "live-codec";
-            check(arc_stream_button(session, 0, 50, 60, 1, true));
+            wait([&] { return arc_stream_button(session, 0, 50, 60, 1, true); });
             wait([&] { return state.delivered == 2 && events.layouts == 2 && events.reports == unsigned(restart_agent); });
             audio(-1);
             if (restart_agent)
@@ -522,7 +526,7 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
     if (restart) {
         if (running) {
             wait([&] { return state.delivered == 1 && arc_stream_key(session, 4, true); });
-            check(arc_stream_button(session, 0, 50, 60, 1, true));
+            wait([&] { return arc_stream_button(session, 0, 50, 60, 1, true); });
         }
         auto reports = wake ? 2u : mode == "agent-empty" ? 0u : 1u;
         wait([&] { return events.reports == reports; });
@@ -629,7 +633,7 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
     wait([&] { return state.delivered == 1 && arc_stream_key(session, 4, true); });
     check(arc_stream_video_settings(session, ARC_RATE_AUTOMATIC, 0, ARC_SMOOTHNESS, 30));
     check(arc_stream_key(session, 4, false));
-    check(arc_stream_pointer(session, 0, 123, 456));
+    wait([&] { return arc_stream_pointer(session, 0, 123, 456); });
     check(arc_stream_button(session, 0, 123, 456, 1, true));
     check(arc_stream_button(session, 0, 123, 456, 1, false));
     check(arc_stream_release_input(session));
@@ -662,8 +666,7 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
     check(!arc_stream_host_displays(session, missing, 1));
     check(!arc_stream_pointer(session, 1, 50, 60));
     check(arc_stream_host_displays(session, pair, 2));
-    wait([&] { return events.layouts == 2 && state.delivered == 2; });
-    check(arc_stream_pointer(session, 1, 50, 60));
+    wait([&] { return events.layouts == 2 && state.delivered == 2 && arc_stream_pointer(session, 1, 50, 60); });
     check(arc_stream_button(session, 1, 50, 60, 1, true));
     check(arc_stream_button(session, 1, 50, 60, 1, false));
     check(!arc_stream_video_paused(session, 2, true));
@@ -679,8 +682,7 @@ void run(uint16_t port, const char *pin, const char *path, const char *frame, st
     wait([&] { return state.delivered == 3; });
     check(arc_stream_key(session, 5, true));
     check(arc_stream_key(session, 5, false));
-    wait([&] { return events.layouts == 4 && state.delivered == 4; });
-    check(arc_stream_pointer(session, 1, 70, 80));
+    wait([&] { return events.layouts == 4 && state.delivered == 4 && arc_stream_pointer(session, 1, 70, 80); });
     wait([&] { return state.delivered == 5; });
     // The release must use the binding in effect at key-down.
     check(arc_stream_key(session, 0xe3, true) && arc_stream_key(session, 7, true));
