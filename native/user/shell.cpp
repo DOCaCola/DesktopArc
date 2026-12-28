@@ -111,7 +111,11 @@ std::optional<pb::ApprovalReply> approval(const pb::ApprovalPrompt &prompt, std:
     return answer;
 }
 
-SendTo::SendTo(fs::path path) : directory(std::move(path)) {}
+SendTo::SendTo(fs::path path) : directory(std::move(path)) {
+    for (const auto &item : fs::directory_iterator(directory))
+        if (item.path().filename().native().ends_with(suffix) && item.is_regular_file())
+            fs::remove(item.path());
+}
 SendTo::~SendTo() {
     std::error_code error;
     if (!shortcut.empty())

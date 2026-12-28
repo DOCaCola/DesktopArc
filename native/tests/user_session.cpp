@@ -25,7 +25,10 @@ void session() {
     Pipe commands(user_pipe(nonce) + L"-commands", true, static_cast<SECURITY_ATTRIBUTES *>(nullptr));
     Pipe events(user_pipe(nonce) + L"-events", false, static_cast<SECURITY_ATTRIBUTES *>(nullptr));
     auto downloads = temp.root / "host";
-    helper = std::async(std::launch::async, [&] { run_session(pid, nonce, downloads, temp.root); });
+    auto cache = temp.root / "clipboard";
+    fs::create_directories(cache / "old");
+    std::ofstream(cache / "old" / "paste") << "stale";
+    helper = std::async(std::launch::async, [&] { run_session(pid, nonce, downloads, temp.root, cache); });
     commands.accept(nullptr, pid, until);
     events.accept(nullptr, pid, until);
     auto receive = [&] {
@@ -35,6 +38,7 @@ void session() {
         return event;
     };
     require(receive().ready().process_id() == pid, "wrong helper");
+    require(!fs::exists(cache / "old"), "old paste survived helper launch");
     auto submit = [&](const pb::UserCommand &command, uint64_t grant = 17) {
         Packet packet;
         packet.set_grant(grant);
@@ -87,10 +91,10 @@ void session() {
     require(arc::test::read(downloads / file.filename()) == bytes, "received file mismatch");
     std::wstring name = file.native(), id = std::to_wstring(pid), grant = L"16";
     wchar_t *args[]{nullptr, nullptr, id.data(), grant.data(), name.data()};
-    require(!send_selection(5, args), "old shortcut accepted");
+    require(send_selection(5, args) == SendResult::stale, "old shortcut accepted");
     grant = L"17";
     args[3] = grant.data();
-    require(send_selection(5, args), "current shortcut rejected");
+    require(send_selection(5, args) == SendResult::accepted, "current shortcut rejected");
     drain();
     require(arc::test::read(temp.root / "client" / file.filename()) == bytes, "Send to mismatch");
     pb::UserCommand end;

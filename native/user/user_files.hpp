@@ -28,6 +28,7 @@ class UserFiles {
   public:
     explicit UserFiles(files::fs::path downloads);
     Actions command(const desktoparc::v1::UserCommand &);
+    bool may_send() const { return policy.may_send(); }
     Actions send(const files::Paths &selection);
     const std::optional<files::FileList> &clipboard() const { return placed; }
     Actions request(uint64_t request, uint64_t list, uint32_t entry, files::fs::path cache);

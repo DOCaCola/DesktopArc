@@ -18,7 +18,11 @@ void test() {
     check(!approval(prompt, stop.get_token()), "cancelled dialog answered");
     check(!approval({}, {}), "expired dialog answered");
     arc::test::Temp temp;
+    auto stale = temp.root / "Old (DesktopArc).lnk", unrelated = temp.root / "Other.lnk";
+    std::ofstream(stale) << "old";
+    std::ofstream(unrelated) << "keep";
     SendTo menu(temp.root);
+    check(!fs::exists(stale) && fs::exists(unrelated), "stale menu cleanup");
     auto program = temp.root / "arc-user.exe";
     std::ofstream(program) << "test";
     menu.update(program, "Laptop", 21);

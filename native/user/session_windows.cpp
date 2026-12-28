@@ -32,24 +32,21 @@ fs::path executable() {
 }
 struct Cache {
     fs::path root;
-    uint64_t next = 0;
-    fs::path allocate() {
-        if (root.empty()) {
-            uint64_t id;
-            if (BCryptGenRandom(nullptr, PUCHAR(&id), sizeof id, BCRYPT_USE_SYSTEM_PREFERRED_RNG))
-                throw std::runtime_error("allocate paste directory");
-            auto path = fs::temp_directory_path() / (L"DesktopArc-" + std::to_wstring(id));
-            if (!fs::create_directory(path))
-                throw std::runtime_error("create paste directory");
-            root = std::move(path);
-        }
-        return root / std::to_wstring(++next);
-    }
-    ~Cache() {
+    explicit Cache(fs::path path) : root(std::move(path)) { clear(); }
+    void clear() const {
+        // An application may still have a stream open. Retry leftovers on
+        // the next list and never reuse another data object's directory.
         std::error_code error;
-        if (!root.empty())
-            fs::remove_all(root, error);
+        fs::remove_all(root, error);
     }
+    fs::path allocate() const {
+        uint64_t id;
+        if (BCryptGenRandom(nullptr, PUCHAR(&id), sizeof id, BCRYPT_USE_SYSTEM_PREFERRED_RNG))
+            throw std::runtime_error("allocate paste directory");
+        fs::create_directories(root);
+        return root / std::to_wstring(id);
+    }
+    ~Cache() { clear(); }
 };
 class Session {
     Pipe input, output;
@@ -262,6 +259,7 @@ class Session {
     void place() {
         replace = false;
         clear();
+        cache.clear();
         if (!files.clipboard() || !desktop())
             return;
         placed.Attach(virtual_files(*files.clipboard(), cache.allocate(),
@@ -303,36 +301,44 @@ class Session {
         }
         actions(files.command(message));
     }
-    bool send(const COPYDATASTRUCT &data) {
-        if (!grant || grant != data.dwData || data.cbData > max_channel_message || fetching)
-            return false;
+    SendResult send(const COPYDATASTRUCT &data) {
+        if (!grant || !files.may_send())
+            return SendResult::denied;
+        if (grant != data.dwData)
+            return SendResult::stale;
+        if (fetching)
+            return SendResult::busy;
+        if (data.cbData > max_channel_message)
+            return SendResult::too_large;
         pb::SendFilesRequest request;
         if (!request.ParseFromArray(data.lpData, int(data.cbData)) || request.paths().empty())
-            return false;
+            return SendResult::invalid;
         files::Paths selection;
         for (auto &path : request.paths())
             selection.emplace_back(wide(path));
         actions(files.send(selection));
         SetEvent(wake.get());
-        return true;
+        return SendResult::accepted;
     }
     static LRESULT CALLBACK handle(HWND hwnd, UINT id, WPARAM w, LPARAM l) {
         auto self = reinterpret_cast<Session *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         try {
             if (self && id == WM_COPYDATA && l)
-                return self->send(*reinterpret_cast<COPYDATASTRUCT *>(l));
+                return LRESULT(self->send(*reinterpret_cast<COPYDATASTRUCT *>(l)));
             if (self && id == WM_CLIPBOARDUPDATE)
                 self->copy();
+        } catch (const std::length_error &) {
+            return LRESULT(SendResult::too_large);
         } catch (const std::exception &) {
-            return FALSE;
+            return LRESULT(SendResult::unreadable);
         }
         return DefWindowProcW(hwnd, id, w, l);
     }
   public:
-    Session(DWORD service, uint64_t nonce, fs::path downloads, fs::path send_to)
+    Session(DWORD service, uint64_t nonce, fs::path downloads, fs::path send_to, fs::path clipboard)
         : input(user_pipe(nonce) + L"-commands", false, service),
           output(user_pipe(nonce) + L"-events", true, service),
-          files(std::move(downloads)), menu(std::move(send_to)) {}
+          files(std::move(downloads)), menu(std::move(send_to)), cache(std::move(clipboard)) {}
     ~Session() {
         SetEvent(stopped.get());
         dialog.request_stop();
@@ -376,19 +382,19 @@ class Session {
 };
 } // namespace
 
-void run_session(DWORD service, uint64_t nonce, fs::path downloads, fs::path send_to) {
+void run_session(DWORD service, uint64_t nonce, fs::path downloads, fs::path send_to, fs::path clipboard) {
     Ole ole;
-    Session(service, nonce, std::move(downloads), std::move(send_to)).run();
+    Session(service, nonce, std::move(downloads), std::move(send_to), std::move(clipboard)).run();
 }
 
-bool send_selection(int argc, wchar_t **argv) {
+SendResult send_selection(int argc, wchar_t **argv) {
     if (argc < 5)
-        return false;
+        return SendResult::invalid;
     auto pid = number(argv[2]), grant = number(argv[3]);
     auto target = FindWindowExW(HWND_MESSAGE, nullptr, window_class, argv[2]);
     DWORD actual = 0;
     if (!target || !GetWindowThreadProcessId(target, &actual) || pid != actual)
-        return false;
+        return SendResult::unavailable;
     pb::SendFilesRequest request;
     for (int i = 4; i < argc; ++i)
         request.add_paths(utf8(argv[i]));
@@ -396,6 +402,6 @@ bool send_selection(int argc, wchar_t **argv) {
     COPYDATASTRUCT data{ULONG_PTR(grant), DWORD(bytes.size()), bytes.data()};
     DWORD_PTR accepted = 0;
     return SendMessageTimeoutW(target, WM_COPYDATA, 0, LPARAM(&data), SMTO_BLOCK | SMTO_ABORTIFHUNG,
-                               30000, &accepted) && accepted;
+                               30000, &accepted) ? SendResult(accepted) : SendResult::timeout;
 }
 } // namespace arc::user

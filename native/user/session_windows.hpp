@@ -9,6 +9,7 @@ inline uint64_t number(const wchar_t *text) {
         throw std::invalid_argument("invalid helper argument");
     return value;
 }
-void run_session(DWORD service, uint64_t nonce, fs::path downloads, fs::path send_to);
-bool send_selection(int argc, wchar_t **argv);
+void run_session(DWORD service, uint64_t nonce, fs::path downloads, fs::path send_to, fs::path clipboard);
+enum class SendResult : LRESULT { unavailable, accepted, stale, denied, busy, invalid, too_large, unreadable, timeout };
+SendResult send_selection(int argc, wchar_t **argv);
 } // namespace arc::user
