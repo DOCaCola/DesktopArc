@@ -485,7 +485,8 @@ std::optional<desktoparc::v1::ControlMessage> TransportSocket::gamepad(std::stri
           result.ParseFromString(reply.control().messages(0)) && result.has_gamepad_status());
     return result;
 }
-bool TransportSocket::media(const std::function<void(arc::ipc::Frame)> &consume) {
+bool TransportSocket::media(const std::function<void(arc::ipc::Frame)> &consume,
+                            const std::function<void()> &between_chunks) {
     using namespace arc::ipc;
     check(stream->media_ready && !offer_pending());
     Frame record{};
@@ -526,6 +527,8 @@ bool TransportSocket::media(const std::function<void(arc::ipc::Frame)> &consume)
               chunk.payload().size() <= std::min(media_chunk_limit, total - record.data.size()));
         auto &bytes = chunk.payload();
         record.data.insert(record.data.end(), bytes.begin(), bytes.end());
+        if (between_chunks && record.data.size() < total)
+            between_chunks();
     } while (record.data.size() < total);
     consume(std::move(record));
     Request receipt;

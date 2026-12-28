@@ -38,6 +38,8 @@ struct Channels {
 struct Video {
     static constexpr uint32_t primary = 100;
     rtp::Pacer pacer;
+    SendBudget capture{pacer.feedback_log.kbps, Clock::now()};
+    std::chrono::milliseconds repair_rtt{100};
     rtp::Reports reports{primary};
     rtp::KeyframeRequests keyframes{primary};
     std::shared_ptr<rtc::Track> track;
@@ -48,6 +50,12 @@ struct Video {
     Clock::time_point next_report = Clock::now();
 
     Video(rtc::PeerConnection &connection, const pb::StreamedDisplay &display) {
+        if (auto initial = connection.rtt()) {
+            repair_rtt = std::max(*initial, 1ms);
+            auto now = Clock::now();
+            pacer.feedback_log.round_trip(repair_rtt, now);
+            capture.set_rate(pacer.feedback_log.kbps, now);
+        }
         rtc::Description::Video desc(display.mid(), rtc::Description::Direction::SendOnly);
         rtp::VideoCodec codec;
         switch (display.codec()) {
@@ -77,33 +85,45 @@ struct Video {
     }
     void enqueue(const ipc::Frame &frame) {
         auto data = std::as_bytes(std::span(frame.data));
-        source->enqueue({data.begin(), data.end()}, uint32_t(frame.capture_us * 9 / 100), frame.keyframe);
+        capture.spend(data.size(), Clock::now());
+        auto dropped = source->enqueue({data.begin(), data.end()}, uint32_t(frame.capture_us * 9 / 100),
+                                       frame.keyframe);
+        capture.refund(dropped, Clock::now());
     }
     void feedback(TransportSocket &stream, rtp::FeedbackInbox &inbox) {
-        auto now = Clock::now();
         bool key = false;
+        auto refresh = [&](std::optional<rtp::Pacer::Refresh> request) {
+            if (request) {
+                capture.refund(request->dropped, Clock::now());
+                key = true;
+            }
+        };
         for (auto &item : inbox.take()) {
             auto kind = rtp::rtcp_kind(item.packet);
-            if (kind == 0x8fcd)
+            if (kind == 0x8fcd) {
                 pacer.feedback_log.update(item.packet, item.arrival);
-            else if (kind == 0x81cd)
-                key |= pacer.nack(item.packet, item.arrival, reports.rtt.value_or(100ms)).has_value();
+                capture.set_rate(pacer.feedback_log.kbps, Clock::now());
+            } else if (kind == 0x81cd)
+                refresh(pacer.nack(item.packet, item.arrival, reports.rtt.value_or(repair_rtt)));
             else if (kind == 0x81ce || kind == 0x84ce) {
                 if (keyframes.accept(item.packet))
-                    key |= pacer.keyframe_requested(primary).has_value();
+                    refresh(pacer.keyframe_requested(primary));
             } else {
                 reports.handle_feedback(item.packet, item.arrival);
             }
         }
+        auto now = Clock::now();
         if (now >= next_report) {
             reports.request_report();
-            if (reports.rtt)
+            if (reports.rtt) {
                 pacer.feedback_log.round_trip(*reports.rtt, now);
+                capture.set_rate(pacer.feedback_log.kbps, now);
+            }
             next_report = now + 500ms;
         }
         auto &estimate = pacer.feedback_log;
         const auto kbps = uint32_t(estimate.kbps * (1 - estimate.reserve()));
-        bool hold = pacer.stalled(now) || pacer.queued_bytes() > kbps * 25;
+        bool hold = capture.poll(now) || pacer.stalled(now);
         if (key || paused != hold || std::abs(double(kbps) - rate) > rate * 0.05) {
             if (!stream.video_feedback(0, key, kbps, hold))
                 throw std::runtime_error("video subscription ended");
@@ -126,6 +146,10 @@ struct Video {
         auto next = std::min(next_report, pacer.probe(now));
         if (pacer.ready(now)) {
             auto packet = pacer.send(now, [&](uint32_t) -> rtc::Track & { return *track; });
+            if (pacer.waiting_for_socket())
+                capture.set_blocked(true, Clock::now());
+            if (packet && packet->blocked)
+                capture.set_blocked(false, packet->dropped ? Clock::now() : packet->accepted);
             if (packet && packet->original && !packet->dropped)
                 reports.sent(packet->timestamp, packet->payload, packet->accepted);
         }
@@ -163,6 +187,19 @@ void session(TransportSocket &stream) {
 
     std::unique_ptr<Video> video;
     std::shared_ptr<rtc::Track> sound;
+    auto forward_input = [&] {
+        bool received = false;
+        for (auto label : {"input", "pointer", "pen"}) {
+            if (auto input = data->get(label)) {
+                if (auto packet = input->receive()) {
+                    auto &bytes = std::get<rtc::binary>(*packet);
+                    stream.input({reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
+                    received = true;
+                }
+            }
+        }
+        return received;
+    };
     bool read_media = false;
     while (!channels.closed() && !control->isClosed()) {
         if (connection.state() == rtc::PeerConnection::State::Failed)
@@ -202,15 +239,7 @@ void session(TransportSocket &stream) {
                 read_media = true;
             }
         }
-        for (auto label : {"input", "pointer", "pen"}) {
-            if (auto input = data->get(label)) {
-                if (auto packet = input->receive()) {
-                    auto &bytes = std::get<rtc::binary>(*packet);
-                    stream.input({reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
-                    work = true;
-                }
-            }
-        }
+        work |= forward_input();
         if (presence && channels.receive_presence(*presence))
             work = true;
         auto next = Clock::time_point::max();
@@ -227,11 +256,14 @@ void session(TransportSocket &stream) {
                         video->enqueue(frame);
                     else
                         channels.send_audio(frame);
-                });
+                }, forward_input);
                 work |= read_media;
             }
             video->feedback(stream, *feedback);
-            next = std::min(video->send(writable), Clock::now() + 10ms);
+            next = video->send(writable);
+            if (auto resume = video->capture.resume_at())
+                next = std::min(next, *resume);
+            next = std::min(next, Clock::now() + 10ms);
         }
         if (!work && Clock::now() < next)
             wake->wait(next);

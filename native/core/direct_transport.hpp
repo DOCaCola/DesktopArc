@@ -53,7 +53,10 @@ class TransportSocket {
     std::optional<desktoparc::v1::ControlMessage> gamepad(std::string_view packet);
     // Deliver a single complete agent record, acknowledging only after
     // consumption. An empty read returns false and arms a MediaReady update.
-    bool media(const std::function<void(arc::ipc::Frame)> &consume);
+    // Between 64 KiB reads the session can forward input without waiting
+    // for the remainder of a large keyframe.
+    bool media(const std::function<void(arc::ipc::Frame)> &consume,
+               const std::function<void()> &between_chunks = {});
 };
 
 class Transport {

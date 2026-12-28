@@ -174,8 +174,16 @@ void serve(TransportSocket &socket) {
     require(!socket.offer_pending());
     require(!socket.media([](arc::ipc::Frame) { throw std::runtime_error("premature media"); }));
     require(media.wait_for(2s) == std::future_status::ready);
-    for (unsigned i = 0; i < 2; ++i)
-        require(socket.media([](arc::ipc::Frame frame) { require(frame == media_record()); }));
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned turns = 0;
+        require(socket.media([&](arc::ipc::Frame frame) { require(turns == 2 && frame == media_record()); },
+                             [&] {
+                                 // This session has no input grant. Its request still
+                                 // completes between reads without corrupting the record.
+                                 require(!socket.input(arc::Input{4, 1, 1, 1, 20, 30, 1, 0, 42}.encode()));
+                                 ++turns;
+                             }));
+    }
     require(!socket.media([](arc::ipc::Frame) { throw std::runtime_error("duplicate media"); }));
     auto payload = socket.receive();
     if (first) {
