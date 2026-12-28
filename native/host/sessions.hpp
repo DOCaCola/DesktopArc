@@ -80,6 +80,7 @@ class Sessions final : public ServiceEvents {
     void forget_journal();
     void stop_capture();
     ServiceResponse fit_pending();
+    void update_mode(pb::StreamedDisplay &track, const std::string &app);
     void update_modes();
     void check_outputs();
     enum class SelectionOrigin { Client, Recovery, Reselect };

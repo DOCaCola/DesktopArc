@@ -399,6 +399,7 @@ void Sessions::topology_event(const pb::AgentEvent &event) {
         return;
     }
     *inventory.mutable_monitors() = result.monitors();
+    inventory.clear_full_screen_app();
     if (previous == Phase::Resizing) {
         auto mode = std::exchange(desktop.resizing, {});
         auto &target = result.targets(0);
@@ -452,6 +453,17 @@ ServiceResponse Sessions::fit_pending() {
     *reply.mutable_display_status() = std::move(current);
     return {{std::move(reply)}, {}};
 }
+void Sessions::update_mode(pb::StreamedDisplay &track, const std::string &app) {
+    const auto &expected = desktop.layout.displays.at(track.display());
+    const bool changed = track.width_px() != expected.width_px() ||
+                         track.height_px() != expected.height_px() ||
+                         display::hz(track.refresh_mhz()) != display::hz(expected.refresh_mhz());
+    track.set_resolution_set_by_app(changed);
+    if (!changed)
+        track.clear_resolution_app_name();
+    else if (!app.empty())
+        track.set_resolution_app_name(app);
+}
 void Sessions::update_modes() {
     if (!desktop.owner || desktop.owner != streaming || viewers.at(*streaming).failed)
         return;
@@ -461,13 +473,10 @@ void Sessions::update_modes() {
         if (actual == inventory.monitors().end() || !actual->is_virtual())
             return;
         auto &track = screen.track;
-        auto &expected = desktop.layout.displays.at(number);
-        track.set_resolution_set_by_app(actual->width_px() != expected.width_px() ||
-                                        actual->height_px() != expected.height_px() ||
-                                        display::hz(actual->refresh_mhz()) != display::hz(expected.refresh_mhz()));
         track.set_width_px(actual->width_px());
         track.set_height_px(actual->height_px());
         track.set_refresh_mhz(actual->refresh_mhz());
+        update_mode(track, inventory.full_screen_app());
     }
 }
 

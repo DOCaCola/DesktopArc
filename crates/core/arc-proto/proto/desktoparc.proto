@@ -1127,6 +1127,8 @@ message AgentReady {
   uint32 process_id = 2;
   repeated HostMonitor monitors = 3;
   repeated CodecCapability encoders = 4;
+  // Foreground full-screen app at a display change, if known. Empty on startup.
+  string full_screen_app = 5;
 }
 
 message TopologyApplied {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "events.hpp"
+#include "applications.hpp"
 #include "console_audio.hpp"
 #include "console_input.hpp"
 #include "display_stream.hpp"
@@ -76,9 +77,11 @@ class Console {
     }
     void monitors_changed() {
         std::lock_guard sequence(snapshots);
-        publish_inventory();
+        std::string app;
+        log::attempt([&] { app = apps::full_screen(); });
+        publish_inventory(std::move(app));
     }
-    void publish_inventory() {
+    void publish_inventory(std::string app = {}) {
         pb::AgentEvent event;
         // An initially headless agent has no adapter to probe until a
         // monitor arrives. Refresh capabilities with the monitor list.
@@ -97,6 +100,7 @@ class Console {
         // Probing a newly active adapter can take longer than a frame.
         // Never block the input and command thread on this lookup.
         *event.mutable_ready() = inventory(std::move(monitors), catalog);
+        event.mutable_ready()->set_full_screen_app(std::move(app));
         events.publish(std::move(event));
     }
     void watch(std::stop_token stop, bool changed) try {

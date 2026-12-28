@@ -90,12 +90,30 @@ void changes() {
     f.applied(1600);
     check(!f.sessions.resume(1).messages.at(0).display_status().displays(0).resolution_set_by_app(),
           "refused resize keeps the applied mode");
-    f.monitor(1024, true);
     before = f.agent->sent.size();
-    auto ignored = f.sessions.dispatch(1, request(1280, true));
-    check(ignored.messages.at(0).display_status().displays(0).resolution_set_by_app() &&
+    auto mode = [&](unsigned width, std::string app) {
+        f.monitor(width, true, std::move(app));
+        auto reply = f.sessions.dispatch(1, request(width == 1600 ? 1600 : 1280, true));
+        return reply.messages.at(0).display_status().displays(0);
+    };
+    auto changed = mode(1024, "Game");
+    check(changed.resolution_set_by_app() && changed.resolution_app_name() == "Game" &&
           f.agent->sent.size() == before, "respect app resolution");
-    f.monitor(1600, true);
+    check(mode(1024, {}).resolution_app_name() == "Game", "keep last known app");
+    check(mode(1024, "New").resolution_app_name() == "New", "replace app");
+    pb::StreamStarted started;
+    started.set_width_px(1024);
+    started.set_height_px(576);
+    started.set_refresh_mhz(60000);
+    auto active = f.sessions.stream_started(1, started);
+    check(active && active->displays(0).resolution_app_name() == "New", "stream keeps known app");
+    started.set_width_px(1600);
+    started.set_height_px(900);
+    auto back = f.sessions.stream_started(1, started);
+    check(back && back->displays(0).resolution_app_name().empty(), "stream clears app on return");
+    check(mode(1024, "New").resolution_app_name() == "New", "new display change");
+    auto restored = mode(1600, "New");
+    check(!restored.resolution_set_by_app() && restored.resolution_app_name().empty(), "clear app");
     f.sessions.dispatch(1, request(1280, true));
     check(f.agent->sent.size() == before + 1, "resume sizing after app exits");
 }

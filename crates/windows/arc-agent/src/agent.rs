@@ -68,6 +68,7 @@ impl Agent {
             process_id,
             monitors: monitors::to_host(&monitors),
             encoders,
+            full_screen_app: String::new(),
         }));
     }
 

@@ -511,6 +511,8 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
         track.set_display(number);
         if (auto old = viewer.screens.find(number); old != viewer.screens.end()) {
             screen.paused = old->second.paused;
+            if (managed && old->second.device == screen.device)
+                track.set_resolution_app_name(old->second.track.resolution_app_name());
         }
         if (reuse(number))
             track.set_mid(viewer.negotiated.at(number).mid());
@@ -725,12 +727,8 @@ std::optional<pb::DisplayStatus> Sessions::stream_started(ConnectionId id, const
     track.set_refresh_mhz(started.refresh_mhz());
     track.set_encoder_name(started.encoder_name());
     track.set_hdr(started.hdr());
-    if (desktop.phase == Phase::Running && desktop.owner == streaming && watching(viewer)) {
-        const auto &expected = desktop.layout.displays.at(started.display());
-        track.set_resolution_set_by_app(track.width_px() != expected.width_px() ||
-                                        track.height_px() != expected.height_px() ||
-                                        display::hz(track.refresh_mhz()) != display::hz(expected.refresh_mhz()));
-    }
+    if (desktop.phase == Phase::Running && desktop.owner == streaming && watching(viewer))
+        update_mode(track, {});
     auto layout = status(viewer);
     if (layout.displays().empty())
         return {};

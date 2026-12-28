@@ -77,8 +77,9 @@ struct Fixture {
         sessions.console_changed(agent, ready);
         sessions.action(1, viewer);
     }
-    void monitor(unsigned width, bool virt) {
+    void monitor(unsigned width, bool virt, std::string app = {}) {
         ready.Clear();
+        ready.set_full_screen_app(std::move(app));
         *ready.add_encoders() = viewer.client_hello.codecs(0);
         auto display = ready.add_monitors();
         display->set_device_name(virt ? "virtual" : "physical");
