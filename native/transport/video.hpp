@@ -56,6 +56,7 @@ class Video {
     std::map<uint32_t, ScreenVideo> screens;
     std::map<uint32_t, ScreenVideo *> by_source;
     std::shared_ptr<rtp::FeedbackInbox> inbox;
+    uint32_t next_source = 1024;
     std::optional<std::chrono::milliseconds> rtt;
     uint32_t rate = 0;
     bool paused = false;
@@ -65,21 +66,46 @@ class Video {
   public:
     SendBudget capture{pacer.feedback_log.kbps, Clock::now()};
 
-    Video(rtc::PeerConnection &connection, const pb::DisplayStatus &layout, uint32_t &next_source,
-          std::function<void()> notify) {
-        if (layout.displays().empty() || layout.displays_size() > max_displays)
-            throw std::invalid_argument("invalid display count");
+    explicit Video(rtc::PeerConnection &connection) {
         if (auto initial = connection.rtt()) {
             rtt = std::max(*initial, 1ms);
             auto now = Clock::now();
             pacer.feedback_log.round_trip(*rtt, now);
             capture.set_rate(pacer.feedback_log.kbps, now);
         }
+    }
+    const rtp::Feedback &estimate() const { return pacer.feedback_log; }
+    void update(rtc::PeerConnection &connection, const pb::DisplayStatus &layout, std::function<void()> notify) {
+        if (layout.displays().empty() || layout.displays_size() > max_displays)
+            throw std::invalid_argument("invalid display count");
+        std::erase_if(screens, [&](auto &entry) {
+            auto &screen = entry.second;
+            for (const auto &display : layout.displays())
+                if (display.display() == entry.first && display.mid() == screen.track->mid())
+                    return false;
+            auto now = Clock::now();
+            capture.refund(pacer.retire(screen.primary, now), now);
+            by_source.erase(screen.primary);
+            auto retired = screen.track->description();
+            retired.markRemoved();
+            screen.track->setDescription(std::move(retired));
+            screen.track->close();
+            return true;
+        });
+        capture.set_blocked(pacer.waiting_for_socket(), Clock::now());
+        blocked = false;
+        rate = 0;
+        std::bitset<max_displays> seen;
         std::vector<rtp::FeedbackInbox::Route> routes;
         for (const auto &display : layout.displays()) {
             const auto number = display.display();
-            if (number >= max_displays || screens.contains(number))
+            if (number >= max_displays || seen.test(number))
                 throw std::invalid_argument("invalid video display number");
+            seen.set(number);
+            if (auto existing = screens.find(number); existing != screens.end()) {
+                routes.push_back({existing->second.primary, 999 + number});
+                continue;
+            }
             auto &screen = screens.try_emplace(number, connection, display, next_source, pacer).first->second;
             by_source.emplace(next_source, &screen);
             routes.push_back({next_source, 999 + number});
@@ -88,14 +114,6 @@ class Video {
         }
         inbox = std::make_shared<rtp::FeedbackInbox>(std::move(routes), std::move(notify));
         connection.setMediaHandler(inbox);
-    }
-    void retire() {
-        for (auto &[number, screen] : screens) {
-            auto retired = screen.track->description();
-            retired.markRemoved();
-            screen.track->setDescription(std::move(retired));
-            screen.track->close();
-        }
     }
     bool open() const {
         return std::ranges::all_of(screens, [](const auto &entry) { return entry.second.track->isOpen(); });

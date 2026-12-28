@@ -43,6 +43,20 @@ void Pacer::add(uint32_t primary, uint32_t repair, unsigned repair_pt) {
     source.repair_ssrc = repair;
     source.repair_pt = repair_pt;
 }
+size_t Pacer::retire(uint32_t primary, Time now) {
+    // The pending datagram still owns the queue front until commit. Cancel
+    // its socket retry first so discard_waiting also drops that front.
+    if (pending && pending->info.primary == primary) {
+        pending.reset();
+        release = now;
+    }
+    auto dropped = discard_waiting(primary);
+    sources.erase(primary);
+    if (last_primary == primary)
+        last_primary.reset();
+    media_waiting = waiting_packets > 0;
+    return dropped;
+}
 void Pacer::enqueue(binary packet) {
     // Extensions are assigned at release. The input is a packetizer output.
     if (packet.size() <= 12 || packet[0] != byte{0x80} || !sources.contains(get32(packet, 8)))
@@ -102,15 +116,15 @@ void Pacer::repeat(uint32_t primary, Source &source, uint64_t position) {
     queued_payload += bytes + 2;
 }
 Time Pacer::probe(Time now) {
-    if (!empty())
+    if (!last_primary || !empty())
         return Time::max();
     // Longer stalls get fewer probes, because the path may keep all of them.
     const auto overdue = feedback_log.overdue();
     const auto next = std::max(overdue, last + std::max<Clock::duration>(50ms, (last - overdue) / 10));
     if (now <= next)
         return next;
-    auto &source = sources.at(last_primary);
-    repeat(last_primary, source, source.history.next() - 1);
+    auto &source = sources.at(*last_primary);
+    repeat(*last_primary, source, source.history.next() - 1);
     return Time::max();
 }
 std::optional<Pacer::Refresh> Pacer::keyframe_requested(uint32_t primary) {

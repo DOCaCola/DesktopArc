@@ -75,7 +75,7 @@ class Pacer {
     std::set<std::pair<uint32_t, uint64_t>> requested;
     // When the last packet left, and which source it belongs to.
     Time release, last;
-    uint32_t last_primary = 0;
+    std::optional<uint32_t> last_primary;
     double debt_bytes = 0, prior_bytes_per_second = 0;
     // Waiting media compared with a queue served at a steady rate. Positive
     // when less media has left than that queue would have sent.
@@ -90,6 +90,9 @@ class Pacer {
     explicit Pacer(Time start = Clock::now()) : release(start), last(start), feedback_log(start) {}
     Feedback feedback_log;
     void add(uint32_t primary, uint32_t repair, unsigned repair_pt);
+    // Retire one track without resetting the connection's send clock or
+    // transport feedback. Return the unsent original payload for a refund.
+    size_t retire(uint32_t primary, Time now);
     // The source with the least waiting data goes first. A small picture then
     // does not wait behind a large one of another display.
     void enqueue(binary packet);
@@ -107,7 +110,7 @@ class Pacer {
     // Reports have stopped coming. More pictures would wait behind the packets
     // that are stuck, and be old when they arrive. Capture pauses until the
     // next report.
-    bool stalled(Time now) const { return now > feedback_log.overdue(); }
+    bool stalled(Time now) const { return last_primary && now > feedback_log.overdue(); }
     // Call before each wait. During a stall this repeats the last packet. The
     // report about it covers everything before it, and it shows the receiver
     // what is missing. Returns when to call again if nothing else happens.

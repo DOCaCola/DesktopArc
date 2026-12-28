@@ -149,8 +149,8 @@ void multiple_displays() {
         display->set_codec(desktoparc::v1::CODEC_H264);
         display->set_mid("screen-" + std::to_string(number));
     }
-    uint32_t next_source = 1024;
-    direct::Video video(host, layout, next_source, [] {});
+    direct::Video video(host);
+    video.update(host, layout, [] {});
     auto exchange = [](auto &a, auto &b, rtc::Description::Type type) {
         a.setLocalDescription(type);
         until([&] { return a.gatheringState() == rtc::PeerConnection::GatheringState::Complete; }, "ICE");
@@ -197,7 +197,58 @@ void multiple_displays() {
     }, "two pictures");
     const auto distance = uint16_t(sequences.at(1024) - sequences.at(1026));
     check(distance == 1 || distance == 65535, "one transport sequence space for both tracks");
-    video.retire();
+    ArrivalLog arrivals;
+    for (uint16_t seq : {uint16_t(0), uint16_t(1)})
+        arrivals.add(seq, Clock::now());
+    auto acknowledge = [&](auto &track, unsigned source, unsigned serial) {
+        auto bytes = arrivals.report(source);
+        check(!bytes.empty(), "receiver accepted transport numbers");
+        rtc::PendingRtp ack(std::move(bytes));
+        check(track->trySendRtp(ack) == rtc::RtpWrite::Accepted, "transport report sent");
+        until([&] {
+            video.feedback([](auto...) {});
+            return video.estimate().fate(serial) == Feedback::Fate::Arrived;
+        }, "sender acknowledged newest packet");
+    };
+    acknowledge(first, 1024, 1);
+    auto deliver = [&](auto &track, unsigned source, unsigned serial, unsigned count) {
+        for (unsigned i = 0; i < count; ++i)
+            video.enqueue(3, sample, 300000 + (serial + i) * 1000, i == 0);
+        unsigned received = 0;
+        until([&] {
+            while (video.estimate().next_sequence() < serial + count) {
+                auto before = video.estimate().next_sequence();
+                video.send(true);
+                if (before == video.estimate().next_sequence())
+                    break;
+            }
+            while (auto message = track->receive()) {
+                auto packet = Packet::parse(std::get<binary>(*message));
+                if (!packet || packet->pt != 96)
+                    continue;
+                check(packet->ssrc == source && packet->twcc == serial + received, "continuous transport sequence");
+                arrivals.add(*packet->twcc, Clock::now());
+                ++received;
+            }
+            return received == count;
+        }, "pictures before and after renegotiation");
+        acknowledge(track, source, serial + count - 1);
+    };
+    for (unsigned i = 0; i < 20; ++i)
+        deliver(second, 1026, 2 + i * 50, 50);
+    video.enqueue(3, sample, 1600000, true); // Retire this unsent packet.
+    const auto estimate = video.estimate().kbps;
+    layout.mutable_displays(1)->set_mid("replacement");
+    video.update(host, layout, [] {});
+    check(estimate == video.estimate().kbps && video.estimate().next_sequence() == 1002, "keep path estimate");
+    exchange(host, client, rtc::Description::Type::Offer);
+    until([&] { return std::atomic_load(&peers->at(1))->mid() == "replacement"; }, "new screen");
+    exchange(client, host, rtc::Description::Type::Answer);
+    second = std::atomic_load(&peers->at(1));
+    until([&] { return video.open() && second->isOpen(); }, "replacement opened");
+    check(first == std::atomic_load(&peers->at(0)) && first->isOpen(), "reuse unaffected screen");
+    deliver(second, 1028, 1002, 1);
+    deliver(second, 1028, 1003, 5);
 }
 } // namespace
 

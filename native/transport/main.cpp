@@ -43,7 +43,6 @@ void session(TransportSocket &stream, ice::Ports ports) {
     auto config = settings.configuration();
     config.pacedWritable = [wake] { wake->signal_writable(); };
     rtc::PeerConnection connection(config);
-    uint32_t next_source = 1024;
     connection.onDataChannel([data, wake](auto channel) { data->add(channel, wake); });
     connection.onGatheringStateChange([notify](auto) { notify(); });
     connection.onStateChange([notify](auto) { notify(); });
@@ -102,9 +101,9 @@ void session(TransportSocket &stream, ice::Ports ports) {
                 auto layout = channels.take_layout();
                 if (!layout)
                     throw std::invalid_argument("missing video layout");
-                if (video)
-                    video->retire();
-                video = std::make_unique<Video>(connection, *layout, next_source, notify);
+                if (!video)
+                    video = std::make_unique<Video>(connection);
+                video->update(connection, *layout, notify);
                 if (!sound) {
                     rtc::Description::Audio audio("sound", rtc::Description::Direction::SendRecv);
                     audio.addOpusCodec(111);
