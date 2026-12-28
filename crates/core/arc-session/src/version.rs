@@ -18,5 +18,6 @@ pub fn check(peer_major: u32, peer_minor: u32) -> Result<(), ErrorReport> {
             arc_proto::PROTOCOL_MINOR
         ),
         update_side: update_side.to_string(),
+        displays: Vec::new(),
     })
 }

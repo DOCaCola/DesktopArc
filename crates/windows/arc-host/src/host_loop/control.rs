@@ -783,6 +783,7 @@ impl HostLoop {
                 code: error.code,
                 message: error.message.clone(),
                 update_side: String::new(),
+                displays: if stream_error { vec![error.display] } else { Vec::new() },
             }));
         }
         match flow {

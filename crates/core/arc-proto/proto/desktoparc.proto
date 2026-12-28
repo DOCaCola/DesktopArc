@@ -608,6 +608,10 @@ message ErrorReport {
   string message = 2;
   // For version mismatches, "host" or "client".
   string update_side = 3;
+  // Display numbers of the display request that this error ends, as in
+  // StreamedDisplay.display. A refused request names all of its displays.
+  // Empty when the error concerns no display.
+  repeated uint32 displays = 4;
 }
 
 message ControlMessage {

@@ -289,6 +289,7 @@ impl HostSession {
                 code: ErrorCode::NotSignedIn as i32,
                 message: "sign in first".into(),
                 update_side: String::new(),
+                displays: Vec::new(),
             }))],
         }
     }
@@ -546,12 +547,14 @@ impl HostSession {
                 code: ErrorCode::NotPermitted as i32,
                 message: "only owners can read the host's logs".into(),
                 update_side: String::new(),
+                displays: Vec::new(),
             }))],
             Body::Microphone(state) if !state.on || self.may_control() => vec![HostAction::Microphone(state.on)],
             Body::Microphone(_) => vec![HostAction::Send(Body::Error(ErrorReport {
                 code: ErrorCode::NotPermitted as i32,
                 message: "the microphone needs a session that owns input".into(),
                 update_side: String::new(),
+                displays: Vec::new(),
             }))],
             Body::GamepadArrived(arrived) if arrived.index >= MAX_GAMEPADS => {
                 vec![invalid("controller indexes run from 0 to 3")]
@@ -573,12 +576,14 @@ impl HostSession {
                 code: ErrorCode::NotPermitted as i32,
                 message: "game controllers need a session that owns input".into(),
                 update_side: String::new(),
+                displays: Vec::new(),
             }))],
             Body::ConsoleSignIn(_) if !self.info.console_sign_in => {
                 vec![HostAction::Send(Body::Error(ErrorReport {
                     code: ErrorCode::NotPermitted as i32,
                     message: "this host does not sign in accounts at its sign-in screen".into(),
                     update_side: String::new(),
+                    displays: Vec::new(),
                 }))]
             }
             Body::ConsoleSignIn(request) if self.may_control() => vec![HostAction::ConsoleSignIn(request)],
@@ -586,11 +591,13 @@ impl HostSession {
                 code: ErrorCode::NotPermitted as i32,
                 message: "signing in at the host's sign-in screen needs a session that owns input".into(),
                 update_side: String::new(),
+                displays: Vec::new(),
             }))],
             Body::SecureAttention(_) | Body::FocusLockKeys(_) => vec![HostAction::Send(Body::Error(ErrorReport {
                 code: ErrorCode::NotPermitted as i32,
                 message: "this session does not own input".into(),
                 update_side: String::new(),
+                displays: Vec::new(),
             }))],
             _ => vec![invalid("unexpected control message")],
         }
@@ -616,5 +623,6 @@ fn invalid(message: &str) -> HostAction {
         code: ErrorCode::InvalidMessage as i32,
         message: message.to_string(),
         update_side: String::new(),
+        displays: Vec::new(),
     }))
 }

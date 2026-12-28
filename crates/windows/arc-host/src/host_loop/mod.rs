@@ -310,7 +310,12 @@ impl Session {
 
 /// An error report for a client.
 fn error_body(code: ErrorCode, message: impl Into<String>) -> Body {
-    Body::Error(ErrorReport { code: code as i32, message: message.into(), update_side: String::new() })
+    Body::Error(ErrorReport {
+        code: code as i32,
+        message: message.into(),
+        update_side: String::new(),
+        displays: Vec::new(),
+    })
 }
 
 /// Which client owned input and whether a client was signed in, before its
