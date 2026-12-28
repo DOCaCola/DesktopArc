@@ -110,6 +110,8 @@ fi
 # End of library recipe
 "$prefix/bin/protoc.exe" --version | tr -d '\r' | grep -Fx 'libprotoc 3.21.12'
 
+bash "$repo/native/tools/toml.sh" "$cache/tomlplusplus-3.4.0"
+
 # The interface of Cisco's OpenH264. Users install the library themselves.
 openh264="$cache/openh264-2.7.0"
 mkdir -p "$openh264/wels"
@@ -141,7 +143,7 @@ cmake -S "$repo/native" -B "$build" "${common[@]}" -DFETCHCONTENT_FULLY_DISCONNE
     -DOPUS_LIBRARY="$prefix/lib/libopus.a" -DOPUS_INCLUDE_DIR="$prefix/include" \
     -DOPENSSL_INCLUDE_DIR="$prefix/include" -DSSL_EAY:FILEPATH="$prefix/lib/libssl.a" \
     -DLIB_EAY:FILEPATH="$prefix/lib/libcrypto.a" -DOPENSSL_USE_STATIC_LIBS=TRUE \
-    -DARC_OPENH264_HEADERS="$openh264" \
+    -DARC_OPENH264_HEADERS="$openh264" -DARC_TOML_HEADERS="$cache/tomlplusplus-3.4.0" \
     -DProtobuf_USE_STATIC_LIBS=TRUE -DProtobuf_PROTOC_EXECUTABLE="$prefix/bin/protoc.exe" \
     -DProtobuf_LIBRARY_RELEASE:FILEPATH="$prefix/lib/libprotobuf.a" \
     -DProtobuf_INCLUDE_DIR="$prefix/include" -Dnlohmann_json_DIR="$prefix/share/cmake/nlohmann_json"

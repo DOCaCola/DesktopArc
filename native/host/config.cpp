@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "config.hpp"
+#include "state_file.hpp"
+#include <toml++/toml.hpp>
+#include <array>
+#include <limits>
+#include <sstream>
+#include <utility>
+
+namespace arc::host {
+namespace {
+constexpr std::array files{"off", "client_to_host", "host_to_client", "both"};
+constexpr std::array modes{"automatic", "direct_only", "relay_only"};
+
+// Keep one list of on-disk keys for both directions.
+template <class Config, class Visit> void fields(Config &c, Visit visit) {
+    visit("display_name", c.display_name);
+    visit("signaling_port", c.signaling_port);
+    visit("ice_port_first", c.ice_port_first);
+    visit("ice_port_last", c.ice_port_last);
+    visit("advertise", c.advertise);
+    visit("sign_in_host_account", c.sign_in_host_account);
+    visit("sign_in_paired_device", c.sign_in_paired_device);
+    visit("attended_approval", c.attended_approval);
+    visit("session_joining", c.session_joining);
+    visit("clipboard_to_client", c.clipboard_to_client);
+    visit("clipboard_from_client", c.clipboard_from_client);
+    visit("clipboard_max_format_bytes", c.clipboard_max_format_bytes);
+    visit("clipboard_sync_sensitive", c.clipboard_sync_sensitive);
+    visit("virtual_displays", c.virtual_displays);
+    visit("keep_virtual_displays", c.keep_virtual_displays);
+    visit("clients_choose_codec", c.clients_choose_codec);
+    visit("restore_shortcut", c.restore_shortcut);
+    visit("openh264_path", c.openh264_path);
+    visit("microphone_endpoint_id", c.microphone_endpoint_id);
+    visit("idle_timeout_minutes", c.idle_timeout_minutes);
+    visit("session_time_limit_minutes", c.session_time_limit_minutes);
+    visit("local_use_refusal_seconds", c.local_use_refusal_seconds);
+    visit("file_transfer", c.file_transfer, files);
+    visit("file_transfer_max_bytes", c.file_transfer_max_bytes);
+    visit("broker_url", c.broker_url);
+    visit("broker_device_id", c.broker_device_id);
+    visit("broker_account", c.broker_account);
+    visit("connection_mode", c.connection_mode, modes);
+    visit("proxy_url", c.proxy_url);
+    visit("presence_names", c.presence_names);
+    visit("port_mapping", c.port_mapping);
+}
+[[noreturn]] void invalid(std::string_view key) {
+    throw std::invalid_argument("invalid host setting " + std::string(key));
+}
+template <class T> T scalar(const toml::node &node, std::string_view key) {
+    if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, std::string>) {
+        if (auto value = node.value_exact<T>())
+            return *value;
+    } else {
+        if (auto value = node.value_exact<int64_t>(); value && std::in_range<T>(*value))
+            return T(*value);
+    }
+    invalid(key);
+}
+template <class T> void decode(const toml::node &node, std::string_view key, T &out) {
+    out = scalar<T>(node, key);
+}
+void decode(const toml::node &node, std::string_view key, std::vector<uint32_t> &out) {
+    auto keys = node.as_array();
+    if (!keys)
+        invalid(key);
+    out.clear();
+    for (auto &item : *keys)
+        out.push_back(scalar<uint32_t>(item, key));
+}
+template <class T, class Names>
+void decode(const toml::node &node, std::string_view key, T &out, const Names &names) {
+    auto name = scalar<std::string>(node, key);
+    for (size_t i = 0; i < names.size(); ++i)
+        if (name == names[i]) {
+            out = T(i);
+            return;
+        }
+    invalid(key);
+}
+template <class T> auto encode(const T &value) {
+    if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, std::string>)
+        return value;
+    else {
+        if (!std::in_range<int64_t>(value))
+            throw std::out_of_range("host setting exceeds TOML integer range");
+        return int64_t(value);
+    }
+}
+toml::array encode(const std::vector<uint32_t> &keys) {
+    toml::array result;
+    for (auto key : keys)
+        result.push_back(int64_t(key));
+    return result;
+}
+template <class T, class Names> auto encode(T value, const Names &names) {
+    return std::string(names.at(size_t(value)));
+}
+} // namespace
+
+HostConfig HostConfig::load(const std::filesystem::path &directory) {
+    HostConfig config;
+    auto contents = state::read(directory / L"host.toml");
+    if (contents) {
+        auto table = toml::parse(*contents);
+        fields(config, [&](std::string_view key, auto &value, const auto &...names) {
+            if (auto node = table.get(key))
+                decode(*node, key, value, names...);
+        });
+    }
+    return config;
+}
+void HostConfig::save(const std::filesystem::path &directory) const {
+    toml::table table;
+    fields(*this, [&](std::string_view key, const auto &value, const auto &...names) {
+        table.insert(key, encode(value, names...));
+    });
+    std::ostringstream text;
+    text.exceptions(std::ios::badbit | std::ios::failbit);
+    text << table << std::endl;
+    state::publish(directory / L"host.toml", text.str());
+}
+void HostConfig::sign_in_methods(desktoparc::v1::Hello &hello) const {
+    using namespace desktoparc::v1;
+    hello.clear_sign_in_methods();
+    if (sign_in_host_account)
+        hello.add_sign_in_methods(SIGN_IN_METHOD_HOST_ACCOUNT);
+    if (sign_in_paired_device)
+        hello.add_sign_in_methods(SIGN_IN_METHOD_PAIRED_DEVICE);
+    if (attended_approval)
+        hello.add_sign_in_methods(SIGN_IN_METHOD_ATTENDED_APPROVAL);
+}
+desktoparc::v1::ClipboardSettings HostConfig::clipboard(bool sharing) const {
+    desktoparc::v1::ClipboardSettings settings;
+    settings.set_to_client(sharing && clipboard_to_client);
+    settings.set_from_client(sharing && clipboard_from_client);
+    settings.set_max_format_bytes(clipboard_max_format_bytes);
+    settings.set_sync_sensitive(clipboard_sync_sensitive);
+    return settings;
+}
+bool HostConfig::receives_files() const {
+    return file_transfer == FileTransfer::Both || file_transfer == FileTransfer::ClientToHost;
+}
+bool HostConfig::sends_files() const {
+    return file_transfer == FileTransfer::Both || file_transfer == FileTransfer::HostToClient;
+}
+} // namespace arc::host
