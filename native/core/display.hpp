@@ -15,6 +15,9 @@ inline unsigned quality_rate(desktoparc::v1::QualityPreference quality, unsigned
     double affordable = kbps * 1000.0 / (pixels * (sharp ? 0.1 : 0.04));
     return unsigned(std::clamp<double>(affordable, std::min(full, sharp ? 15u : 30u), full));
 }
+inline uint32_t hz(uint32_t mhz) {
+    return uint32_t((uint64_t(mhz) + 500) / 1000);
+}
 struct Mode {
     uint32_t width, height, hz;
     bool operator==(const Mode &) const = default;
