@@ -5,10 +5,10 @@
 
 namespace arc::host {
 namespace {
-ServiceResponse unavailable(std::string reason) {
+ServiceResponse unavailable(std::string reason, pb::ErrorCode code = pb::ERROR_CODE_DISPLAY_UNAVAILABLE) {
     log::write(log::Level::Warning, reason);
     pb::ControlMessage message;
-    message.mutable_error()->set_code(pb::ERROR_CODE_DISPLAY_UNAVAILABLE);
+    message.mutable_error()->set_code(code);
     message.mutable_error()->set_message(std::move(reason));
     return {{std::move(message)}, {}};
 }
@@ -22,21 +22,89 @@ uint32_t bitrate(const pb::StreamSettings &settings, uint32_t estimate) {
 }
 } // namespace
 
-void Sessions::send(pb::AgentCommand command) {
-    if (!commands->enqueue(std::move(command)))
-        throw std::runtime_error("agent command delivery failed");
+ServiceResponse offline() {
+    return unavailable("The console agent is unavailable. Waiting for the Windows desktop to return.",
+                       pb::ERROR_CODE_AGENT_UNAVAILABLE);
+}
+bool Sessions::send(pb::AgentCommand command) {
+    // A closed queue belongs to the departing agent. Its writer will wake
+    // the supervisor. Never replay commands or input into the next queue.
+    return commands && commands->enqueue(std::move(command));
+}
+void Sessions::release_held() {
+    held_keys.clear();
+    held_buttons.clear();
+}
+void Sessions::console_changed(std::shared_ptr<AgentCommands> next, const pb::AgentReady &ready) {
+    commands = std::move(next);
+    std::lock_guard lock(inventory_lock);
+    if (!commands) {
+        previous_session = inventory.session_id();
+        inventory.Clear();
+        if (streaming) {
+            auto &viewer = viewers.at(*streaming);
+            viewer.interrupted = true;
+            viewer.failed = true;
+            viewer.statistics_at.reset();
+        }
+        return;
+    }
+    inventory = ready;
+    // The old process might have died between down and up. Only release
+    // controls on the same desktop, never inject them into another session.
+    if (previous_session == ready.session_id() && (!held_keys.empty() || !held_buttons.empty())) {
+        pb::AgentCommand command;
+        auto records = command.mutable_input()->mutable_records();
+        auto up = [&](Input::Kind kind, uint16_t code) {
+            auto bytes = Input{kind, max_displays, code}.encode();
+            records->append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+        };
+        for (auto key : held_keys)
+            up(Input::KeyUp, key);
+        for (auto button : held_buttons)
+            up(Input::ButtonUp, button);
+        send(std::move(command));
+    }
+    release_held();
+}
+ServiceResponse Sessions::offer() {
+    if (!commands)
+        return offline();
+    std::lock_guard lock(inventory_lock);
+    if (inventory.monitors().empty())
+        return unavailable("No monitors are active on the Windows desktop.");
+    if (inventory.encoders().empty())
+        return unavailable("No video encoder is available on the Windows desktop.", pb::ERROR_CODE_ENCODER_FAILED);
+    pb::ControlMessage reply;
+    auto offer = reply.mutable_display_offer();
+    offer->add_modes(pb::DISPLAY_MODE_HOST_DISPLAYS);
+    offer->set_virtual_display_absence(pb::VIRTUAL_DISPLAY_ABSENCE_TURNED_OFF);
+    *offer->mutable_monitors() = inventory.monitors();
+    return {{std::move(reply)}, {}};
+}
+ServiceResponse Sessions::resume(ConnectionId id) {
+    if (!commands)
+        return offline();
+    auto &viewer = viewers.at(id);
+    if (streaming == id && viewer.interrupted)
+        return start(id, viewer.request);
+    if (viewer.offered && streaming != id)
+        return offer();
+    return {};
 }
 
 void Sessions::event(const pb::AgentEvent &event) {
     if (event.has_monitors_changed()) {
         std::lock_guard lock(inventory_lock);
         *inventory.mutable_monitors() = event.monitors_changed().monitors();
-    } else if (event.has_error()) {
+    } else if (event.has_error() && !event.error().stream_id()) {
         log::write(log::Level::Error, event.error().message());
     }
 }
 
 ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &request) {
+    if (!commands)
+        return offline();
     const bool retry = streaming == id && viewers.at(id).failed;
     if (streaming && !retry)
         return unavailable("a display stream is already running");
@@ -53,6 +121,15 @@ ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &reque
         return unavailable("the requested monitor is unavailable");
     std::vector<pb::CodecCapability> encoders(inventory.encoders().begin(), inventory.encoders().end());
     std::vector<pb::CodecCapability> decoders(viewer.hello.codecs().begin(), viewer.hello.codecs().end());
+    if (retry) {
+        const auto &track = viewer.track;
+        if ((monitor->width_px() & ~1u) != track.width_px() || (monitor->height_px() & ~1u) != track.height_px())
+            return unavailable("the monitor size no longer matches the negotiated video track");
+        std::erase_if(encoders, [&](const auto &encoder) {
+            return encoder.codec() != track.codec() || encoder.chroma() != track.chroma() ||
+                   encoder.bit_depth() != track.bit_depth();
+        });
+    }
     auto codec = display::choose(encoders, decoders, viewer.hello.preferred_codec(),
                                  monitor->width_px(), monitor->height_px());
     if (!codec)
@@ -89,21 +166,28 @@ ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &reque
     screen->set_bit_depth(codec->bit_depth());
     screen->set_encoder_name(codec->name());
 
-    if (retry && codec->codec() != viewer.codec)
-        return unavailable("the selected monitor needs a different video codec");
+    if (!retry)
+        viewer.request = request;
     const auto stream_id = next_stream++;
     start->set_stream_id(stream_id);
     viewer.statistics_at.reset();
     if (retry) {
         // The negotiated track and audio subscription are still live.
-        send(std::move(command));
+        if (!send(std::move(command)))
+            return offline();
         viewer.failed = false;
+        viewer.interrupted = false;
+        log::write(log::Level::Info, "resuming connection " + std::to_string(id) +
+                   " stream " + std::to_string(stream_id) + " without a new offer");
         pause(viewer);
         return {{std::move(reply)}, {}, 1, {}, stream_id};
     }
-    viewer.codec = codec->codec();
+    viewer.track = *screen;
     auto feed = media.attach(1, true);
-    send(std::move(command));
+    if (!send(std::move(command)))
+        return offline();
+    log::write(log::Level::Info, "initial offer for connection " + std::to_string(id) +
+               " stream " + std::to_string(stream_id));
     streaming = id;
     return {{std::move(reply)}, std::move(feed), 1,
             [this, id](const auto &report) { feedback(viewers.at(id), report); }, stream_id};
@@ -114,8 +198,10 @@ void Sessions::pause(const Viewer &viewer) {
     send(std::move(command));
 }
 void Sessions::feedback(Viewer &viewer, const ipc::VideoFeedback &report) {
-    if (viewer.failed)
+    if (viewer.failed) {
+        viewer.network_paused = report.paused();
         return;
+    }
     if (viewer.network_paused != report.paused()) {
         viewer.network_paused = report.paused();
         pause(viewer);
@@ -142,15 +228,9 @@ ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) 
         viewer.settings = message.stream_settings();
         if (!viewer.offered) {
             viewer.offered = true;
-            pb::ControlMessage reply;
-            auto offer = reply.mutable_display_offer();
-            offer->add_modes(pb::DISPLAY_MODE_HOST_DISPLAYS);
-            offer->set_virtual_display_absence(pb::VIRTUAL_DISPLAY_ABSENCE_TURNED_OFF);
-            std::lock_guard lock(inventory_lock);
-            *offer->mutable_monitors() = inventory.monitors();
-            return {{std::move(reply)}, {}};
+            return offer();
         }
-        if (streaming == id) {
+        if (streaming == id && !viewer.failed) {
             pb::AgentCommand rate, quality, limit;
             rate.mutable_set_bitrate()->set_bitrate_kbps(bitrate(viewer.settings, viewer.rate));
             quality.set_quality_preference(viewer.settings.quality());
@@ -163,7 +243,8 @@ ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) 
         return start(id, message.display_request());
     } else if (message.has_video_pause() && streaming == id && message.video_pause().display() == 0) {
         viewer.paused = message.video_pause().paused();
-        pause(viewer);
+        if (!viewer.failed)
+            pause(viewer);
     }
     return {};
 }
@@ -176,15 +257,23 @@ void Sessions::action(ConnectionId id, Action action) {
     } else if (std::holds_alternative<InputReleased>(action)) {
         pb::AgentCommand release;
         release.set_release_all_input(true);
-        send(std::move(release));
+        if (send(std::move(release)))
+            release_held();
     }
 }
 void Sessions::input(ConnectionId id, std::span<const Input> records) {
-    if (streaming != id)
+    if (streaming != id || !commands || viewers.at(id).failed)
         return;
     pb::AgentCommand command;
     auto buffer = command.mutable_input()->mutable_records();
     for (auto &record : records) {
+        switch (record.kind) {
+        case Input::KeyDown: held_keys.insert(record.code); break;
+        case Input::KeyUp: held_keys.erase(record.code); break;
+        case Input::ButtonDown: held_buttons.insert(record.code); break;
+        case Input::ButtonUp: held_buttons.erase(record.code); break;
+        case Input::ReleaseAll: release_held(); break;
+        }
         auto bytes = record.encode();
         buffer->append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
     }
@@ -203,7 +292,8 @@ void Sessions::stream_failed(ConnectionId id, const pb::AgentError &error) {
     // The client may have lost its picture before it could send any ups.
     pb::AgentCommand release;
     release.set_release_all_input(true);
-    send(std::move(release));
+    if (send(std::move(release)))
+        release_held();
     pb::AgentCommand stop;
     stop.set_stop_stream(true);
     send(std::move(stop));
@@ -241,8 +331,9 @@ void Sessions::release(ConnectionId id) noexcept {
         pb::AgentCommand stop, reset;
         stop.set_stop_stream(true);
         reset.set_reset_input(true);
-        commands->enqueue(std::move(stop));
-        commands->enqueue(std::move(reset));
+        send(std::move(stop));
+        if (send(std::move(reset)))
+            release_held();
         log::write(log::Level::Info, "screen session ended");
     }
 }

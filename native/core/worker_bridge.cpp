@@ -32,8 +32,8 @@ void WorkerBridge::stream_event(AgentCommands &source, const pb::AgentEvent &eve
     dispatcher->stream_event(source, event, Clock::now());
     flush_notices(deadline);
 }
-void WorkerBridge::attach_console(std::shared_ptr<AgentCommands> agent, Time deadline) {
-    dispatcher->attach_console(std::move(agent));
+void WorkerBridge::attach_console(std::shared_ptr<AgentCommands> agent, Time deadline, const pb::AgentReady *ready) {
+    dispatcher->attach_console(std::move(agent), ready);
     flush_notices(deadline);
 }
 void WorkerBridge::audio_endpoints(AgentCommands &source, std::optional<AudioReport> report, Time deadline) {

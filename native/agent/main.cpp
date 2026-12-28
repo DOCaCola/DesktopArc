@@ -115,9 +115,19 @@ class Console {
         std::map<uint32_t, std::unique_ptr<DisplayStream>> next;
         for (int i = 0; i < request.targets_size(); ++i) {
             const auto &target = request.targets(i);
+            auto output = sink;
+            output.video = [write = sink.video, id = request.stream_id(), first = true](const auto &frame) mutable {
+                const auto result = write(frame);
+                if (first && result == ipc::WriteResult::Written) {
+                    first = false;
+                    log::write(log::Level::Info, "first picture stream " + std::to_string(id) +
+                               (frame.keyframe ? " keyframe" : " delta"));
+                }
+                return result;
+            };
             next.emplace(target.display(), std::make_unique<DisplayStream>(
                 request.stream_id(), target, request.encoder(), selected[i]->refresh_mhz(), selected[i]->scale_percent(),
-                [this] { return open_screens(catalog); }, sink));
+                [this] { return open_screens(catalog); }, std::move(output)));
         }
         input.set_displays(std::move(areas));
         streams = std::move(next);

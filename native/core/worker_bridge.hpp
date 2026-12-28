@@ -28,7 +28,7 @@ class WorkerBridge {
     void on_motors(std::function<void()> wake) { dispatcher->on_motors(std::move(wake)); }
     void on_media(std::function<void(WorkerConnection, uint64_t)>);
     void media_ready(WorkerConnection, uint64_t request, Time deadline);
-    void attach_console(std::shared_ptr<AgentCommands>, Time deadline);
+    void attach_console(std::shared_ptr<AgentCommands>, Time deadline, const pb::AgentReady *ready = nullptr);
     void stream_event(AgentCommands &, const pb::AgentEvent &, Time deadline);
     void audio_endpoints(AgentCommands &, std::optional<AudioReport>, Time deadline);
     Time feedback(Time now, Time deadline);

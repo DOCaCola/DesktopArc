@@ -27,7 +27,7 @@ class DirectService {
     // Called by the host UI bridge. The service thread validates the prompt.
     void answer(ApprovalId, std::variant<Allow, Deny>);
     // Bind the agent event reader and command writer to the same launch.
-    ConsoleEvents attach_console(std::shared_ptr<AgentCommands>);
+    ConsoleEvents attach_console(std::shared_ptr<AgentCommands>, std::optional<pb::AgentReady> = {});
     void stream_event(std::shared_ptr<AgentCommands>, pb::AgentEvent);
     void stop();
 };

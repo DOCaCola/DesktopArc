@@ -163,10 +163,10 @@ void AgentLink::forward_media(HANDLE process, std::stop_token stop, host::AgentM
             }
         }
     } catch (...) {
-        media.stop();
+        media.detach();
         throw;
     }
-    media.stop();
+    media.detach();
 }
 WriteResult AgentLink::push(const Frame &frame) {
     if (!state->producer)

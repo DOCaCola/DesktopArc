@@ -59,6 +59,10 @@ struct ServiceEvents {
     virtual ServiceResponse dispatch(ConnectionId, pb::ControlMessage) = 0;
     virtual void action(ConnectionId, Action) = 0;
     virtual void input(ConnectionId, std::span<const Input>) = 0;
+    // Serialized on the service thread, including agent replacement while
+    // a connection still owns its negotiated tracks.
+    virtual void console_changed(std::shared_ptr<AgentCommands>, const pb::AgentReady &) {}
+    virtual ServiceResponse resume(ConnectionId) { return {}; }
     virtual void stream_started(ConnectionId, const pb::StreamStarted &) {}
     virtual void stream_failed(ConnectionId, const pb::AgentError &) {}
     virtual std::optional<pb::HostStatistics> statistics(ConnectionId, const pb::EncoderStatistics &, Time) {
@@ -135,6 +139,8 @@ class Worker {
     Access &access;
     ServiceEvents &events;
     std::shared_ptr<AgentCommands> console;
+    bool managed_console = false;
+    void console_changed(std::shared_ptr<AgentCommands>, const pb::AgentReady &);
     std::optional<MicrophoneCable> microphone_cable;
     std::optional<Sound> capture;
     void refresh_sound();
@@ -180,7 +186,7 @@ class Worker {
     ConnectionId open(identity::PublicKey peer, const pb::Hello &policy, std::optional<std::string> address);
     ConnectionId attach(std::shared_ptr<DirectEndpoint>, pb::Hello, std::string address);
     void disconnect(ConnectionId, Time);
-    void attach_console(std::shared_ptr<AgentCommands>);
+    void attach_console(std::shared_ptr<AgentCommands>, const pb::AgentReady *ready = nullptr);
     void audio_endpoints(AgentCommands &, std::optional<AudioReport>);
     void stream_event(AgentCommands &, const pb::AgentEvent &, Time now);
     // Only the service can resolve a prompt. IDs are unique across worker restarts.

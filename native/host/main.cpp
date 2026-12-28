@@ -22,7 +22,9 @@ using namespace std::chrono_literals;
 // viewer grant live for one service run, and it never advertises.
 wchar_t service_name[] = L"DesktopArcPreview";
 SERVICE_STATUS_HANDLE registration;
-Supervisor supervisor;
+std::stop_source stopping;
+std::mutex console_mutex;
+std::weak_ptr<Supervisor> active_console;
 
 void status(DWORD state, DWORD error = 0) {
     SERVICE_STATUS info{};
@@ -37,9 +39,11 @@ void status(DWORD state, DWORD error = 0) {
 DWORD WINAPI control(DWORD code, DWORD, void *, void *) {
     if (code == SERVICE_CONTROL_STOP) {
         status(SERVICE_STOP_PENDING);
-        supervisor.stop();
+        stopping.request_stop();
     } else if (code == SERVICE_CONTROL_SESSIONCHANGE) {
-        supervisor.console_changed(WTSGetActiveConsoleSessionId());
+        std::lock_guard lock(console_mutex);
+        if (auto supervisor = active_console.lock())
+            supervisor->console_changed(WTSGetActiveConsoleSessionId());
     } else if (code != SERVICE_CONTROL_INTERROGATE)
         return ERROR_CALL_NOT_IMPLEMENTED;
     return NO_ERROR;
@@ -127,13 +131,12 @@ void log_exit(const char *process, HANDLE handle) {
     }
 }
 
-void run_generation(const fs::path &root, const fs::path &logs, const identity::Device &device,
-                    Access &store, DirectService::Endpoint endpoint, pb::Hello hello,
-                    DWORD session, std::stop_token stopping) {
+void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, DirectService &service,
+               DWORD session, std::stop_token cancel) {
     Agent agent(root / "arc-agent.exe", logs, session);
     auto link = std::move(agent.listener).accept(agent.process.get(), Clock::now() + 10s);
     auto interrupted = own(CreateEventW(nullptr, TRUE, FALSE, nullptr), "agent reader shutdown");
-    std::stop_callback interrupt(stopping, [&] { SetEvent(interrupted.get()); });
+    std::stop_callback interrupt(cancel, [&] { SetEvent(interrupted.get()); });
     auto initial = unframe<pb::AgentEvent>(link.receive(Clock::now() + 10s, interrupted.get()));
     const auto &ready = initial.ready();
     if (!initial.has_ready() || ready.session_id() != agent.session ||
@@ -141,69 +144,79 @@ void run_generation(const fs::path &root, const fs::path &logs, const identity::
         throw std::runtime_error("unexpected console agent greeting");
     log::write(log::Level::Info, "monitors " + std::to_string(ready.monitors_size()) +
                ", encoder formats " + std::to_string(ready.encoders_size()));
-    if (ready.monitors().empty() || ready.encoders().empty())
-        throw std::runtime_error("console has no active monitor or video encoder");
-
-    *hello.mutable_codecs() = ready.encoders();
     auto commands = std::make_shared<AgentCommandQueue>();
-    Sessions sessions(commands, ready);
-    sessions.log_directory = logs;
-    WorkerBridge bridge(device, store, sessions);
-    DirectService service(bridge, device, "desktoparc-preview", endpoint, std::move(hello), [] {
-        return Context{Clock::now(), uint64_t(std::time(nullptr))};
-    }, {});
-    auto worker = network(root / "arc-network.exe");
-    auto console = service.attach_console(commands);
-    std::stop_callback stop(stopping, [&] { service.stop(); });
-    std::atomic<bool> interrupted_by_shutdown = false;
-    auto supervise = [&](auto work) {
+    auto console = service.attach_console(commands, ready);
+    std::atomic<bool> closing = false;
+    auto pump = [&](auto work) {
         try {
             work();
         } catch (const std::exception &error) {
-            if (!stopping.stop_requested() && !interrupted_by_shutdown.load()) {
+            if (!closing.load() && !cancel.stop_requested())
                 log::write(log::Level::Error, arc::diagnostic(error));
-                log_exit("arc-agent.exe", agent.process.get());
-            }
-            service.stop();
         }
+        SetEvent(interrupted.get());
     };
-    std::jthread reader([&](std::stop_token token) {
-        std::stop_callback cancel(token, [&] { SetEvent(interrupted.get()); });
-        supervise([&] {
-            while (!token.stop_requested()) {
-                auto event = unframe<pb::AgentEvent>(link.receive(pipes::Deadline::max(), interrupted.get()));
-                if (event.has_stream_started() || event.has_encoder_statistics() ||
-                    (event.has_error() && event.error().stream_id()))
-                    service.stream_event(commands, std::move(event));
-                else if (!console.dispatch(event))
-                    sessions.event(event);
-            }
-        });
-    });
     std::jthread media([&](std::stop_token token) {
-        supervise([&] { link.forward_media(agent.process.get(), token, sessions.media); });
+        pump([&] { link.forward_media(agent.process.get(), token, sessions.media); });
     });
     std::jthread writer([&](std::stop_token token) {
-        std::stop_callback cancel(token, [&] { commands->close(); });
-        supervise([&] { commands->forward(link, 5s); });
+        std::stop_callback close(token, [&] { commands->close(); });
+        pump([&] { commands->forward(link, 5s); });
     });
-    auto shutdown = [&] {
-        interrupted_by_shutdown = true;
-        pb::AgentCommand command;
-        command.set_shutdown(true);
-        commands->enqueue(std::move(command));
-    };
+    pump([&] {
+        while (!cancel.stop_requested()) {
+            auto event = unframe<pb::AgentEvent>(link.receive(pipes::Deadline::max(), interrupted.get()));
+            if (event.has_stream_started() || event.has_encoder_statistics() ||
+                (event.has_error() && event.error().stream_id()))
+                service.stream_event(commands, std::move(event));
+            else if (!console.dispatch(event))
+                sessions.event(event);
+        }
+    });
+    closing = true;
+    pb::AgentCommand shutdown;
+    shutdown.set_shutdown(true);
+    commands->enqueue(std::move(shutdown));
+    commands->close();
+    if (!cancel.stop_requested()) {
+        log_exit("arc-agent.exe", agent.process.get());
+        throw std::runtime_error("console agent stopped");
+    }
+}
+
+void run_transport(const fs::path &root, const fs::path &logs, const identity::Device &device,
+                   Access &store, DirectService::Endpoint endpoint, const pb::Hello &hello) {
+    Sessions sessions;
+    sessions.log_directory = logs;
+    WorkerBridge bridge(device, store, sessions);
+    DirectService service(bridge, device, "desktoparc-preview", endpoint, hello, [] {
+        return Context{Clock::now(), uint64_t(std::time(nullptr))};
+    }, {});
+    auto worker = network(root / "arc-network.exe");
+    std::stop_callback stop(stopping.get_token(), [&] { service.stop(); });
+    auto supervisor = std::make_shared<Supervisor>();
+    {
+        std::lock_guard lock(console_mutex);
+        active_console = supervisor;
+    }
+    std::jthread monitor([&](std::stop_token token) {
+        std::stop_callback cancel(token, [&] { supervisor->stop(); });
+        supervisor->run(WTSGetActiveConsoleSessionId,
+                        [&](DWORD session, std::stop_token stop) {
+                            run_agent(root, logs, sessions, service, session, stop);
+                        },
+                        [](const std::exception &error) {
+                            log::write(log::Level::Error, "restarting console agent after " + arc::diagnostic(error));
+                        });
+    });
     log::write(log::Level::Info, "preview listener ready");
     try {
         service.run(worker);
     } catch (...) {
-        shutdown();
+        monitor.request_stop();
         log_exit("arc-network.exe", worker->process());
         throw;
     }
-    shutdown();
-    if (!stopping.stop_requested())
-        throw std::runtime_error("console agent stopped");
 }
 
 void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint viewer,
@@ -216,13 +229,20 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
     const auto hello = greeting();
     log::write(log::Level::Info, "preview public fingerprint " + device.public_key().fingerprint().hex());
     status(SERVICE_RUNNING);
-    supervisor.run(WTSGetActiveConsoleSessionId,
-                   [&](DWORD session, std::stop_token stop) {
-                       run_generation(root, logs, device, store, endpoint, hello, session, stop);
-                   },
-                   [](const std::exception &error) {
-                       log::write(log::Level::Error, "restarting host processes after " + arc::diagnostic(error));
-                   });
+    RestartDelay retry;
+    std::mutex mutex;
+    std::condition_variable_any wait;
+    while (!stopping.stop_requested()) {
+        auto started = Clock::now();
+        try {
+            run_transport(root, logs, device, store, endpoint, hello);
+        } catch (const std::exception &error) {
+            if (!stopping.stop_requested())
+                log::write(log::Level::Error, "restarting network worker after " + arc::diagnostic(error));
+        }
+        std::unique_lock lock(mutex);
+        wait.wait_for(lock, stopping.get_token(), retry.failed(Clock::now() - started), [] { return false; });
+    }
 }
 
 void WINAPI service_main(DWORD argc, wchar_t **argv) {

@@ -24,7 +24,7 @@ struct MediaFeed {
     std::function<void(bool)> listen{};
 };
 
-// One instance per console agent generation. Replacing a feed releases its
+// Feeds live with the session across console launches. Replacing a feed releases its
 // queue. Viewers share one immutable copy of each encoded picture.
 class AgentMedia {
     struct Reader;
@@ -38,6 +38,7 @@ class AgentMedia {
     MediaFeed attach(std::bitset<256> video, bool audio);
     void publish(arc::ipc::Frame);
     uint64_t take_video_bytes(uint8_t display);
+    void detach();
     void stop();
 };
 } // namespace arc::host

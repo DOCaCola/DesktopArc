@@ -23,7 +23,7 @@ class RestartDelay {
     }
 };
 
-// A generation owns all session-bound processes, pipes and client grants.
+// A generation owns one console agent, its pipes and media ring.
 // A console change cancels only that generation. Service stop is permanent.
 class Supervisor {
     std::mutex mutex;

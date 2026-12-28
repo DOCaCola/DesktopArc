@@ -9,7 +9,64 @@ void check(bool result, const char *why) {
         throw std::runtime_error(why);
 }
 
+void recovery() {
+    Sessions sessions;
+    SignedIn viewer{};
+    auto codec = viewer.client_hello.add_codecs();
+    codec->set_codec(pb::CODEC_H264);
+    codec->set_chroma(pb::CHROMA_FORMAT_420);
+    codec->set_bit_depth(8);
+    sessions.action(1, viewer);
+    pb::ControlMessage settings, request, paused;
+    settings.mutable_stream_settings()->set_frame_rate_limit(60);
+    request.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+    check(sessions.dispatch(1, settings).messages.at(0).error().code() == pb::ERROR_CODE_AGENT_UNAVAILABLE,
+          "no agent");
+    pb::AgentReady agent;
+    auto first = std::make_shared<AgentCommandQueue>();
+    sessions.console_changed(first, agent);
+    check(sessions.resume(1).messages.at(0).error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE,
+          "no monitor");
+    auto display = agent.add_monitors();
+    display->set_primary(true);
+    display->set_width_px(1920);
+    display->set_height_px(1080);
+    sessions.console_changed(first, agent);
+    check(sessions.resume(1).messages.at(0).error().code() == pb::ERROR_CODE_ENCODER_FAILED, "no encoder");
+    *agent.add_encoders() = *codec;
+    sessions.console_changed(first, agent);
+    check(sessions.resume(1).messages.at(0).has_display_offer(), "offer when available");
+    auto initial = sessions.dispatch(1, request);
+    ipc::VideoFeedback feedback;
+    feedback.set_bitrate_kbps(2700);
+    initial.feedback(feedback);
+    sessions.console_changed({}, {});
+    check(sessions.resume(1).messages.at(0).error().code() == pb::ERROR_CODE_AGENT_UNAVAILABLE, "loss");
+    paused.mutable_video_pause()->set_paused(true);
+    sessions.dispatch(1, paused);
+    settings.mutable_stream_settings()->set_frame_rate_limit(30);
+    sessions.dispatch(1, settings);
+    auto next = std::make_shared<AgentCommandQueue>();
+    display->set_width_px(1280);
+    sessions.console_changed(next, agent);
+    check(sessions.resume(1).messages.at(0).has_error(), "no reuse of incompatible resolution");
+    display->set_width_px(1920);
+    agent.mutable_encoders(0)->set_codec(pb::CODEC_AV1);
+    sessions.console_changed(next, agent);
+    check(sessions.resume(1).messages.at(0).has_error(), "no reuse of incompatible codec");
+    *agent.add_encoders() = *codec;
+    sessions.console_changed(next, agent);
+    auto resumed = sessions.resume(1);
+    check(!resumed.media && resumed.stream_id > initial.stream_id, "reuse existing track");
+    next->close();
+    std::vector<pb::AgentCommand> commands;
+    next->forward([&](auto frame) { commands.push_back(arc::unframe<pb::AgentCommand>(frame)); });
+    check(commands.size() == 2 && commands[0].start_stream().encoder().bitrate_kbps() == 2700 &&
+              commands[0].start_stream().encoder().frame_rate_limit() == 30 &&
+              commands[1].pause_capture().paused(), "restore estimate and latest settings");
+}
 int main() try {
+    recovery();
     auto queue = std::make_shared<AgentCommandQueue>();
     pb::AgentReady agent;
     auto monitor = agent.add_monitors();
@@ -20,7 +77,8 @@ int main() try {
     codec->set_codec(pb::CODEC_AV1);
     codec->set_chroma(pb::CHROMA_FORMAT_420);
     codec->set_bit_depth(8);
-    Sessions sessions(queue, agent);
+    Sessions sessions;
+    sessions.console_changed(queue, agent);
     SignedIn viewer{};
     *viewer.client_hello.add_codecs() = *codec;
     sessions.action(1, viewer);

@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "direct_service.hpp"
+#include "direct_transport.hpp"
+#include "sessions.hpp"
+#include "socket.hpp"
+#include "worker_fixture.hpp"
+#include "agent_fixture.hpp"
+#include <boost/asio/io_context.hpp>
+#include <future>
+#include <thread>
+
+namespace {
+using namespace worker_test;
+using namespace arc::direct;
+using arc::Clock;
+namespace pipe = arc::ipc;
+
+// An independently decodable 32x32 black picture, Annex B H.264 baseline.
+// A fixture agent supplies it through the real Windows shared ring.
+const std::vector<uint8_t> picture{
+    0,0,0,1,0x67,0x42,0xc0,0x0a,0xda,0x25,0xb0,0x11,0,0,3,0,
+    1,0,0,3,0,0x32,0x8f,0x12,0x26,0xa0,0,0,0,1,0x68,0xce,
+    0x0f,0xc8,0,0,1,0x65,0x88,0x84,0x3a,0x26,0x28,0,9,2,0xc9,0xd7,0x5e};
+
+void producer(std::string suffix, DWORD pid, unsigned attempt) {
+    auto link = pipe::AgentLink::connect({std::wstring(suffix.begin(), suffix.end())}, pid);
+    auto receive = [&] { return arc::unframe<pb::AgentCommand>(link.receive(deadline())); };
+    if (attempt == 2) {
+        auto release = receive();
+        auto &bytes = release.input().records();
+        auto up = arc::Input::decode({reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
+        require(up.kind == arc::Input::KeyUp && up.code == 4);
+    }
+    auto command = receive();
+    const auto &start = command.start_stream();
+    require(start.stream_id() == attempt && start.encoder().codec() == pb::CODEC_H264);
+    if (attempt > 1) {
+        require(start.encoder().bitrate_kbps() == 3200 && start.encoder().frame_rate_limit() == 47);
+        require(receive().has_pause_capture());
+    }
+    require(link.push({pipe::Kind::Video, 0, true, uint8_t(pb::CODEC_H264), attempt, attempt, attempt, picture})
+            == pipe::WriteResult::Written);
+    if (attempt == 1) {
+        require(receive().set_bitrate().bitrate_kbps() == 3200);
+        auto down = receive();
+        require(down.input().records().size() == arc::Input::wire_size);
+    }
+    // Exit while the track is still owned by the signed-in client.
+    require(receive().shutdown());
+}
+
+pb::CodecCapability codec(pb::Codec code) {
+    pb::CodecCapability value;
+    value.set_codec(code);
+    value.set_chroma(pb::CHROMA_FORMAT_420);
+    value.set_bit_depth(8);
+    return value;
+}
+struct Updates {
+    std::mutex mutex;
+    std::condition_variable changed;
+    unsigned offers = 0, notices = 0, layouts = 0, media = 0;
+    void receive(TransportSocket::Update event) {
+        std::lock_guard lock(mutex);
+        if (auto message = std::get_if<pb::ControlMessage>(&event)) {
+            offers += message->has_display_offer();
+            layouts += message->has_display_status();
+            notices += message->error().code() == pb::ERROR_CODE_AGENT_UNAVAILABLE;
+        } else if (std::holds_alternative<TransportSocket::MediaReady>(event))
+            ++media;
+        changed.notify_one();
+    }
+    void wait(unsigned &counter, unsigned expected) {
+        std::unique_lock lock(mutex);
+        require(changed.wait_for(lock, 5s, [&] { return counter >= expected; }));
+    }
+};
+void client(TransportSocket &socket) {
+    auto updates = std::make_shared<Updates>();
+    socket.on_session_update([updates](auto event) { updates->receive(std::move(event)); });
+    require(socket.offer() == sdp('A'));
+    socket.answer(sdp('B'));
+    pb::ControlMessage greeting, login, settings, request;
+    auto hello = greeting.mutable_hello();
+    hello->set_protocol_major(arc::protocol_major);
+    *hello->add_codecs() = codec(pb::CODEC_H264);
+    *hello->add_codecs() = codec(pb::CODEC_AV1);
+    require(socket.control(greeting).size() == 2);
+    auto account = login.mutable_sign_in()->mutable_host_account();
+    account->set_user_name("owner");
+    account->set_password("fixture");
+    require(socket.control(login).at(0).sign_in_result().success());
+    settings.mutable_stream_settings()->set_frame_rate_limit(47);
+    require(socket.control(settings).at(0).error().code() == pb::ERROR_CODE_AGENT_UNAVAILABLE);
+    socket.send("waiting");
+    updates->wait(updates->offers, 1);
+    request.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+    require(socket.control(request).at(0).display_status().displays(0).codec() == pb::CODEC_H264);
+    require(socket.negotiate(sdp('B')) == sdp('A'));
+    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+        if (attempt > 1)
+            updates->wait(updates->layouts, attempt - 1);
+        unsigned pending;
+        {
+            std::lock_guard lock(updates->mutex);
+            pending = updates->media + 1;
+        }
+        auto check = [&](pipe::Frame frame) {
+            require(frame.keyframe && frame.data == picture && frame.capture_us == attempt);
+        };
+        if (!socket.media(check)) {
+            updates->wait(updates->media, pending);
+            require(socket.media(check));
+        }
+        require(!socket.offer_pending());
+        if (attempt == 1) {
+            require(socket.video_feedback(0, false, 3200, false, 12ms, 0));
+            require(socket.input(arc::Input{arc::Input::KeyDown, 0, 4}.encode()));
+        }
+        socket.send("picture");
+        updates->wait(updates->notices, attempt);
+        require(!socket.offer_pending());
+        socket.send("offline");
+    }
+    require(socket.receive() == "done");
+}
+
+void exercise(DirectService &service, const PublicKey &host, Sessions &sessions) {
+    boost::asio::io_context io;
+    Tcp::socket tcp(io);
+    tcp.connect(service.endpoint());
+    auto link = Socket::connect(std::move(tcp), "localhost", host.fingerprint(), {});
+    auto device = Device::generate();
+    auto peer = Peer::host(host);
+    link.send(hello(device, "client"));
+    link.send(sign(device, Role::Client, Kind::Offer, sdp('A')));
+    require(peer.verify(Kind::Answer, link.receive()) == sdp('B'));
+    require(link.receive() == "waiting");
+    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+        pipe::AgentListener listener;
+        agent_test::Child agent(listener.names(), std::to_wstring(attempt));
+        auto agent_link = std::move(listener).accept(agent.process.hProcess, deadline());
+        pb::AgentReady ready;
+        ready.set_session_id(attempt == 3 ? 2 : 1);
+        auto monitor = ready.add_monitors();
+        monitor->set_primary(true);
+        monitor->set_width_px(32);
+        monitor->set_height_px(32);
+        if (attempt > 1)
+            *ready.add_encoders() = codec(pb::CODEC_AV1);
+        *ready.add_encoders() = codec(pb::CODEC_H264);
+        auto commands = std::make_shared<AgentCommandQueue>();
+        {
+            auto console = service.attach_console(commands, ready);
+            std::jthread writer([&](std::stop_token stop) {
+                std::stop_callback close(stop, [&] { commands->close(); });
+                commands->forward(agent_link, 3s);
+            });
+            std::jthread media([&](std::stop_token stop) {
+                agent_link.forward_media(agent.process.hProcess, stop, sessions.media);
+            });
+            if (attempt == 1) {
+                require(peer.verify(Kind::Offer, link.receive()) == sdp('B'));
+                link.send(sign(device, Role::Client, Kind::Answer, sdp('A')));
+            }
+            require(link.receive() == "picture");
+            pb::AgentCommand shutdown;
+            shutdown.set_shutdown(true);
+            require(commands->enqueue(std::move(shutdown)));
+            agent.join();
+        }
+        require(link.receive() == "offline");
+    }
+    link.send("done");
+}
+
+void run(char *exe) {
+    auto host = platform_device(std::make_shared<arc::test::TestKey>());
+    Access store([](auto name, auto password) -> Account {
+        require(name == "owner" && password == "fixture");
+        return {"owner", pb::ROLE_OWNER};
+    });
+    pb::Hello policy;
+    policy.add_sign_in_methods(pb::SIGN_IN_METHOD_HOST_ACCOUNT);
+    Sessions events;
+    WorkerBridge bridge(host, store, events);
+    DirectService service(bridge, host, "localhost", {boost::asio::ip::address_v4::loopback(), 0}, policy,
+                          [] { return Context{Clock::now(), 100}; }, {});
+    Child peer(exe, "recovery", "", "");
+    auto loop = std::async(std::launch::async, [&] { service.run(std::move(peer.service)); });
+    try {
+        exercise(service, host.public_key(), events);
+    } catch (...) {
+        service.stop();
+        loop.get();
+        throw;
+    }
+    service.stop();
+    loop.get();
+}
+} // namespace
+
+int main(int argc, char **argv) try {
+    if (argc == 1) {
+        if (!is_service())
+            return 77;
+        run(argv[0]);
+    } else if (argc == 4 && is_service()) {
+        producer(argv[1], std::stoul(argv[2]), std::stoul(argv[3]));
+    } else {
+        auto inherited = arc::ipc::inherited_worker_channel(argc, argv);
+        auto setup = arc::unframe<ipc::Controls>(inherited->receive(deadline()));
+        require(setup.messages(0) == "recovery");
+        try {
+            Transport::run(*inherited, client, [](std::exception_ptr failure) {
+                try {
+                    std::rethrow_exception(failure);
+                } catch (const std::exception &error) {
+                    std::cerr << error.what() << std::endl;
+                }
+            });
+        } catch (const std::system_error &error) {
+            if (error.code().value() != disconnected)
+                throw;
+        }
+    }
+    return 0;
+} catch (const std::exception &error) {
+    std::cerr << error.what() << std::endl;
+    return 1;
+}

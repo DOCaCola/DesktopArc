@@ -27,6 +27,7 @@ struct DirectService::State {
     WorkerBridge &bridge;
     std::shared_ptr<arc::ipc::WorkerChannel> channel;
     pb::Hello policy;
+    std::weak_ptr<AgentCommands> active_agent;
     std::function<Context()> context;
     Limits limits;
     asio::io_context loop;
@@ -307,13 +308,22 @@ void DirectService::answer(ApprovalId id, std::variant<Allow, Deny> decision) {
         owner->schedule_deadline();
     });
 }
-ConsoleEvents DirectService::attach_console(std::shared_ptr<AgentCommands> commands) {
-    asio::post(state->loop, [owner = state.get(), commands] {
-        owner->bridge.attach_console(commands, pipe_deadline());
+ConsoleEvents DirectService::attach_console(std::shared_ptr<AgentCommands> commands,
+                                            std::optional<pb::AgentReady> ready) {
+    asio::post(state->loop, [owner = state.get(), commands, ready = std::move(ready)] {
+        if (ready) {
+            owner->active_agent = commands;
+            *owner->policy.mutable_codecs() = ready->encoders();
+        }
+        owner->bridge.attach_console(commands, pipe_deadline(), ready ? &*ready : nullptr);
     });
     return ConsoleEvents([weak = std::weak_ptr<State>(state), commands](std::optional<AudioReport> report) {
         if (auto service = weak.lock())
             asio::post(service->loop, [owner = service.get(), commands, report = std::move(report)]() mutable {
+                if (!report && commands == owner->active_agent.lock()) {
+                    owner->active_agent.reset();
+                    owner->policy.clear_codecs();
+                }
                 owner->bridge.audio_endpoints(*commands, std::move(report), pipe_deadline());
             });
     });

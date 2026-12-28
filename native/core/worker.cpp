@@ -283,12 +283,39 @@ void Worker::refresh_sound() {
     else
         capture.reset();
 }
-void Worker::attach_console(std::shared_ptr<AgentCommands> agent) {
+void Worker::console_changed(std::shared_ptr<AgentCommands> agent, const pb::AgentReady &ready) {
+    events.console_changed(agent, ready);
+    for (auto &[id, connection] : connections) {
+        if (connection.session.stage() != Stage::Active)
+            continue;
+        if (!agent) {
+            connection.stream_id = 0;
+            connection.live_video.reset();
+            connection.displays.reset();
+            connection.compatible_audio = false;
+        }
+        auto response = events.resume(id);
+        // Keep the existing feed and its pending read. Recovery never
+        // signs another offer or replaces the negotiated track.
+        if (response.stream_id) {
+            require(connection.feed && (response.input_displays & ~connection.feed->video).none());
+            connection.stream_id = response.stream_id;
+            connection.live_video = connection.feed->video;
+            connection.displays = response.input_displays;
+        }
+        for (auto &message : response.messages)
+            notice(id).mutable_control()->add_messages(message.SerializeAsString());
+    }
+}
+void Worker::attach_console(std::shared_ptr<AgentCommands> agent, const pb::AgentReady *ready) {
     if (!agent || agent == console)
         throw std::invalid_argument("expected a fresh console command queue");
     if (console)
         audio_endpoints(*console, std::nullopt);
     console = std::move(agent);
+    managed_console = ready != nullptr;
+    if (ready)
+        console_changed(console, *ready);
     refresh_sound();
 }
 void Worker::audio_endpoints(AgentCommands &source, std::optional<AudioReport> report) {
@@ -298,6 +325,8 @@ void Worker::audio_endpoints(AgentCommands &source, std::optional<AudioReport> r
         publish_audio(std::move(*report));
     } else {
         stop_sound();
+        if (managed_console)
+            console_changed({}, {});
         console.reset();
         publish_audio(AudioReport(pb::AudioEndpoints{}));
     }

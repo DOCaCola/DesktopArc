@@ -89,7 +89,10 @@ void forward() {
         child.join();
         require(loop.wait_until(deadline()) == std::future_status::ready);
         loop.get();
-        require(std::get<arc::host::MediaEnd>(feed.take({})) == arc::host::MediaEnd::AgentStopped);
+        bool resumed = false;
+        require(!std::get<arc::host::FrameRef>(feed.take([&] { resumed = true; })));
+        media.publish(record(0));
+        require(resumed && *std::get<arc::host::FrameRef>(feed.take({})) == record(0));
     } catch (...) {
         stop.request_stop();
         throw;

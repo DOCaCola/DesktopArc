@@ -118,6 +118,21 @@ uint64_t AgentMedia::take_video_bytes(uint8_t display) {
     std::lock_guard lock(mutex);
     return std::exchange(video_bytes[display], 0);
 }
+// The old producer has joined. Drop its queued pictures and audio format
+// without cancelling an armed read on the negotiated track.
+void AgentMedia::detach() {
+    std::lock_guard lock(mutex);
+    format.reset();
+    video_bytes.fill(0);
+    for (auto &entry : readers) {
+        if (auto reader = entry.lock()) {
+            std::lock_guard guard(reader->mutex);
+            reader->queue.clear();
+            reader->bytes = 0;
+            reader->format.reset();
+        }
+    }
+}
 void AgentMedia::stop() {
     std::vector<MediaWake> ready;
     {

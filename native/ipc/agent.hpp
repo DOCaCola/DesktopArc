@@ -39,7 +39,7 @@ class AgentLink {
     bool wait_media(Deadline);
     std::optional<Frame> pop();
     // Sole consumer. Run on the ring thread and join before closing the
-    // link or agent process handle. An exit revokes all current feeds.
+    // link or agent process handle. An exit detaches only this producer.
     void forward_media(HANDLE agent_process, std::stop_token, host::AgentMedia &);
     // Only the console agent publishes records. Audio and video threads
     // share one serialized producer on the same mapping.
