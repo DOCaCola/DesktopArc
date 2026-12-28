@@ -16,7 +16,30 @@ namespace {
 using namespace worker_test;
 
 struct Host : Events {
-    std::atomic_uint keys = 0;
+    std::atomic_uint keys = 0, requests = 0, reports = 0;
+    // Reports already received when the renewed selection arrived.
+    std::atomic_uint retired = 0;
+    pb::ControlMessage layout;
+    ServiceResponse dispatch(ConnectionId id, pb::ControlMessage command) override {
+        if (!command.has_display_request())
+            return Events::dispatch(id, std::move(command));
+        ServiceResponse response;
+        if (!requests) {
+            response = Events::dispatch(id, std::move(command));
+            layout = response.messages.front();
+            response.feedback = [this](const ipc::VideoFeedback &) { ++reports; };
+        } else if (requests == 1) {
+            // The console is still starting. No display is selected.
+            retired = reports.load();
+        } else {
+            response.messages.push_back(layout);
+            response.input_displays.set(0);
+            response.stream_id = 1;
+        }
+        ++requests;
+        return response;
+    }
+    ServiceResponse resume(ConnectionId) override { return {{display_offer()}, {}}; }
     void input(ConnectionId, std::span<const arc::Input> batch) override {
         for (auto &item : batch)
             if (item.code == 4 && (item.kind == arc::Input::KeyDown || item.kind == arc::Input::KeyUp))
@@ -116,6 +139,22 @@ void exercise(arc::client::SessionConfig config, Host &host, Console &console, H
         require(sharing.send({path}));
         wait([&] { return helper.received.load(); }, "file transfer missing");
         require(arc::test::read(root / "received" / path.filename()) == "loopback file");
+        // A renewed offer retires the running display. Its sender stays
+        // silent until the same track shows the next selection.
+        wait([&] { return host.reports > 0; }, "video feedback missing");
+        pb::AgentEvent inventory;
+        inventory.mutable_ready();
+        console.service.stream_event(console.shared_from_this(), inventory);
+        wait([&] { return host.requests == 2; }, "display request after the renewed offer missing");
+        auto quiet = arc::Clock::now() + 1200ms;
+        wait([&] { return arc::Clock::now() >= quiet; }, "");
+        require(host.reports == host.retired);
+        capture.captured = 200000;
+        console.service.stream_event(console.shared_from_this(), inventory);
+        wait([&] { return host.reports > host.retired; }, "renewed display stayed suspended");
+        require(host.requests == 3);
+        host.source.publish(Events::picture(200000));
+        wait([&] { return capture.matches == 2; }, "picture after the renewed offer missing");
         stop.request_stop();
         client.get();
     } catch (...) {

@@ -62,6 +62,7 @@ struct HostChannels::Inbox {
     std::optional<pb::DisplayRequest> reselect;
     std::deque<pb::DisplayStatus> layouts;
     size_t layout_bytes = 0;
+    bool showing = false;
     struct Point {
         Clock::time_point at;
         std::string bytes;
@@ -123,6 +124,12 @@ struct HostChannels::Inbox {
                 if (layout_bytes > ChannelWriter::capacity)
                     throw std::length_error("host display queue full");
                 layouts.push_back(message->display_status());
+                showing = !message->display_status().displays().empty();
+            } else if (message->has_display_offer() && showing) {
+                // A renewed offer retires the whole selection. Suspend its
+                // sources in order, even if another status is already queued.
+                layouts.emplace_back();
+                showing = false;
             }
             if (message->has_participants()) {
                 reset_presence = true;

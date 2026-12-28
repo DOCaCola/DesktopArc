@@ -11,18 +11,26 @@ struct Events : ServiceEvents {
     Fingerprint owner_key{};
     AgentMedia source;
     std::set<ConnectionId> offered;
+    static pb::ControlMessage display_offer() {
+        pb::ControlMessage message;
+        auto offer = message.mutable_display_offer();
+        offer->add_modes(pb::DISPLAY_MODE_HOST_DISPLAYS);
+        auto monitor = offer->add_monitors();
+        monitor->set_primary(true);
+        monitor->set_width_px(320);
+        monitor->set_height_px(192);
+        return message;
+    }
+    static arc::ipc::Frame picture(uint64_t time) {
+        auto data = arc::test::read("frame.h264");
+        return {arc::ipc::Kind::Video, 0, true, 1, time, time + 50, time + 800, {data.begin(), data.end()}};
+    }
     ServiceResponse dispatch(ConnectionId id, pb::ControlMessage command) override {
         pb::ControlMessage reply;
         if (command.has_stream_settings()) {
             if (!offered.insert(id).second)
                 return {};
-            auto offer = reply.mutable_display_offer();
-            offer->add_modes(pb::DISPLAY_MODE_HOST_DISPLAYS);
-            auto monitor = offer->add_monitors();
-            monitor->set_primary(true);
-            monitor->set_width_px(320);
-            monitor->set_height_px(192);
-            return {{std::move(reply)}, {}};
+            return {{display_offer()}, {}};
         }
         require(command.has_display_request() &&
                 command.display_request().mode() == pb::DISPLAY_MODE_HOST_DISPLAYS);
@@ -33,11 +41,8 @@ struct Events : ServiceEvents {
         display->set_width_px(320);
         display->set_height_px(192);
         display->set_codec(pb::CODEC_H264);
-        auto data = arc::test::read("frame.h264");
         auto feed = source.attach(1, true);
-        arc::ipc::Frame key{arc::ipc::Kind::Video, 0, true, 1, 100000, 100050, 100800,
-                            {data.begin(), data.end()}};
-        feed.take = [read = std::move(feed.take), key = std::move(key)](MediaWake wake) mutable -> MediaRead {
+        feed.take = [read = std::move(feed.take), key = picture(100000)](MediaWake wake) mutable -> MediaRead {
             if (!key.data.empty())
                 return std::make_shared<const arc::ipc::Frame>(std::exchange(key, {}));
             return read(std::move(wake));
@@ -63,11 +68,12 @@ struct Events : ServiceEvents {
 };
 struct Capture {
     std::string expected = arc::test::read("frame.h264");
+    std::atomic<uint64_t> captured{100000};
     std::atomic_uint matches{0};
     static void receive(void *context, uint32_t display, uint32_t codec, bool key, uint64_t time,
                         const uint8_t *bytes, size_t count) {
         auto &capture = *static_cast<Capture *>(context);
-        if (!display && codec == 1 && key && time == 100000 &&
+        if (!display && codec == 1 && key && time == capture.captured &&
             std::string_view(reinterpret_cast<const char *>(bytes), count) == capture.expected)
             ++capture.matches;
     }
