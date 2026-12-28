@@ -15,6 +15,14 @@ ctest --test-dir target/native-windows/build-x86_64 --output-on-failure -E '^(sc
 
 Reserve `screen_capture` for an idle desktop because it moves the pointer. The `encoders` test exercises the GPU. The process isolation tests require a separate LocalSystem runner.
 
+### Windows HEVC 4:4:4
+
+The Windows build scripts verify the [NVENC and Intel VPL headers](tools/encode-headers.sh) before compiling. The GPU driver supplies each runtime. For a manual CMake build, run `bash native/tools/encode-headers.sh "$cache/video"` and pass `-DARC_VIDEO_HEADERS="$cache/video"`.
+
+The [encoder catalog](encode/encoders.cpp) probes the capture adapter for HEVC Range Extensions at 8 and 10 bits. [NVENC](encode/nvenc.cpp) uses CUDA to copy the three full-size planes produced by the [shader](encode/yuv444.hlsl). [Intel VPL](encode/vpl.cpp) takes AYUV from the video processor or 10-bit Y410 from the shader. SDR uses BT.709 and HDR uses BT.2020 with PQ. The host offers 4:2:0 through Media Foundation independently of either driver API.
+
+Run `encoders-test.exe --444` to exercise only the available 4:4:4 encoders. Exit code 77 means none were available. The [test](tests/encoders_windows.cpp) draws synthetic pictures, checks random access with repeated parameter sets, changes bitrate and requests a refinement. A 10-bit encoder also gets an HDR test pattern. Set `ARC_HEVC_SAMPLES` to an existing scratch directory to write the last keyframe for each adapter, depth and dynamic range. Inspect the files with `ffprobe -show_streams`. The [VPL parameter test](tests/vpl_parameters.cpp) runs without an Intel GPU and checks the requested profile, geometry, rate scaling and rejection of substituted formats.
+
 ### Windows credential provider
 
 The [credential provider](credprov) builds as `credprov/arc_credprov.dll`. The COM class is registered with the Apartment threading model. Registration is separate from the host installer.

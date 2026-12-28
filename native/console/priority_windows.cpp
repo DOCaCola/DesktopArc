@@ -1,29 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "priority.hpp"
+#include "kmt.hpp"
 #include <dxgi1_6.h>
 #include <mmsystem.h>
 #include <system_error>
 #include <winternl.h>
 #include <wrl/client.h>
 
-// From d3dkmthk.h of the Windows SDK. gdi32.dll exports the functions.
 extern "C" {
-struct KmtOpenAdapter {
-    LUID luid;
-    UINT adapter;
-};
-struct KmtQueryAdapter {
-    UINT adapter;
-    int type;
-    void *data;
-    UINT size;
-};
-struct KmtCloseAdapter {
-    UINT adapter;
-};
-NTSTATUS WINAPI D3DKMTOpenAdapterFromLuid(KmtOpenAdapter *);
-NTSTATUS WINAPI D3DKMTQueryAdapterInfo(const KmtQueryAdapter *);
-NTSTATUS WINAPI D3DKMTCloseAdapter(const KmtCloseAdapter *);
 NTSTATUS WINAPI D3DKMTSetProcessSchedulingPriorityClass(HANDLE process, int priority);
 }
 

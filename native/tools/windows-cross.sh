@@ -31,6 +31,7 @@ if [[ ! -d "$out/$sdk" ]]; then
 fi
 export PATH="$out/$sdk/bin:$PATH"
 
+bash "$repo/native/tools/encode-headers.sh" "$cache/video"
 bash "$repo/native/tools/toml.sh" "$cache/tomlplusplus-3.4.0"
 
 # The interface of Cisco's OpenH264. Users install the library themselves.
@@ -105,7 +106,7 @@ for arch in x86_64 aarch64; do
         -DOPUS_LIBRARY="$prefix/lib/libopus.a" -DOPUS_INCLUDE_DIR="$prefix/include" \
         -DOPENSSL_INCLUDE_DIR="$prefix/include" -DSSL_EAY:FILEPATH="$prefix/lib/libssl.a" \
         -DLIB_EAY:FILEPATH="$prefix/lib/libcrypto.a" -DOPENSSL_USE_STATIC_LIBS=TRUE \
-        -DARC_OPENH264_HEADERS="$openh264" -DARC_TOML_HEADERS="$cache/tomlplusplus-3.4.0" \
+        -DARC_VIDEO_HEADERS="$cache/video" -DARC_OPENH264_HEADERS="$openh264" -DARC_TOML_HEADERS="$cache/tomlplusplus-3.4.0" \
         -DProtobuf_PROTOC_EXECUTABLE="$protoc" -DProtobuf_LIBRARY_RELEASE:FILEPATH="$prefix/lib/libprotobuf.a" \
         -DProtobuf_INCLUDE_DIR="$prefix/include" -Dnlohmann_json_DIR="$host/common/share/cmake/nlohmann_json"
     ninja -C "$build" -t commands > "$prefix/native.commands"
