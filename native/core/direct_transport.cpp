@@ -3,7 +3,9 @@
 #include "identity.hpp"
 #include "signals.hpp"
 #include "worker.pb.h"
+#include <boost/asio/any_completion_handler.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/websocket.hpp>
 #include <future>
@@ -116,14 +118,6 @@ class Router {
             }
         }
         return result;
-    }
-    static Reply wait(std::future<Reply> &result, const std::function<void()> &progress) {
-        // The pipe reader resolves requests independently. Pump only while
-        // signaling waits, never while holding the router or writer lock.
-        if (progress)
-            while (result.wait_for(1ms) != std::future_status::ready)
-                progress();
-        return result.get();
     }
     Reply call(Id id, Request request, bool forward = false) {
         return submit(id, std::move(request), forward).get();
@@ -248,8 +242,10 @@ class Router {
     }
 };
 
-// Boost.Beast sync stream backed by bounded plaintext requests. Preserve
+// Boost.Beast stream backed by bounded plaintext requests. Preserve
 // any bytes read ahead during the HTTP upgrade for the WebSocket parser.
+// Writes finish in place. A read without data parks in resume_read until
+// its owner has filled the buffer.
 struct Plaintext {
     using executor_type = asio::io_context::executor_type;
     asio::io_context &io;
@@ -257,26 +253,37 @@ struct Plaintext {
     Id id;
     std::string data;
     size_t cursor = 0;
-    std::function<void()> progress{};
     std::future<Reply> pending{};
-    bool readable(std::chrono::milliseconds timeout) {
-        if (cursor != data.size())
-            return true;
+    asio::any_completion_handler<void()> resume_read{};
+    // An expired wait or a failed media pump keeps the request outstanding,
+    // so the final Bye check can still consume its reply.
+    bool fill(Clock::time_point until, const std::function<void()> &progress = {}) {
         if (!pending.valid()) {
             Request request;
             request.mutable_direct_read();
             pending = router.submit(id, std::move(request));
         }
-        return pending.wait_for(timeout) == std::future_status::ready;
+        // The pipe reader resolves requests independently. Pump only while
+        // signaling waits, never while holding the router or writer lock.
+        if (progress) {
+            while (pending.wait_for(1ms) != std::future_status::ready)
+                progress();
+        } else if (until != Clock::time_point::max() &&
+                   pending.wait_until(until) != std::future_status::ready) {
+            return false;
+        }
+        auto reply = pending.get();
+        if (reply.has_departure())
+            throw departure(reply.departure());
+        check(reply.has_direct_data() && !reply.direct_data().empty() &&
+              reply.direct_data().size() <= arc::ipc::plaintext_limit);
+        data = std::move(*reply.mutable_direct_data());
+        cursor = 0;
+        return true;
     }
     executor_type get_executor() noexcept { return io.get_executor(); }
     Reply call(Request request, bool forward = false) {
-        const bool reading = request.has_direct_read();
-        // A failed media pump must not discard an outstanding read. The
-        // final Bye check will consume that same reply on the session thread.
-        if (reading && !pending.valid())
-            pending = router.submit(id, std::move(request));
-        auto reply = reading ? Router::wait(pending, progress) : router.call(id, std::move(request), forward);
+        auto reply = router.call(id, std::move(request), forward);
         if (reply.has_departure())
             throw departure(reply.departure());
         return reply;
@@ -285,15 +292,8 @@ struct Plaintext {
         ec.clear();
         if (!asio::buffer_size(buffers))
             return 0;
-        if (cursor == data.size()) {
-            Request request;
-            request.mutable_direct_read();
-            auto reply = call(std::move(request));
-            check(reply.has_direct_data() && !reply.direct_data().empty() &&
-                  reply.direct_data().size() <= arc::ipc::plaintext_limit);
-            data = std::move(*reply.mutable_direct_data());
-            cursor = 0;
-        }
+        if (cursor == data.size())
+            fill(Clock::time_point::max());
         auto count = asio::buffer_copy(buffers, asio::buffer(data) + cursor);
         cursor += count;
         return count;
@@ -318,10 +318,38 @@ struct Plaintext {
         Error ec;
         return write_some(buffers, ec);
     }
+    template <class Buffers, class Handler> void async_read_some(Buffers buffers, Handler handler) {
+        auto complete = [this, buffers, handler = std::move(handler)]() mutable {
+            Error ec;
+            auto size = read_some(buffers, ec);
+            std::move(handler)(ec, size);
+        };
+        if (cursor != data.size() || !asio::buffer_size(buffers))
+            asio::post(io, std::move(complete));
+        else
+            resume_read = std::move(complete);
+    }
+    template <class Buffers, class Handler> void async_write_some(Buffers buffers, Handler handler) {
+        asio::post(io, [this, buffers, handler = std::move(handler)]() mutable {
+            Error ec;
+            auto size = write_some(buffers, ec);
+            std::move(handler)(ec, size);
+        });
+    }
 };
 void teardown(beast::role_type, Plaintext &stream, Error &ec) {
     stream.router.close(stream.id);
     ec.clear();
+}
+template <class Handler> void async_teardown(beast::role_type role, Plaintext &pipe, Handler handler) {
+    asio::post(pipe.io, [role, &pipe, handler = std::move(handler)]() mutable {
+        Error ec;
+        teardown(role, pipe, ec);
+        std::move(handler)(ec);
+    });
+}
+void beast_close_socket(Plaintext &pipe) {
+    pipe.router.close(pipe.id);
 }
 } // namespace
 
@@ -333,9 +361,12 @@ struct TransportSocket::Stream {
     std::optional<rpc::Offer> pending;
     uint64_t negotiation;
     bool answered = false, media_ready = false;
+    beast::flat_buffer incoming;
+    std::optional<Error> read_result;
+    bool reading = false;
     // Finish signaling on the session thread, before the callback unwinds
     // and destroys its RTC connection. A read and a command can both be
-    // interrupted by a service decision.
+    // interrupted by a service decision. A parked read permits this write.
     [[noreturn]] void finish(const Departure &end) {
         ws.write(asio::buffer(end.signal));
         auto &pipe = ws.next_layer();
@@ -350,19 +381,43 @@ struct TransportSocket::Stream {
             throw Terminated{};
         }
     }
-    std::string receive() try {
-        beast::flat_buffer data;
-        ws.read(data);
+    // One message can take several pipe reads. Its parser stays alive when
+    // the time is up or the pump fails, and the next call continues it.
+    std::optional<std::string> poll(Clock::time_point until, const std::function<void()> &progress = {}) try {
+        if (!reading) {
+            if (io.stopped())
+                io.restart();
+            reading = true;
+            ws.async_read(incoming, [this](Error ec, size_t) { read_result = ec; });
+        }
+        auto &pipe = ws.next_layer();
+        while (!read_result) {
+            if (!pipe.resume_read) {
+                // Nothing is left to run after an earlier failed exchange.
+                check(io.run_one() != 0);
+            } else if (pipe.fill(until, progress)) {
+                std::exchange(pipe.resume_read, {})();
+            } else {
+                return {};
+            }
+        }
+        if (*read_result)
+            throw boost::system::system_error(*read_result);
         check(ws.got_text());
-        return beast::buffers_to_string(data.data());
+        reading = false;
+        read_result.reset();
+        auto text = beast::buffers_to_string(incoming.data());
+        incoming.consume(incoming.size());
+        return text;
     } catch (const Departure &end) {
         finish(end);
+    }
+    std::string receive(const std::function<void()> &progress = {}) {
+        return poll(Clock::time_point::max(), progress).value();
     }
     Reply call(Request request, bool forward = false) try {
         return ws.next_layer().call(std::move(request), forward);
     } catch (const Departure &end) {
-        if (ws.next_layer().progress)
-            throw; // Unwind the active WebSocket read before sending Bye.
         finish(end);
     }
     Stream(Router &router, Id id) : ws(Plaintext{io, router, id, {}}) {
@@ -450,14 +505,7 @@ std::string TransportSocket::negotiate(std::string_view sdp, const std::function
     auto permit = std::move(stream->pending.value());
     stream->pending.reset();
     send(wire::Json{{"type", "offer"}, {"sdp", sdp}, {"signature", permit.signature()}}.dump());
-    auto &pump = stream->ws.next_layer().progress;
-    pump = progress;
-    struct Clear {
-        std::function<void()> &pump;
-        ~Clear() { pump = {}; }
-    } clear{pump};
-    auto answer = wire::parse(wire::Link::Direct, receive());
-    pump = {};
+    auto answer = wire::parse(wire::Link::Direct, stream->receive(progress));
     stream->check_end(answer);
     check(answer.at("type") == "answer");
     auto remote = answer.at("sdp").get<std::string>();
@@ -475,9 +523,10 @@ std::string TransportSocket::negotiate(std::string_view sdp, const std::function
     return remote;
 }
 void TransportSocket::check_signaling(std::chrono::milliseconds timeout) {
-    if (!stream->ws.next_layer().readable(timeout))
+    auto text = stream->poll(Clock::now() + timeout);
+    if (!text)
         return;
-    auto signal = wire::parse(wire::Link::Direct, receive());
+    auto signal = wire::parse(wire::Link::Direct, *text);
     stream->check_end(signal);
     check(signal.at("type") == "candidate");
 }

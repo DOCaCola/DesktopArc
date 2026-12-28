@@ -5,8 +5,14 @@
 #include "direct_transport.hpp"
 #include "socket.hpp"
 #include "signals.hpp"
+#include "tls_context.hpp"
 #include "worker_fixture.hpp"
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ssl.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/ssl.hpp>
+#include <boost/beast/websocket.hpp>
+#include <boost/beast/websocket/ssl.hpp>
 #include <csignal>
 #include <future>
 #include <thread>
@@ -15,6 +21,7 @@
 namespace {
 using namespace worker_test;
 using namespace arc::direct;
+namespace beast = boost::beast;
 
 template <class Op> void invalid(Op operation) {
     try {
@@ -88,7 +95,8 @@ void check_gamepad(TransportSocket &socket) {
 void serve(TransportSocket &socket) {
     auto member = socket.offer() == sdp('C');
     auto first = socket.offer() == sdp('A');
-    require(first || member || socket.offer() == sdp('E'));
+    auto fragmented = socket.offer() == sdp('D');
+    require(first || member || fragmented || socket.offer() == sdp('E'));
     struct Updates {
         std::promise<pb::Participants> approved;
         std::promise<void> media;
@@ -177,6 +185,24 @@ void serve(TransportSocket &socket) {
     require(layout.size() == 1 && layout.front().has_display_status() && socket.offer_pending());
     invalid([&] { socket.negotiate(sdp('C')); });
     invalid([&] { socket.media([](arc::ipc::Frame) {}); });
+    if (fragmented) {
+        // The rest of the message arrives only after the client hears from
+        // us. Neither a failed pump nor an expired poll may lose its start.
+        struct PumpFailure {};
+        unsigned turns = 0;
+        try {
+            socket.negotiate(sdp('B'), [&] {
+                if (++turns == 3)
+                    throw PumpFailure{};
+            });
+            throw std::runtime_error("media pump failure ignored");
+        } catch (const PumpFailure &) {
+        }
+        socket.check_signaling(200ms);
+        socket.send("idle");
+        socket.check_signaling(2s);
+        throw std::runtime_error("missing explicit end");
+    }
     require(socket.negotiate(sdp('B')) == sdp(member ? 'C' : first ? 'A' : 'E'));
     require(!socket.offer_pending());
     require(!socket.media([](arc::ipc::Frame) { throw std::runtime_error("premature media"); }));
@@ -252,6 +278,29 @@ struct Events : ServiceEvents {
     }
     void release(ConnectionId) noexcept override { ++released; }
 };
+// Sends frames that Socket never produces on its own.
+struct FrameClient {
+    boost::asio::ssl::context context = client_context();
+    beast::websocket::stream<boost::asio::ssl::stream<Tcp::socket>, false> stream;
+    static boost::asio::ssl::context client_context() {
+        boost::asio::ssl::context context(boost::asio::ssl::context::tls_client);
+        configure_tls(context);
+        return context;
+    }
+    explicit FrameClient(Tcp::socket tcp) : stream(std::move(tcp), context) {
+        stream.next_layer().handshake(boost::asio::ssl::stream_base::client);
+        stream.handshake("localhost", "/");
+        stream.text(true);
+    }
+    void send(std::string_view text, bool last = true) {
+        stream.write_some(last, boost::asio::buffer(text));
+    }
+    std::string receive() {
+        beast::flat_buffer data;
+        stream.read(data);
+        return beast::buffers_to_string(data.data());
+    }
+};
 Time exercise(DirectService &service, const PublicKey &host, Events &events) {
     auto endpoint = service.endpoint();
     boost::asio::io_context io;
@@ -324,30 +373,63 @@ Time exercise(DirectService &service, const PublicKey &host, Events &events) {
     boost::system::error_code error;
     char byte;
     require(!silent.read_some(boost::asio::buffer(&byte, 1), error) && error);
-    auto until = arc::Clock::now() + 3s;
-    while (events.released < 4) {
-        require(arc::Clock::now() < until);
-        std::this_thread::sleep_for(1ms);
-    }
+    auto released = [&](unsigned count) {
+        auto until = arc::Clock::now() + 3s;
+        while (events.released < count) {
+            require(arc::Clock::now() < until);
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    released(4);
     require(events.deliberate == 1);
     {
         auto lost = session('E');
         exchange(lost, 'd');
         // Drop TLS without a Bye. The outstanding read must retire as loss.
     }
-    until = arc::Clock::now() + 3s;
-    while (events.released < 5) {
-        require(arc::Clock::now() < until);
-        std::this_thread::sleep_for(1ms);
-    }
+    released(5);
     require(events.deliberate == 1);
+    auto frames = [&](char code) {
+        auto device = Device::generate();
+        auto peer = Peer::host(host);
+        auto link = std::make_unique<FrameClient>(dial());
+        link->send(hello(device, "client"));
+        link->send(sign(device, Role::Client, Kind::Offer, sdp(code)));
+        require(peer.verify(Kind::Answer, link->receive()) == sdp('B'));
+        require(peer.verify(Kind::Offer, link->receive()) == sdp('B'));
+        return std::pair(std::move(link), std::move(device));
+    };
+    {
+        auto [link, device] = frames('D');
+        std::string_view bye = R"({"type":"bye","reason":"ended","message":""})";
+        link->send(bye.substr(0, 15), false);
+        // A control frame may interrupt a message and is answered at once.
+        bool answered = false;
+        link->stream.control_callback([&](beast::websocket::frame_type kind, beast::string_view) {
+            answered |= kind == beast::websocket::frame_type::pong;
+        });
+        link->stream.ping("between");
+        require(link->receive() == "idle" && answered);
+        link->send(bye.substr(15));
+        released(6);
+        require(events.deliberate == 2);
+    }
+    {
+        auto [link, device] = frames('E');
+        link->send(sign(device, Role::Client, Kind::Answer, sdp('E')));
+        // An ordinary WebSocket close without a Bye still counts as loss.
+        beast::error_code error;
+        link->stream.close(beast::websocket::close_code::normal, error);
+        released(7);
+        require(events.deliberate == 2);
+    }
     events.session_seconds = 2;
     auto last = session('E');
     exchange(last, 'c');
-    // Keep the worker blocked in a synchronous WebSocket read at expiry.
+    // Keep the worker waiting for the next WebSocket message at expiry.
     auto bye = arc::wire::parse(arc::wire::Link::Direct, last.receive());
     require(bye.at("type") == "bye" && bye.at("reason") == "time_limit");
-    require(events.authorized == 4 && events.changed == 4 && !events.inputs);
+    require(events.authorized == 6 && events.changed == 6 && !events.inputs);
     events.session_seconds = 0;
     auto active = session('E');
     exchange(active, 's');
@@ -396,7 +478,7 @@ void parent_test(char *exe) {
 #ifndef _WIN32
     peer.join();
 #endif
-    require(events.released == 7 && events.deliberate == 3 && !bridge.running());
+    require(events.released == 9 && events.deliberate == 4 && !bridge.running());
 }
 } // namespace
 int main(int argc, char **argv) try {
