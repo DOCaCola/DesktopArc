@@ -61,7 +61,12 @@ struct Fake : Machine {
         ++deletes;
         present = false;
     }
-    void remove_package(const std::string &name) override { packages_removed.push_back(name); }
+    bool in_use = false;
+    void remove_package(const std::string &name) override {
+        if (in_use)
+            throw std::runtime_error("driver in use");
+        packages_removed.push_back(name);
+    }
     Scratch scratch;
     bool prepared = false;
     void prepare(const fs::path &) override { prepared = true; }
@@ -249,6 +254,11 @@ void driver() {
     change_driver(os, data, later(second));
     require(os.packages_removed.back() == "oem8.inf" && Record::load(data).vdd_published_inf == "oem9.inf",
             "driver upgrade");
+    os.in_use = true;
+    rejected([&] { uninstall(os, data); });
+    require(!os.present && !os.service && os.rules.empty() && Record::load(data).vdd_published_inf == "oem9.inf",
+            "busy driver lost its record or blocked other cleanup");
+    os.in_use = false;
     change_driver(os, data, remove);
     require(!HostConfig::load(data).virtual_displays && os.packages_removed.back() == "oem9.inf" && !os.present,
             "driver removal");

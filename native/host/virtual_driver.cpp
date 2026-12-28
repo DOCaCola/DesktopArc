@@ -154,7 +154,7 @@ void VirtualDriver::update(const fs::path &inf) {
         GetProcAddress(library.get(), "UpdateDriverForPlugAndPlayDevicesW"));
     check(update != nullptr, "locate Windows driver update function");
     BOOL reboot = FALSE;
-    check(update(nullptr, hardware, inf.c_str(), INSTALLFLAG_FORCE | INSTALLFLAG_NONINTERACTIVE, &reboot),
+    check(update(nullptr, hardware, inf.c_str(), INSTALLFLAG_FORCE, &reboot),
           "bind virtual display driver");
     if (reboot)
         throw std::runtime_error("virtual display driver requires a restart");

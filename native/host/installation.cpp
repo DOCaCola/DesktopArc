@@ -238,8 +238,14 @@ struct Windows final : Machine {
         if (inf.size() < 8 || _wcsnicmp(inf.c_str(), L"oem", 3) || _wcsicmp(inf.c_str() + inf.size() - 4, L".inf") ||
             inf.find_first_not_of(L"0123456789", 3) != inf.size() - 4)
             throw std::invalid_argument("invalid published INF name");
-        if (!SetupUninstallOEMInfW(inf.c_str(), 0, nullptr) && GetLastError() != ERROR_FILE_NOT_FOUND)
-            fail("remove virtual display package");
+        if (!SetupUninstallOEMInfW(inf.c_str(), 0, nullptr)) {
+            auto error = GetLastError();
+            if (error == ERROR_INF_IN_USE_BY_DEVICES)
+                throw std::runtime_error("another display device still uses the driver " + name +
+                                         ", leaving the package for a later removal attempt");
+            if (error != ERROR_FILE_NOT_FOUND)
+                fail("remove virtual display package", error);
+        }
     }
     void prepare_display_directory() override {
         auto previous = VirtualDriver::install_settings(VirtualDriver::settings_directory);
