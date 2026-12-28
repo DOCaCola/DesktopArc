@@ -21,6 +21,7 @@ struct HostChannels::Inbox {
     std::optional<TransportSocket::Departure> departure;
     size_t pending = 0;
     bool media_ready = false;
+    std::optional<pb::DisplayRequest> reselect;
     std::optional<pb::DisplayStatus> layout;
     struct Point {
         Clock::time_point at;
@@ -30,7 +31,9 @@ struct HostChannels::Inbox {
 
     void push(TransportSocket::Update event) {
         std::lock_guard lock(mutex);
-        if (std::holds_alternative<TransportSocket::MediaReady>(event)) {
+        if (auto request = std::get_if<pb::DisplayRequest>(&event)) {
+            reselect = std::move(*request);
+        } else if (std::holds_alternative<TransportSocket::MediaReady>(event)) {
             media_ready = true;
         } else if (auto end = std::get_if<TransportSocket::Departure>(&event)) {
             departure = std::move(*end);
@@ -74,6 +77,10 @@ HostChannels::HostChannels(TransportSocket &socket, std::shared_ptr<SessionWake>
 std::optional<pb::DisplayStatus> HostChannels::take_layout() {
     std::lock_guard lock(inbox->mutex);
     return std::exchange(inbox->layout, {});
+}
+std::optional<pb::DisplayRequest> HostChannels::take_reselection() {
+    std::lock_guard lock(inbox->mutex);
+    return std::exchange(inbox->reselect, {});
 }
 bool HostChannels::take_media_ready() {
     std::lock_guard lock(inbox->mutex);

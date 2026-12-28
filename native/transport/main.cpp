@@ -37,7 +37,7 @@ struct Channels {
 };
 
 struct Video {
-    static constexpr uint32_t primary = 100;
+    const uint32_t primary;
     rtp::Pacer pacer;
     SendBudget capture{pacer.feedback_log.kbps, Clock::now()};
     std::optional<std::chrono::milliseconds> initial_rtt;
@@ -50,7 +50,9 @@ struct Video {
     bool blocked = false;
     Clock::time_point next_report = Clock::now();
 
-    Video(rtc::PeerConnection &connection, const pb::StreamedDisplay &display) {
+    Video(rtc::PeerConnection &connection, const pb::StreamedDisplay &display, uint32_t ssrc)
+        : primary(ssrc) {
+        const uint32_t repair = primary + 1;
         if (auto initial = connection.rtt()) {
             initial_rtt = std::max(*initial, 1ms);
             auto now = Clock::now();
@@ -77,11 +79,11 @@ struct Video {
         }
         desc.addSSRC(primary, display.mid(), display.mid(), display.mid());
         desc.addRtxCodec(120, 96, 90000);
-        desc.addRtxSSRC(primary, 300, display.mid());
+        desc.addRtxSSRC(primary, repair, display.mid());
         desc.addExtMap({3, "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"});
         desc.rtpMap(96)->addFeedback("transport-cc");
         track = connection.addTrack(desc);
-        rtp::VideoRoute route{primary, 96, rtp::VideoRoute::Repair{300, 120}};
+        rtp::VideoRoute route{primary, 96, rtp::VideoRoute::Repair{repair, 120}};
         source = std::make_unique<rtp::VideoSource>(pacer, route, codec, display.mid());
     }
     void enqueue(const ipc::Frame &frame) {
@@ -177,8 +179,8 @@ void session(TransportSocket &stream, ice::Ports ports) {
     auto config = settings.configuration();
     config.pacedWritable = [wake] { wake->signal_writable(); };
     rtc::PeerConnection connection(config);
-    auto feedback = std::make_shared<rtp::FeedbackInbox>(Video::primary, 999, notify);
-    connection.setMediaHandler(feedback);
+    uint32_t next_source = 1024;
+    std::shared_ptr<rtp::FeedbackInbox> feedback;
     connection.onDataChannel([data, wake](auto channel) { data->add(channel, wake); });
     connection.onGatheringStateChange([notify](auto) { notify(); });
     connection.onStateChange([notify](auto) { notify(); });
@@ -220,25 +222,43 @@ void session(TransportSocket &stream, ice::Ports ports) {
         if (channels.closed())
             return;
         bool work = false;
-        if (auto packet = control->receive()) {
+        pb::ControlMessage command;
+        if (auto request = channels.take_reselection()) {
+            *command.mutable_display_request() = std::move(*request);
+        } else if (auto packet = control->receive()) {
             auto &bytes = std::get<rtc::binary>(*packet);
-            pb::ControlMessage command;
-            if (bytes.size() > 65536 || !command.ParseFromArray(bytes.data(), int(bytes.size())))
+            if (bytes.size() > 65536 || !command.ParseFromArray(bytes.data(), int(bytes.size())) ||
+                command.body_case() == pb::ControlMessage::BODY_NOT_SET)
                 throw std::invalid_argument("malformed control message");
+        }
+        if (command.body_case() != pb::ControlMessage::BODY_NOT_SET) {
             channels.forward(command);
             while (channels.flush(*control, presence.get())) {}
             work = true;
             if (stream.offer_pending()) {
                 auto layout = channels.take_layout();
-                if (!layout || layout->displays_size() != 1 || video)
-                    throw std::invalid_argument("expected an initial single display");
-                video = std::make_unique<Video>(connection, layout->displays(0));
+                if (!layout || layout->displays_size() != 1)
+                    throw std::invalid_argument("expected a single display");
+                // A codec replacement starts a new RTP sequence space.
+                // Keep the peer, control channel and existing audio track.
+                if (video) {
+                    auto retired = video->track->description();
+                    retired.markRemoved();
+                    video->track->setDescription(std::move(retired));
+                    video->track->close();
+                }
+                feedback = std::make_shared<rtp::FeedbackInbox>(next_source, 999, notify);
+                connection.setMediaHandler(feedback);
+                video = std::make_unique<Video>(connection, layout->displays(0), next_source);
+                next_source += 2;
                 video->track->onOpen(notify);
-                rtc::Description::Audio audio("sound", rtc::Description::Direction::SendRecv);
-                audio.addOpusCodec(111);
-                audio.addSSRC(200, "sound", "sound", "sound");
-                sound = connection.addTrack(audio);
-                sound->onAvailable(notify);
+                if (!sound) {
+                    rtc::Description::Audio audio("sound", rtc::Description::Direction::SendRecv);
+                    audio.addOpusCodec(111);
+                    audio.addSSRC(200, "sound", "sound", "sound");
+                    sound = connection.addTrack(audio);
+                    sound->onAvailable(notify);
+                }
                 connection.setLocalDescription(rtc::Description::Type::Offer);
                 rtc::Description answer(stream.negotiate(std::string(connection.localDescription().value())),
                                         rtc::Description::Type::Answer);

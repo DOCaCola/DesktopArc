@@ -143,5 +143,8 @@ message Reply {
     // One unsolicited edge after a read found an empty agent queue.
     MediaReady media_ready = 26;
     MediaFailure media_failure = 27;
+    // The old format disappeared. Re-submit the selected displays on
+    // the transport session thread, between complete media records.
+    bytes reselect = 28;
   }
 }

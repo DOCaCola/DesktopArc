@@ -41,7 +41,8 @@ class TransportSocket {
     };
     struct MediaReady {};
     using Update =
-        std::variant<desktoparc::v1::ControlMessage, desktoparc::v1::ParticipantPointer, Departure, MediaReady>;
+        std::variant<desktoparc::v1::ControlMessage, desktoparc::v1::ParticipantPointer, Departure, MediaReady,
+                     desktoparc::v1::DisplayRequest>;
     // Register before sign-in. Callbacks run on the pipe reader. Capture
     // shared queue state only and never call back into the socket.
     void on_session_update(std::function<void(Update)> deliver);

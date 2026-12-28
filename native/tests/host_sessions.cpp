@@ -49,10 +49,12 @@ void recovery() {
     settings.mutable_stream_settings()->set_frame_rate_limit(30);
     sessions.dispatch(1, settings);
     auto next = std::make_shared<AgentCommandQueue>();
+    sessions.console_changed(next, {});
+    check(sessions.resume(1).messages.at(0).error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE,
+          "replacement has no monitor");
+    const arc::Input wake[]{{arc::Input::KeyDown, 0, 4}, {arc::Input::KeyUp, 0, 4}};
+    sessions.input(1, wake);
     display->set_width_px(1280);
-    sessions.console_changed(next, agent);
-    check(sessions.resume(1).messages.at(0).has_error(), "no reuse of incompatible resolution");
-    display->set_width_px(1920);
     agent.mutable_encoders(0)->set_codec(pb::CODEC_AV1);
     sessions.console_changed(next, agent);
     check(sessions.resume(1).messages.at(0).has_error(), "no reuse of incompatible codec");
@@ -60,12 +62,35 @@ void recovery() {
     sessions.console_changed(next, agent);
     auto resumed = sessions.resume(1);
     check(!resumed.media && resumed.stream_id > initial.stream_id, "reuse existing track");
+    const auto &layout = resumed.messages.at(0).display_status();
+    check(layout.displays(0).width_px() == 1280 && layout.displays(0).mid() == "screen",
+          "resume at new native size on the existing track");
+    pb::StreamStarted changed;
+    changed.set_width_px(1600);
+    changed.set_height_px(900);
+    changed.set_refresh_mhz(120000);
+    changed.set_encoder_name("new encoder");
+    auto current = sessions.stream_started(1, changed).value();
+    check(current.displays(0).mid() == "screen" && current.displays(0).width_px() == 1600 &&
+          current.displays(0).height_px() == 900 && current.displays(0).refresh_mhz() == 120000 &&
+          current.displays(0).encoder_name() == "new encoder", "mode change on running stream");
+    agent.add_monitors()->set_index(1);
+    sessions.console_changed(next, agent);
+    auto updated = sessions.resume(1);
+    check(updated.messages.at(0).display_status().monitors_size() == 2 &&
+          updated.messages.at(0).display_status().displays(0).width_px() == 1600 && !updated.media,
+          "monitor arrival keeps active display");
     next->close();
     std::vector<pb::AgentCommand> commands;
     next->forward([&](auto frame) { commands.push_back(arc::unframe<pb::AgentCommand>(frame)); });
-    check(commands.size() == 2 && commands[0].start_stream().encoder().bitrate_kbps() == 2700 &&
-              commands[0].start_stream().encoder().frame_rate_limit() == 30 &&
-              commands[1].pause_capture().paused(), "restore estimate and latest settings");
+    check(commands.size() == 3 && commands[0].has_input(), "keyboard on a headless replacement");
+    const auto &bytes = commands[0].input().records();
+    auto batch = arc::InputBatch::decode({reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
+    check(std::ranges::equal(batch.records(), wake), "wake keys reach the live agent");
+    check(commands[1].start_stream().encoder().bitrate_kbps() == 2700 &&
+              commands[1].start_stream().encoder().frame_rate_limit() == 30 &&
+              commands[1].start_stream().targets(0).width_px() == 1280 &&
+              commands[2].pause_capture().paused(), "restore estimate and latest settings");
 }
 int main() try {
     recovery();

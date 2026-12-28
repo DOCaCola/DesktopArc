@@ -331,6 +331,8 @@ ConsoleEvents DirectService::attach_console(std::shared_ptr<AgentCommands> comma
 void DirectService::stream_event(std::shared_ptr<AgentCommands> source, pb::AgentEvent event) {
     auto owner = state.get();
     asio::post(owner->loop, [owner, source = std::move(source), event = std::move(event)] {
+        if (event.has_ready() && source == owner->active_agent.lock())
+            *owner->policy.mutable_codecs() = event.ready().encoders();
         owner->bridge.stream_event(*source, event, pipe_deadline());
     });
 }

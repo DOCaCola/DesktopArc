@@ -295,6 +295,10 @@ void Worker::console_changed(std::shared_ptr<AgentCommands> agent, const pb::Age
             connection.compatible_audio = false;
         }
         auto response = events.resume(id);
+        if (response.reselect) {
+            notice(id).set_reselect(response.reselect->SerializeAsString());
+            continue;
+        }
         // Keep the existing feed and its pending read. Recovery never
         // signs another offer or replaces the negotiated track.
         if (response.stream_id) {
@@ -334,6 +338,10 @@ void Worker::audio_endpoints(AgentCommands &source, std::optional<AudioReport> r
 void Worker::stream_event(AgentCommands &source, const pb::AgentEvent &event, Time now) {
     if (console.get() != &source)
         return;
+    if (event.has_ready()) {
+        console_changed(console, event.ready());
+        return;
+    }
     auto route = [&](const auto &sample, auto deliver) {
         if (!sample.stream_id() || sample.display() >= max_displays)
             return;
@@ -345,7 +353,13 @@ void Worker::stream_event(AgentCommands &source, const pb::AgentEvent &event, Ti
     };
     if (event.has_stream_started()) {
         const auto &started = event.stream_started();
-        route(started, [&](ConnectionId id, Connection &) { events.stream_started(id, started); });
+        route(started, [&](ConnectionId id, Connection &) {
+            if (auto status = events.stream_started(id, started)) {
+                pb::ControlMessage message;
+                *message.mutable_display_status() = std::move(*status);
+                notice(id).mutable_control()->add_messages(message.SerializeAsString());
+            }
+        });
     } else if (event.has_error()) {
         const auto &error = event.error();
         route(error, [&](ConnectionId id, Connection &connection) {

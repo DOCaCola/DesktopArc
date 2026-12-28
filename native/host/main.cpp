@@ -168,11 +168,11 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
     pump([&] {
         while (!cancel.stop_requested()) {
             auto event = unframe<pb::AgentEvent>(link.receive(pipes::Deadline::max(), interrupted.get()));
-            if (event.has_stream_started() || event.has_encoder_statistics() ||
+            if (event.has_ready() || event.has_stream_started() || event.has_encoder_statistics() ||
                 (event.has_error() && event.error().stream_id()))
                 service.stream_event(commands, std::move(event));
-            else if (!console.dispatch(event))
-                sessions.event(event);
+            else if (!console.dispatch(event) && event.has_error())
+                log::write(log::Level::Error, event.error().message());
         }
     });
     closing = true;

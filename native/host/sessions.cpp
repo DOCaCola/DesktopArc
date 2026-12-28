@@ -36,8 +36,11 @@ void Sessions::release_held() {
     held_buttons.clear();
 }
 void Sessions::console_changed(std::shared_ptr<AgentCommands> next, const pb::AgentReady &ready) {
+    if (next && commands == next) {
+        inventory = ready;
+        return;
+    }
     commands = std::move(next);
-    std::lock_guard lock(inventory_lock);
     if (!commands) {
         previous_session = inventory.session_id();
         inventory.Clear();
@@ -70,7 +73,6 @@ void Sessions::console_changed(std::shared_ptr<AgentCommands> next, const pb::Ag
 ServiceResponse Sessions::offer() {
     if (!commands)
         return offline();
-    std::lock_guard lock(inventory_lock);
     if (inventory.monitors().empty())
         return unavailable("No monitors are active on the Windows desktop.");
     if (inventory.encoders().empty())
@@ -86,23 +88,27 @@ ServiceResponse Sessions::resume(ConnectionId id) {
     if (!commands)
         return offline();
     auto &viewer = viewers.at(id);
-    if (streaming == id && viewer.interrupted)
-        return start(id, viewer.request);
-    if (viewer.offered && streaming != id)
+    if (streaming == id) {
+        if (viewer.interrupted)
+            return start(id, viewer.request, true);
+        pb::ControlMessage update;
+        *update.mutable_display_status() = status(viewer);
+        return {{std::move(update)}, {}};
+    }
+    if (viewer.offered)
         return offer();
     return {};
 }
 
-void Sessions::event(const pb::AgentEvent &event) {
-    if (event.has_monitors_changed()) {
-        std::lock_guard lock(inventory_lock);
-        *inventory.mutable_monitors() = event.monitors_changed().monitors();
-    } else if (event.has_error() && !event.error().stream_id()) {
-        log::write(log::Level::Error, event.error().message());
-    }
+pb::DisplayStatus Sessions::status(const Viewer &viewer) const {
+    pb::DisplayStatus layout;
+    layout.set_mode(viewer.request.mode());
+    *layout.mutable_monitors() = inventory.monitors();
+    *layout.add_displays() = viewer.track;
+    return layout;
 }
 
-ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &request) {
+ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, bool restoring) {
     if (!commands)
         return offline();
     const bool retry = streaming == id && viewers.at(id).failed;
@@ -111,7 +117,6 @@ ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &reque
     if (request.mode() != pb::DISPLAY_MODE_HOST_DISPLAYS || request.host_monitor_indexes_size() > 1)
         return unavailable("choose one host monitor");
     auto &viewer = viewers.at(id);
-    std::lock_guard lock(inventory_lock);
     const auto &monitors = inventory.monitors();
     auto monitor = std::ranges::find_if(monitors, [&](const auto &screen) {
         return request.host_monitor_indexes_size() ? request.host_monitor_indexes(0) == screen.index()
@@ -119,21 +124,33 @@ ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &reque
     });
     if (monitor == monitors.end())
         return unavailable("the requested monitor is unavailable");
+    if (inventory.encoders().empty())
+        return unavailable("No video encoder is available on the Windows desktop.", pb::ERROR_CODE_ENCODER_FAILED);
     std::vector<pb::CodecCapability> encoders(inventory.encoders().begin(), inventory.encoders().end());
     std::vector<pb::CodecCapability> decoders(viewer.hello.codecs().begin(), viewer.hello.codecs().end());
+    auto available = std::span<const pb::CodecCapability>(encoders);
+    std::vector<pb::CodecCapability> compatible;
     if (retry) {
         const auto &track = viewer.track;
-        if ((monitor->width_px() & ~1u) != track.width_px() || (monitor->height_px() & ~1u) != track.height_px())
-            return unavailable("the monitor size no longer matches the negotiated video track");
-        std::erase_if(encoders, [&](const auto &encoder) {
-            return encoder.codec() != track.codec() || encoder.chroma() != track.chroma() ||
-                   encoder.bit_depth() != track.bit_depth();
-        });
+        for (const auto &encoder : encoders)
+            if (encoder.codec() == track.codec() && encoder.chroma() == track.chroma() &&
+                encoder.bit_depth() == track.bit_depth())
+                compatible.push_back(encoder);
+        available = compatible;
     }
-    auto codec = display::choose(encoders, decoders, viewer.hello.preferred_codec(),
+    auto codec = display::choose(available, decoders, viewer.hello.preferred_codec(),
                                  monitor->width_px(), monitor->height_px());
+    const bool replace_track = retry && !codec;
+    if (replace_track)
+        codec = display::choose(encoders, decoders, viewer.hello.preferred_codec(),
+                                monitor->width_px(), monitor->height_px());
     if (!codec)
         return unavailable("no common codec for this monitor at its native size");
+    if (replace_track && restoring) {
+        ServiceResponse response;
+        response.reselect = std::move(request);
+        return response;
+    }
 
     pb::AgentCommand command;
     auto start = command.mutable_start_stream();
@@ -155,7 +172,11 @@ ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &reque
     layout->set_mode(request.mode());
     *layout->mutable_monitors() = monitors;
     auto screen = layout->add_displays();
-    screen->set_mid("screen");
+    const auto stream_id = next_stream++;
+    if (replace_track)
+        screen->set_mid("screen-" + std::to_string(stream_id));
+    else
+        screen->set_mid(retry ? viewer.track.mid() : "screen");
     screen->set_monitor_index(monitor->index());
     screen->set_width_px(monitor->width_px() & ~1u);
     screen->set_height_px(monitor->height_px() & ~1u);
@@ -166,27 +187,25 @@ ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &reque
     screen->set_bit_depth(codec->bit_depth());
     screen->set_encoder_name(codec->name());
 
-    if (!retry)
-        viewer.request = request;
-    const auto stream_id = next_stream++;
     start->set_stream_id(stream_id);
-    viewer.statistics_at.reset();
-    if (retry) {
-        // The negotiated track and audio subscription are still live.
-        if (!send(std::move(command)))
-            return offline();
-        viewer.failed = false;
-        viewer.interrupted = false;
-        log::write(log::Level::Info, "resuming connection " + std::to_string(id) +
-                   " stream " + std::to_string(stream_id) + " without a new offer");
-        pause(viewer);
-        return {{std::move(reply)}, {}, 1, {}, stream_id};
-    }
-    viewer.track = *screen;
-    auto feed = media.attach(1, true);
+    std::optional<MediaFeed> feed;
+    if (!retry || replace_track)
+        feed = media.attach(1, true);
     if (!send(std::move(command)))
         return offline();
-    log::write(log::Level::Info, "initial offer for connection " + std::to_string(id) +
+    viewer.request = std::move(request);
+    viewer.track = *screen;
+    viewer.statistics_at.reset();
+    viewer.failed = false;
+    viewer.interrupted = false;
+    if (retry)
+        pause(viewer);
+    if (!feed) {
+        log::write(log::Level::Info, "resuming connection " + std::to_string(id) +
+                   " stream " + std::to_string(stream_id) + " without a new offer");
+        return {{std::move(reply)}, {}, 1, {}, stream_id};
+    }
+    log::write(log::Level::Info, "media offer for connection " + std::to_string(id) +
                " stream " + std::to_string(stream_id));
     streaming = id;
     return {{std::move(reply)}, std::move(feed), 1,
@@ -261,8 +280,8 @@ void Sessions::action(ConnectionId id, Action action) {
             release_held();
     }
 }
-void Sessions::input(ConnectionId id, std::span<const Input> records) {
-    if (streaming != id || !commands || viewers.at(id).interrupted)
+void Sessions::input(ConnectionId, std::span<const Input> records) {
+    if (!commands)
         return;
     pb::AgentCommand command;
     auto buffer = command.mutable_input()->mutable_records();
@@ -279,8 +298,16 @@ void Sessions::input(ConnectionId id, std::span<const Input> records) {
     }
     send(std::move(command));
 }
-void Sessions::stream_started(ConnectionId, const pb::StreamStarted &started) {
+std::optional<pb::DisplayStatus> Sessions::stream_started(ConnectionId id, const pb::StreamStarted &started) {
     log::write(log::Level::Info, "screen started with " + started.encoder_name());
+    auto &viewer = viewers.at(id);
+    auto &track = viewer.track;
+    track.set_width_px(started.width_px());
+    track.set_height_px(started.height_px());
+    track.set_refresh_mhz(started.refresh_mhz());
+    track.set_encoder_name(started.encoder_name());
+    track.set_hdr(started.hdr());
+    return status(viewer);
 }
 void Sessions::stream_failed(ConnectionId id, const pb::AgentError &error) {
     if (streaming != id || error.display() != 0)
@@ -288,6 +315,7 @@ void Sessions::stream_failed(ConnectionId id, const pb::AgentError &error) {
     auto &viewer = viewers.at(id);
     log::write(log::Level::Error, error.message());
     viewer.failed = true;
+    viewer.interrupted = error.code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE;
     viewer.network_paused = false;
     // The client may have lost its picture before it could send any ups.
     pb::AgentCommand release;

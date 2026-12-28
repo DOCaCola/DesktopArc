@@ -25,6 +25,7 @@ struct ServiceResponse {
     std::bitset<256> input_displays{};
     std::function<void(const ipc::VideoFeedback &)> feedback{};
     uint64_t stream_id = 0;
+    std::optional<pb::DisplayRequest> reselect{};
 };
 struct MicrophoneCable {
     std::shared_ptr<AgentCommands> agent;
@@ -63,7 +64,9 @@ struct ServiceEvents {
     // a connection still owns its negotiated tracks.
     virtual void console_changed(std::shared_ptr<AgentCommands>, const pb::AgentReady &) {}
     virtual ServiceResponse resume(ConnectionId) { return {}; }
-    virtual void stream_started(ConnectionId, const pb::StreamStarted &) {}
+    virtual std::optional<pb::DisplayStatus> stream_started(ConnectionId, const pb::StreamStarted &) {
+        return std::nullopt;
+    }
     virtual void stream_failed(ConnectionId, const pb::AgentError &) {}
     virtual std::optional<pb::HostStatistics> statistics(ConnectionId, const pb::EncoderStatistics &, Time) {
         return std::nullopt;

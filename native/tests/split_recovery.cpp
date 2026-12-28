@@ -22,6 +22,11 @@ const std::vector<uint8_t> picture{
     1,0,0,3,0,0x32,0x8f,0x12,0x26,0xa0,0,0,0,1,0x68,0xce,
     0x0f,0xc8,0,0,1,0x65,0x88,0x84,0x3a,0x26,0x28,0,9,2,0xc9,0xd7,0x5e};
 
+// Same picture in AV1 for a replacement with no H.264 encoder.
+const std::vector<uint8_t> av1{
+    0x12,0,0x0a,0x0a,0,0,0,2,0x27,0xfe,0x6d,0x7c,0x80,0x20,0x32,0x0e,
+    0x10,0,0xc0,0,0,2,0x80,0,0,2,0xe5,0xd6,0xf7,0x40};
+
 void producer(std::string suffix, DWORD pid, unsigned attempt) {
     auto link = pipe::AgentLink::connect({std::wstring(suffix.begin(), suffix.end())}, pid);
     auto receive = [&] { return arc::unframe<pb::AgentCommand>(link.receive(deadline())); };
@@ -33,12 +38,13 @@ void producer(std::string suffix, DWORD pid, unsigned attempt) {
     }
     auto command = receive();
     const auto &start = command.start_stream();
-    require(start.stream_id() == attempt && start.encoder().codec() == pb::CODEC_H264);
+    const auto selected = attempt == 4 ? pb::CODEC_AV1 : pb::CODEC_H264;
+    require(start.stream_id() == attempt && start.encoder().codec() == selected);
     if (attempt > 1) {
         require(start.encoder().bitrate_kbps() == 3200 && start.encoder().frame_rate_limit() == 47);
         require(receive().has_pause_capture());
     }
-    require(link.push({pipe::Kind::Video, 0, true, uint8_t(pb::CODEC_H264), attempt, attempt, attempt, picture})
+    require(link.push({pipe::Kind::Video, 0, true, uint8_t(selected), attempt, attempt, attempt, attempt == 4 ? av1 : picture})
             == pipe::WriteResult::Written);
     if (attempt == 1) {
         require(receive().set_bitrate().bitrate_kbps() == 3200);
@@ -59,13 +65,17 @@ pb::CodecCapability codec(pb::Codec code) {
 struct Updates {
     std::mutex mutex;
     std::condition_variable changed;
-    unsigned offers = 0, notices = 0, layouts = 0, media = 0;
+    unsigned offers = 0, notices = 0, layouts = 0, media = 0, replacements = 0;
+    pb::DisplayRequest reselect;
     void receive(TransportSocket::Update event) {
         std::lock_guard lock(mutex);
         if (auto message = std::get_if<pb::ControlMessage>(&event)) {
             offers += message->has_display_offer();
             layouts += message->has_display_status();
             notices += message->error().code() == pb::ERROR_CODE_AGENT_UNAVAILABLE;
+        } else if (auto request = std::get_if<pb::DisplayRequest>(&event)) {
+            reselect = *request;
+            ++replacements;
         } else if (std::holds_alternative<TransportSocket::MediaReady>(event))
             ++media;
         changed.notify_one();
@@ -97,16 +107,27 @@ void client(TransportSocket &socket) {
     request.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
     require(socket.control(request).at(0).display_status().displays(0).codec() == pb::CODEC_H264);
     require(socket.negotiate(sdp('B')) == sdp('A'));
-    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
-        if (attempt > 1)
+    for (unsigned attempt = 1; attempt <= 4; ++attempt) {
+        if (attempt == 4) {
+            updates->wait(updates->replacements, 1);
+            {
+                std::lock_guard lock(updates->mutex);
+                *request.mutable_display_request() = updates->reselect;
+            }
+            auto reply = socket.control(request);
+            const auto &track = reply.at(0).display_status().displays(0);
+            require(track.codec() == pb::CODEC_AV1 && track.mid() != "screen");
+            require(socket.offer_pending() && socket.negotiate(sdp('B')) == sdp('A'));
+        } else if (attempt > 1) {
             updates->wait(updates->layouts, attempt - 1);
+        }
         unsigned pending;
         {
             std::lock_guard lock(updates->mutex);
             pending = updates->media + 1;
         }
         auto check = [&](pipe::Frame frame) {
-            require(frame.keyframe && frame.data == picture && frame.capture_us == attempt);
+            require(frame.keyframe && frame.data == (attempt == 4 ? av1 : picture) && frame.capture_us == attempt);
         };
         if (!socket.media(check)) {
             updates->wait(updates->media, pending);
@@ -136,7 +157,7 @@ void exercise(DirectService &service, const PublicKey &host, Sessions &sessions)
     link.send(sign(device, Role::Client, Kind::Offer, sdp('A')));
     require(peer.verify(Kind::Answer, link.receive()) == sdp('B'));
     require(link.receive() == "waiting");
-    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+    for (unsigned attempt = 1; attempt <= 4; ++attempt) {
         pipe::AgentListener listener;
         agent_test::Child agent(listener.names(), std::to_wstring(attempt));
         auto agent_link = std::move(listener).accept(agent.process.hProcess, deadline());
@@ -148,10 +169,16 @@ void exercise(DirectService &service, const PublicKey &host, Sessions &sessions)
         monitor->set_height_px(32);
         if (attempt > 1)
             *ready.add_encoders() = codec(pb::CODEC_AV1);
-        *ready.add_encoders() = codec(pb::CODEC_H264);
+        if (attempt != 4)
+            *ready.add_encoders() = codec(pb::CODEC_H264);
         auto commands = std::make_shared<AgentCommandQueue>();
         {
-            auto console = service.attach_console(commands, ready);
+            auto console = service.attach_console(commands, attempt == 1 ? pb::AgentReady{} : ready);
+            if (attempt == 1) {
+                pb::AgentEvent arrived;
+                *arrived.mutable_ready() = ready;
+                service.stream_event(commands, std::move(arrived));
+            }
             std::jthread writer([&](std::stop_token stop) {
                 std::stop_callback close(stop, [&] { commands->close(); });
                 commands->forward(agent_link, 3s);
@@ -159,7 +186,7 @@ void exercise(DirectService &service, const PublicKey &host, Sessions &sessions)
             std::jthread media([&](std::stop_token stop) {
                 agent_link.forward_media(agent.process.hProcess, stop, sessions.media);
             });
-            if (attempt == 1) {
+            if (attempt == 1 || attempt == 4) {
                 require(peer.verify(Kind::Offer, link.receive()) == sdp('B'));
                 link.send(sign(device, Role::Client, Kind::Answer, sdp('A')));
             }

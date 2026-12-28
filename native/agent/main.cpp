@@ -12,6 +12,7 @@
 #include <atomic>
 #include <iostream>
 #include <map>
+#include <mutex>
 
 namespace arc::agent {
 namespace pb = desktoparc::v1;
@@ -57,11 +58,29 @@ class Console {
     StreamSink sink;
     std::map<uint32_t, std::unique_ptr<DisplayStream>> streams;
 
+    std::mutex layout_mutex;
+    std::map<uint8_t, std::string> input_targets;
+
+    static Area bounds(const pb::HostMonitor &monitor) {
+        return {monitor.x(), monitor.y(), monitor.x() + int(monitor.width_px()),
+                monitor.y() + int(monitor.height_px())};
+    }
     void monitors_changed() {
         pb::AgentEvent event;
-        auto &change = *event.mutable_monitors_changed();
-        for (auto &monitor : display::monitors(instance))
-            *change.add_monitors() = std::move(monitor);
+        // An initially headless agent has no adapter to probe until a
+        // monitor arrives. Refresh capabilities with the monitor list.
+        *event.mutable_ready() = inventory(instance, catalog);
+        {
+            std::lock_guard lock(layout_mutex);
+            std::map<uint8_t, Area> areas;
+            const auto &monitors = event.ready().monitors();
+            for (const auto &[id, name] : input_targets) {
+                auto screen = std::ranges::find(monitors, name, &pb::HostMonitor::device_name);
+                if (screen != monitors.end())
+                    areas[id] = bounds(*screen);
+            }
+            input.set_displays(std::move(areas));
+        }
         events.publish(std::move(event));
     }
     void watch(std::stop_token stop) try {
@@ -93,6 +112,8 @@ class Console {
     }
     void stop_streams() {
         streams.clear();
+        std::lock_guard lock(layout_mutex);
+        input_targets.clear();
         input.set_displays({});
     }
     void start(const pb::StartStream &request) {
@@ -107,8 +128,7 @@ class Console {
                 throw std::runtime_error("requested monitor is unavailable");
             if (target.display() >= max_displays || areas.contains(uint8_t(target.display())))
                 throw std::invalid_argument("invalid display number");
-            areas[uint8_t(target.display())] = {monitor->x(), monitor->y(),
-                monitor->x() + int(monitor->width_px()), monitor->y() + int(monitor->height_px())};
+            areas[uint8_t(target.display())] = bounds(*monitor);
             selected.push_back(&*monitor);
         }
         stop_streams();
@@ -129,7 +149,12 @@ class Console {
                 request.stream_id(), target, request.encoder(), selected[i]->refresh_mhz(), selected[i]->scale_percent(),
                 [this] { return open_screens(catalog); }, std::move(output)));
         }
-        input.set_displays(std::move(areas));
+        {
+            std::lock_guard lock(layout_mutex);
+            for (const auto &target : request.targets())
+                input_targets.emplace(uint8_t(target.display()), target.device_name());
+            input.set_displays(std::move(areas));
+        }
         streams = std::move(next);
     }
     void dispatch(const pb::AgentCommand &command) {

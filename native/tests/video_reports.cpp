@@ -110,6 +110,25 @@ void loopback() {
     auto reply = receive();
     viewer.process(reply, Clock::now(), 100);
     check(viewer.rtt.has_value(), "client RTT with audio");
+
+    // A replacement console only has H.264. Retire the AV1 MID and
+    // negotiate its replacement on the same connection with sound.
+    auto retired = track->description();
+    retired.markRemoved();
+    track->setDescription(std::move(retired));
+    track->close();
+    inbox = std::make_shared<FeedbackInbox>(1024, 999, [wake] { wake->notify(); });
+    host.setMediaHandler(inbox);
+    rtc::Description::Video replacement("screen-2", rtc::Description::Direction::SendOnly);
+    replacement.addH264Codec(96);
+    replacement.addSSRC(1024, "screen-2", "screen-2", "screen-2");
+    track = host.addTrack(replacement);
+    exchange(host, client, rtc::Description::Type::Offer);
+    until([&] { return std::atomic_load(screen.get())->mid() == "screen-2"; }, "replacement remote track");
+    exchange(client, host, rtc::Description::Type::Answer);
+    peer = std::atomic_load(screen.get());
+    until([&] { return track->isOpen() && peer->isOpen() && speaker->isOpen(); }, "replacement with sound");
+    feedback_packet(feedback(1, 206, 1024, 12));
 }
 } // namespace
 

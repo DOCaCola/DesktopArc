@@ -37,6 +37,7 @@ class HostChannels {
     bool closed() const { return ended || closing.stop_requested(); }
     // Consume the wake once, then drain TransportSocket::media until empty.
     bool take_media_ready();
+    std::optional<desktoparc::v1::DisplayRequest> take_reselection();
     // Read after forwarding a display request, before creating the offer.
     std::optional<desktoparc::v1::DisplayStatus> take_layout();
     void forward(const desktoparc::v1::ControlMessage &);

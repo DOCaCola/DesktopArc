@@ -33,7 +33,10 @@ struct Service : ServiceEvents {
     MediaWake pending_media;
     uint64_t stream_id = 0;
     unsigned started = 0;
-    void stream_started(ConnectionId, const pb::StreamStarted &) override { ++started; }
+    std::optional<pb::DisplayStatus> stream_started(ConnectionId, const pb::StreamStarted &) override {
+        ++started;
+        return std::nullopt;
+    }
     std::vector<ipc::VideoFeedback> feedback;
     std::optional<pb::HostStatistics> statistics(ConnectionId, const pb::EncoderStatistics &sample,
                                                   Time) override {

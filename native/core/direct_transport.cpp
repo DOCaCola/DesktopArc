@@ -170,13 +170,17 @@ class Router {
         }
         if (!h.request() &&
             (reply.has_control() || reply.has_participant_pointer() || reply.has_departure() ||
-             reply.has_media_ready())) {
+             reply.has_media_ready() || reply.has_reselect())) {
             auto sink = updates.find(id);
             if (sink == updates.end())
                 return {};
             auto deliver = sink->second;
             lock.unlock();
-            if (reply.has_media_ready()) {
+            if (reply.has_reselect()) {
+                desktoparc::v1::DisplayRequest display;
+                check(display.ParseFromString(reply.reselect()));
+                deliver(std::move(display));
+            } else if (reply.has_media_ready()) {
                 deliver(TransportSocket::MediaReady{});
             } else if (reply.has_departure()) {
                 deliver(departure(reply.departure()));
