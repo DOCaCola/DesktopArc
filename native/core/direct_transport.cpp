@@ -487,6 +487,13 @@ void TransportSocket::answer(std::string_view sdp) {
     send(wire::Json{{"type", "answer"}, {"sdp", sdp}, {"signature", decision.answer_signature()}}.dump());
     stream->answered = true;
 }
+void TransportSocket::candidate(std::optional<std::string> line) {
+    send(wire::Json{{"type", "candidate"}, {"candidate", line ? wire::Json(*line) : wire::Json(nullptr)}}.dump());
+}
+void TransportSocket::mapping_changed() {
+    send(wire::Json{{"type", "bye"}, {"reason", "connection_lost"},
+                    {"message", "The router mapping changed. Reconnecting."}}.dump());
+}
 bool TransportSocket::files(std::string_view packet) {
     Request request;
     request.set_files(packet.data(), packet.size());

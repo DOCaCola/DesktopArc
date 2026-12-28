@@ -57,7 +57,7 @@ class MappingWorker {
   public:
     using Result = std::variant<Lease, std::string>;
     using Gateway = std::function<Network()>;
-    MappingWorker(Gateway gateway, std::vector<Endpoint> hosts);
+    MappingWorker(Gateway gateway, std::vector<Endpoint> hosts, std::function<void()> notify = {});
     ~MappingWorker();
     std::optional<Result> poll();
 };

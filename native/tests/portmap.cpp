@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-#include "ice.hpp"
+#include "broker_ice.hpp"
 #include <rtc/candidate.hpp>
 #include <stdexcept>
 #include <atomic>
@@ -13,7 +13,13 @@ void check(bool value) {
 }
 void gathering(Network network, std::string_view mode) {
     auto loopback = ip::address_v4::loopback();
-    Options settings{Policy::DirectOnly, {40401, 40401}, "127.0.0.1", {}};
+    Options settings{Policy::DirectOnly, ephemeral, "127.0.0.1", {}};
+    check(!settings.mapping_gateway);
+    for (auto policy : {arc::broker::Mode::Direct, arc::broker::Mode::Automatic, arc::broker::Mode::Relay})
+        for (bool enabled : {false, true}) {
+            auto options = arc::broker::ice_options({policy, {}, {}, enabled}, host_ports, {});
+            check(bool(options.mapping_gateway) == (enabled && policy != arc::broker::Mode::Relay));
+        }
     if (mode == "duplicate")
         settings.servers.emplace_back("127.0.0.1", network.discovery.port());
     if (mode == "relay") {
@@ -42,6 +48,7 @@ void gathering(Network network, std::string_view mode) {
         check(std::chrono::steady_clock::now() < deadline);
         std::this_thread::sleep_for(2ms);
     };
+    uint16_t port = 0;
     unsigned hosts = 0, mapped = 0, done = 0;
     auto send = [&](std::optional<std::string> line) {
         check(!done);
@@ -52,13 +59,14 @@ void gathering(Network network, std::string_view mode) {
         rtc::Candidate candidate(*line);
         check(candidate.resolve());
         if (candidate.type() == rtc::Candidate::Type::Host) {
-            check(candidate.port() == 40401 && candidate.address() == config.bindAddress);
+            port = candidate.port().value();
+            check(port && candidate.address() == config.bindAddress);
             ++hosts;
         } else {
             check(hosts && candidate.type() == rtc::Candidate::Type::ServerReflexive);
             check(candidate.port() == 40999 && candidate.address() == "203.0.113.7");
             if (mode == "gather")
-                check(line->ends_with("raddr 127.0.0.1 rport 40401"));
+                check(line->ends_with("raddr 127.0.0.1 rport " + std::to_string(port)));
             ++mapped;
         }
     };
@@ -78,7 +86,7 @@ void gathering(Network network, std::string_view mode) {
         return;
     }
     check(resolutions == 1 && mapped == 1);
-    check(std::get<Lease>(status.value()).local == Endpoint(loopback, 40401));
+    check(std::get<Lease>(status.value()).local == Endpoint(loopback, port));
     while (!local.mapping_changed())
         pause();
     check(std::get<Lease>(local.mapping_status().value()).external.port() == 41000);

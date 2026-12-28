@@ -242,11 +242,16 @@ struct MappingWorker::State {
     std::mutex mutex;
     std::condition_variable_any wake;
     std::optional<Result> latest;
+    std::function<void()> notify;
     std::jthread worker;
 
     void publish(Result result) {
-        std::lock_guard lock(mutex);
-        latest = std::move(result);
+        {
+            std::lock_guard lock(mutex);
+            latest = std::move(result);
+        }
+        if (notify)
+            notify();
     }
     void run(std::stop_token stop, const Gateway &gateway, const std::vector<Endpoint> &hosts) {
         try {
@@ -270,13 +275,14 @@ struct MappingWorker::State {
             publish(arc::diagnostic(error));
         }
     }
-    State(Gateway gateway, std::vector<Endpoint> hosts)
-        : worker([this, gateway = std::move(gateway), hosts = std::move(hosts)](std::stop_token stop) {
+    State(Gateway gateway, std::vector<Endpoint> hosts, std::function<void()> ready)
+        : notify(std::move(ready)),
+          worker([this, gateway = std::move(gateway), hosts = std::move(hosts)](std::stop_token stop) {
               run(stop, gateway, hosts);
           }) {}
 };
-MappingWorker::MappingWorker(Gateway gateway, std::vector<Endpoint> hosts)
-    : state(std::make_unique<State>(std::move(gateway), std::move(hosts))) {}
+MappingWorker::MappingWorker(Gateway gateway, std::vector<Endpoint> hosts, std::function<void()> notify)
+    : state(std::make_unique<State>(std::move(gateway), std::move(hosts), std::move(notify))) {}
 MappingWorker::~MappingWorker() = default;
 std::optional<MappingWorker::Result> MappingWorker::poll() {
     std::lock_guard lock(state->mutex);

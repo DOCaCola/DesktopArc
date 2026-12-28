@@ -15,7 +15,7 @@ def mapped(address):
     return ipaddress.IPv6Address("::ffff:" + address).packed
 
 
-def serve(sock, protocol):
+def serve(sock, protocol, internal=40401):
     source = nonce = last = None
 
     def request():
@@ -37,24 +37,33 @@ def serve(sock, protocol):
         assert request() == bytes(2)
         sock.sendto(b"\x00\x80\x00\x01" + bytes(8), source)
         return
-    ports = (40999, 41000, 0) if protocol == "worker" else (40999, 41000, 41000, 0)
+    worker = protocol in ("worker", "stable", "remap", "renew-failure")
+    if worker:
+        ports = (40999, 40999 if protocol == "stable" else 41000, 0)
+    else:
+        ports = (40999, 41000, 41000, 0)
     for i, port in enumerate(ports):
         seconds = 600 if port else 0
         granted = 300 if port else 0
         prior = (0, 40999, 41000, 0)[i]
-        if protocol == "worker":
+        if worker:
             granted = 1 if not i else granted
             if not port:
                 prior = 0
-        if protocol in ("pcp", "worker"):
+        if protocol == "pcp" or worker:
             packet = request()
             if nonce is None:
                 nonce = packet[24:36]
+                if internal is None:
+                    internal = struct.unpack_from("!H", packet, 40)[0]
+                    assert internal
             suggested = mapped("203.0.113.7" if prior else "0.0.0.0")
             assert packet == (struct.pack("!II", 0x02010000, seconds) + mapped("127.0.0.1") +
-                              nonce + struct.pack("!IHH", 17 << 24, 40401, prior) + suggested)
+                              nonce + struct.pack("!IHH", 17 << 24, internal, prior) + suggested)
             answer = (struct.pack("!II", 0x02810000, granted) + bytes(16) + packet[24:42] +
                       struct.pack("!H", port) + mapped("203.0.113.7"))
+            if protocol == "renew-failure" and i == 1:
+                answer = struct.pack("!I", 0x02810001) + bytes(20)
             if not i:
                 # A stale PCP response must not be accepted for this socket.
                 stale = bytearray(answer)
@@ -148,11 +157,31 @@ def discovery(sock, router, mode):
 
 def stun(sock):
     packet, source = sock.recvfrom(1024)
-    assert source == ("127.0.0.1", 40401) and packet[:2] == bytes((0, 1))
+    assert source[0] == "127.0.0.1" and packet[:2] == bytes((0, 1))
     address = socket.inet_aton("203.0.113.7")
     encoded = bytes(a ^ b for a, b in zip(address, packet[4:8]))
     answer = struct.pack("!HH", 0x101, 12) + packet[4:20]
     sock.sendto(answer + struct.pack("!HHHH", 0x20, 8, 1, 40999 ^ 0x2112) + encoded, source)
+    return source[1]
+
+
+if len(sys.argv) == 3:
+    # A stable renewal preserves the WebRTC session. An address change or
+    # a failed renewal makes the client request a fresh ICE generation.
+    for mode in ("stable", "remap", "renew-failure"):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as gateway:
+            gateway.bind(("127.0.0.1", 0))
+            gateway.settimeout(12)
+            args = [sys.argv[1], str(gateway.getsockname()[1]), "stable" if mode == "stable" else "remap"]
+            with subprocess.Popen(args, cwd=sys.argv[2]) as program:
+                try:
+                    serve(gateway, mode, None)
+                    assert program.wait(timeout=10) == 0
+                    print(f"Network session {mode} passed", flush=True)
+                finally:
+                    if program.poll() is None:
+                        program.kill()
+    sys.exit(0)
 
 
 for mode in ("pcp", "pmp", "worker", "igd", "permanent", "foreign", "gather", "duplicate", "ipv6",
@@ -184,10 +213,10 @@ for mode in ("pcp", "pmp", "worker", "igd", "permanent", "foreign", "gather", "d
                         raise AssertionError("gateway retries continued during shutdown")
                     print(f"Gateway {mode} passed", flush=True)
                     continue
-                if mode == "duplicate":
-                    stun(ssdp)
-                if mode not in ("ipv6", "unavailable", "relay"):
-                    serve(gateway, "worker" if mode in ("gather", "duplicate") else mode)
+                if mode in ("gather", "duplicate"):
+                    serve(gateway, "worker", stun(ssdp) if mode == "duplicate" else None)
+                elif mode not in ("ipv6", "unavailable", "relay"):
+                    serve(gateway, mode)
                 if mode in ("igd", "permanent", "foreign"):
                     discovery(ssdp, router, mode)
                 assert program.wait(timeout=4) == 0

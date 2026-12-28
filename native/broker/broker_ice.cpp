@@ -8,6 +8,8 @@ ice::Options ice_options(const Settings &settings, ice::Ports ports, std::option
                   : settings.mode == Mode::Relay ? ice::Policy::RelayOnly
                                                  : ice::Policy::Automatic;
     ice::Options result{policy, ports, std::move(bind), {}};
+    if (settings.port_mapping && policy != ice::Policy::RelayOnly)
+        result.mapping_gateway = ice::default_network;
     for (auto &server : settings.servers) {
         auto address = IceAddress::parse(server.url);
         if (!address.relay) {

@@ -23,6 +23,8 @@ class TransportSocket {
     ~TransportSocket();
     std::string_view offer() const;
     void answer(std::string_view local_sdp);
+    void candidate(std::optional<std::string>);
+    void mapping_changed();
     // The service authorizes a track change in its control response.
     bool offer_pending() const;
     std::vector<desktoparc::v1::ControlMessage> resume_display(bool forward = false);

@@ -48,7 +48,7 @@ void LocalCandidates::start_mapping(const rtc::PeerConnection &connection,
         status = "no local IPv4 ICE socket to map";
         return;
     }
-    mapping = std::make_unique<MappingWorker>(std::move(gateway), std::move(sockets));
+    mapping = std::make_unique<MappingWorker>(std::move(gateway), std::move(sockets), std::move(notify));
 }
 const std::optional<MappingWorker::Result> &LocalCandidates::mapping_status() {
     if (mapping)

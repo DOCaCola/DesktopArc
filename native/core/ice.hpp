@@ -21,6 +21,8 @@ struct Options {
     Ports ports;
     std::optional<std::string> bind;
     std::vector<rtc::IceServer> servers;
+    // Set by a brokered host only. Direct sessions and clients leave this empty.
+    MappingWorker::Gateway mapping_gateway = {};
     rtc::Configuration configuration() const;
 };
 
@@ -31,6 +33,7 @@ class LocalCandidates {
     size_t published = 0;
     bool ended = false;
     MappingWorker::Gateway gateway;
+    std::function<void()> notify;
     std::unique_ptr<MappingWorker> mapping;
     std::optional<MappingWorker::Result> status;
     std::optional<Endpoint> announced;
@@ -40,7 +43,8 @@ class LocalCandidates {
     // A host can opt into mapping with default_network. Clients and
     // relay-only connections never need to contact a gateway.
     LocalCandidates() = default;
-    explicit LocalCandidates(MappingWorker::Gateway resolver) : gateway(std::move(resolver)) {}
+    explicit LocalCandidates(MappingWorker::Gateway resolver, std::function<void()> wake = {})
+        : gateway(std::move(resolver)), notify(std::move(wake)) {}
     using Publish = std::function<void(std::optional<std::string>)>;
     bool poll(const rtc::PeerConnection &connection, const Publish &publish);
     const std::optional<MappingWorker::Result> &mapping_status();

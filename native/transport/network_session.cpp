@@ -18,6 +18,7 @@ void session(TransportSocket &stream, const ice::Options &settings) {
     rtc::PeerConnection connection(config);
     connection.onDataChannel([data, wake](auto channel) { data->add(channel, wake); });
     connection.onGatheringStateChange([notify](auto) { notify(); });
+    connection.onLocalCandidate([notify](auto) { notify(); });
     connection.onStateChange([notify](auto) { notify(); });
     connection.setRemoteDescription(rtc::Description(std::string(stream.offer()), rtc::Description::Type::Offer));
     connection.setLocalDescription(rtc::Description::Type::Answer);
@@ -26,12 +27,41 @@ void session(TransportSocket &stream, const ice::Options &settings) {
         if (channels.closed() || Clock::now() >= until || !wake->wait(until))
             throw std::runtime_error("RTC setup ended");
     };
-    while (connection.gatheringState() != rtc::PeerConnection::GatheringState::Complete)
-        wait();
-    stream.answer(std::string(connection.localDescription().value()));
+    // Keep the worker and its lease inside the lifetime of this ICE socket.
+    // Send ordinary candidates immediately, even if the gateway is slow.
+    std::optional<ice::LocalCandidates> candidates;
+    if (settings.mapping_gateway && settings.policy != ice::Policy::RelayOnly)
+        candidates.emplace(settings.mapping_gateway, notify);
+    else
+        while (connection.gatheringState() != rtc::PeerConnection::GatheringState::Complete)
+            wait();
+    auto description = [&] {
+        auto local = connection.localDescription().value();
+        // One candidate stream per ICE generation, including media renegotiations.
+        if (candidates)
+            local.extractCandidates();
+        return std::string(local);
+    };
+    stream.answer(description());
+    auto update_mapping = [&] {
+        if (!candidates)
+            return true;
+        candidates->poll(connection, [&](auto line) { stream.candidate(std::move(line)); });
+        if (!candidates->mapping_changed())
+            return true;
+        // The end marker already went out. Resume with a fresh ICE generation.
+        stream.mapping_changed();
+        return false;
+    };
     std::optional<arc::Channels> opened;
-    while (!(opened = data->ready()))
+    while (true) {
+        if (!update_mapping())
+            return;
+        opened = data->ready();
+        if (opened)
+            break;
         wait();
+    }
     connection.onSctpWritable(notify);
     auto &writer = channels.attach(connection, std::move(*opened));
     auto control = data->get("control");
@@ -73,7 +103,7 @@ void session(TransportSocket &stream, const ice::Options &settings) {
     bool read_media = false;
     while (!channels.closed() && !control->isClosed()) {
         stream.check_signaling();
-        if (connection.state() == rtc::PeerConnection::State::Failed)
+        if (connection.state() == rtc::PeerConnection::State::Failed || !update_mapping())
             return;
         auto presence = data->get("presence");
         bool work = channels.flush();
@@ -131,7 +161,7 @@ void session(TransportSocket &stream, const ice::Options &settings) {
                         audio_ready = stream.media([&](auto frame) { channels.send_audio(frame); }, forward_input, true);
                     channels.flush();
                 };
-                auto remote = stream.negotiate(std::string(connection.localDescription().value()), progress);
+                auto remote = stream.negotiate(description(), progress);
                 rtc::Description answer(remote, rtc::Description::Type::Answer);
                 connection.setRemoteDescription(answer);
                 channels.negotiate_audio(sound, answer);
