@@ -505,6 +505,8 @@ ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) 
     return {};
 }
 void Sessions::action(ConnectionId id, Action action) {
+    if (audit)
+        audit->action(id, action);
     if (auto login = std::get_if<SignedIn>(&action)) {
         viewers[id].hello = std::move(login->client_hello);
         log::write(log::Level::Info, "client signed in");
@@ -638,6 +640,8 @@ void Sessions::release(ConnectionId id) noexcept {
     log::attempt([&] { ending(id, false, Clock::now()); });
 }
 void Sessions::ending(ConnectionId id, bool lost, Time now) {
+    if (audit && viewers.contains(id))
+        audit->end(id, lost);
     if (desktop.owner == id) {
         desktop.owner.reset();
         desktop.selection.reset();

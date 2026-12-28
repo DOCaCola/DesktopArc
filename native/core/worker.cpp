@@ -424,6 +424,10 @@ void Worker::audio_endpoints(AgentCommands &source, std::optional<AudioReport> r
 void Worker::stream_event(AgentCommands &source, const pb::AgentEvent &event, Time now) {
     if (console.get() != &source)
         return;
+    if (event.has_local_input_age_ms()) {
+        events.local_input(now - std::chrono::milliseconds(event.local_input_age_ms()));
+        return;
+    }
     if (event.has_client_file_list()) {
         if (file_owner && file_owner == clipboard_owner && !clipboard_barriers && events.files.allowed() &&
             events.clipboard.from_client() && event.client_file_list().size() <= max_channel_message) {

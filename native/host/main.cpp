@@ -11,6 +11,10 @@
 #include "win_pipe.hpp"
 #include "worker_process.hpp"
 #include "user_process.hpp"
+#ifndef ARC_PREVIEW
+#include "installation.hpp"
+#include <iostream>
+#endif
 #include <atomic>
 #include <bcrypt.h>
 #include <ctime>
@@ -22,15 +26,19 @@ namespace pipes = arc::ipc;
 using namespace pipes::win;
 using namespace std::chrono_literals;
 
+#ifdef ARC_PREVIEW
 // The preview service runs alongside an installation. Its identity and
 // viewer grant live for one service run, and it never advertises.
 wchar_t service_name[] = L"DesktopArcPreview";
+#endif
 SERVICE_STATUS_HANDLE registration;
 std::stop_source stopping;
 std::mutex console_mutex;
 std::weak_ptr<Supervisor> active_console;
 
 void status(DWORD state, DWORD error = 0) {
+    if (!registration)
+        return;
     SERVICE_STATUS info{};
     info.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     info.dwCurrentState = state;
@@ -61,6 +69,7 @@ fs::path program_directory() {
     path.resize(length);
     return fs::path(path).parent_path();
 }
+#ifdef ARC_PREVIEW
 std::shared_ptr<pipes::WorkerProcess> network(const fs::path &program) {
     HANDLE raw;
     check(LogonUserW(L"LocalService", L"NT AUTHORITY", nullptr, LOGON32_LOGON_SERVICE,
@@ -71,6 +80,8 @@ std::shared_ptr<pipes::WorkerProcess> network(const fs::path &program) {
     check(CreateWellKnownSid(WinLocalServiceSid, nullptr, account, &size), "identify worker account");
     return std::make_shared<pipes::WorkerProcess>(program, token.get(), account);
 }
+
+#endif
 
 struct Agent {
     pipes::AgentListener listener;
@@ -193,7 +204,7 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
     pump([&] {
         while (!cancel.stop_requested()) {
             auto event = unframe<pb::AgentEvent>(link.receive(pipes::Deadline::max(), interrupted.get()));
-            if (event.has_ready() || event.has_client_file_list() || event.has_clipboard() || event.has_stream_started() || event.has_encoder_statistics() ||
+            if (event.has_ready() || event.has_local_input_age_ms() || event.has_client_file_list() || event.has_clipboard() || event.has_stream_started() || event.has_encoder_statistics() ||
                 event.has_topology_saved() || event.has_topology_applied() || event.has_topology_restored() ||
                 event.has_local_restore_requested() || (event.has_error() &&
                     (event.error().stream_id() || event.error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE)))
@@ -215,10 +226,12 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
 
 void run_transport(const fs::path &root, const fs::path &logs, const identity::Device &device,
                    Access &store, DirectService::Endpoint endpoint, const pb::Hello &hello,
-                   WorkerSettings settings, const HostConfig &config, bool preview) {
+                   WorkerSettings settings, const HostConfig &config, Audit *audit, bool &started_once) {
+    const bool preview = !audit;
     // A side-by-side preview must never claim the installed host's driver,
     // including the orphan recovery path.
     Sessions sessions = preview ? Sessions{} : Sessions(config, logs.parent_path(), VirtualDriver::find);
+    sessions.audit = audit;
     sessions.log_directory = logs;
     sessions.clipboard = config.clipboard(!preview);
     sessions.attended_helper = !preview && config.attended_approval;
@@ -228,8 +241,8 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
     sessions.files.set_refusal(pb::FILE_REFUSAL_OFF);
     sessions.files.set_message("File reception is disabled on this host.");
     WorkerBridge bridge(device, store, sessions);
-    DirectService service(bridge, device, "desktoparc-preview", endpoint, hello, [] {
-        return Context{Clock::now(), uint64_t(std::time(nullptr))};
+    DirectService service(bridge, device, preview ? "desktoparc-preview" : "desktoparc", endpoint, hello, [&] {
+        return session_context(config, Clock::now(), sessions.local_activity, uint64_t(std::time(nullptr)));
     }, {});
     auto worker = network(root / "arc-network.exe");
     worker->send(frame(settings.encode()), Clock::now() + 5s);
@@ -254,7 +267,11 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
                             log::write(log::Level::Error, "restarting console agent after " + arc::diagnostic(error));
                         });
     });
-    log::write(log::Level::Info, "preview listener ready");
+    if (!started_once && !stopping.stop_requested()) {
+        status(SERVICE_RUNNING);
+        started_once = true;
+    }
+    log::write(log::Level::Info, preview ? "preview listener ready" : "host listener ready");
     try {
         service.run(worker);
     } catch (...) {
@@ -264,6 +281,29 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
     }
 }
 
+void supervise(const fs::path &root, const fs::path &logs, const identity::Device &device, Access &store,
+               DirectService::Endpoint endpoint, const pb::Hello &hello, WorkerSettings settings,
+               const HostConfig &config, Audit *audit) {
+    bool started_once = false;
+    RestartDelay retry;
+    std::mutex mutex;
+    std::condition_variable_any wait;
+    while (!stopping.stop_requested()) {
+        auto started = Clock::now();
+        try {
+            run_transport(root, logs, device, store, endpoint, hello, settings, config, audit, started_once);
+        } catch (const std::exception &error) {
+            if (!started_once)
+                throw;
+            if (!stopping.stop_requested())
+                log::write(log::Level::Error, "restarting network worker after " + arc::diagnostic(error));
+        }
+        std::unique_lock lock(mutex);
+        wait.wait_for(lock, stopping.get_token(), retry.failed(Clock::now() - started), [] { return false; });
+    }
+}
+
+#ifdef ARC_PREVIEW
 void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint viewer,
            boost::asio::ip::address_v4 bind) {
     HostConfig preview;
@@ -282,21 +322,7 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
     store.pair(viewer, {{"Viewer", pb::ROLE_VIEWER}, "Preview", uint64_t(std::time(nullptr))});
     const auto hello = greeting();
     log::write(log::Level::Info, "preview public fingerprint " + device.public_key().fingerprint().hex());
-    status(SERVICE_RUNNING);
-    RestartDelay retry;
-    std::mutex mutex;
-    std::condition_variable_any wait;
-    while (!stopping.stop_requested()) {
-        auto started = Clock::now();
-        try {
-            run_transport(root, logs, device, store, endpoint, hello, settings, preview, true);
-        } catch (const std::exception &error) {
-            if (!stopping.stop_requested())
-                log::write(log::Level::Error, "restarting network worker after " + arc::diagnostic(error));
-        }
-        std::unique_lock lock(mutex);
-        wait.wait_for(lock, stopping.get_token(), retry.failed(Clock::now() - started), [] { return false; });
-    }
+    supervise(root, logs, device, store, endpoint, hello, settings, preview, nullptr);
 }
 
 void WINAPI service_main(DWORD argc, wchar_t **argv) {
@@ -328,9 +354,104 @@ void WINAPI service_main(DWORD argc, wchar_t **argv) {
     }
     status(SERVICE_STOPPED);
 }
+#else
+std::string computer_name() {
+    wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD size = DWORD(std::size(buffer));
+    check(GetComputerNameW(buffer, &size), "read computer name");
+    auto name = fs::path(std::wstring(buffer, size)).u8string();
+    return {name.begin(), name.end()};
+}
+void production() {
+    require_system();
+    auto root = program_directory(), data = host_directory();
+    check_directory(data);
+    auto logs = data / "logs";
+    fs::create_directories(logs);
+    log::Writer output(logs, "arc-host.log");
+    log::write(log::Level::Info, "DesktopArc host " + std::string(version));
+    try {
+        InstalledHost host(data, [](auto, auto) -> Failure {
+            return {pb::SIGN_IN_FAILURE_METHOD_DISABLED, "Windows account sign-in is unavailable"};
+        });
+        auto &config = host.config;
+        if (config.connection_mode == ConnectionMode::RelayOnly)
+            throw std::runtime_error("direct listening prohibited by relay-only host policy");
+        auto hello = greeting();
+        configure_greeting(hello, config, computer_name(), false);
+        const DirectService::Endpoint endpoint{boost::asio::ip::address_v6::any(), config.signaling_port};
+        const WorkerSettings settings{config.ice_port_first, config.ice_port_last};
+        host.audit.lifecycle(true);
+        supervise(root, logs, host.identity.device, host.access, endpoint, hello, settings, config, &host.audit);
+        host.audit.lifecycle(false);
+    } catch (const std::exception &error) {
+        log::write(log::Level::Error, arc::diagnostic(error));
+        throw;
+    }
+}
+void WINAPI service_main(DWORD, wchar_t **) {
+    registration = RegisterServiceCtrlHandlerExW(service_name, control, nullptr);
+    if (!registration)
+        return;
+    status(SERVICE_START_PENDING);
+    try {
+        production();
+        status(SERVICE_STOPPED);
+    } catch (const std::exception &) {
+        status(SERVICE_STOPPED, ERROR_EXCEPTION_IN_SERVICE);
+    }
+}
+BOOL WINAPI console_event(DWORD code) {
+    if (code != CTRL_C_EVENT && code != CTRL_BREAK_EVENT && code != CTRL_CLOSE_EVENT)
+        return FALSE;
+    stopping.request_stop();
+    return TRUE;
+}
+int command(std::string_view verb) {
+    if (verb == "run") {
+        SERVICE_TABLE_ENTRYW services[] = {{service_name, service_main}, {}};
+        return StartServiceCtrlDispatcherW(services) ? 0 : int(GetLastError());
+    }
+    if (verb == "console") {
+        check(SetConsoleCtrlHandler(console_event, TRUE), "install console stop handler");
+        production();
+    } else if (verb == "install") {
+        install_host(program_directory());
+    } else if (verb == "uninstall") {
+        uninstall_host();
+    } else if (verb == "provision-tpm" || verb == "provision-dpapi") {
+        require_system();
+        auto data = host_directory();
+        check_directory(data);
+        if (fs::exists(data / L"paired-devices.json") || fs::exists(data / L"audit.log"))
+            throw std::runtime_error("refusing to provision a key over an existing host");
+        identity::HostIdentity::provision(data, verb == "provision-tpm" ? identity::HostStore::Tpm :
+                                                                         identity::HostStore::Dpapi);
+    } else if (verb == "restore-displays") {
+        auto driver = VirtualDriver::find();
+        if (driver && !driver->disabled())
+            driver->stop();
+    } else if (verb == "--version") {
+        std::cout << version << std::endl;
+    } else {
+        std::cerr << "arc-host run | console | install | uninstall | restore-displays | "
+                     "provision-tpm | provision-dpapi | --version" << std::endl;
+        return 2;
+    }
+    return 0;
+}
+#endif
 } // namespace arc::host
 
 int main(int argc, char **argv) {
+#ifndef ARC_PREVIEW
+    try {
+        return arc::host::command(argc == 2 ? argv[1] : "");
+    } catch (const std::exception &error) {
+        std::cerr << arc::diagnostic(error) << std::endl;
+        return 1;
+    }
+#else
     if (argc == 2 && std::string_view(argv[1]) == "--configure-service") {
         try {
             arc::host::configure_installed_service(arc::host::service_name);
@@ -341,4 +462,5 @@ int main(int argc, char **argv) {
     }
     SERVICE_TABLE_ENTRYW services[] = {{arc::host::service_name, arc::host::service_main}, {}};
     return StartServiceCtrlDispatcherW(services) ? 0 : int(GetLastError());
+#endif
 }
