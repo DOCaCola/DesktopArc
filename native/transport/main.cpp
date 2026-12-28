@@ -133,17 +133,20 @@ struct Video {
     }
     Clock::time_point send(bool writable) {
         auto now = Clock::now();
-        if (writable) {
+        if (!writable && (blocked || pacer.waiting_for_socket()))
+            return next_report;
+        const auto sign = pacer.empty() && capture.poll(now)
+                              ? reports.keep_awake(now, pacer.quiet_since())
+                              : Clock::time_point::max();
+        const bool retry = blocked;
+        blocked = !reports.flush(*track, now);
+        if (blocked || retry)
+            capture.set_blocked(blocked || pacer.waiting_for_socket(), now);
+        if (blocked)
+            return next_report;
+        if (pacer.waiting_for_socket())
             pacer.writable(now);
-            blocked = false;
-        }
-        if (blocked || pacer.waiting_for_socket())
-            return next_report;
-        if (!reports.flush(*track, now)) {
-            blocked = true;
-            return next_report;
-        }
-        auto next = std::min(next_report, pacer.probe(now));
+        auto next = std::min({next_report, pacer.probe(now), sign});
         if (pacer.ready(now)) {
             auto packet = pacer.send(now, [&](uint32_t) -> rtc::Track & { return *track; });
             if (pacer.waiting_for_socket())
