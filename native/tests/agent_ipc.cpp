@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "agent_fixture.hpp"
+#include "win_pipe.hpp"
 #include "framing.hpp"
 #include <iostream>
 #include <future>
@@ -137,7 +138,11 @@ void concurrent_publishers() {
     require(frames == 20 && packets == 2000);
 }
 void reject() {
-    auto self = GetCurrentProcess();
+    // WaitForMultipleObjects requires a real process handle for the
+    // pending accept and media cancellation tests.
+    auto process = win::own(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                        GetCurrentProcessId()), "open current process");
+    auto self = process.get();
     {
         AgentListener listener;
         expect_error(ERROR_TIMEOUT, [&] { std::move(listener).accept(self, steady_clock::now() + 10ms); });
