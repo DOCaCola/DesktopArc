@@ -6,6 +6,8 @@
 #include "log.hpp"
 #include "enrollment.hpp"
 #include "rtc_loop.hpp"
+#include "direct_service.hpp"
+#include "host_link.hpp"
 #include "temp.hpp"
 #include "agent_fixture.hpp"
 #include "windows_policy.hpp"
@@ -205,7 +207,9 @@ struct Roots {
         CertCloseStore(store, 0);
     }
 };
-void serve(Tcp::socket socket, Server &server, const std::string &name, bool turn, bool accept) {
+using WebSocket = beast::websocket::stream<ssl::stream<Tcp::socket>, false>;
+void serve(Tcp::socket socket, Server &server, const std::string &name, bool turn, bool accept,
+           const std::function<void(WebSocket &, const Json &)> &exchange = {}) {
     check(header(socket) == "CONNECT " + name + (turn ? ":5349" : ":443"));
     write(socket, "HTTP/1.1 200 OK\r\n\r\n");
     ssl::stream<Tcp::socket> stream(std::move(socket), server.context);
@@ -237,7 +241,10 @@ void serve(Tcp::socket socket, Server &server, const std::string &name, bool tur
     Json welcome{{"type", "welcome"}, {"device_id", "fixture"},
                  {"account", {{"email", "fixture@example.test"}, {"display_name", "Fixture"}}},
                  {"relays", relays_for({}, "fixture", 100)}};
-    ws.write(net::buffer(welcome.dump()));
+    if (exchange)
+        exchange(ws, welcome);
+    else
+        ws.write(net::buffer(welcome.dump()));
 }
 bool relay(const std::string &name, const std::string &proxy) {
     arc::RelayEndpoint endpoint{name, 5349, "test", "fixture", rtc::IceServer::RelayType::TurnTls,
@@ -335,13 +342,17 @@ struct Registration {
     const std::filesystem::path file = temp.root / "host.toml";
     std::atomic_int changes{0};
     const std::wstring name = std::wstring(admin::pipe_name) + L"-test-" + std::to_wstring(GetCurrentProcessId());
+    arc::host::BrokerState status{""};
     admin::Account account;
     std::optional<admin::Server> pipe;
     explicit Registration(admin::Launch launch, bool system)
         : account(temp.root, identity, "Host fixture", launch, [this](const HostConfig &current) {
               check(current == HostConfig::load(temp.root));
               ++changes;
-          }) {
+              status.publish(current.broker_url.empty()
+                  ? arc::host::BrokerStatus{arc::host::BrokerStatus::Stopped, Clock::time_point::max(), "Not enrolled."}
+                  : arc::host::BrokerStatus{arc::host::BrokerStatus::Connecting});
+          }, [this] { return status.status(); }) {
         std::ofstream(file) << "proxy_url = '" << proxy.url << "'\n# unmanaged\nfuture_option = 0xff\n";
         if (system)
             pipe.emplace(account, name);
@@ -478,7 +489,17 @@ void registrations(Registration &r) {
     auto saved = arc::test::read(r.file);
     check(saved.find(initial) != saved.npos && saved.find("advertise = false # during approval") != saved.npos &&
           saved.find("fixture-device") == saved.npos && saved.find("fixture-token") == saved.npos);
+    using arc::host::BrokerStatus;
+    check(r.call("status").at("state") == "connecting");
+    r.status.publish({BrokerStatus::Waiting, Clock::now() + 30s});
+    auto waiting = r.call("status");
+    check(waiting.at("state") == "waiting" && waiting.at("retry_in") > 0 && waiting.at("retry_in") <= 30);
+    r.status.publish({BrokerStatus::Stopped, Clock::time_point::max(), "Unknown device."});
+    auto stopped = r.call("status");
+    check(stopped.at("state") == "stopped" && stopped.at("reason") == "Unknown device.");
+    r.status.publish({BrokerStatus::Connected});
     auto status = r.call("status");
+    check(status.at("state") == "connected");
     check(status.at("email") == "a@example.test" && status.at("device_id") == "fixture-id" &&
           !status.at("pending") && status.at("broker") == r.url);
     r.code["interval"] = 25;
@@ -512,6 +533,129 @@ void registrations(Registration &r) {
     }
 }
 
+void persistent(std::shared_ptr<arc::ipc::WorkerChannel> channel) {
+    using namespace arc::host;
+    struct Events final : ServiceEvents {
+        ServiceResponse dispatch(ConnectionId, pb::ControlMessage) override { return {}; }
+        void action(ConnectionId, Action) override {}
+        void input(ConnectionId, std::span<const arc::Input>) override {}
+        void release(ConnectionId) noexcept override {}
+    } events;
+    Listener proxy;
+    Server server;
+    const std::string name = "media.example.test";
+    auto key = arc::identity::Device::generate();
+    Access store({});
+    WorkerBridge bridge(key, store, events);
+    pb::Hello hello;
+    hello.set_device_name("Fixture");
+    DirectService service(bridge, key, "localhost", {net::ip::address_v4::loopback(), 0}, hello,
+                          [] { return Context{Clock::now(), 124}; }, {});
+    auto settings = [&] {
+        return std::make_shared<BrokerState>("https://" + name + "#sha256=" + server.pin(),
+                                              proxy.url, "fixture", false, ipc::BrokerOpen::DIRECT_ONLY);
+    };
+    auto state = settings();
+    auto expect = [&](BrokerStatus::Phase phase) {
+        auto until = Clock::now() + 2s;
+        while (state->status().phase != phase) {
+            check(Clock::now() < until);
+            std::this_thread::sleep_for(5ms);
+        }
+    };
+    service.set_broker(state, BrokerStart::Startup);
+    auto loop = std::async(std::launch::async, [&] { service.run(channel); });
+    try {
+        serve(proxy.accept(), server, name, false, true, [&](WebSocket &ws, const Json &welcome) {
+            auto receive = [&] {
+                beast::flat_buffer data;
+                ws.read(data);
+                return arc::wire::parse(arc::wire::Link::ToBroker, beast::buffers_to_string(data.data()));
+            };
+            ws.write(net::buffer(welcome.dump()));
+            auto resume = receive();
+            check(resume.at("type") == "resume" && resume.at("session_ids").empty());
+            auto presence = receive();
+            check(presence.at("type") == "presence" && presence.at("users").empty() &&
+                  presence.at("user_count") == 0);
+            expect(BrokerStatus::Connected);
+            Json request{{"type", "incoming"}, {"session_id", "sid"}, {"mode", "relay_only"},
+                         {"client", {{"key", "fixture"}, {"device_id", "client"}, {"name", "Local"},
+                                     {"account_name", "Local"}}}, {"relays", relays_for({}, "fixture", 100)}};
+            ws.write(net::buffer(request.dump()));
+            auto bye = receive();
+            check(bye.at("type") == "signal" && bye.at("session_id") == "sid" &&
+                  bye.at("signal").at("type") == "bye" && bye.at("signal").at("reason") == "error" &&
+                  bye.at("signal").at("message").get<std::string>().find("incompatible") != View::npos);
+        });
+        expect(BrokerStatus::Waiting);
+        auto retry = state->status().retry;
+        serve(proxy.accept(), server, name, false, true, [&](WebSocket &ws, const Json &) {
+            check(Clock::now() >= retry);
+            ws.write(net::buffer(Json{{"type", "unknown_device"}}.dump()));
+            expect(BrokerStatus::Stopped);
+            check(!state->status().reason.empty());
+        });
+        service.set_broker(state = settings());
+        auto stalled = proxy.accept();
+        check(header(stalled) == "CONNECT media.example.test:443");
+        service.stop();
+        check(loop.wait_for(2s) == std::future_status::ready);
+        boost::system::error_code error;
+        std::array<char, 1> byte;
+        stalled.read_some(net::buffer(byte), error);
+        check(error == net::error::eof || error == net::error::connection_reset);
+    } catch (...) {
+        service.stop();
+        loop.get();
+        throw;
+    }
+    loop.get();
+    std::cout << "Broker welcome, resume, presence, incompatible modes, retry, unknown device and stop passed\n";
+}
+
+// Read the masked WebSocket ping frames directly from TLS. Beast would
+// automatically send pong replies and keep the link alive.
+void silence() {
+    Listener proxy;
+    Server server;
+    const std::string name = "media.example.test";
+    auto address = Address::parse("https://" + name + "#sha256=" + server.pin());
+    auto client = std::async(std::launch::async, [&] {
+        Profile profile{arc::identity::Device::generate(), arc::wire::DeviceRole::Host, "Fixture", "windows"};
+        HostDial dial(address, proxy.url, {});
+        auto link = dial.open([&](auto &target, View nonce) { return profile.authenticate(target, nonce); });
+        try {
+            link->dispatch([] { return std::optional<std::string>{}; }, [] {}, [](Json) {});
+            check(false);
+        } catch (const boost::system::system_error &failure) {
+            check(failure.code() == beast::error::timeout);
+        }
+    });
+    serve(proxy.accept(), server, name, false, true, [&](WebSocket &ws, const Json &welcome) {
+        auto &tls = ws.next_layer();
+        const DWORD timeout = 33000;
+        check(!setsockopt(tls.next_layer().native_handle(), SOL_SOCKET, SO_RCVTIMEO,
+                          reinterpret_cast<const char *>(&timeout), sizeof timeout));
+        auto start = Clock::now();
+        ws.write(net::buffer(welcome.dump()));
+        for (auto due : {25s, 50s}) {
+            std::array<unsigned char, 6> ping;
+            net::read(tls, net::buffer(ping));
+            auto elapsed = Clock::now() - start;
+            check(ping[0] == 0x89 && ping[1] == 0x80 && elapsed >= due - 100ms && elapsed < due + 4s);
+            std::cout << "Ping at " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+                      << " ms" << std::endl;
+        }
+        check(client.wait_for(15s) == std::future_status::ready);
+        client.get();
+        auto elapsed = Clock::now() - start;
+        check(elapsed >= 59900ms && elapsed < 65s);
+        std::cout << "Silence timeout at " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+                  << " ms" << std::endl;
+    });
+}
+
 void run(std::ostream &out) {
     selection();
     out << "WinHTTP local PAC, explicit and machine precedence passed\n";
@@ -527,8 +671,15 @@ HCERTCHAINENGINE server_chain_engine() { return engine; }
 } // namespace arc::tls
 
 int main(int argc, char **argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--silence") {
+        silence();
+        return 0;
+    }
     if (argc == 1) {
         run(std::cout);
+        arc::test::LoopTransport loop({}, arc::direct::host_link);
+        persistent(loop.service);
+        loop.join();
         Registration local(local_worker, false);
         arc::test::Temp logs;
         {
@@ -550,6 +701,11 @@ int main(int argc, char **argv) try {
         auto size = GetModuleFileNameW(nullptr, path, DWORD(std::size(path)));
         check(size && size < std::size(path));
         auto executable = std::filesystem::path(path).parent_path() / "arc-network.exe";
+        {
+            auto process = arc::host::network(executable);
+            process->send(arc::frame(desktoparc::worker::v1::NetworkSettings{}), Clock::now() + 5s);
+            persistent(process);
+        }
         Registration registration([&] { return arc::host::network(executable); }, true);
         registrations(registration);
         std::cout << "SYSTEM admin pipe, token and device enrollment via DesktopArcNetwork passed" << std::endl;

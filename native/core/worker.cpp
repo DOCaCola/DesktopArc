@@ -33,10 +33,11 @@ Worker::Connection::Connection(identity::PublicKey client, Access &access, const
 struct Worker::BrokerAttempt {
     ConnectionId id;
     broker::Address address;
-    std::string host_name;
     bool answered = false;
+    std::optional<Time> connected;
 };
-void Worker::set_broker(std::string_view configured_url, std::string host_name, std::string proxy_url) {
+void Worker::set_broker(std::shared_ptr<BrokerState> state, std::string host_name) {
+    stop_broker();
     // A settings change withdraws all sessions admitted under that account,
     // including sessions whose signaling link has since disconnected.
     access.forget_broker_grants();
@@ -52,16 +53,46 @@ void Worker::set_broker(std::string_view configured_url, std::string host_name, 
     }
     if (retired)
         participants();
-    if (broker_attempt) {
+    start_broker(std::move(state), std::move(host_name));
+}
+void Worker::stop_broker() {
+    broker_retry = Time::max();
+    if (broker_attempt)
         notice(broker_attempt->id).mutable_closed();
-        broker_attempt.reset();
-    }
-    if (configured_url.empty())
+    broker_attempt.reset();
+    broker_state.reset();
+}
+void Worker::start_broker(std::shared_ptr<BrokerState> state, std::string host_name) {
+    broker_state = std::move(state);
+    broker_host = std::move(host_name);
+    broker_delay = std::chrono::seconds(1);
+    // A worker restart retries a lost dial, but must not reactivate an
+    // unknown device. Only a new configuration replaces that stopped state.
+    if (broker_state->status().phase != BrokerStatus::Stopped)
+        dial_broker();
+}
+void Worker::broker_lost(Time now) {
+    using namespace std::chrono_literals;
+    if (broker_attempt->connected && now - *broker_attempt->connected >= 60s)
+        broker_delay = 1s;
+    broker_attempt.reset();
+    broker_retry = now + broker_delay;
+    broker_state->publish({BrokerStatus::Waiting, broker_retry});
+    broker_delay = std::min(broker_delay * 2, 60s);
+}
+void Worker::dial_broker() {
+    broker_retry = Time::max();
+    // Reject oversized settings before building a service IPC frame. A
+    // malformed endpoint must not take the direct worker down with it.
+    if (broker_state->url.size() > 65536 || broker_state->proxy.size() > 65536) {
+        broker_state->publish({BrokerStatus::Stopped, Time::max(), "Broker or proxy address is too long."});
         return;
+    }
     broker::Address address;
     try {
-        address = broker::Address::parse(configured_url);
+        address = broker::Address::parse(broker_state->url);
     } catch (const std::invalid_argument &) {
+        broker_state->publish({BrokerStatus::Stopped, Time::max(), "Invalid broker address."});
         log::write(log::Level::Warning, "invalid broker address");
         return;
     }
@@ -69,10 +100,28 @@ void Worker::set_broker(std::string_view configured_url, std::string host_name, 
     if (address.pin)
         url += "#sha256=" + address.pin->hex();
     auto id = allocate();
-    broker_attempt = std::make_unique<BrokerAttempt>(BrokerAttempt{id, std::move(address), std::move(host_name)});
+    broker_state->publish({BrokerStatus::Connecting});
+    broker_attempt = std::make_unique<BrokerAttempt>(BrokerAttempt{id, std::move(address)});
     auto open = notice(id).mutable_broker_open();
     open->set_url(std::move(url));
-    open->set_proxy_url(std::move(proxy_url));
+    open->set_proxy_url(broker_state->proxy);
+    open->set_mode(broker_state->mode);
+}
+ipc::BrokerPresence Worker::broker_presence() const {
+    ipc::BrokerPresence presence;
+    for (auto &[id, connection] : connections) {
+        auto &session = connection.session;
+        if (session.stage() != Stage::Active)
+            continue;
+        presence.set_count(presence.count() + 1);
+        if (broker_state->names)
+            presence.add_users(session.participant(uint32_t(id)).name());
+    }
+    return presence;
+}
+void Worker::publish_presence() {
+    if (broker_attempt && broker_attempt->connected)
+        *notice(broker_attempt->id).mutable_broker_presence() = broker_presence();
 }
 Worker::Worker(uint64_t id, const identity::Device &key, Access &store, ServiceEvents &owner)
     : signer(key), access(store), events(owner), generation(id) {
@@ -94,9 +143,10 @@ bool Worker::enable_gamepads(const pb::Hello &policy) {
     return bool(gamepads);
 }
 ConnectionId Worker::open(identity::PublicKey peer, const pb::Hello &policy,
-                          std::optional<std::string> address, std::optional<ConnectionId> broker_link) {
+                          std::optional<std::string> address, std::optional<BrokerSession> broker_link) {
     if (broker_link)
-        require(broker_attempt && broker_attempt->answered && broker_attempt->id == *broker_link);
+        require(broker_attempt && broker_attempt->connected && broker_attempt->id == broker_link->link &&
+                !broker_link->id.empty() && broker_link->id.size() <= 256);
     auto id = allocate();
     auto greeting = policy;
     greeting.set_gamepad_input(enable_gamepads(policy));
@@ -105,6 +155,8 @@ ConnectionId Worker::open(identity::PublicKey peer, const pb::Hello &policy,
     connections.try_emplace(id, std::move(peer), access, greeting, signer.public_key().fingerprint(),
                             std::move(address), events.wake_addresses ? events.wake_addresses() : std::vector<std::string>{},
                             broker_link.has_value());
+    if (broker_link)
+        connections.at(id).broker_session_id = std::move(broker_link->id);
     return id;
 }
 ConnectionId Worker::allocate() {
@@ -118,6 +170,7 @@ ConnectionId Worker::attach(std::shared_ptr<DirectEndpoint> endpoint, pb::Hello 
     return id;
 }
 void Worker::shutdown_clients() {
+    stop_broker();
     close_prompt();
     for (auto it = connections.begin(); it != connections.end();) {
         auto &[id, connection] = *it++;
@@ -132,7 +185,7 @@ bool Worker::departing() const {
 }
 void Worker::disconnect(ConnectionId id, Time now, bool lost, std::string_view refused) {
     if (broker_attempt && broker_attempt->id == id) {
-        broker_attempt.reset();
+        broker_lost(now);
         return;
     }
     auto entry = connections.find(id);
@@ -735,13 +788,36 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
     require(id && id <= last_connection);
     if (broker_attempt && broker_attempt->id == id) {
         auto &attempt = *broker_attempt;
+        if (request.has_broker_event()) {
+            auto &event = request.broker_event();
+            if ((!attempt.answered && event.kind() == ipc::BrokerEvent::INVALID_PROXY) ||
+                (attempt.answered && event.kind() == ipc::BrokerEvent::UNKNOWN_DEVICE)) {
+                broker_state->publish({BrokerStatus::Stopped, Time::max(), attempt.answered
+                    ? "The broker no longer knows this device. Enroll again." : "Invalid proxy address."});
+                broker_attempt.reset();
+                reply.mutable_closed();
+                return reply;
+            }
+            if (attempt.answered && !attempt.connected && event.kind() == ipc::BrokerEvent::WELCOME &&
+                !event.device_id().empty() && event.device_id().size() <= 4096 &&
+                (broker_state->device_id.empty() || event.device_id() == broker_state->device_id)) {
+                attempt.connected = context.now;
+                broker_state->publish({BrokerStatus::Connected});
+                auto snapshot = reply.mutable_broker_snapshot();
+                for (auto &[key, connection] : connections)
+                    if (connection.session.brokered())
+                        snapshot->add_session_ids(connection.broker_session_id);
+                *snapshot->mutable_presence() = broker_presence();
+                return reply;
+            }
+        }
         auto &challenge = request.broker_challenge();
         if (!attempt.answered && challenge.role() == ipc::BrokerChallenge::HOST &&
             challenge.protocol_major() == protocol_major && challenge.origin() == attempt.address.origin) {
             // Profile validates canonical base64 and the 32-byte nonce before signing.
             // A rejected challenge or unavailable signer ends only this dial.
             try {
-                broker::Profile profile{signer, wire::DeviceRole::Host, attempt.host_name, "windows"};
+                broker::Profile profile{signer, wire::DeviceRole::Host, broker_host, "windows"};
                 auto auth = profile.authenticate(attempt.address, challenge.nonce());
                 reply.set_broker_authentication(auth.dump());
                 attempt.answered = true;
@@ -750,7 +826,7 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
                 log::write(log::Level::Warning, "broker authentication failed: " + arc::diagnostic(error));
             }
         }
-        broker_attempt.reset();
+        broker_lost(context.now);
         reply.mutable_closed();
         return reply;
     }

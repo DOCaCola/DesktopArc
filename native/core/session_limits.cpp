@@ -32,7 +32,7 @@ Time Worker::deadline() const {
     auto due = prompt ? prompt->deadline : Time::max();
     for (auto &entry : connections)
         due = std::min(due, entry.second.deadline());
-    return std::min(due, events.display_deadline());
+    return std::min({due, events.display_deadline(), broker_retry});
 }
 
 void Worker::activity(ConnectionId id, Time now) {
@@ -45,6 +45,8 @@ void Worker::activity(ConnectionId id, Time now) {
 }
 
 void Worker::expire(Context context) {
+    if (broker_retry != Time::max() && broker_retry <= context.now)
+        dial_broker();
     events.expire_displays(context.now);
     if (prompt && prompt->deadline <= context.now)
         answer(prompt->id, Deny::Timeout, context);

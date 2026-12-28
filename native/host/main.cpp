@@ -226,10 +226,17 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
 #ifndef ARC_PREVIEW
 std::string computer_name();
 #endif
+std::shared_ptr<BrokerState> broker_settings(const HostConfig &config) {
+    auto mode = config.connection_mode == ConnectionMode::RelayOnly ? ipc::BrokerOpen::RELAY_ONLY
+              : config.connection_mode == ConnectionMode::DirectOnly ? ipc::BrokerOpen::DIRECT_ONLY
+                                                                      : ipc::BrokerOpen::AUTOMATIC;
+    return std::make_shared<BrokerState>(config.broker_url, config.proxy_url, config.broker_device_id,
+                                         config.presence_names, mode);
+}
 void run_transport(const fs::path &root, const fs::path &logs, const identity::Device &device,
                    Access &store, DirectService::Endpoint endpoint, const pb::Hello &hello,
                    WorkerSettings settings, const HostConfig &config, Audit *audit, bool &started_once,
-                   decltype(&network) launch) {
+                   decltype(&network) launch, std::shared_ptr<BrokerState> &broker) {
     const bool preview = !audit;
     // A side-by-side preview must never claim the installed host's driver,
     // including the orphan recovery path.
@@ -266,10 +273,12 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
 #ifndef ARC_PREVIEW
     auto data = logs.parent_path();
     auto configure = [&](const HostConfig &current) {
-        service.set_broker(current.broker_url, current.proxy_url);
+        broker = broker_settings(current);
+        service.set_broker(broker);
     };
+    service.set_broker(broker, BrokerStart::Startup);
     admin::Account account(data, device, hello.device_name(), [&] { return launch(root / "arc-network.exe"); },
-                           configure);
+                           configure, [&] { return broker->status(); });
     std::optional<admin::Server> admin_pipe;
     try {
         admin_pipe.emplace(account);
@@ -330,6 +339,7 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
 void supervise(const fs::path &root, const fs::path &logs, const identity::Device &device, Access &store,
                DirectService::Endpoint endpoint, const pb::Hello &hello, WorkerSettings settings,
                const HostConfig &config, Audit *audit, decltype(&network) launch = network) {
+    auto broker = broker_settings(config);
     bool started_once = false;
     RestartDelay retry;
     std::mutex mutex;
@@ -337,7 +347,7 @@ void supervise(const fs::path &root, const fs::path &logs, const identity::Devic
     while (!stopping.stop_requested()) {
         auto started = Clock::now();
         try {
-            run_transport(root, logs, device, store, endpoint, hello, settings, config, audit, started_once, launch);
+            run_transport(root, logs, device, store, endpoint, hello, settings, config, audit, started_once, launch, broker);
         } catch (const std::exception &error) {
             if (!started_once)
                 throw;

@@ -2,6 +2,7 @@
 #pragma once
 #include "worker_channel.hpp"
 #include "protocol.hpp"
+#include "worker.pb.h"
 #include "session.hpp"
 #include "ring.hpp"
 #include <functional>
@@ -78,7 +79,15 @@ class TransportSocket {
 class Transport {
   public:
     using Session = std::function<void(TransportSocket &)>;
-    using Broker = std::function<void(const broker::Address &, std::string, const broker::Authenticate &,
+    struct BrokerChannel {
+        using Event = desktoparc::worker::v1::BrokerEvent;
+        using Snapshot = desktoparc::worker::v1::BrokerSnapshot;
+        using Presence = desktoparc::worker::v1::BrokerPresence;
+        broker::Authenticate authenticate;
+        std::function<Snapshot(Event::Kind, std::string)> report;
+        std::function<void(std::function<void(Presence)>)> subscribe;
+    };
+    using Broker = std::function<void(const desktoparc::worker::v1::BrokerOpen &, const BrokerChannel &,
                                       std::stop_token)>;
     using Failure = std::function<void(std::exception_ptr)>;
     // Own the worker pipe reader on the calling thread. Each connection

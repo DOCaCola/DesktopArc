@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "config.hpp"
+#include "broker_state.hpp"
 #include "protocol.hpp"
 #include "worker_channel.hpp"
 #include <mutex>
@@ -19,11 +20,13 @@ class Account {
     broker::Profile profile;
     Launch launch;
     Changed changed;
+    std::function<BrokerStatus()> status;
     std::mutex mutex;
     std::optional<std::stop_source> approval;
 
   public:
-    Account(std::filesystem::path, const identity::Device &, std::string name, Launch, Changed);
+    Account(std::filesystem::path, const identity::Device &, std::string name, Launch, Changed,
+            std::function<BrokerStatus()>);
     Json handle(const Json &, std::stop_token, const Reply &);
 };
 

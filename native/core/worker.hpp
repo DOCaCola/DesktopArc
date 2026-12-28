@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "signin.hpp"
+#include "broker_state.hpp"
 #include "session_audit.hpp"
 #include "gamepad_host.hpp"
 #include "worker.pb.h"
@@ -115,6 +116,10 @@ struct DirectEndpoint {
     virtual uint64_t ending() = 0;
     virtual void cancel() noexcept = 0;
 };
+struct BrokerSession {
+    ConnectionId link;
+    std::string id;
+};
 class Worker {
     struct Direct {
         std::shared_ptr<DirectEndpoint> endpoint;
@@ -133,6 +138,7 @@ class Worker {
     struct Connection {
         identity::PublicKey peer;
         Session session;
+        std::string broker_session_id;
         HostGamepads pads;
         std::optional<MicrophoneCable> microphone;
         void release_input();
@@ -167,6 +173,15 @@ class Worker {
     };
     struct BrokerAttempt;
     std::unique_ptr<BrokerAttempt> broker_attempt;
+    std::shared_ptr<BrokerState> broker_state;
+    std::string broker_host;
+    Time broker_retry = Time::max();
+    std::chrono::seconds broker_delay{1};
+    void dial_broker();
+    void broker_lost(Time);
+    ipc::BrokerPresence broker_presence() const;
+    void publish_presence();
+    void stop_broker();
     const identity::Device &signer;
     Access &access;
     ServiceEvents &events;
@@ -235,8 +250,9 @@ class Worker {
     Worker(const Worker &) = delete;
     Worker &operator=(const Worker &) = delete;
     ConnectionId open(identity::PublicKey peer, const pb::Hello &policy, std::optional<std::string> address,
-                      std::optional<ConnectionId> broker_link = {});
-    void set_broker(std::string_view configured_url, std::string host_name, std::string proxy_url = {});
+                      std::optional<BrokerSession> broker_link = {});
+    void start_broker(std::shared_ptr<BrokerState>, std::string host_name);
+    void set_broker(std::shared_ptr<BrokerState>, std::string host_name);
     ConnectionId attach(std::shared_ptr<DirectEndpoint>, pb::Hello, std::string address);
     void disconnect(ConnectionId, Time, bool lost = true, std::string_view refused = {});
     void shutdown_clients();

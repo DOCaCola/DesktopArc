@@ -3,6 +3,7 @@
 #include "protocol.hpp"
 #include "worker_channel.hpp"
 #include "test_signer.hpp"
+#include <algorithm>
 #include <iostream>
 #include <source_location>
 #include <utility>
@@ -1502,6 +1503,9 @@ void stream_changes() {
     for (auto id : {s.lead, s.follower})
         check(s.picture(worker, id) == 2 && !s.picture(worker, id));
 }
+auto settings(std::string url) {
+    return std::make_shared<BrokerState>(std::move(url));
+}
 void broker_attempts() {
     Service s;
     Worker worker(7, s.key, s.access, s);
@@ -1509,7 +1513,7 @@ void broker_attempts() {
     const std::string origin = "https://broker.test:8443";
     const std::string pin = "#sha256=" + std::string(64, 'a');
     auto start = [&] {
-        worker.set_broker("https://Broker.test:8443/" + pin, "Fixture");
+        worker.set_broker(settings("https://Broker.test:8443/" + pin), "Fixture");
         auto events = worker.take_notices();
         check(events.size() == 1 && events[0].broker_open().url() == origin + pin);
         auto &header = events[0].header();
@@ -1525,8 +1529,8 @@ void broker_attempts() {
         proof->set_nonce(arc::broker::challenge());
         return request;
     };
-    worker.set_broker("http://broker.test", "Fixture");
-    worker.set_broker("https://[bad-address]", "Fixture");
+    worker.set_broker(settings("http://broker.test"), "Fixture");
+    worker.set_broker(settings("https://[bad-address]"), "Fixture");
     check(worker.take_notices().empty());
     for (int fault = 0; fault < 6; ++fault) {
         auto command = challenge(start());
@@ -1554,7 +1558,7 @@ void broker_attempts() {
         check(s.send(worker, command).has_closed() && worker.running() && s.signer->calls == calls);
     }
     auto old = start();
-    worker.set_broker(origin, "Replacement");
+    worker.set_broker(settings(origin), "Replacement");
     auto events = worker.take_notices();
     check(events.size() == 2 && events[0].has_closed() && events[0].header().connection() == old);
     auto id = events[1].header().connection();
@@ -1572,7 +1576,7 @@ void broker_attempts() {
     check(s.send(worker, challenge(id)).has_closed() && s.signer->calls == calls + 1);
 
     id = start();
-    worker.set_broker({}, {});
+    worker.set_broker(settings({}), {});
     events = worker.take_notices();
     check(events.size() == 1 && events[0].has_closed() && events[0].header().connection() == id);
     check(s.send(worker, challenge(id)).has_closed() && s.signer->calls == calls + 1);
@@ -1589,9 +1593,12 @@ void broker_reconfiguration() {
     auto &s = f.service;
     auto &worker = f.worker;
     const std::string url = "https://broker.test";
-    worker.set_broker(url, "Fixture");
+    worker.set_broker(settings(url), "Fixture");
     auto link = worker.take_notices().at(0).header().connection();
-    auto open = [&] { return worker.open(s.client.public_key(), s.policy, {}, link); };
+    unsigned sequence = 0;
+    auto open = [&] {
+        return worker.open(s.client.public_key(), s.policy, {}, BrokerSession{link, std::to_string(++sequence)});
+    };
     refused(open);
     auto request = s.next(link);
     auto challenge = request.mutable_broker_challenge();
@@ -1600,9 +1607,13 @@ void broker_reconfiguration() {
     challenge->set_origin(url);
     challenge->set_nonce(arc::broker::challenge());
     check(s.send(worker, request).has_broker_authentication());
+    auto welcome = s.next(link);
+    welcome.mutable_broker_event()->set_kind(ipc::BrokerEvent::WELCOME);
+    welcome.mutable_broker_event()->set_device_id("fixture");
+    check(s.send(worker, welcome).has_broker_snapshot());
     auto lost = [&](bool via_broker) {
         auto key = Device::generate();
-        auto id = worker.open(key.public_key(), s.policy, {}, via_broker ? std::optional(link) : std::nullopt);
+        auto id = worker.open(key.public_key(), s.policy, {}, via_broker ? std::optional(BrokerSession{link, "lost"}) : std::nullopt);
         s.verify(worker, id, key);
         pb::ControlMessage hello, resume;
         hello.mutable_hello()->set_protocol_major(arc::protocol_major);
@@ -1631,7 +1642,7 @@ void broker_reconfiguration() {
     worker.disconnect(link, arc::Clock::now());
     check(s.released.empty() && worker.take_notices().empty());
     refused(open);
-    worker.set_broker(url, "New enrollment");
+    worker.set_broker(settings(url), "New enrollment");
     auto events = worker.take_notices();
     std::set<ConnectionId> closed;
     for (auto &event : events)
@@ -1645,6 +1656,108 @@ void broker_reconfiguration() {
     check(f.login(direct, "owner").at(0).sign_in_result().success());
     check(lost_broker().failure() == pb::SIGN_IN_FAILURE_RESUME_EXPIRED);
     check(lost_direct().success());
+}
+void broker_lifecycle() {
+    using namespace std::chrono_literals;
+    Service s;
+    auto &now = s.context.now;
+    const std::string url = "https://broker.test";
+    auto state = std::make_shared<BrokerState>(url, "", "fixture", false);
+    Worker worker(7, s.key, s.access, s);
+    auto opening = [&](Worker &w) {
+        auto events = w.take_notices();
+        check(events.size() == 1 && events[0].has_broker_open());
+        return events[0].header().connection();
+    };
+    worker.start_broker(state, "Fixture");
+    auto link = opening(worker);
+    auto event = [&](ipc::BrokerEvent::Kind kind) {
+        auto request = s.next(link);
+        request.mutable_broker_event()->set_kind(kind);
+        request.mutable_broker_event()->set_device_id("fixture");
+        return s.send(worker, request);
+    };
+    auto authenticate = [&] {
+        auto request = s.next(link);
+        auto challenge = request.mutable_broker_challenge();
+        challenge->set_role(ipc::BrokerChallenge::HOST);
+        challenge->set_protocol_major(arc::protocol_major);
+        challenge->set_origin(url);
+        challenge->set_nonce(arc::broker::challenge());
+        check(s.send(worker, request).has_broker_authentication());
+    };
+    auto lose = [&](auto delay) {
+        auto close = s.next(link);
+        close.mutable_close();
+        check(s.send(worker, close).has_closed());
+        check(state->status().phase == BrokerStatus::Waiting && state->status().retry == now + delay &&
+              worker.deadline() == now + delay);
+        now += delay - 1ms;
+        worker.expire(s.context);
+        check(worker.take_notices().empty());
+        now += 1ms;
+        worker.expire(s.context);
+        auto next = opening(worker);
+        check(next > link && state->status().phase == BrokerStatus::Connecting);
+        link = next;
+    };
+    for (auto delay : {1s, 2s, 4s, 8s, 16s, 32s, 60s, 60s})
+        lose(delay);
+    authenticate();
+    check(event(ipc::BrokerEvent::WELCOME).broker_snapshot().presence().count() == 0);
+    auto session = worker.open(s.client.public_key(), s.policy, {}, BrokerSession{link, "resume-id"});
+    s.verify(worker, session);
+    s.login(worker, session, "owner");
+    worker.select_displays(session, std::array<uint8_t, 1>{1});
+    auto updates = worker.take_notices();
+    check(std::ranges::any_of(updates, [](auto &message) {
+        return message.has_broker_presence() && message.broker_presence().count() == 1 &&
+               !message.broker_presence().users_size();
+    }));
+    now += 60s;
+    lose(1s);
+    check(s.released.empty() && s.click(worker, session, 1));
+    authenticate();
+    auto snapshot = event(ipc::BrokerEvent::WELCOME).broker_snapshot();
+    check(snapshot.session_ids_size() == 1 && snapshot.session_ids(0) == "resume-id" &&
+          !snapshot.presence().users_size() && snapshot.presence().count() == 1 &&
+          state->status().phase == BrokerStatus::Connected);
+    lose(2s);
+    authenticate();
+    check(event(ipc::BrokerEvent::UNKNOWN_DEVICE).has_closed());
+    check(worker.deadline() == Time::max() && state->status().phase == BrokerStatus::Stopped &&
+          !state->status().reason.empty());
+    worker.stop();
+    Worker restarted(8, s.key, s.access, s);
+    restarted.start_broker(state, "Fixture");
+    check(restarted.take_notices().empty());
+    state = settings(url);
+    restarted.set_broker(state, "Fixture");
+    auto id = opening(restarted);
+    restarted.disconnect(id, now);
+    check(restarted.deadline() == now + 1s);
+    restarted.set_broker(settings("invalid"), "Fixture");
+    now += 61s;
+    restarted.expire(s.context);
+    check(restarted.deadline() == Time::max() && restarted.take_notices().empty());
+    auto oversized = std::make_shared<BrokerState>(url, std::string(65537, 'x'));
+    restarted.set_broker(oversized, "Fixture");
+    check(oversized->status().phase == BrokerStatus::Stopped && restarted.take_notices().empty());
+    restarted.set_broker(state = settings(url), "Fixture");
+    opening(restarted);
+    restarted.stop();
+    Worker fresh(9, s.key, s.access, s);
+    fresh.start_broker(state, "Fixture");
+    fresh.disconnect(opening(fresh), now);
+    fresh.shutdown_clients();
+    now += 2s;
+    fresh.expire(s.context);
+    check(fresh.take_notices().empty() && fresh.deadline() == Time::max());
+    fresh.set_broker(settings(url), "Fixture");
+    auto active = opening(fresh);
+    fresh.shutdown_clients();
+    auto stopped = fresh.take_notices();
+    check(stopped.size() == 1 && stopped[0].has_closed() && stopped[0].header().connection() == active);
 }
 void faults() {
     for (int test = 0; test < 10; ++test) {
@@ -1723,6 +1836,7 @@ int main() try {
     stream_changes();
     broker_attempts();
     broker_reconfiguration();
+    broker_lifecycle();
     faults();
     signer_loss();
     std::cout << "Service proof, input ownership, credits and worker restart passed\n";

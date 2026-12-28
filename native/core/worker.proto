@@ -163,6 +163,33 @@ message MappingNotice {
 message BrokerOpen {
   string url = 1;
   string proxy_url = 2;
+  enum Mode {
+    AUTOMATIC = 0;
+    DIRECT_ONLY = 1;
+    RELAY_ONLY = 2;
+  }
+  Mode mode = 3;
+}
+
+message BrokerEvent {
+  enum Kind {
+    UNSPECIFIED = 0;
+    WELCOME = 1;
+    UNKNOWN_DEVICE = 2;
+    INVALID_PROXY = 3;
+  }
+  Kind kind = 1;
+  string device_id = 2;
+}
+
+message BrokerPresence {
+  uint32 count = 1;
+  repeated string users = 2;
+}
+
+message BrokerSnapshot {
+  repeated string session_ids = 1;
+  BrokerPresence presence = 2;
 }
 message BrokerChallenge {
   enum Role {
@@ -204,6 +231,7 @@ message Request {
     uint64 files_consumed = 34;
     MappingNotice mapping_notice = 35;
     BrokerChallenge broker_challenge = 36;
+    BrokerEvent broker_event = 39;
   }
 }
 
@@ -248,6 +276,8 @@ message Reply {
     FilePacket files = 33;
     BrokerOpen broker_open = 37;
     bytes broker_authentication = 38;
+    BrokerSnapshot broker_snapshot = 40;
+    BrokerPresence broker_presence = 41;
   }
 }
 

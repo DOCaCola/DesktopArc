@@ -178,6 +178,14 @@ int command(int argc, char **argv) {
             std::cout << "This host is enrolled with " << result.at("broker").get<std::string>()
                       << " as " << result.at("email").get<std::string>() << ", device ID "
                       << result.at("device_id").get<std::string>() << "." << std::endl;
+        if (result.at("state") == "waiting")
+            std::cout << "Waiting to reconnect in " << result.at("retry_in") << " seconds." << std::endl;
+        else if (result.at("state") == "connected")
+            std::cout << "Connected to the broker." << std::endl;
+        else if (result.at("state") == "connecting")
+            std::cout << "Connecting to the broker." << std::endl;
+        else if (result.at("broker") != "")
+            std::cout << "The broker link stopped. " << result.at("reason").get<std::string>() << std::endl;
         if (result.at("pending").get<bool>())
             std::cout << "Enrollment is in progress." << std::endl;
     }

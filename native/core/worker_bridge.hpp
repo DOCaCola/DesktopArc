@@ -43,8 +43,7 @@ class WorkerBridge {
     bool running() const { return bool(dispatcher); }
     WorkerConnection open(identity::PublicKey, const pb::Hello &, std::optional<std::string> address,
                           Time deadline);
-    void set_broker(std::string_view configured_url, std::string host_name, std::string proxy_url,
-                    Time deadline);
+    void set_broker(std::shared_ptr<BrokerState>, std::string host_name, BrokerStart, Time deadline);
     WorkerConnection attach(std::shared_ptr<DirectEndpoint>, pb::Hello, std::string address, Time deadline);
     void complete(WorkerConnection, ipc::Reply, Time deadline);
     void disconnected(WorkerConnection, Time deadline);

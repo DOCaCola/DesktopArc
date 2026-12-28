@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "diagnostic.hpp"
 #include "enrollment.hpp"
+#include "host_link.hpp"
 #include "network_session.hpp"
 #include "channels.hpp"
 #include "worker_process.hpp"
@@ -26,7 +27,7 @@ int main(int argc, char **argv) try {
         } catch (const std::exception &error) {
             std::cerr << arc::diagnostic(error) << std::endl;
         }
-    });
+    }, arc::direct::host_link);
     return 0;
 } catch (const std::system_error &error) {
     std::cerr << arc::diagnostic(error) << std::endl;

@@ -339,21 +339,29 @@ void run(uint16_t gateway_port, bool test_broker) {
     }
     auto host = Device::generate();
     std::promise<void> blocked, cancelled;
+    std::atomic_bool saw_name{false};
     auto ready_to_stream = blocked.get_future();
     auto stopped = cancelled.get_future();
-    auto dial = [&, public_key = host.public_key()](const arc::broker::Address &address, std::string proxy,
-                                                   const arc::broker::Authenticate &authenticate,
+    auto dial = [&, public_key = host.public_key()](const desktoparc::worker::v1::BrokerOpen &target,
+                                                   const arc::direct::Transport::BrokerChannel &link,
                                                    std::stop_token stop) {
+        auto address = arc::broker::Address::parse(target.url());
         // A synthetic broker challenge over the real framed worker channel.
         // Stall the broker thread until the service withdraws the connection.
-        require(proxy == "http://proxy.test:8080");
+        require(target.proxy_url() == "http://proxy.test:8080");
         require(address.origin == "https://broker.test" && address.pin &&
                 address.pin->hex() == std::string(64, 'b'));
         auto nonce = arc::broker::challenge();
-        auto response = authenticate(address, nonce);
+        auto response = link.authenticate(address, nonce);
         auto proof = arc::identity::Proof::broker(address.origin, arc::broker::decode_nonce(nonce));
         require(response.at("name") == "Loopback host" &&
                 public_key.verify(proof, response.at("signature").get<std::string>()));
+        link.subscribe([&](auto presence) {
+            if (presence.count() == 1 && presence.users_size() == 1 && presence.users(0) == "Test")
+                saw_name = true;
+        });
+        auto snapshot = link.report(desktoparc::worker::v1::BrokerEvent::WELCOME, "fixture");
+        require(snapshot.presence().count() == 0);
         std::mutex mutex;
         std::condition_variable_any wake;
         std::unique_lock lock(mutex);
@@ -397,13 +405,14 @@ void run(uint16_t gateway_port, bool test_broker) {
     auto loop = std::async(std::launch::async, [&] { service.run(worker.service); });
     try {
         if (test_broker) {
-            service.set_broker("https://Broker.test:443/#sha256=" + std::string(64, 'b'), "http://proxy.test:8080");
+            service.set_broker(std::make_shared<arc::host::BrokerState>(
+                "https://Broker.test:443/#sha256=" + std::string(64, 'b'), "http://proxy.test:8080"));
             require(ready_to_stream.wait_for(5s) == std::future_status::ready);
         }
         exercise(config, events, *console, *helper, temp.root);
         if (test_broker) {
-            require(stopped.wait_for(0s) == std::future_status::timeout);
-            service.set_broker({});
+            require(saw_name && stopped.wait_for(0s) == std::future_status::timeout);
+            service.set_broker(std::make_shared<arc::host::BrokerState>(""));
             require(stopped.wait_for(5s) == std::future_status::ready);
         }
     } catch (...) {

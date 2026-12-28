@@ -33,6 +33,7 @@ bool Worker::may_join(ConnectionId id, Context &context) const {
 }
 
 void Worker::participants(ConnectionId recipient, ipc::Controls *response) {
+    publish_presence();
     pb::ControlMessage message;
     auto list = message.mutable_participants();
     for (auto &[id, connection] : connections)

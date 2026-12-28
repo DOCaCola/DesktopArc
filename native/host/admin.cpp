@@ -120,9 +120,9 @@ Enrollment enroll(const Launch &launch, const broker::Profile &profile, const st
 } // namespace
 
 Account::Account(std::filesystem::path data, const identity::Device &identity, std::string name,
-                 Launch network, Changed update)
+                 Launch network, Changed update, std::function<BrokerStatus()> snapshot)
     : directory(std::move(data)), profile{identity, wire::DeviceRole::Host, std::move(name), "windows"},
-      launch(std::move(network)), changed(std::move(update)) {}
+      launch(std::move(network)), changed(std::move(update)), status(std::move(snapshot)) {}
 
 Json Account::handle(const Json &request, std::stop_token stop, const Reply &show) try {
     auto type = request.at("type").get<std::string>();
@@ -130,8 +130,23 @@ Json Account::handle(const Json &request, std::stop_token stop, const Reply &sho
     active(stop);
     if (type == "status") {
         auto settings = HostConfig::load(directory);
-        return {{"type", "status"}, {"broker", settings.broker_url}, {"device_id", settings.broker_device_id},
-                {"email", settings.broker_account}, {"pending", approval.has_value()}};
+        auto link = status();
+        Json reply{{"type", "status"}, {"broker", settings.broker_url}, {"device_id", settings.broker_device_id},
+                   {"email", settings.broker_account}, {"pending", approval.has_value()}};
+        switch (link.phase) {
+        case BrokerStatus::Connected: reply["state"] = "connected"; break;
+        case BrokerStatus::Connecting: reply["state"] = "connecting"; break;
+        case BrokerStatus::Stopped:
+            reply["state"] = "stopped";
+            reply["reason"] = link.reason;
+            break;
+        case BrokerStatus::Waiting:
+            reply["state"] = "waiting";
+            reply["retry_in"] = std::chrono::ceil<std::chrono::seconds>(
+                std::max(Clock::duration::zero(), link.retry - Clock::now())).count();
+            break;
+        }
+        return reply;
     }
     if (type == "leave") {
         if (approval)

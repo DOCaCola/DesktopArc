@@ -71,9 +71,12 @@ class Router {
     std::map<Id, std::function<void(std::string)>> feedback;
     using Sink = std::function<void(TransportSocket::Update)>;
     std::map<Id, Sink> updates;
+    using Presence = std::function<void(rpc::BrokerPresence)>;
+    std::map<Id, Presence> presence;
     void closed(Id id) {
         updates.erase(id);
         feedback.erase(id);
+        presence.erase(id);
         live.at(id).request_stop();
         live.erase(id);
         for (auto it = waiting.begin(); it != waiting.end();) {
@@ -150,6 +153,12 @@ class Router {
             throw Terminated{};
         return live.at(id).get_token();
     }
+    void subscribe_presence(Id id, Presence deliver) {
+        std::lock_guard lock(mutex);
+        if (!live.contains(id))
+            throw Terminated{};
+        presence[id] = std::move(deliver);
+    }
     void subscribe_session(Id id, Sink deliver) {
         std::lock_guard lock(mutex);
         if (!live.contains(id))
@@ -219,6 +228,12 @@ class Router {
                 check(pointer.ParseFromString(reply.participant_pointer()));
                 deliver(std::move(pointer));
             }
+            return {};
+        }
+        if (!h.request() && reply.has_broker_presence()) {
+            auto deliver = presence.at(id);
+            lock.unlock();
+            deliver(std::move(*reply.mutable_broker_presence()));
             return {};
         }
         if (!h.request() && reply.has_gamepad_feedback()) {
@@ -725,7 +740,6 @@ bool TransportSocket::media(const std::function<void(arc::ipc::Frame)> &consume,
 namespace {
 void broker_dial(Router &router, Id id, const rpc::BrokerOpen &target, const Transport::Broker &dial) {
     check(bool(dial));
-    auto address = broker::Address::parse(target.url());
     auto authenticate = [&router, id](const broker::Address &target, broker::View nonce) {
         Request request;
         auto proof = request.mutable_broker_challenge();
@@ -739,7 +753,19 @@ void broker_dial(Router &router, Id id, const rpc::BrokerOpen &target, const Tra
         check(reply.has_broker_authentication());
         return wire::parse(wire::Link::ToBroker, reply.broker_authentication());
     };
-    dial(address, target.proxy_url(), authenticate, router.close_token(id));
+    auto report = [&](rpc::BrokerEvent::Kind kind, std::string device) {
+        Request request;
+        auto event = request.mutable_broker_event();
+        event->set_kind(kind);
+        event->set_device_id(std::move(device));
+        auto reply = router.call(id, std::move(request));
+        if (reply.has_closed())
+            throw Terminated{};
+        check(reply.has_broker_snapshot());
+        return std::move(*reply.mutable_broker_snapshot());
+    };
+    dial(target, {authenticate, report, [&](auto deliver) { router.subscribe_presence(id, std::move(deliver)); }},
+         router.close_token(id));
 }
 } // namespace
 
