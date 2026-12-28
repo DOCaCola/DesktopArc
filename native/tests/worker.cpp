@@ -1085,7 +1085,8 @@ void media_negotiation() {
             check(errors.size() == 1 && errors.front().header().connection() == id &&
                   errors.front().control().messages_size() == 1 &&
                   reason.ParseFromString(errors.front().control().messages(0)) &&
-                  reason.error().code() == failure.code() && reason.error().message() == failure.message());
+                  reason.error().code() == failure.code() && reason.error().message() == failure.message() &&
+                  reason.error().displays_size() == 1 && reason.error().displays(0) == 0);
             check(worker.running() && read().has_media());
             s.media_end = MediaEnd::Overrun;
             check(read().media_failure() == ipc::MEDIA_OVERRUN && worker.running());

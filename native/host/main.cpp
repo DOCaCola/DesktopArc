@@ -114,7 +114,7 @@ pb::Hello greeting() {
     hello.set_protocol_minor(protocol_minor);
     hello.set_app_version(std::string(version));
     hello.set_platform(pb::PLATFORM_WINDOWS);
-    hello.set_max_displays(1);
+    hello.set_max_displays(max_displays);
     hello.add_sign_in_methods(pb::SIGN_IN_METHOD_PAIRED_DEVICE);
     uint64_t instance;
     if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&instance), sizeof instance,

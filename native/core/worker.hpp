@@ -67,7 +67,7 @@ struct ServiceEvents {
     virtual std::optional<pb::DisplayStatus> stream_started(ConnectionId, const pb::StreamStarted &) {
         return std::nullopt;
     }
-    virtual void stream_failed(ConnectionId, const pb::AgentError &) {}
+    virtual ServiceResponse stream_failed(ConnectionId, const pb::AgentError &) { return {}; }
     virtual std::optional<pb::HostStatistics> statistics(ConnectionId, const pb::EncoderStatistics &, Time) {
         return std::nullopt;
     }
@@ -143,6 +143,7 @@ class Worker {
     ServiceEvents &events;
     std::shared_ptr<AgentCommands> console;
     bool managed_console = false;
+    void recover(ConnectionId, Connection &, ServiceResponse);
     void console_changed(std::shared_ptr<AgentCommands>, const pb::AgentReady &);
     std::optional<MicrophoneCable> microphone_cable;
     std::optional<Sound> capture;

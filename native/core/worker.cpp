@@ -283,6 +283,22 @@ void Worker::refresh_sound() {
     else
         capture.reset();
 }
+void Worker::recover(ConnectionId id, Connection &connection, ServiceResponse response) {
+    for (auto &message : response.messages)
+        notice(id).mutable_control()->add_messages(message.SerializeAsString());
+    if (response.reselect) {
+        notice(id).set_reselect(response.reselect->SerializeAsString());
+        return;
+    }
+    // A compatible restart retains the feed and its outstanding read. Only
+    // the displays that actually restarted can send events or receive input.
+    if (response.stream_id) {
+        require(connection.feed && (response.input_displays & ~connection.feed->video).none());
+        connection.stream_id = response.stream_id;
+        connection.live_video = response.input_displays;
+        connection.displays = response.input_displays;
+    }
+}
 void Worker::console_changed(std::shared_ptr<AgentCommands> agent, const pb::AgentReady &ready) {
     events.console_changed(agent, ready);
     for (auto &[id, connection] : connections) {
@@ -294,21 +310,7 @@ void Worker::console_changed(std::shared_ptr<AgentCommands> agent, const pb::Age
             connection.displays.reset();
             connection.compatible_audio = false;
         }
-        auto response = events.resume(id);
-        if (response.reselect) {
-            notice(id).set_reselect(response.reselect->SerializeAsString());
-            continue;
-        }
-        // Keep the existing feed and its pending read. Recovery never
-        // signs another offer or replaces the negotiated track.
-        if (response.stream_id) {
-            require(connection.feed && (response.input_displays & ~connection.feed->video).none());
-            connection.stream_id = response.stream_id;
-            connection.live_video = connection.feed->video;
-            connection.displays = response.input_displays;
-        }
-        for (auto &message : response.messages)
-            notice(id).mutable_control()->add_messages(message.SerializeAsString());
+        recover(id, connection, events.resume(id));
     }
 }
 void Worker::attach_console(std::shared_ptr<AgentCommands> agent, const pb::AgentReady *ready) {
@@ -367,14 +369,16 @@ void Worker::stream_event(AgentCommands &source, const pb::AgentEvent &event, Ti
             auto *reason = message.mutable_error();
             reason->set_code(error.code());
             reason->set_message(error.message());
+            if (error.code() != pb::ERROR_CODE_AGENT_UNAVAILABLE)
+                reason->add_displays(error.display());
             if (message.ByteSizeLong() > max_channel_message)
                 reason->set_message("the console could not start the display stream");
             // Keep the negotiated track, outstanding media credit, sound
             // and other displays intact. Retire only this start and display.
             connection.live_video.reset(error.display());
             connection.displays.reset(error.display());
-            events.stream_failed(id, error);
             notice(id).mutable_control()->add_messages(message.SerializeAsString());
+            recover(id, connection, events.stream_failed(id, error));
         });
     } else if (event.has_encoder_statistics()) {
         const auto &sample = event.encoder_statistics();
@@ -478,7 +482,7 @@ void Worker::controls(ConnectionId id, Actions actions, ipc::Controls &reply) {
             if (result.stream_id || result.media) {
                 require(result.media || connection.feed);
                 connection.stream_id = result.stream_id;
-                connection.live_video = result.media ? result.media->video : connection.feed->video;
+                connection.live_video = result.media ? result.media->video : result.input_displays;
             }
             if (result.media) {
                 require(connection.session.stage() == Stage::Active && connection.verified() &&

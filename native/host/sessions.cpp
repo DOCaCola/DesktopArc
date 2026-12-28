@@ -48,7 +48,8 @@ void Sessions::console_changed(std::shared_ptr<AgentCommands> next, const pb::Ag
             auto &viewer = viewers.at(*streaming);
             viewer.interrupted = true;
             viewer.failed = true;
-            viewer.statistics_at.reset();
+            for (auto &[number, screen] : viewer.screens)
+                screen.statistics_at.reset();
         }
         return;
     }
@@ -91,9 +92,14 @@ ServiceResponse Sessions::resume(ConnectionId id) {
     if (streaming == id) {
         if (viewer.interrupted)
             return start(id, viewer.request, true);
-        pb::ControlMessage update;
-        *update.mutable_display_status() = status(viewer);
-        return {{std::move(update)}, {}};
+        if (!viewer.failed) {
+            pb::ControlMessage update;
+            auto layout = status(viewer);
+            if (layout.displays().empty())
+                return {}; // Await the capture thread's removal timeout.
+            *update.mutable_display_status() = std::move(layout);
+            return {{std::move(update)}, {}};
+        }
     }
     if (viewer.offered)
         return offer();
@@ -103,138 +109,264 @@ ServiceResponse Sessions::resume(ConnectionId id) {
 pb::DisplayStatus Sessions::status(const Viewer &viewer) const {
     pb::DisplayStatus layout;
     layout.set_mode(viewer.request.mode());
+    layout.set_notice(viewer.notice);
     *layout.mutable_monitors() = inventory.monitors();
-    *layout.add_displays() = viewer.track;
+    for (const auto &[number, screen] : viewer.screens) {
+        const auto &monitors = inventory.monitors();
+        auto monitor = std::ranges::find(monitors, screen.device, &pb::HostMonitor::device_name);
+        if (monitor == monitors.end())
+            continue;
+        auto track = layout.add_displays();
+        *track = screen.track;
+        track->set_monitor_index(monitor->index());
+    }
     return layout;
 }
 
+namespace {
+using Selection = std::map<uint32_t, const pb::HostMonitor *>;
+struct Format {
+    pb::CodecCapability codec;
+    std::bitset<256> displays;
+};
+// The agent uses one format per start. Prefer the largest compatible set
+// and retain an existing format on ties. There are at most four displays.
+Format choose_format(const pb::AgentReady &inventory, const pb::Hello &hello, const Selection &selected,
+                     const pb::StreamedDisplay *prior) {
+    std::vector<pb::CodecCapability> encoders(inventory.encoders().begin(), inventory.encoders().end());
+    std::vector<pb::CodecCapability> decoders(hello.codecs().begin(), hello.codecs().end());
+    std::vector<pb::CodecCapability> current;
+    for (const auto &encoder : encoders)
+        if (prior && encoder.codec() == prior->codec() && encoder.chroma() == prior->chroma() &&
+            encoder.bit_depth() == prior->bit_depth())
+            current.push_back(encoder);
+    Format best;
+    for (const auto &available : {std::cref(current), std::cref(encoders)}) {
+        if (available.get().empty())
+            continue;
+        for (unsigned mask = 1; mask < (1u << max_displays); ++mask) {
+            uint32_t width = 0, height = 0;
+            std::bitset<256> displays;
+            for (const auto &[number, monitor] : selected) {
+                if (!(mask & (1u << number)))
+                    continue;
+                displays.set(number);
+                width = std::max(width, monitor->width_px());
+                height = std::max(height, monitor->height_px());
+            }
+            if (displays.count() <= best.displays.count())
+                continue;
+            if (auto codec = display::choose(available.get(), decoders, hello.preferred_codec(), width, height)) {
+                best = {*codec, displays};
+                if (displays.count() == selected.size())
+                    return best;
+            }
+        }
+    }
+    return best;
+}
+
+constexpr auto removed = "A streamed monitor was disconnected.";
+} // namespace
+
 ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, bool restoring) {
+    auto &viewer = viewers.at(id);
+    viewer.offered = true;
     if (!commands)
         return offline();
-    const bool retry = streaming == id && viewers.at(id).failed;
+    const bool retry = streaming == id && viewer.failed;
+    const bool resume = retry && viewer.interrupted;
+    const int count = std::max({1, request.host_monitor_indexes_size(), request.virtual_displays_size()});
+    auto refused = [&](std::string reason, pb::ErrorCode code = pb::ERROR_CODE_DISPLAY_UNAVAILABLE) {
+        auto result = unavailable(std::move(reason), code);
+        auto error = result.messages.front().mutable_error();
+        if (resume) {
+            for (const auto &[number, screen] : viewer.screens)
+                error->add_displays(number);
+        } else {
+            for (int i = 0; i < count; ++i)
+                error->add_displays(i);
+        }
+        return result;
+    };
     if (streaming && !retry)
-        return unavailable("a display stream is already running");
-    if (request.mode() != pb::DISPLAY_MODE_HOST_DISPLAYS || request.host_monitor_indexes_size() > 1)
-        return unavailable("choose one host monitor");
-    auto &viewer = viewers.at(id);
+        return refused("a display stream is already running");
+    if (request.mode() != pb::DISPLAY_MODE_HOST_DISPLAYS || request.virtual_displays_size())
+        return refused("choose host monitors");
+    if (count > max_displays)
+        return refused("too many displays requested", pb::ERROR_CODE_INVALID_MESSAGE);
     const auto &monitors = inventory.monitors();
-    auto monitor = std::ranges::find_if(monitors, [&](const auto &screen) {
-        return request.host_monitor_indexes_size() ? request.host_monitor_indexes(0) == screen.index()
-                                                   : screen.primary();
-    });
-    if (monitor == monitors.end())
-        return unavailable("the requested monitor is unavailable");
+    if (monitors.empty())
+        return refused("No monitors are active on the Windows desktop.");
     if (inventory.encoders().empty())
-        return unavailable("No video encoder is available on the Windows desktop.", pb::ERROR_CODE_ENCODER_FAILED);
-    std::vector<pb::CodecCapability> encoders(inventory.encoders().begin(), inventory.encoders().end());
-    std::vector<pb::CodecCapability> decoders(viewer.hello.codecs().begin(), viewer.hello.codecs().end());
-    auto available = std::span<const pb::CodecCapability>(encoders);
-    std::vector<pb::CodecCapability> compatible;
-    if (retry) {
-        const auto &track = viewer.track;
-        for (const auto &encoder : encoders)
-            if (encoder.codec() == track.codec() && encoder.chroma() == track.chroma() &&
-                encoder.bit_depth() == track.bit_depth())
-                compatible.push_back(encoder);
-        available = compatible;
+        return refused("No video encoder is available on the Windows desktop.", pb::ERROR_CODE_ENCODER_FAILED);
+
+    Selection selected;
+    std::set<uint32_t> missing;
+    const auto primary = std::ranges::find_if(monitors, &pb::HostMonitor::primary);
+    if (resume) {
+        for (const auto &[number, screen] : viewer.screens) {
+            auto monitor = std::ranges::find(monitors, screen.device, &pb::HostMonitor::device_name);
+            if (monitor == monitors.end())
+                missing.insert(number);
+            else
+                selected[number] = &*monitor;
+        }
+        if (!missing.empty())
+            viewer.notice = removed;
+        if (selected.empty() && primary != monitors.end()) {
+            selected[*missing.begin()] = &*primary;
+            missing.erase(missing.begin());
+        }
+    } else {
+        std::set<uint32_t> indexes;
+        for (int i = 0; i < count; ++i) {
+            auto monitor = request.host_monitor_indexes_size()
+                ? std::ranges::find(monitors, request.host_monitor_indexes(i), &pb::HostMonitor::index)
+                : primary;
+            if (monitor == monitors.end() || !indexes.insert(monitor->index()).second)
+                missing.insert(i);
+            else
+                selected[i] = &*monitor;
+        }
     }
-    auto codec = display::choose(available, decoders, viewer.hello.preferred_codec(),
-                                 monitor->width_px(), monitor->height_px());
-    const bool replace_track = retry && !codec;
-    if (replace_track)
-        codec = display::choose(encoders, decoders, viewer.hello.preferred_codec(),
-                                monitor->width_px(), monitor->height_px());
-    if (!codec)
-        return unavailable("no common codec for this monitor at its native size");
-    if (replace_track && restoring) {
+    if (selected.empty())
+        return refused("the requested monitors are unavailable");
+    const auto *prior = retry ? &viewer.screens.begin()->second.track : nullptr;
+    auto format = choose_format(inventory, viewer.hello, selected, prior);
+    const auto &codec = format.codec;
+    auto &active = format.displays;
+    if (active.none() && missing.empty())
+        return refused("no common codec for the requested displays", pb::ERROR_CODE_ENCODER_FAILED);
+    const bool replace = retry && (prior->codec() != codec.codec() || prior->chroma() != codec.chroma() ||
+        prior->bit_depth() != codec.bit_depth() || std::ranges::any_of(selected, [&](auto &entry) {
+            return active.test(entry.first) && !viewer.screens.contains(entry.first);
+        }));
+    if (active.any() && replace && restoring) {
         ServiceResponse response;
         response.reselect = std::move(request);
         return response;
     }
 
+    ServiceResponse response;
+    auto failed = [&](uint32_t number, pb::ErrorCode code, const char *reason) {
+        auto error = response.messages.emplace_back().mutable_error();
+        error->set_code(code);
+        error->set_message(reason);
+        error->add_displays(number);
+    };
+    for (auto number : missing)
+        failed(number, pb::ERROR_CODE_DISPLAY_UNAVAILABLE, "the requested monitor is unavailable or repeated");
+    for (auto [number, monitor] : selected)
+        if (!active.test(number))
+            failed(number, pb::ERROR_CODE_ENCODER_FAILED, "no common codec for this monitor at its native size");
+    if (active.none())
+        return response;
+
+    const auto stream_id = next_stream++;
     pb::AgentCommand command;
     auto start = command.mutable_start_stream();
-    auto target = start->add_targets();
-    target->set_device_name(monitor->device_name());
-    target->set_width_px(monitor->width_px());
-    target->set_height_px(monitor->height_px());
-    target->set_is_virtual(monitor->is_virtual());
-    auto encoder = start->mutable_encoder();
-    encoder->set_codec(codec->codec());
-    encoder->set_chroma(codec->chroma());
-    encoder->set_bit_depth(codec->bit_depth());
-    encoder->set_quality(viewer.settings.quality());
-    encoder->set_bitrate_kbps(bitrate(viewer.settings, viewer.rate));
-    encoder->set_frame_rate_limit(viewer.settings.frame_rate_limit());
-
-    pb::ControlMessage reply;
-    auto layout = reply.mutable_display_status();
-    layout->set_mode(request.mode());
-    *layout->mutable_monitors() = monitors;
-    auto screen = layout->add_displays();
-    const auto stream_id = next_stream++;
-    if (replace_track)
-        screen->set_mid("screen-" + std::to_string(stream_id));
-    else
-        screen->set_mid(retry ? viewer.track.mid() : "screen");
-    screen->set_monitor_index(monitor->index());
-    screen->set_width_px(monitor->width_px() & ~1u);
-    screen->set_height_px(monitor->height_px() & ~1u);
-    screen->set_refresh_mhz(monitor->refresh_mhz());
-    screen->set_is_virtual(monitor->is_virtual());
-    screen->set_codec(codec->codec());
-    screen->set_chroma(codec->chroma());
-    screen->set_bit_depth(codec->bit_depth());
-    screen->set_encoder_name(codec->name());
-
     start->set_stream_id(stream_id);
-    std::optional<MediaFeed> feed;
-    if (!retry || replace_track)
-        feed = media.attach(1, true);
+    auto encoder = start->mutable_encoder();
+    encoder->set_codec(codec.codec());
+    encoder->set_chroma(codec.chroma());
+    encoder->set_bit_depth(codec.bit_depth());
+    encoder->set_quality(viewer.settings.quality());
+    encoder->set_bitrate_kbps(display_target(bitrate(viewer.settings, viewer.rate), 0, unsigned(active.count())));
+    encoder->set_frame_rate_limit(viewer.settings.frame_rate_limit());
+    std::map<uint32_t, Screen> screens;
+    for (auto [number, monitor] : selected) {
+        if (!active.test(number))
+            continue;
+        auto target = start->add_targets();
+        target->set_display(number);
+        target->set_device_name(monitor->device_name());
+        target->set_width_px(monitor->width_px());
+        target->set_height_px(monitor->height_px());
+        target->set_is_virtual(monitor->is_virtual());
+        auto &screen = screens[number];
+        screen.device = monitor->device_name();
+        auto &track = screen.track;
+        track.set_display(number);
+        if (auto old = viewer.screens.find(number); old != viewer.screens.end()) {
+            screen.paused = old->second.paused;
+            screen.network_paused = old->second.network_paused;
+        }
+        if (replace)
+            track.set_mid("screen-" + std::to_string(stream_id) + "-" + std::to_string(number));
+        else if (retry)
+            track.set_mid(viewer.screens.at(number).track.mid());
+        else
+            track.set_mid(number ? "screen-" + std::to_string(number) : "screen");
+        track.set_width_px(monitor->width_px() & ~1u);
+        track.set_height_px(monitor->height_px() & ~1u);
+        track.set_refresh_mhz(monitor->refresh_mhz());
+        track.set_is_virtual(monitor->is_virtual());
+        track.set_codec(codec.codec());
+        track.set_chroma(codec.chroma());
+        track.set_bit_depth(codec.bit_depth());
+        track.set_encoder_name(codec.name());
+    }
+
+    if (!retry || replace) {
+        response.media = media.attach(active, true);
+        response.feedback = [this, id](const auto &report) { feedback(viewers.at(id), report); };
+    }
     if (!send(std::move(command)))
         return offline();
+    streaming = id;
+    if (!resume)
+        viewer.notice.clear();
     viewer.request = std::move(request);
-    viewer.track = *screen;
-    viewer.statistics_at.reset();
+    viewer.screens = std::move(screens);
     viewer.failed = false;
     viewer.interrupted = false;
     if (retry)
-        pause(viewer);
-    if (!feed) {
-        log::write(log::Level::Info, "resuming connection " + std::to_string(id) +
-                   " stream " + std::to_string(stream_id) + " without a new offer");
-        return {{std::move(reply)}, {}, 1, {}, stream_id};
-    }
-    log::write(log::Level::Info, "media offer for connection " + std::to_string(id) +
-               " stream " + std::to_string(stream_id));
-    streaming = id;
-    return {{std::move(reply)}, std::move(feed), 1,
-            [this, id](const auto &report) { feedback(viewers.at(id), report); }, stream_id};
+        for (auto &[number, screen] : viewer.screens)
+            pause(screen);
+    response.input_displays = active;
+    response.stream_id = stream_id;
+    *response.messages.emplace_back().mutable_display_status() = status(viewer);
+    log::write(log::Level::Info, std::string(response.media ? "media offer for connection " : "resuming connection ") +
+               std::to_string(id) + " stream " + std::to_string(stream_id));
+    return response;
 }
-void Sessions::pause(const Viewer &viewer) {
+uint32_t Sessions::Viewer::share() const {
+    return display_target(bitrate(settings, rate), 0, unsigned(screens.size()));
+}
+void Sessions::rates(const Viewer &viewer) {
+    for (const auto &[number, screen] : viewer.screens) {
+        pb::AgentCommand rate;
+        rate.mutable_set_bitrate()->set_display(number);
+        rate.mutable_set_bitrate()->set_bitrate_kbps(viewer.share());
+        send(std::move(rate));
+    }
+}
+void Sessions::pause(const Screen &screen) {
     pb::AgentCommand command;
-    command.mutable_pause_capture()->set_paused(viewer.paused || viewer.network_paused);
+    command.mutable_pause_capture()->set_display(screen.track.display());
+    command.mutable_pause_capture()->set_paused(screen.paused || screen.network_paused);
     send(std::move(command));
 }
 void Sessions::feedback(Viewer &viewer, const ipc::VideoFeedback &report) {
+    auto it = viewer.screens.find(report.display());
+    if (it == viewer.screens.end())
+        return;
+    auto &screen = it->second;
     if (viewer.failed) {
-        viewer.network_paused = report.paused();
+        screen.network_paused = report.paused();
         return;
     }
-    if (viewer.network_paused != report.paused()) {
-        viewer.network_paused = report.paused();
-        pause(viewer);
+    if (screen.network_paused != report.paused()) {
+        screen.network_paused = report.paused();
+        pause(screen);
     }
     viewer.round_trip_us = report.round_trip_us();
     viewer.loss_fraction = report.loss_fraction();
-    const auto previous = bitrate(viewer.settings, viewer.rate);
+    const auto previous = viewer.share();
     viewer.rate = report.bitrate_kbps();
-    const auto target = bitrate(viewer.settings, viewer.rate);
-    if (target != previous) {
-        pb::AgentCommand rate;
-        rate.mutable_set_bitrate()->set_bitrate_kbps(target);
-        send(std::move(rate));
-    }
+    if (previous != viewer.share())
+        rates(viewer);
     if (report.keyframe()) {
         pb::AgentCommand refresh;
         refresh.mutable_request_keyframe()->set_display(report.display());
@@ -250,20 +382,21 @@ ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) 
             return offer();
         }
         if (streaming == id && !viewer.failed) {
-            pb::AgentCommand rate, quality, limit;
-            rate.mutable_set_bitrate()->set_bitrate_kbps(bitrate(viewer.settings, viewer.rate));
+            rates(viewer);
+            pb::AgentCommand quality, limit;
             quality.set_quality_preference(viewer.settings.quality());
             limit.set_frame_rate_limit(viewer.settings.frame_rate_limit());
-            send(std::move(rate));
             send(std::move(quality));
             send(std::move(limit));
         }
     } else if (message.has_display_request()) {
         return start(id, message.display_request());
-    } else if (message.has_video_pause() && streaming == id && message.video_pause().display() == 0) {
-        viewer.paused = message.video_pause().paused();
-        if (!viewer.failed)
-            pause(viewer);
+    } else if (message.has_video_pause() && streaming == id) {
+        if (auto it = viewer.screens.find(message.video_pause().display()); it != viewer.screens.end()) {
+            it->second.paused = message.video_pause().paused();
+            if (!viewer.failed)
+                pause(it->second);
+        }
     }
     return {};
 }
@@ -301,22 +434,39 @@ void Sessions::input(ConnectionId, std::span<const Input> records) {
 std::optional<pb::DisplayStatus> Sessions::stream_started(ConnectionId id, const pb::StreamStarted &started) {
     log::write(log::Level::Info, "screen started with " + started.encoder_name());
     auto &viewer = viewers.at(id);
-    auto &track = viewer.track;
+    auto it = viewer.screens.find(started.display());
+    if (it == viewer.screens.end() || viewer.failed)
+        return {};
+    auto &track = it->second.track;
     track.set_width_px(started.width_px());
     track.set_height_px(started.height_px());
     track.set_refresh_mhz(started.refresh_mhz());
     track.set_encoder_name(started.encoder_name());
     track.set_hdr(started.hdr());
-    return status(viewer);
+    auto layout = status(viewer);
+    if (layout.displays().empty())
+        return {};
+    return layout;
 }
-void Sessions::stream_failed(ConnectionId id, const pb::AgentError &error) {
-    if (streaming != id || error.display() != 0)
-        return;
+ServiceResponse Sessions::stream_failed(ConnectionId id, const pb::AgentError &error) {
+    if (streaming != id)
+        return {};
     auto &viewer = viewers.at(id);
+    auto screen = viewer.screens.find(error.display());
+    if (screen == viewer.screens.end() || viewer.failed)
+        return {};
     log::write(log::Level::Error, error.message());
+    const bool lost = error.code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE;
+    if (lost)
+        viewer.notice = removed;
+    if (viewer.screens.size() > 1) {
+        viewer.screens.erase(screen);
+        rates(viewer);
+        return resume(id);
+    }
     viewer.failed = true;
-    viewer.interrupted = error.code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE;
-    viewer.network_paused = false;
+    viewer.interrupted = lost;
+    screen->second.network_paused = false;
     // The client may have lost its picture before it could send any ups.
     pb::AgentCommand release;
     release.set_release_all_input(true);
@@ -325,13 +475,21 @@ void Sessions::stream_failed(ConnectionId id, const pb::AgentError &error) {
     pb::AgentCommand stop;
     stop.set_stop_stream(true);
     send(std::move(stop));
+    // The notification can precede the capture timeout. Use the already
+    // published inventory now, without retrying a failed device in a loop.
+    const auto &monitors = inventory.monitors();
+    if (lost && !monitors.empty() &&
+        std::ranges::find(monitors, screen->second.device, &pb::HostMonitor::device_name) == monitors.end())
+        return resume(id);
+    return {};
 }
 std::optional<pb::HostStatistics> Sessions::statistics(ConnectionId id, const pb::EncoderStatistics &sample,
                                                         Time now) {
-    if (streaming != id || sample.display() != 0)
+    if (streaming != id)
         return std::nullopt;
     auto &viewer = viewers.at(id);
-    if (viewer.failed)
+    auto screen = viewer.screens.find(sample.display());
+    if (viewer.failed || screen == viewer.screens.end())
         return std::nullopt;
     pb::HostStatistics report;
     report.set_display(sample.display());
@@ -339,14 +497,14 @@ std::optional<pb::HostStatistics> Sessions::statistics(ConnectionId id, const pb
     report.set_frame_rate(sample.frames());
     report.set_encode_p50_us(sample.encode_p50_us());
     report.set_encode_p95_us(sample.encode_p95_us());
-    report.set_target_kbps(bitrate(viewer.settings, viewer.rate));
+    report.set_target_kbps(viewer.share());
     report.set_estimate_kbps(viewer.rate);
     report.set_round_trip_us(viewer.round_trip_us);
     report.set_loss_fraction(viewer.loss_fraction);
     // The first sample sets the boundary. It can include pictures from
     // startup or the previous stream, so never report a rate for it.
     const auto bytes = media.take_video_bytes(uint8_t(sample.display()));
-    if (auto since = std::exchange(viewer.statistics_at, now)) {
+    if (auto since = std::exchange(screen->second.statistics_at, now)) {
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - *since).count();
         report.set_actual_kbps(uint32_t(bytes * 8 / std::max<int64_t>(1, ms)));
     }

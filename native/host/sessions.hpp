@@ -6,20 +6,26 @@
 namespace arc::host {
 // Inventory, agent transitions and requests run on the direct service owner thread.
 class Sessions final : public ServiceEvents {
+    struct Screen {
+        std::string device;
+        pb::StreamedDisplay track;
+        bool paused = false;
+        bool network_paused = false;
+        std::optional<Time> statistics_at;
+    };
     struct Viewer {
         pb::Hello hello;
         pb::StreamSettings settings;
         pb::DisplayRequest request;
-        pb::StreamedDisplay track;
+        std::map<uint32_t, Screen> screens;
+        std::string notice;
         bool interrupted = false;
         bool offered = false;
         bool failed = false;
-        bool paused = false;
-        bool network_paused = false;
         uint32_t rate = 4500;
         uint32_t round_trip_us = 0;
         float loss_fraction = 0;
-        std::optional<Time> statistics_at;
+        uint32_t share() const;
     };
     std::map<ConnectionId, Viewer> viewers;
     std::optional<ConnectionId> streaming;
@@ -34,7 +40,8 @@ class Sessions final : public ServiceEvents {
     void release_held();
     ServiceResponse start(ConnectionId id, pb::DisplayRequest request, bool restoring = false);
     void feedback(Viewer &, const ipc::VideoFeedback &);
-    void pause(const Viewer &);
+    void pause(const Screen &);
+    void rates(const Viewer &);
 
   public:
     AgentMedia media;
@@ -44,7 +51,7 @@ class Sessions final : public ServiceEvents {
     void action(ConnectionId, Action) override;
     void input(ConnectionId, std::span<const Input>) override;
     std::optional<pb::DisplayStatus> stream_started(ConnectionId, const pb::StreamStarted &) override;
-    void stream_failed(ConnectionId, const pb::AgentError &) override;
+    ServiceResponse stream_failed(ConnectionId, const pb::AgentError &) override;
     std::optional<pb::HostStatistics> statistics(ConnectionId, const pb::EncoderStatistics &, Time) override;
     void release(ConnectionId) noexcept override;
 };

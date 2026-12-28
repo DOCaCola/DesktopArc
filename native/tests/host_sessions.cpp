@@ -92,7 +92,134 @@ void recovery() {
               commands[1].start_stream().targets(0).width_px() == 1280 &&
               commands[2].pause_capture().paused(), "restore estimate and latest settings");
 }
+void displays() {
+    Sessions sessions;
+    SignedIn viewer{};
+    auto codec = viewer.client_hello.add_codecs();
+    codec->set_codec(pb::CODEC_H264);
+    codec->set_chroma(pb::CHROMA_FORMAT_420);
+    codec->set_bit_depth(8);
+    codec->set_max_width(1920);
+    auto alternative = viewer.client_hello.add_codecs();
+    *alternative = *codec;
+    alternative->set_codec(pb::CODEC_AV1);
+    sessions.action(1, viewer);
+    sessions.action(2, viewer);
+    pb::AgentReady agent;
+    *agent.add_encoders() = *codec;
+    auto monitor = [&](const char *name, int width = 1920) {
+        auto slot = agent.monitors_size();
+        auto screen = agent.add_monitors();
+        screen->set_index(slot);
+        screen->set_primary(!slot);
+        screen->set_device_name(name);
+        screen->set_width_px(width);
+        screen->set_height_px(1080);
+    };
+    monitor("first");
+    monitor("second");
+    monitor("large", 3840);
+    auto queue = std::make_shared<AgentCommandQueue>();
+    auto request = [](std::initializer_list<uint32_t> indexes) {
+        pb::ControlMessage message;
+        auto body = message.mutable_display_request();
+        body->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+        for (auto index : indexes)
+            body->add_host_monitor_indexes(index);
+        return message;
+    };
+    pb::ControlMessage settings;
+    settings.mutable_stream_settings()->set_bandwidth_mode(pb::BANDWIDTH_MODE_FIXED);
+    settings.mutable_stream_settings()->set_bandwidth_kbps(8000);
+    auto offline = sessions.dispatch(1, settings).messages.at(0).error();
+    check(offline.code() == pb::ERROR_CODE_AGENT_UNAVAILABLE && offline.displays().empty(), "unscoped agent loss");
+    sessions.console_changed(queue, agent);
+    check(sessions.resume(1).messages.at(0).has_display_offer(), "initial offer");
+    auto oversized = sessions.dispatch(1, request({0, 1, 2, 3, 4})).messages.at(0).error();
+    check(std::ranges::equal(oversized.displays(), std::array{0u, 1u, 2u, 3u, 4u}), "all slots of refused request");
+    auto refused = sessions.dispatch(1, request({5, 6})).messages.at(0).error();
+    check(std::ranges::equal(refused.displays(), std::array{0u, 1u}), "all missing");
+    auto format = sessions.dispatch(1, request({2})).messages.at(0).error();
+    check(format.code() == pb::ERROR_CODE_ENCODER_FAILED && format.displays_size() == 1 &&
+          format.displays(0) == 0, "codec failure names the request slot");
+    sessions.console_changed(queue, agent);
+    check(sessions.resume(1).messages.at(0).has_display_offer(), "fresh offer without a layout");
+    auto selection = sessions.dispatch(1, request({99, 1, 2, 0}));
+    check(selection.media && selection.media->video == 10 && selection.input_displays == 10 &&
+          selection.messages.size() == 3, "sparse subscription");
+    auto &missing = selection.messages[0].error();
+    auto &unsupported = selection.messages[1].error();
+    auto &layout = selection.messages[2].display_status();
+    check(missing.displays_size() == 1 && missing.displays(0) == 0 &&
+          unsupported.displays_size() == 1 && unsupported.displays(0) == 2 &&
+          unsupported.code() == pb::ERROR_CODE_ENCODER_FAILED, "separate failure reasons");
+    check(layout.displays_size() == 2 && layout.displays(0).display() == 1 && layout.displays(1).display() == 3 &&
+          layout.displays(0).mid() != layout.displays(1).mid(), "original display numbers and unique tracks");
+    auto busy = sessions.dispatch(2, request({0, 1})).messages.at(0).error();
+    check(std::ranges::equal(busy.displays(), std::array{0u, 1u}), "busy request names every display");
+    pb::EncoderStatistics stats;
+    stats.set_display(1);
+    check(sessions.statistics(1, stats, arc::Clock::now())->target_kbps() == 4000, "shared connection limit");
+    sessions.console_changed({}, {});
+    agent.clear_monitors();
+    monitor("inserted");
+    monitor("first");
+    monitor("second");
+    auto replacement = std::make_shared<AgentCommandQueue>();
+    sessions.console_changed(replacement, agent);
+    auto restored = sessions.resume(1);
+    auto &resumed = restored.messages.at(0).display_status();
+    check(!restored.media && restored.input_displays == 10 && resumed.displays_size() == 2 &&
+          resumed.displays(0).monitor_index() == 2 && resumed.displays(1).monitor_index() == 1 &&
+          resumed.displays(0).mid() == layout.displays(0).mid(), "restore by name after reordering");
+
+    // WM_DISPLAYCHANGE precedes the removal timeout. No event follows it.
+    agent.mutable_monitors()->RemoveLast();
+    sessions.console_changed(replacement, agent);
+    auto current = sessions.resume(1);
+    check(current.messages.at(0).display_status().displays_size() == 1, "no stale index after removal");
+    pb::AgentError lost;
+    lost.set_code(pb::ERROR_CODE_DISPLAY_UNAVAILABLE);
+    lost.set_display(1);
+    auto remaining = sessions.stream_failed(1, lost);
+    const auto &single = remaining.messages.at(0).display_status();
+    check(single.displays_size() == 1 && single.displays(0).display() == 3 && !single.notice().empty() &&
+          !remaining.stream_id && !remaining.media, "survivor continues without restart");
+    check(!sessions.statistics(1, stats, arc::Clock::now()), "retired statistics");
+    stats.set_display(3);
+    check(sessions.statistics(1, stats, arc::Clock::now())->target_kbps() == 8000, "survivor gets full budget");
+    agent.mutable_monitors()->RemoveLast();
+    sessions.console_changed(replacement, agent);
+    sessions.resume(1);
+    lost.set_display(3);
+    auto fallback = sessions.stream_failed(1, lost);
+    const auto &primary = fallback.messages.at(0).display_status();
+    check(!fallback.media && fallback.stream_id > restored.stream_id && fallback.input_displays == 8 &&
+          primary.displays(0).monitor_index() == 0 && primary.displays(0).mid() == single.displays(0).mid() &&
+          !primary.notice().empty(), "continue immediately on primary with the same track");
+    agent.clear_monitors();
+    monitor("another");
+    *agent.mutable_encoders(0) = *alternative;
+    sessions.console_changed(replacement, agent);
+    sessions.resume(1);
+    auto change = sessions.stream_failed(1, lost);
+    check(change.reselect.has_value(), "new format needs renegotiation");
+    pb::ControlMessage retry;
+    *retry.mutable_display_request() = *change.reselect;
+    auto switched = sessions.dispatch(1, retry);
+    auto &new_track = switched.messages.at(0).display_status().displays(0);
+    check(switched.media && switched.input_displays == 8 && new_track.codec() == pb::CODEC_AV1 &&
+          new_track.mid() != single.displays(0).mid(), "new primary uses a compatible codec");
+    replacement->close();
+    std::vector<pb::AgentCommand> commands;
+    replacement->forward([&](auto frame) { commands.push_back(arc::unframe<pb::AgentCommand>(frame)); });
+    const auto &start = commands.at(0).start_stream();
+    check(start.targets_size() == 2 && start.targets(0).display() == 1 &&
+          start.targets(0).device_name() == "second" && start.targets(1).device_name() == "first" &&
+          start.encoder().bitrate_kbps() == 4000, "restored capture targets");
+}
 int main() try {
+    displays();
     recovery();
     auto queue = std::make_shared<AgentCommandQueue>();
     pb::AgentReady agent;
