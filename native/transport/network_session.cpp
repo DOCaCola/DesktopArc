@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "control_secrets.hpp"
 #include "network_session.hpp"
 #include "host_channels.hpp"
 #include "video.hpp"
@@ -117,9 +118,11 @@ void session(TransportSocket &stream, const ice::Options &defaults) {
         if (channels.closed())
             return;
         pb::ControlMessage command;
+        ControlSecrets erase{command};
         const bool restoring = channels.take_reselection().has_value();
         if (auto packet = restoring ? std::nullopt : control->receive()) {
             auto &bytes = std::get<rtc::binary>(*packet);
+            Wipe clear(bytes);
             if (bytes.size() > 65536 || !command.ParseFromArray(bytes.data(), int(bytes.size())) ||
                 command.body_case() == pb::ControlMessage::BODY_NOT_SET)
                 throw std::invalid_argument("malformed control message");

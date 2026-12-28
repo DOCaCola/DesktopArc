@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "control_secrets.hpp"
 #include "log.hpp"
 #include "worker.hpp"
 #include "protocol.hpp"
@@ -783,6 +784,14 @@ void Worker::apply(ConnectionId id, ServiceResponse result, ipc::Controls &reply
             link->second.endpoint->negotiating();
     }
 }
+void Worker::console_result(ConnectionId id, const pb::ConsoleSignInResult &outcome) {
+    auto entry = connections.find(id);
+    if (entry == connections.end() || entry->second.session.stage() != Stage::Active)
+        return;
+    pb::ControlMessage message;
+    *message.mutable_console_sign_in_result() = outcome;
+    notice(id).mutable_control()->add_messages(message.SerializeAsString());
+}
 void Worker::controls(ConnectionId id, Actions actions, ipc::Controls &reply) {
     for (auto &action : actions) {
         if (auto outbound = std::get_if<pb::ControlMessage>(&action))
@@ -791,6 +800,13 @@ void Worker::controls(ConnectionId id, Actions actions, ipc::Controls &reply) {
             logs(id, std::move(*read), reply);
         else if (auto request = std::get_if<Dispatch>(&action)) {
             auto &command = request->message;
+            if (command.has_console_sign_in()) {
+                ControlSecrets erase{command};
+                auto &session = connections.at(id).session;
+                require(session.controls() && events.console_sign_in);
+                events.console_sign_in(id, session.fingerprint(), session.device_name(), command.console_sign_in());
+                continue;
+            }
             if (command.has_microphone()) {
                 microphone(id, command.microphone().on(), reply);
                 continue;
@@ -1009,6 +1025,7 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
     case ipc::Request::kControl: {
         const auto &bytes = request.control();
         pb::ControlMessage message;
+        ControlSecrets erase{message};
         require(!bytes.empty() && bytes.size() <= 64 * 1024 && message.ParseFromString(bytes));
         auto &session = connection.session;
         if (session.brokered() && message.has_sign_in() && message.sign_in().has_attended())
@@ -1176,6 +1193,9 @@ std::optional<std::string> Worker::receive(std::string_view data, Context contex
         // the other direction and has its own credit window.
         require(running() && data.size() <= arc::ipc::worker_request_limit);
         auto request = unframe<ipc::Request>(data);
+        std::optional<Wipe<std::string>> erase;
+        if (request.has_control())
+            erase.emplace(*request.mutable_control());
         require(data.size() <= 65 * 1024 || request.has_files());
         auto reply = dispatch(request, context);
         if (!reply)

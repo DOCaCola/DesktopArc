@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "control_secrets.hpp"
 #include "direct_transport.hpp"
 #include "identity.hpp"
 #include "signals.hpp"
@@ -97,6 +98,9 @@ class Router {
     }
     std::future<Reply> submit(Id id, Request request, bool forward = false,
                               std::shared_ptr<BrokerPipe> admission = {}) {
+        std::optional<Wipe<std::string>> control;
+        if (request.has_control())
+            control.emplace(*request.mutable_control());
         std::future<Reply> result;
         {
             std::lock_guard serialize(writer);
@@ -110,6 +114,11 @@ class Router {
             header->set_connection(id);
             header->set_request(++serial);
             auto packet = frame(request);
+            std::optional<Wipe<std::string>> clear;
+            if (control) {
+                control.reset();
+                clear.emplace(packet);
+            }
             if (packet.size() > arc::ipc::worker_request_limit)
                 throw std::length_error("worker command too large");
             auto sink = forward ? updates.at(id) : Sink{};
@@ -661,7 +670,7 @@ TransportSocket::control(const desktoparc::v1::ControlMessage *message, bool for
     if (message) {
         auto size = message->ByteSizeLong();
         check(size && size <= 64 * 1024);
-        request.set_control(message->SerializeAsString());
+        check(message->SerializeToString(request.mutable_control()));
     } else {
         request.mutable_resume_display();
     }

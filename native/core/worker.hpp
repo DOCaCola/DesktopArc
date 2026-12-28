@@ -63,6 +63,8 @@ struct UserCommands {
 };
 struct ServiceEvents {
     SessionAudit *audit = nullptr;
+    std::function<void(ConnectionId, const Fingerprint &, const std::string &, const pb::ConsoleSignIn &)>
+        console_sign_in;
     std::function<std::vector<std::string>()> wake_addresses;
     // A shared display change can require offers on other connections.
     // Their own session threads serialize negotiation with outstanding reads.
@@ -253,6 +255,7 @@ class Worker {
     Worker &operator=(const Worker &) = delete;
     ConnectionId open(identity::PublicKey peer, const pb::Hello &policy, std::optional<std::string> address,
                       std::optional<BrokerSession> broker_link = {});
+    void console_result(ConnectionId, const pb::ConsoleSignInResult &);
     void start_broker(std::shared_ptr<BrokerState>, std::string host_name);
     void set_broker(std::shared_ptr<BrokerState>, std::string host_name);
     ConnectionId attach(std::shared_ptr<DirectEndpoint>, pb::Hello, std::string address);

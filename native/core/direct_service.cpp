@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "control_secrets.hpp"
 #include "direct_service.hpp"
 #include "tls_context.hpp"
 #include "log.hpp"
@@ -127,12 +128,19 @@ struct DirectService::State {
         // list of requests while the owner is processing another operation.
         asio::post(reader, [this] {
             try {
-                auto command = channel->receive_next(5s);
-                asio::post(loop, [this, command = std::move(command)] {
+                // The event loop can stop with an unread control frame in
+                // its queue. Carry the wipe through cancellation as well.
+                struct Command {
+                    std::string bytes;
+                    explicit Command(std::string frame) : bytes(std::move(frame)) {}
+                    Command(Command &&) = default;
+                    ~Command() { ControlSecrets::wipe(bytes); }
+                };
+                asio::post(loop, [this, command = Command(channel->receive_next(5s))] {
                     auto current = context();
                     if (!stopping)
                         current.policy = &policy;
-                    bridge.handle(command, current, pipe_deadline());
+                    bridge.handle(command.bytes, current, pipe_deadline());
                     if (stopping)
                         stop();
                     schedule_deadline();
@@ -370,6 +378,14 @@ void DirectService::set_broker(std::shared_ptr<BrokerState> broker, BrokerStart 
             owner->schedule_deadline();
         }
     });
+}
+std::function<void(pb::ConsoleSignInResult)> DirectService::console_reply(ConnectionId id) {
+    return [weak = std::weak_ptr<State>(state), peer = state->bridge.current(id)](pb::ConsoleSignInResult result) {
+        if (auto service = weak.lock())
+            asio::post(service->loop, [owner = service.get(), peer, result = std::move(result)] {
+                owner->bridge.console_result(peer, result, pipe_deadline());
+            });
+    };
 }
 void DirectService::answer(ApprovalId id, std::variant<Allow, Deny> decision) {
     auto owner = state.get();

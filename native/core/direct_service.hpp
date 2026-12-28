@@ -27,6 +27,8 @@ class DirectService {
     void run(std::shared_ptr<arc::ipc::WorkerChannel>);
     void set_broker(std::shared_ptr<BrokerState>, BrokerStart = BrokerStart::Changed);
     // Called by the host UI bridge. The service thread validates the prompt.
+    // Capture on the service thread. A response may outlive this generation.
+    std::function<void(pb::ConsoleSignInResult)> console_reply(ConnectionId);
     void answer(ApprovalId, std::variant<Allow, Deny>);
     // Bind the agent event reader and command writer to the same launch.
     ConsoleEvents attach_console(std::shared_ptr<AgentCommands>, std::optional<pb::AgentReady> = {});

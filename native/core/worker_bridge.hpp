@@ -26,6 +26,8 @@ class WorkerBridge {
     ~WorkerBridge();
     void start(std::shared_ptr<arc::ipc::WorkerChannel>);
     void on_motors(std::function<void()> wake) { dispatcher->on_motors(std::move(wake)); }
+    WorkerConnection current(ConnectionId id) const { return {generation, id}; }
+    void console_result(WorkerConnection, const pb::ConsoleSignInResult &, Time deadline);
     void on_media(std::function<void(WorkerConnection, uint64_t)>);
     void media_ready(WorkerConnection, uint64_t request, Time deadline);
     void attach_console(std::shared_ptr<AgentCommands>, Time deadline, const pb::AgentReady *ready = nullptr);

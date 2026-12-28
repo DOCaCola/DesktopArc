@@ -22,11 +22,20 @@ Audit::Audit(const std::filesystem::path &data)
         throw std::runtime_error("cannot open host audit log");
 }
 void Audit::append(std::string row) {
+    std::lock_guard lock(writer);
     output << row << std::endl;
     if (!output) {
         log::write(log::Level::Error, "audit log write failed");
         output.clear();
     }
+}
+void Audit::console(const ConsoleRequest &request, const pb::ConsoleSignInResult *result) {
+    Json row{{"device", request.device}, {"device_name", request.name}, {"user", request.user}};
+    if (result) {
+        row["signed_in"] = result->signed_in();
+        row["reason"] = result->message();
+    }
+    append(line(result ? "console_sign_in_result" : "console_sign_in", std::move(row)));
 }
 void Audit::lifecycle(bool started) {
     append(line(started ? "host_started" : "host_stopped", Json::object()));

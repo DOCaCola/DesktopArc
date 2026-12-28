@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "control_secrets.hpp"
 #include "signin.hpp"
 #include <openssl/rand.h>
 #include <system_error>
@@ -308,6 +309,7 @@ void Session::finish(Time now) {
     owns_input = false;
 }
 Actions Session::handle(ControlMessage msg, Context ctx) {
+    ControlSecrets erase{msg};
     if (state == Stage::Ended)
         return {};
     if (msg.has_clock_probe()) {
@@ -354,6 +356,7 @@ Actions Session::input(bool wanted) {
     return actions;
 }
 Actions Session::active(ControlMessage msg, Context ctx) {
+    ControlSecrets erase{msg};
     auto denied = [](auto reason) { return error(ERROR_CODE_NOT_PERMITTED, reason); };
     switch (msg.body_case()) {
     case ControlMessage::kDisplayRequest:
@@ -409,6 +412,9 @@ Actions Session::active(ControlMessage msg, Context ctx) {
     default:
         return error(ERROR_CODE_INVALID_MESSAGE, "unexpected control message");
     }
-    return {Dispatch{std::move(msg)}};
+    // An initializer_list would copy the entire credential message.
+    Actions actions;
+    actions.emplace_back(Dispatch{std::move(msg)});
+    return actions;
 }
 } // namespace arc::host

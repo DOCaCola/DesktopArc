@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "control_secrets.hpp"
 #include "worker.hpp"
 #include "protocol.hpp"
 #include "worker_channel.hpp"
@@ -322,6 +323,58 @@ void shared_session() {
     check(f.control(replay, resume).at(0).sign_in_result().failure() == pb::SIGN_IN_FAILURE_RESUME_EXPIRED);
 }
 
+void console_sign_in() {
+    Shared f;
+    pb::ControlMessage command;
+    command.mutable_console_sign_in()->set_user_name("Test");
+    command.mutable_console_sign_in()->set_password("synthetic marker");
+    auto disabled = f.connect(Device::generate());
+    f.login(disabled, "owner");
+    auto denied = [&](auto id) {
+        check(f.control(id, command).at(0).error().code() == pb::ERROR_CODE_NOT_PERMITTED);
+    };
+    denied(disabled);
+    f.worker.disconnect(disabled, f.service.context.now);
+    f.service.policy.set_console_sign_in(true);
+    auto owner = f.connect(f.service.client), viewer = f.connect(Device::generate());
+    f.login(owner, "owner");
+    f.login(viewer, "viewer");
+    denied(viewer);
+    check(!f.take(owner, false));
+    denied(owner);
+    check(f.take(owner, true));
+    unsigned submissions = 0;
+    f.service.console_sign_in = [&](auto id, auto &fingerprint, auto &name, auto &credentials) {
+        check(id == owner && fingerprint == f.service.client.public_key().fingerprint() &&
+              name == "Panel " + std::to_string(owner) && credentials.password() == "synthetic marker");
+        ++submissions;
+    };
+    f.worker.take_notices();
+    check(f.control(owner, command).empty() && submissions == 1);
+    pb::ConsoleSignInResult outcome;
+    outcome.set_message("Windows refused the sign-in.");
+    f.worker.console_result(owner, outcome);
+    auto notices = f.worker.take_notices();
+    pb::ControlMessage result;
+    check(notices.size() == 1 && notices[0].header().connection() == owner &&
+          result.ParseFromString(notices[0].control().messages(0)) &&
+          result.console_sign_in_result().message() == outcome.message());
+    check(f.control(owner, command).empty() && submissions == 2);
+    f.worker.disconnect(owner, f.service.context.now);
+    auto other = f.connect(f.service.client);
+    f.login(other, "owner");
+    f.worker.take_notices();
+    f.worker.console_result(owner, outcome);
+    check(f.worker.take_notices().empty());
+    auto cleared = [](const std::string &text) {
+        return !text.empty() && text.find_first_not_of(char(0)) == text.npos;
+    };
+    { arc::ControlSecrets clear{command}; }
+    check(cleared(command.console_sign_in().password()));
+    command.mutable_sign_in()->mutable_host_account()->set_password("fixture");
+    { arc::ControlSecrets clear{command}; }
+    check(cleared(command.sign_in().host_account().password()));
+}
 void approvals() {
     Shared f;
     auto requester = Device::generate();
@@ -1865,6 +1918,7 @@ void faults() {
 int main() try {
     lifecycle();
     shared_session();
+    console_sign_in();
     approvals();
     remove_access();
     session_limits();

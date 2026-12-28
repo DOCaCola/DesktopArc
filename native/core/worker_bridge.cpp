@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "worker_bridge.hpp"
+#include "control_secrets.hpp"
 #include <limits>
 
 namespace arc::host {
@@ -15,6 +16,12 @@ void WorkerBridge::start(std::shared_ptr<arc::ipc::WorkerChannel> next) {
         throw std::overflow_error("worker generation exhausted");
     dispatcher = std::make_unique<Worker>(++generation, identity, store, events);
     channel = std::move(next);
+}
+void WorkerBridge::console_result(WorkerConnection peer, const pb::ConsoleSignInResult &outcome, Time deadline) {
+    if (!running() || peer.generation != generation)
+        return;
+    dispatcher->console_result(peer.id, outcome);
+    flush_notices(deadline);
 }
 void WorkerBridge::on_media(std::function<void(WorkerConnection, uint64_t)> notify) {
     dispatcher->on_media([notify = std::move(notify), current = generation](ConnectionId id, uint64_t request) {
@@ -179,6 +186,7 @@ void WorkerBridge::handle(std::string_view command, Context context, Time deadli
 void WorkerBridge::dispatch(Time deadline, const std::function<Context()> &context) {
     try {
         auto message = channel->receive(deadline);
+        Wipe clear(message);
         handle(message, context(), deadline);
     } catch (...) {
         stop();

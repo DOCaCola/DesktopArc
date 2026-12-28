@@ -127,7 +127,13 @@ struct Peer : SessionEvents {
     void display_offer(const SessionAccess &, const pb::Hello &, const pb::DisplayOffer &, bool) override {}
     void streaming(const pb::DisplayStatus &) override {}
     void audio_endpoints(const pb::AudioEndpoints &) override {}
-    void host_update(const HostUpdate &) override {}
+    std::atomic_bool answered = false;
+    void host_update(const HostUpdate &event) override {
+        if (auto result = std::get_if<pb::ConsoleSignInResult>(&event)) {
+            check(!result->signed_in() && result->message() == "Fixture response");
+            answered = true;
+        }
+    }
     void gamepad_status(const pb::GamepadStatus &) override {}
     void gamepad_feedback(const pb::GamepadFeedback &) override {}
     void input_ownership(bool) override {}
@@ -180,6 +186,7 @@ void run(std::shared_ptr<WorkerChannel> channel, bool relay, Termination end) {
     pb::Hello policy;
     policy.set_device_name("Loopback host");
     policy.set_instance_id(123);
+    policy.set_console_sign_in(true);
     policy.add_sign_in_methods(pb::SIGN_IN_METHOD_PAIRED_DEVICE);
     Host events;
     WorkerBridge bridge(host, store, events);
@@ -190,6 +197,15 @@ void run(std::shared_ptr<WorkerChannel> channel, bool relay, Termination end) {
                                   context.session_seconds = 2;
                               return context;
                           }, {});
+    // Exercise the real control channel through the worker. There is no
+    // provider or Windows account operation in this fixture.
+    events.console_sign_in = [&](auto id, auto &device, auto &, auto &credentials) {
+        check(device == client.public_key().fingerprint() && credentials.user_name() == "fixture" &&
+              credentials.password() == "synthetic");
+        pb::ConsoleSignInResult result;
+        result.set_message("Fixture response");
+        service.console_reply(id)(std::move(result));
+    };
     auto console = std::make_shared<Console>(events.source);
     auto attached = service.attach_console(console);
     auto state = std::make_shared<BrokerState>(url, proxy.url, "host", true,
@@ -237,6 +253,8 @@ void run(std::shared_ptr<WorkerChannel> channel, bool relay, Termination end) {
                 forward(first, peer, "offer");
                 forward(peer, first, "answer");
                 viewer.check_media();
+                check(viewer.input.console_sign_in("fixture", "synthetic"));
+                viewer.wait([&] { return viewer.answered.load(); });
                 std::cout << "Picture and audio received" << std::endl;
                 if (end == Termination::Limit) {
                     auto bye = take(first, "signal");

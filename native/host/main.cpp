@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "direct_service.hpp"
+#include "console_sign_in.hpp"
 #include "agent.hpp"
 #include "config.hpp"
 #include "worker_settings.hpp"
@@ -236,7 +237,7 @@ std::shared_ptr<BrokerState> broker_settings(const HostConfig &config) {
 void run_transport(const fs::path &root, const fs::path &logs, const identity::Device &device,
                    Access &store, DirectService::Endpoint endpoint, const pb::Hello &hello,
                    WorkerSettings settings, const HostConfig &config, Audit *audit, bool &started_once,
-                   decltype(&network) launch, std::shared_ptr<BrokerState> &broker) {
+                   decltype(&network) launch, std::shared_ptr<BrokerState> &broker, ConsoleSignIn *sign_in) {
     const bool preview = !audit;
     // A side-by-side preview must never claim the installed host's driver,
     // including the orphan recovery path.
@@ -271,6 +272,12 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
     }, {});
     auto worker = launch(root / "arc-network.exe");
 #ifndef ARC_PREVIEW
+    if (sign_in) {
+        sessions.console_sign_in = [&](ConnectionId id, const Fingerprint &device, const std::string &name,
+                                       const pb::ConsoleSignIn &credentials) {
+            sign_in->request(device, name, credentials, service.console_reply(id));
+        };
+    }
     auto data = logs.parent_path();
     auto configure = [&](const HostConfig &current) {
         broker = broker_settings(current);
@@ -338,7 +345,8 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
 
 void supervise(const fs::path &root, const fs::path &logs, const identity::Device &device, Access &store,
                DirectService::Endpoint endpoint, const pb::Hello &hello, WorkerSettings settings,
-               const HostConfig &config, Audit *audit, decltype(&network) launch = network) {
+               const HostConfig &config, Audit *audit, decltype(&network) launch = network,
+               ConsoleSignIn *sign_in = nullptr) {
     auto broker = broker_settings(config);
     bool started_once = false;
     RestartDelay retry;
@@ -347,7 +355,7 @@ void supervise(const fs::path &root, const fs::path &logs, const identity::Devic
     while (!stopping.stop_requested()) {
         auto started = Clock::now();
         try {
-            run_transport(root, logs, device, store, endpoint, hello, settings, config, audit, started_once, launch, broker);
+            run_transport(root, logs, device, store, endpoint, hello, settings, config, audit, started_once, launch, broker, sign_in);
         } catch (const std::exception &error) {
             if (!started_once)
                 throw;
@@ -443,7 +451,18 @@ void production() {
         const DirectService::Endpoint endpoint{boost::asio::ip::address_v6::any(), config.signaling_port};
         const WorkerSettings settings{config.ice_port_first, config.ice_port_last};
         host.audit.lifecycle(true);
-        supervise(root, logs, host.identity.device, host.access, endpoint, hello, settings, config, &host.audit);
+        std::optional<ConsoleSignIn> sign_in;
+        if (console_provider_registered()) {
+            try {
+                sign_in.emplace(host.audit);
+                hello.set_console_sign_in(true);
+            } catch (const std::exception &) {
+                log::write(log::Level::Warning, "Console sign-in pipe unavailable");
+            }
+        }
+        supervise(root, logs, host.identity.device, host.access, endpoint, hello, settings, config, &host.audit,
+                  network, sign_in ? &*sign_in : nullptr);
+        sign_in.reset();
         host.audit.lifecycle(false);
     } catch (const std::exception &error) {
         log::write(log::Level::Error, arc::diagnostic(error));

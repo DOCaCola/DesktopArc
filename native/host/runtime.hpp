@@ -6,6 +6,7 @@
 #include "host_identity.hpp"
 #include "paired.hpp"
 #include <fstream>
+#include <mutex>
 
 namespace arc::host {
 class Audit final : public SessionAudit {
@@ -16,6 +17,7 @@ class Audit final : public SessionAudit {
     };
     std::map<uint64_t, Peer> peers;
     uint64_t controller = 0;
+    std::mutex writer;
     std::ofstream output;
     void append(std::string);
 
@@ -31,6 +33,9 @@ class Audit final : public SessionAudit {
     void restore() override;
     void action(uint64_t, const Action &) override;
     void file(uint64_t, const pb::FileTransferReport &) override;
+    // The provider can finish after the requesting peer or worker is gone.
+    struct ConsoleRequest { std::string device, name, user; };
+    void console(const ConsoleRequest &, const pb::ConsoleSignInResult *result = nullptr);
     void lifecycle(bool started);
 };
 
