@@ -7,6 +7,8 @@ import Observation
 @MainActor
 protocol VideoWindowController: NSWindowController {
     var videoView: VideoView { get }
+    /// The session window of the session that streams the video, nil for a stream capture.
+    var sessionWindow: SessionWindowController? { get }
 }
 
 /// How far the session of a window got, which the computer list shows.
@@ -23,7 +25,7 @@ struct LiveSession {
 }
 
 /// Keeps the open session and stream capture windows alive until they
-/// close, and tracks the key one for the Session and View menus.
+/// close, and tracks the main one for the Session and View menus.
 @MainActor
 @Observable
 final class SessionWindows: NSObject {
@@ -37,13 +39,13 @@ final class SessionWindows: NSObject {
     /// The session windows whose session connects or is connected. A window
     /// that shows an ended session has none.
     private(set) var liveSessions: [LiveSession] = []
-    /// The video window the user works in.
-    private(set) var keyVideoWindow: VideoWindowController?
-    /// The session window that was key last, which takes new tabs.
+    /// The video window the user works in, nil while a dialog waits for an answer.
+    private(set) var mainVideoWindow: VideoWindowController?
+    /// The session the user worked in last, whose window takes new tabs.
     @ObservationIgnored private weak var lastSession: SessionWindowController?
 
-    var keySession: SessionWindowController? {
-        keyVideoWindow as? SessionWindowController
+    var mainSession: SessionWindowController? {
+        mainVideoWindow?.sessionWindow
     }
 
     /// What the session of a computer does, from its first session window with a live session.
@@ -57,21 +59,28 @@ final class SessionWindows: NSObject {
         self.account = account
         self.fileTransfers = fileTransfers
         super.init()
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(windowDidBecomeKey),
-            name: NSWindow.didBecomeKeyNotification,
-            object: nil
-        )
+        for name in [NSWindow.didBecomeMainNotification, NSWindow.didBecomeKeyNotification, NSWindow.didEndSheetNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(followMainWindow), name: name, object: nil)
+        }
     }
 
-    @objc private func windowDidBecomeKey(_ notification: Notification) {
-        let window = notification.object as! NSWindow
-        keyVideoWindow = window.windowController as? VideoWindowController
-        if let session = window.windowController as? SessionWindowController {
+    /// Follows the main window, because the key window can belong to the main
+    /// one. In full screen macOS keeps the toolbar in a window of its own,
+    /// which takes the keyboard when the user clicks it.
+    @objc private func followMainWindow() {
+        let controller = NSApp.mainWindow?.windowController as? VideoWindowController
+        let session = controller?.sessionWindow
+        // A window that closes stays the main one until its close is complete.
+        guard let controller, controllers.contains(where: { $0 === session ?? controller }) else {
+            mainVideoWindow = nil
+            return
+        }
+        if let session {
             lastSession = session
             gameControllers.target = session
         }
+        let showsDialog = session?.window?.attachedSheet != nil || NSApp.modalWindow?.isKeyWindow == true
+        mainVideoWindow = showsDialog ? nil : controller
     }
 
     /// Opens a session. Sessions of saved computers save the computer after
@@ -80,14 +89,10 @@ final class SessionWindows: NSObject {
         open(makeSession(computer: computer, isSaved: isSaved))
     }
 
-    /// Opens a session as a tab of the session window that was key last, or
+    /// Opens a session as a tab of the session window the user worked in last, or
     /// in its own window when there is none.
     func connectInNewTab(to computer: Computer, isSaved: Bool) {
-        let controller = makeSession(computer: computer, isSaved: isSaved)
-        if let tabbedWindow = lastSession?.window {
-            tabbedWindow.addTabbedWindow(controller.window!, ordered: .above)
-        }
-        open(controller)
+        open(makeSession(computer: computer, isSaved: isSaved), inTabsOf: lastSession?.window)
     }
 
     private func makeSession(computer: Computer, isSaved: Bool) -> SessionWindowController {
@@ -109,12 +114,16 @@ final class SessionWindows: NSObject {
         controller.onShowFileTransfers = { [weak self] in
             self?.showFileTransfers()
         }
+        controller.onDisplayWindowsClose = { [weak self] in
+            self?.followMainWindow()
+        }
         return controller
     }
 
-    private func open(_ controller: NSWindowController) {
+    private func open(_ controller: NSWindowController, inTabsOf tabbedWindow: NSWindow? = nil) {
         controllers.append(controller)
         updateLiveSessions()
+        tabbedWindow?.addTabbedWindow(controller.window!, ordered: .above)
         controller.showWindow(nil)
     }
 
@@ -183,9 +192,7 @@ final class SessionWindows: NSObject {
     private func windowClosed(_ controller: NSWindowController?) {
         controllers.removeAll { $0 === controller }
         updateLiveSessions()
-        if keyVideoWindow === controller {
-            keyVideoWindow = nil
-        }
+        followMainWindow()
         if gameControllers.target === controller {
             gameControllers.target = nil
         }

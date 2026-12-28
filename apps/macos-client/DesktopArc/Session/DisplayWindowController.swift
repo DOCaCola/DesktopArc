@@ -6,11 +6,13 @@ import AppKit
 /// session shows several displays in separate windows. Its keys go to the
 /// host while it is key, like those of the session window.
 @MainActor
-final class DisplayWindowController: NSWindowController, NSWindowDelegate {
+final class DisplayWindowController: NSWindowController, NSWindowDelegate, VideoWindowController {
     let videoView: VideoView
+    private(set) weak var sessionWindow: SessionWindowController?
 
-    init(videoView: VideoView, title: String) {
+    init(videoView: VideoView, title: String, sessionWindow: SessionWindowController) {
         self.videoView = videoView
+        self.sessionWindow = sessionWindow
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 960, height: 540),
             styleMask: [.titled, .miniaturizable, .resizable],

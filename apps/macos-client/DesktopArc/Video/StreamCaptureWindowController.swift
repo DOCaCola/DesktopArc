@@ -8,6 +8,7 @@ import AppKit
 final class StreamCaptureWindowController: NSWindowController, NSWindowDelegate, VideoWindowController {
     var onClose: (() -> Void)?
     let videoView: VideoView
+    var sessionWindow: SessionWindowController? { nil }
 
     private let playback: Task<Void, Never>
 

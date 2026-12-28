@@ -29,31 +29,31 @@ extension SessionParticipant {
 /// Modifiers of the app's shortcuts, which reach the app during sessions.
 private let appShortcutModifiers: EventModifiers = [.control, .option, .command]
 
-/// View and Session menu items for the key video window. SwiftUI keeps the
+/// View and Session menu items for the main video window. SwiftUI keeps the
 /// actions of menu items from earlier updates, so the actions look up the
-/// key window when they run and keep no closed session window alive.
+/// main window when they run and keep no closed session window alive.
 struct SessionCommands: Commands {
     let windows: SessionWindows
 
     var body: some Commands {
         CommandGroup(after: .toolbar) {
             Group {
-                Button("Actual Size") { windows.keyVideoWindow?.videoView.scaling = .zoom(1) }
+                Button("Actual Size") { windows.mainVideoWindow?.videoView.scaling = .zoom(1) }
                     .keyboardShortcut("0", modifiers: appShortcutModifiers)
-                Button("Fit in Window") { windows.keyVideoWindow?.videoView.scaling = .fit }
+                Button("Fit in Window") { windows.mainVideoWindow?.videoView.scaling = .fit }
                     .keyboardShortcut("9", modifiers: appShortcutModifiers)
-                Button("Zoom In") { windows.keyVideoWindow?.videoView.zoomIn() }
+                Button("Zoom In") { windows.mainVideoWindow?.videoView.zoomIn() }
                     .keyboardShortcut("=", modifiers: appShortcutModifiers)
-                Button("Zoom Out") { windows.keyVideoWindow?.videoView.zoomOut() }
+                Button("Zoom Out") { windows.mainVideoWindow?.videoView.zoomOut() }
                     .keyboardShortcut("-", modifiers: appShortcutModifiers)
             }
-            .disabled(windows.keyVideoWindow == nil)
+            .disabled(windows.mainVideoWindow == nil)
             Toggle("Show Statistics", isOn: Binding(
-                get: { windows.keySession?.menuState.showsStatistics ?? false },
-                set: { windows.keySession?.setShowsStatistics($0) }
+                get: { windows.mainSession?.menuState.showsStatistics ?? false },
+                set: { windows.mainSession?.setShowsStatistics($0) }
             ))
             .keyboardShortcut("i", modifiers: appShortcutModifiers)
-            .disabled(windows.keySession == nil)
+            .disabled(windows.mainSession == nil)
             Divider()
         }
         CommandMenu("Session") {
@@ -65,7 +65,7 @@ struct SessionCommands: Commands {
 private struct SessionMenu: View {
     let windows: SessionWindows
 
-    private var session: SessionWindowController? { windows.keySession }
+    private var session: SessionWindowController? { windows.mainSession }
 
     private var state: SessionMenuState? { session?.menuState }
     private var isStreaming: Bool { state?.isStreaming == true }
@@ -172,7 +172,7 @@ private struct SessionMenu: View {
             .disabled(session == nil)
         Toggle("Capture Mouse", isOn: Binding(
             get: { state?.capturesMouse ?? false },
-            set: { session?.videoView.setCapturesMouse($0) }
+            set: { session?.setCapturesMouse($0) }
         ))
         .keyboardShortcut("g", modifiers: appShortcutModifiers)
         .disabled(!isStreaming || state?.ownsInput != true)

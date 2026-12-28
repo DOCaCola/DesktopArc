@@ -234,9 +234,12 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Called when `activity` changes.
     var onActivityChange: (() -> Void)?
     var onShowFileTransfers: (() -> Void)?
+    /// Called after the windows of the further displays closed.
+    var onDisplayWindowsClose: (() -> Void)?
     let menuState: SessionMenuState
     /// Shows the first streamed display and takes the keyboard.
     let videoView: VideoView
+    var sessionWindow: SessionWindowController? { self }
     private let arrangementView: DisplayArrangementView
 
     /// The session's copy of the computer. A saved computer takes what the
@@ -1039,6 +1042,16 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         endWarning?.countdown.cancel()
         endWarning?.banner.removeFromSuperview()
         endWarning = nil
+    }
+
+    /// Captures or releases the mouse for the menu. The keyboard may be with
+    /// the toolbar in full screen or with another display's window, and a
+    /// capture needs it in this one.
+    func setCapturesMouse(_ captures: Bool) {
+        if captures {
+            window!.makeKeyAndOrderFront(nil)
+        }
+        videoView.setCapturesMouse(captures)
     }
 
     private func mouseCaptureChanged(_ captures: Bool) {
@@ -2170,7 +2183,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         for position in arrangementView.videoViews.indices.dropFirst().prefix(windowCount) {
             displayWindows.append(DisplayWindowController(
                 videoView: arrangementView.videoViews[position],
-                title: "\(computer.name) – Display \(position + 1)"
+                title: "\(computer.name) – Display \(position + 1)",
+                sessionWindow: self
             ))
         }
         menuState.hasDisplayWindows = !displayWindows.isEmpty
@@ -2184,6 +2198,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         displayWindows = []
         menuState.hasDisplayWindows = false
+        onDisplayWindowsClose?()
     }
 
     /// Puts this window and the display windows in full screen, each on
