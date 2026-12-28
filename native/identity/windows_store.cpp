@@ -269,20 +269,8 @@ HostIdentity Store::first_start(std::string &reason) const {
 HostIdentity first_start(const std::filesystem::path &data, std::string &reason) {
     return Store(data, MS_PLATFORM_CRYPTO_PROVIDER, key_name).first_start(reason);
 }
-HostIdentity Store::provision(HostStore kind) const {
-    auto lock = exclusive(file.parent_path() / L"host-key.lock", FILE_FLAG_DELETE_ON_CLOSE);
-    std::string unavailable;
-    if (unseal() || platform(false, kind == HostStore::Dpapi ? &unavailable : nullptr))
-        throw std::runtime_error("host identity already exists");
-    if (kind == HostStore::Tpm)
-        return {std::move(platform(true).value()), kind};
-    return {seal(), kind};
-}
 } // namespace windows
 HostIdentity HostIdentity::open(const std::filesystem::path &data) {
     return windows::Store(data, MS_PLATFORM_CRYPTO_PROVIDER, key_name).open();
-}
-HostIdentity HostIdentity::provision(const std::filesystem::path &data, HostStore store) {
-    return windows::Store(data, MS_PLATFORM_CRYPTO_PROVIDER, key_name).provision(store);
 }
 } // namespace arc::identity

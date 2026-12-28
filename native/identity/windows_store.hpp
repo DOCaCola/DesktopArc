@@ -17,7 +17,6 @@ class Store {
     Store(const std::filesystem::path &directory, std::wstring provider, std::wstring name);
     HostIdentity open() const;
     HostIdentity first_start(std::string &reason) const;
-    HostIdentity provision(HostStore kind) const;
 };
 HostIdentity first_start(const std::filesystem::path &data, std::string &reason);
 } // namespace arc::identity::windows

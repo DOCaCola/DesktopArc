@@ -55,6 +55,12 @@ On the first install Setup starts the service with a one-time argument. LocalSys
 
 The protected host directory contains `install-state.json`. It records the firewall rule names, original SAS policy if changed, ownership of the virtual adapter, published INF and package hash, service registration and provider registration. The worker account has its own identity record. Each step logs its progress. A failed install unwinds newly acquired resources, restores edited settings and restarts a service that it stopped. Uninstall attempts all removal steps, reports failures together and retains failed steps for a retry. It removes all three DesktopArc firewall names, including the obsolete discovery rule. It keeps host settings, keys and pairings.
 
+### First install and service startup tests
+
+- Install on a clean Windows machine with a working TPM. Check the real service log for the TPM store and verify the same fingerprint after a restart and an upgrade.
+- Repeat on a clean machine without a TPM. Verify that the log names DPAPI and explains the provider failure. Check that the fingerprint survives both a restart and an upgrade.
+- Observe Setup waiting for the real service to reach Running on first install and upgrade. On a disposable snapshot, check that an unreadable key stops startup without replacement and that Setup reports the exit code and dated log path. Check the 30-second limit with a delayed start.
+
 ### Driver trust and removal tests
 
 Run these checks on a clean Windows test machine with a known recovery path. Record the Windows version, package version, actual catalog signer, SetupAPI error codes and relevant entries from `%SystemRoot%\inf\setupapi.dev.log`.

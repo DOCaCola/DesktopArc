@@ -418,7 +418,7 @@ Do not run installation commands as a build check. The [installation test](tests
 
 [HostIdentity](core/host_identity.hpp) opens the service identity from a protected installation directory. The [Windows store](identity/windows_store.cpp) checks for the existing machine-scope `host-key.dpapi` first. It verifies SYSTEM-only permissions on the open file and refuses damaged or unreadable data. In the absence of that file it opens the named P-256 machine key in the Microsoft Platform Crypto Provider. A [private OpenSSL provider](identity/platform_signer.cpp) uses the platform signer for the certificate, TLS handshakes and device proofs. Only the public point and signature leave the platform key provider.
 
-Setup calls `provision` with an explicit store. It checks for both existing identities under an exclusive setup lock. Failure to determine whether a machine key exists blocks setup, including DPAPI provisioning. New keys are restricted to SYSTEM. Opening an identity never creates one or changes its permissions.
+Only the first service start requested by Setup can create an identity. Under an exclusive lock, `first_start` reuses an existing key and refuses to create one if pairings or an audit log remain. If the platform provider cannot open, the service can seal a new key with DPAPI. If the provider opens, only a missing key permits creation. Any other error reading a key stops startup. New keys are restricted to SYSTEM.
 
 Build the standalone target with C++20 and OpenSSL 3 for the runner architecture.
 

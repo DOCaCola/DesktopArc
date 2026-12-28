@@ -122,7 +122,8 @@ void test(Fixture &fixture, bool hardware) {
     require(!reason.empty());
     prove(unavailable.open(), HostStore::Dpapi, fallback);
     prove(store.first_start(reason), HostStore::Dpapi, fallback);
-    fs::remove(path);
+    auto saved = directory / "sealed";
+    fs::rename(path, saved);
     // Seal a known scalar independently using the original file contract.
     std::array<unsigned char, 32> scalar;
     scalar.fill(0x35);
@@ -146,14 +147,9 @@ void test(Fixture &fixture, bool hardware) {
     reject([&] { store.first_start(reason); });
     permissions(L"D:P(A;;GA;;;SY)");
     prove(store.open(), HostStore::Dpapi, known);
-    reject([&] { store.provision(HostStore::Tpm); });
+    prove(store.first_start(reason), HostStore::Dpapi, known);
     fs::remove(path);
 
-    auto sealed_pin = store.provision(HostStore::Dpapi).device.public_key().fingerprint();
-    prove(store.open(), HostStore::Dpapi, sealed_pin);
-    reject([&] { store.provision(HostStore::Dpapi); });
-    auto saved = directory / "sealed";
-    fs::rename(path, saved);
     auto cng_pin = [&] {
         auto identity = store.first_start(reason);
         require(identity.store == HostStore::Tpm && reason.empty());
@@ -163,13 +159,13 @@ void test(Fixture &fixture, bool hardware) {
     fixture.check_key_permissions();
     prove(store.first_start(reason), HostStore::Tpm, cng_pin);
     prove(store.open(), HostStore::Tpm, cng_pin);
-    require(cng_pin != sealed_pin);
-    reject([&] { store.provision(HostStore::Dpapi); });
+    require(cng_pin != fallback);
+    require(!fs::exists(path));
     fs::rename(saved, path);
-    prove(store.open(), HostStore::Dpapi, sealed_pin);
+    prove(store.first_start(reason), HostStore::Dpapi, fallback);
+    prove(store.open(), HostStore::Dpapi, fallback);
     std::ofstream(path, std::ios::binary | std::ios::trunc) << "corrupt";
     reject([&] { store.open(); });
-    reject([&] { store.provision(HostStore::Dpapi); });
     reject([&] { store.first_start(reason); });
     require(fs::file_size(path) == 7);
     fs::remove(path);
