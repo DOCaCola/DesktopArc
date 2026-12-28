@@ -4,6 +4,7 @@
 #include "build_info.hpp"
 #include "log.hpp"
 #include "sessions.hpp"
+#include "supervisor.hpp"
 #include "win_pipe.hpp"
 #include "worker_process.hpp"
 #include <atomic>
@@ -21,13 +22,13 @@ using namespace std::chrono_literals;
 // viewer grant live for one service run, and it never advertises.
 wchar_t service_name[] = L"DesktopArcPreview";
 SERVICE_STATUS_HANDLE registration;
-std::stop_source stopping;
+Supervisor supervisor;
 
 void status(DWORD state, DWORD error = 0) {
     SERVICE_STATUS info{};
     info.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     info.dwCurrentState = state;
-    info.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0;
+    info.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SESSIONCHANGE : 0;
     info.dwWin32ExitCode = error;
     if (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING)
         info.dwWaitHint = 20000;
@@ -36,7 +37,9 @@ void status(DWORD state, DWORD error = 0) {
 DWORD WINAPI control(DWORD code, DWORD, void *, void *) {
     if (code == SERVICE_CONTROL_STOP) {
         status(SERVICE_STOP_PENDING);
-        stopping.request_stop();
+        supervisor.stop();
+    } else if (code == SERVICE_CONTROL_SESSIONCHANGE) {
+        supervisor.console_changed(WTSGetActiveConsoleSessionId());
     } else if (code != SERVICE_CONTROL_INTERROGATE)
         return ERROR_CALL_NOT_IMPLEMENTED;
     return NO_ERROR;
@@ -62,18 +65,16 @@ std::shared_ptr<pipes::WorkerProcess> network(const fs::path &program) {
 
 struct Agent {
     pipes::AgentListener listener;
-    DWORD session = WTSGetActiveConsoleSessionId();
+    const DWORD session;
     Handle process;
-    Agent(const fs::path &path, const fs::path &logs) {
-        if (session == 0xffffffff)
-            throw std::runtime_error("no active console session");
+    Agent(const fs::path &path, const fs::path &logs, DWORD active) : session(active) {
         HANDLE raw;
         check(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &raw), "open service token");
         Handle current(raw);
         check(DuplicateTokenEx(current.get(), MAXIMUM_ALLOWED, nullptr, SecurityImpersonation,
                                TokenPrimary, &raw), "create console token");
         Handle token(raw);
-        check(SetTokenInformation(token.get(), TokenSessionId, &session, sizeof session), "select console session");
+        check(SetTokenInformation(token.get(), TokenSessionId, &active, sizeof active), "select console session");
         std::wostringstream args;
         args << L'"' << path.native() << L'"' << L' ' << listener.names().suffix << L' '
              << GetCurrentProcessId() << L' ' << L'"' << logs.native() << L'"';
@@ -100,7 +101,7 @@ struct Agent {
     }
 };
 
-pb::Hello greeting(const pb::AgentReady &ready) {
+pb::Hello greeting() {
     pb::Hello hello;
     hello.set_device_name("DesktopArc Preview");
     hello.set_protocol_major(protocol_major);
@@ -109,7 +110,6 @@ pb::Hello greeting(const pb::AgentReady &ready) {
     hello.set_platform(pb::PLATFORM_WINDOWS);
     hello.set_max_displays(1);
     hello.add_sign_in_methods(pb::SIGN_IN_METHOD_PAIRED_DEVICE);
-    *hello.mutable_codecs() = ready.encoders();
     uint64_t instance;
     if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&instance), sizeof instance,
                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
@@ -127,11 +127,14 @@ void log_exit(const char *process, HANDLE handle) {
     }
 }
 
-void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint viewer,
-           DirectService::Endpoint endpoint) {
-    Agent agent(root / "arc-agent.exe", logs);
+void run_generation(const fs::path &root, const fs::path &logs, const identity::Device &device,
+                    Access &store, DirectService::Endpoint endpoint, pb::Hello hello,
+                    DWORD session, std::stop_token stopping) {
+    Agent agent(root / "arc-agent.exe", logs, session);
     auto link = std::move(agent.listener).accept(agent.process.get(), Clock::now() + 10s);
-    auto initial = unframe<pb::AgentEvent>(link.receive(Clock::now() + 10s));
+    auto interrupted = own(CreateEventW(nullptr, TRUE, FALSE, nullptr), "agent reader shutdown");
+    std::stop_callback interrupt(stopping, [&] { SetEvent(interrupted.get()); });
+    auto initial = unframe<pb::AgentEvent>(link.receive(Clock::now() + 10s, interrupted.get()));
     const auto &ready = initial.ready();
     if (!initial.has_ready() || ready.session_id() != agent.session ||
         ready.process_id() != GetProcessId(agent.process.get()))
@@ -141,22 +144,17 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
     if (ready.monitors().empty() || ready.encoders().empty())
         throw std::runtime_error("console has no active monitor or video encoder");
 
-    auto device = identity::Device::generate();
-    Access store([](auto, auto) -> Failure {
-        return {pb::SIGN_IN_FAILURE_METHOD_DISABLED, "paired devices only"};
-    });
-    store.pair(viewer, {{"Viewer", pb::ROLE_VIEWER}, "Preview", uint64_t(std::time(nullptr))});
+    *hello.mutable_codecs() = ready.encoders();
     auto commands = std::make_shared<AgentCommandQueue>();
     Sessions sessions(commands, ready);
     sessions.log_directory = logs;
     WorkerBridge bridge(device, store, sessions);
-    DirectService service(bridge, device, "desktoparc-preview", endpoint, greeting(ready), [] {
+    DirectService service(bridge, device, "desktoparc-preview", endpoint, std::move(hello), [] {
         return Context{Clock::now(), uint64_t(std::time(nullptr))};
     }, {});
     auto worker = network(root / "arc-network.exe");
     auto console = service.attach_console(commands);
-    auto interrupted = own(CreateEventW(nullptr, TRUE, FALSE, nullptr), "agent reader shutdown");
-    std::stop_callback stop(stopping.get_token(), [&] { service.stop(); });
+    std::stop_callback stop(stopping, [&] { service.stop(); });
     std::atomic<bool> interrupted_by_shutdown = false;
     auto supervise = [&](auto work) {
         try {
@@ -189,20 +187,42 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
         std::stop_callback cancel(token, [&] { commands->close(); });
         supervise([&] { commands->forward(link, 5s); });
     });
-    log::write(log::Level::Info, "preview public fingerprint " + device.public_key().fingerprint().hex());
-    status(SERVICE_RUNNING);
+    auto shutdown = [&] {
+        interrupted_by_shutdown = true;
+        pb::AgentCommand command;
+        command.set_shutdown(true);
+        commands->enqueue(std::move(command));
+    };
+    log::write(log::Level::Info, "preview listener ready");
     try {
         service.run(worker);
     } catch (...) {
-        interrupted_by_shutdown = true;
+        shutdown();
         log_exit("arc-network.exe", worker->process());
         throw;
     }
-    pb::AgentCommand shutdown;
-    shutdown.set_shutdown(true);
-    commands->enqueue(std::move(shutdown));
+    shutdown();
     if (!stopping.stop_requested())
-        throw std::runtime_error("preview session agent stopped");
+        throw std::runtime_error("console agent stopped");
+}
+
+void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint viewer,
+           DirectService::Endpoint endpoint) {
+    auto device = identity::Device::generate();
+    Access store([](auto, auto) -> Failure {
+        return {pb::SIGN_IN_FAILURE_METHOD_DISABLED, "paired devices only"};
+    });
+    store.pair(viewer, {{"Viewer", pb::ROLE_VIEWER}, "Preview", uint64_t(std::time(nullptr))});
+    const auto hello = greeting();
+    log::write(log::Level::Info, "preview public fingerprint " + device.public_key().fingerprint().hex());
+    status(SERVICE_RUNNING);
+    supervisor.run(WTSGetActiveConsoleSessionId,
+                   [&](DWORD session, std::stop_token stop) {
+                       run_generation(root, logs, device, store, endpoint, hello, session, stop);
+                   },
+                   [](const std::exception &error) {
+                       log::write(log::Level::Error, "restarting host processes after " + arc::diagnostic(error));
+                   });
 }
 
 void WINAPI service_main(DWORD argc, wchar_t **argv) {
