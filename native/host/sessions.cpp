@@ -521,10 +521,10 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
         }
         if (reuse(number))
             track.set_mid(viewer.negotiated.at(number).mid());
-        else if (existing)
-            track.set_mid("screen-" + std::to_string(stream_id) + "-" + std::to_string(number));
         else
-            track.set_mid(number ? "screen-" + std::to_string(number) : "screen");
+            // A follower may have negotiated this slot under a different
+            // lead. Only an explicitly reused track can retain its MID.
+            track.set_mid("screen-" + std::to_string(stream_id) + "-" + std::to_string(number));
         track.set_width_px(monitor->width_px() & ~1u);
         track.set_height_px(monitor->height_px() & ~1u);
         track.set_refresh_mhz(monitor->refresh_mhz());

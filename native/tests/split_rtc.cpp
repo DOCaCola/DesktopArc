@@ -116,9 +116,9 @@ void peer_session(arc::direct::TransportSocket &stream) {
         require(process().has_stream_settings());
         require(process().has_display_request() && stream.offer_pending());
         auto layout = channels.take_layout();
-        require(layout && layout->displays_size() == 1 && layout->displays(0).mid() == "screen");
+        require(layout && layout->displays_size() == 1 && !layout->displays(0).mid().empty());
         require(!channels.take_layout());
-        rtc::Description::Video desc("screen", rtc::Description::Direction::SendOnly);
+        rtc::Description::Video desc(layout->displays(0).mid(), rtc::Description::Direction::SendOnly);
         desc.addH264Codec(96);
         desc.addSSRC(100, "screen", "screen", "screen");
         desc.addRtxCodec(120, 96, 90000);
@@ -144,7 +144,7 @@ void peer_session(arc::direct::TransportSocket &stream) {
             require(wake->wait(until));
         arc::rtp::Pacer pacer;
         arc::rtp::VideoSource source(pacer, {100, 96, arc::rtp::VideoRoute::Repair{300, 120}},
-                                     arc::rtp::VideoCodec::H264, "screen");
+                                     arc::rtp::VideoCodec::H264, layout->displays(0).mid());
         require(stream.media([&](arc::ipc::Frame frame) {
             require(frame.kind == arc::ipc::Kind::Video && frame.display == 0 && frame.keyframe &&
                     frame.codec == 1 && frame.capture_us == 100000);

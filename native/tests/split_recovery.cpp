@@ -138,7 +138,8 @@ void client(TransportSocket &socket) {
     socket.send("waiting");
     updates->wait(updates->offers, 1);
     request.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
-    require(socket.control(request).at(0).display_status().displays(0).codec() == pb::CODEC_H264);
+    const auto initial = socket.control(request).at(0).display_status().displays(0);
+    require(initial.codec() == pb::CODEC_H264 && !initial.mid().empty());
     require(socket.negotiate(sdp('B')) == sdp('A'));
     for (unsigned attempt = 1; attempt <= 4; ++attempt) {
         if (attempt == 4) {
@@ -151,7 +152,7 @@ void client(TransportSocket &socket) {
             socket.control(settings);
             auto reply = socket.resume_display();
             const auto &track = reply.at(0).display_status().displays(0);
-            require(track.codec() == pb::CODEC_AV1 && track.mid() != "screen");
+            require(track.codec() == pb::CODEC_AV1 && !track.mid().empty() && track.mid() != initial.mid());
             unsigned sounds = 0;
             auto pump = [&] {
                 require(socket.input(arc::Input{arc::Input::PointerMove, 0, 0, 0, 400, 600}.encode()));

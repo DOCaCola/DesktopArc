@@ -43,6 +43,8 @@ void recovery() {
     sessions.console_changed(first, agent);
     check(sessions.resume(1).messages.at(0).has_display_offer(), "offer when available");
     auto initial = sessions.dispatch(1, request);
+    const auto &mid = initial.messages.at(0).display_status().displays(0).mid();
+    check(!mid.empty(), "initial video track");
     ipc::VideoFeedback feedback;
     feedback.set_bitrate_kbps(2700);
     initial.feedback(feedback);
@@ -69,7 +71,7 @@ void recovery() {
     auto resumed = sessions.resume(1);
     check(!resumed.media && resumed.stream_id > initial.stream_id, "reuse existing track");
     const auto &layout = resumed.messages.at(0).display_status();
-    check(layout.displays(0).width_px() == 1280 && layout.displays(0).mid() == "screen",
+    check(layout.displays(0).width_px() == 1280 && layout.displays(0).mid() == mid,
           "resume at new native size on the existing track");
     pb::StreamStarted changed;
     changed.set_width_px(1600);
@@ -77,7 +79,7 @@ void recovery() {
     changed.set_refresh_mhz(120000);
     changed.set_encoder_name("new encoder");
     auto current = sessions.stream_started(1, changed).value();
-    check(current.displays(0).mid() == "screen" && current.displays(0).width_px() == 1600 &&
+    check(current.displays(0).mid() == mid && current.displays(0).width_px() == 1600 &&
           current.displays(0).height_px() == 900 && current.displays(0).refresh_mhz() == 120000 &&
           current.displays(0).encoder_name() == "new encoder", "mode change on running stream");
     agent.add_monitors()->set_index(1);

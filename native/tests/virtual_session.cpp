@@ -626,12 +626,14 @@ void shared_layout() {
     f.restored();
 }
 
-void resume_codec(bool virt) {
+void resume_codec(bool virt, bool dual) {
     Fixture f;
     auto &host = f.sessions;
     auto lead = f.viewer;
     lead.start = Time{} + 1s;
     lead.client_hello.mutable_codecs(0)->set_codec(pb::CODEC_AV1);
+    if (dual)
+        *lead.client_hello.add_codecs() = f.viewer.client_hello.codecs(0);
     host.ending(1, true, Time{} + 2s);
     host.action(1, lead);
     auto wanted = request();
@@ -644,7 +646,9 @@ void resume_codec(bool virt) {
         wanted.Clear();
         wanted.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
     }
+    f.ready.clear_encoders();
     *f.ready.add_encoders() = lead.client_hello.codecs(0);
+    *f.ready.add_encoders() = f.viewer.client_hello.codecs(0);
     host.console_changed(f.agent, f.ready);
     auto first = virt ? host.reselect(1) : host.dispatch(1, wanted);
     check(first.media && first.messages.at(0).display_status().displays(0).codec() == pb::CODEC_AV1,
@@ -658,8 +662,16 @@ void resume_codec(bool virt) {
           "resuming lead needs a compatible encoder");
     check(f.device->starts == unsigned(virt) && !f.device->stops, "codec change preserves topology");
     auto other = host.reselect(1);
-    check(other.messages.at(0).error().code() == pb::ERROR_CODE_ENCODER_FAILED,
-          "incompatible follower cannot change the lead codec");
+    if (dual) {
+        const auto &original = first.messages.at(0).display_status().displays(0);
+        check(other.media && other.stream_id == back.stream_id, "renegotiate temporary lead as follower");
+        const auto &changed = other.messages.at(0).display_status().displays(0);
+        check(changed.codec() == pb::CODEC_H264 && !changed.mid().empty() && changed.mid() != original.mid(),
+              "follower cannot send H264 on its earlier AV1 track");
+    } else {
+        check(other.messages.at(0).error().code() == pb::ERROR_CODE_ENCODER_FAILED,
+              "incompatible follower cannot change the lead codec");
+    }
 }
 
 void waiting_lead() {
@@ -749,8 +761,9 @@ void resume_lead(bool virt, bool within_window) {
 
 int main() try {
     ownership();
-    resume_codec(false);
-    resume_codec(true);
+    for (bool virt : {false, true})
+        for (bool dual : {false, true})
+            resume_codec(virt, dual);
     waiting_lead();
     shared_layout();
     for (bool virt : {false, true})
