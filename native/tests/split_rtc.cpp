@@ -6,6 +6,8 @@
 #include "stream_session.hpp"
 #include "session_end.hpp"
 #include "worker_fixture.hpp"
+#include "rtc_loop.hpp"
+#include "rtc_host_fixture.hpp"
 #include "channels.hpp"
 #include "ice.hpp"
 #include "session_wake.hpp"
@@ -28,11 +30,10 @@ void peer_session(arc::direct::TransportSocket &stream) {
     auto notify = [wake] { wake->notify(); };
     auto data = std::make_shared<arc::direct::RemoteChannels>();
     arc::direct::HostChannels channels(stream, wake);
-    arc::ice::Options settings{arc::ice::Policy::DirectOnly, arc::ice::host_ports, "127.0.0.1", {}};
+    arc::ice::Options settings{arc::ice::Policy::DirectOnly, arc::ice::ephemeral, "127.0.0.1", {}};
     auto rtc_config = settings.configuration();
     rtc_config.pacedWritable = [wake] { wake->signal_writable(); };
     rtc::PeerConnection connection(rtc_config);
-    connection.onSctpWritable(notify);
     connection.onDataChannel([data, wake](auto channel) { data->add(channel, wake); });
     connection.onGatheringStateChange([notify](auto) { notify(); });
     connection.setRemoteDescription(
@@ -45,6 +46,7 @@ void peer_session(arc::direct::TransportSocket &stream) {
     std::optional<arc::Channels> opened;
     while (!(opened = data->ready()))
         require(wake->wait(until));
+    connection.onSctpWritable(notify);
     auto &writer = channels.attach(connection, std::move(*opened));
     auto channel = data->get("control");
     std::shared_ptr<rtc::Track> sound;
@@ -298,68 +300,6 @@ struct TestCable {
         }
     }
 };
-struct Events : ServiceEvents {
-    std::atomic_uint successful = 0, released = 0, reads = 0;
-    Fingerprint owner_key{};
-    AgentMedia source;
-    std::set<ConnectionId> offered;
-    ServiceResponse dispatch(ConnectionId id, pb::ControlMessage command) override {
-        pb::ControlMessage reply;
-        if (command.has_stream_settings()) {
-            if (!offered.insert(id).second)
-                return {};
-            auto offer = reply.mutable_display_offer();
-            offer->add_modes(pb::DISPLAY_MODE_HOST_DISPLAYS);
-            auto monitor = offer->add_monitors();
-            monitor->set_primary(true);
-            monitor->set_width_px(320);
-            monitor->set_height_px(192);
-            return {{std::move(reply)}, {}};
-        }
-        require(command.has_display_request() &&
-                command.display_request().mode() == pb::DISPLAY_MODE_HOST_DISPLAYS);
-        auto layout = reply.mutable_display_status();
-        layout->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
-        auto display = layout->add_displays();
-        display->set_mid("screen");
-        display->set_width_px(320);
-        display->set_height_px(192);
-        display->set_codec(pb::CODEC_H264);
-        auto data = arc::test::read("frame.h264");
-        auto feed = source.attach(1, true);
-        arc::ipc::Frame key{arc::ipc::Kind::Video, 0, true, 1, 100000, 100050, 100800,
-                            {data.begin(), data.end()}};
-        feed.take = [read = std::move(feed.take), key = std::move(key)](MediaWake wake) mutable -> MediaRead {
-            if (!key.data.empty())
-                return std::make_shared<const arc::ipc::Frame>(std::exchange(key, {}));
-            return read(std::move(wake));
-        };
-        return {{std::move(reply)}, std::move(feed)};
-    }
-    void action(ConnectionId, Action action) override {
-        if (auto audit = std::get_if<LogsRead>(&action)) {
-            require(audit->device == owner_key && audit->account == "Controller");
-            ++reads;
-        }
-        if (std::holds_alternative<SignedIn>(action))
-            ++successful;
-    }
-    void input(ConnectionId, std::span<const arc::Input>) override {
-        throw std::runtime_error("unexpected probe input");
-    }
-    void release(ConnectionId) noexcept override { ++released; }
-};
-struct Capture {
-    std::string expected = arc::test::read("frame.h264");
-    std::atomic_uint matches{0};
-    static void receive(void *context, uint32_t display, uint32_t codec, bool key, uint64_t time,
-                        const uint8_t *bytes, size_t count) {
-        auto &capture = *static_cast<Capture *>(context);
-        if (!display && codec == 1 && key && time == 100000 &&
-            std::string_view(reinterpret_cast<const char *>(bytes), count) == capture.expected)
-            ++capture.matches;
-    }
-};
 struct SharedPeer : ControllerEvents {
     arc::client::DirectInput input{arc::keys::Platform::Mac};
     unsigned speakers;
@@ -552,11 +492,16 @@ void shared(arc::client::SessionConfig config, const std::filesystem::path &seco
     first.close();
 }
 void run(char *exe) {
+#ifdef _WIN32
+    arc::test::LoopTransport child(peer_session);
+#else
     // Spawn before the service creates its key, client file or listening socket.
     Child child(exe, "rtc", "", "");
+#endif
     arc::test::Temp temp;
     arc::client::SessionConfig config;
     config.host = "127.0.0.1";
+    config.bind = config.host;
     config.key = temp.root / "client.key";
     config.paired = true;
     auto signer = std::make_shared<arc::test::TestKey>();
@@ -692,8 +637,9 @@ void run(char *exe) {
 }
 } // namespace
 int main(int argc, char **argv) try {
-    std::signal(SIGPIPE, SIG_IGN);
     arc::configure_sctp();
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
     if (argc > 1) {
         Stream link(WorkerChannel::Side::Transport, STDIN_FILENO, STDIN_FILENO);
         try {
@@ -708,7 +654,9 @@ int main(int argc, char **argv) try {
             if (error.code().value() != disconnected)
                 throw;
         }
-    } else {
+    } else
+#endif
+    {
         run(argv[0]);
         std::cout << "Paired sign-in, media negotiation and H.264 across the split host passed\n";
     }

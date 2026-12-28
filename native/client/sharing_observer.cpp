@@ -6,6 +6,7 @@ namespace {
 struct View {
     ArcSharingEvent event{};
     std::vector<const char *> names, skipped;
+    std::vector<std::string> paths;
 
     ArcStrings strings(std::vector<const char *> &storage, const std::vector<std::string> &values) {
         for (auto &value : values)
@@ -80,9 +81,11 @@ struct View {
     }
     void operator()(const files::Finished &done) {
         transfer(ARC_FILE_FINISHED, done.id);
-        for (auto &path : done.paths)
-            names.push_back(path.c_str());
-        event.names = {names.data(), names.size()};
+        for (const auto &path : done.paths) {
+            auto bytes = path.u8string();
+            paths.emplace_back(bytes.begin(), bytes.end());
+        }
+        event.names = strings(names, paths);
     }
     void operator()(const files::Cancelled &cancelled) { transfer(ARC_FILE_CANCELLED, cancelled.id); }
     void operator()(const files::Failed &failure) {

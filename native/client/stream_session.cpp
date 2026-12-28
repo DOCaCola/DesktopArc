@@ -20,9 +20,11 @@
 #include <exception>
 #include <future>
 #include <thread>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 namespace arc::client {
 ArcSessionEnd end_reason(std::string_view reason) {
     if (reason == "ended")
@@ -113,19 +115,35 @@ Tcp::socket dial(boost::asio::io_context &loop, const std::string &host, uint16_
 // keeps interruption independent of the lifetime of the moved socket.
 class DeadlineGuard {
     struct Handle {
+#ifdef _WIN32
+        SOCKET fd;
+        explicit Handle(SOCKET socket) {
+            WSAPROTOCOL_INFOW info{};
+            if (WSADuplicateSocketW(socket, GetCurrentProcessId(), &info))
+                throw std::system_error(WSAGetLastError(), std::system_category(), "duplicating socket");
+            fd = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
+                            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+            if (fd == INVALID_SOCKET)
+                throw std::system_error(WSAGetLastError(), std::system_category(), "opening duplicate socket");
+        }
+        ~Handle() { closesocket(fd); }
+        void interrupt() const { ::shutdown(fd, SD_BOTH); }
+#else
         int fd;
         explicit Handle(int socket) : fd(fcntl(socket, F_DUPFD_CLOEXEC, 0)) {
             if (fd < 0)
                 throw std::system_error(errno, std::generic_category(), "duplicating socket");
         }
         ~Handle() { ::close(fd); }
+        void interrupt() const { ::shutdown(fd, SHUT_RDWR); }
+#endif
     } handle;
     std::mutex mutex;
     std::condition_variable_any changed;
     std::jthread timer;
 
   public:
-    DeadlineGuard(int fd, Deadline deadline)
+    DeadlineGuard(Tcp::socket::native_handle_type fd, Deadline deadline)
         : handle(fd), timer([this, deadline](std::stop_token stop) {
               std::unique_lock lock(mutex);
               changed.wait_until(lock, stop, deadline, [] { return false; });
@@ -133,7 +151,7 @@ class DeadlineGuard {
                   interrupt();
           }) {}
     void connected() { timer.request_stop(); }
-    void interrupt() const { ::shutdown(handle.fd, SHUT_RDWR); }
+    void interrupt() const { handle.interrupt(); }
 };
 struct Unconfirmed {
     identity::Fingerprint pin;

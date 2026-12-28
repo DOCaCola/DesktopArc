@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "network_session.hpp"
+#include "rtc_loop.hpp"
+#include "rtc_host_fixture.hpp"
+#include "channels.hpp"
+#include "direct_input.hpp"
+#include "direct_service.hpp"
+#include "media.hpp"
+#include "preferences.hpp"
+#include "sharing.hpp"
+#include "stream_session.hpp"
+#include "user_files.hpp"
+#include <thread>
+
+namespace {
+using namespace worker_test;
+
+struct Host : Events {
+    std::atomic_uint keys = 0;
+    void input(ConnectionId, std::span<const arc::Input> batch) override {
+        for (auto &item : batch)
+            if (item.code == 4 && (item.kind == arc::Input::KeyDown || item.kind == arc::Input::KeyUp))
+                keys |= item.kind == arc::Input::KeyDown ? 1u : 2u;
+    }
+};
+
+// A delayed paste request travels back to the client without opening
+// the desktop clipboard or injecting any input on the test machine.
+struct Console : AgentCommands, std::enable_shared_from_this<Console> {
+    DirectService &service;
+    std::atomic_bool pasted = false;
+    explicit Console(DirectService &service) : service(service) {}
+    bool enqueue(pb::AgentCommand command) noexcept override {
+        pb::AgentEvent response;
+        if (command.has_clipboard_settings()) {
+            response.mutable_clipboard();
+        } else if (command.clipboard().has_offer()) {
+            auto request = response.mutable_clipboard()->mutable_request();
+            request->set_sequence(command.clipboard().offer().sequence());
+            request->add_mimes("text/plain");
+        } else {
+            if (command.clipboard().has_chunk()) {
+                auto &chunk = command.clipboard().chunk();
+                pasted = chunk.mime() == "text/plain" && chunk.data() == "loopback text";
+            }
+            return true;
+        }
+        service.stream_event(shared_from_this(), std::move(response));
+        return true;
+    }
+};
+struct Helper : UserCommands, std::enable_shared_from_this<Helper> {
+    DirectService &service;
+    arc::user::UserFiles files;
+    std::atomic_bool received = false;
+    Helper(DirectService &service, std::filesystem::path root) : service(service), files(std::move(root)) {}
+    std::optional<std::string> unlocked_user() const override { return {}; }
+    void post(pb::UserEvent event, uint64_t grant) {
+        ipc::UserPacket packet;
+        packet.set_event(event.SerializeAsString());
+        packet.set_grant(grant);
+        service.user_event(shared_from_this(), std::move(packet));
+    }
+    bool enqueue(ipc::UserPacket packet) override {
+        if (packet.has_consumed())
+            return true;
+        pb::UserCommand command;
+        require(command.ParseFromString(packet.command()));
+        for (auto &action : files.command(command)) {
+            auto &event = std::get<pb::UserEvent>(action);
+            if (event.report().stage() == pb::FILE_TRANSFER_STAGE_FINISHED)
+                received = true;
+            post(std::move(event), packet.grant());
+        }
+        return true;
+    }
+};
+
+void exercise(arc::client::SessionConfig config, Host &host, Console &console, Helper &helper,
+              const std::filesystem::path &root) {
+    using namespace arc::client;
+    DirectInput input{arc::keys::Platform::Mac};
+    Media media(2);
+    Sharing sharing;
+    sharing.configure(arc::clipboard::Settings{true, false});
+    sharing.configure(FileOptions{true, false, {}});
+    config.sharing = &sharing;
+    config.capabilities.emplace().add_codecs()->set_codec(pb::CODEC_H264);
+    Preferences preferences;
+    config.preferences = &preferences;
+    Capture capture;
+    arc_client_set_video_sink(media.id(), Capture::receive, &capture);
+    std::stop_source stop;
+    auto client = std::async(std::launch::async, [&] { stream(config, media, input, stop.get_token()); });
+    auto wait = [&](auto done, const char *why) {
+        auto until = arc::Clock::now() + 10s;
+        while (!done()) {
+            if (client.wait_for(2ms) == std::future_status::ready) {
+                client.get();
+                throw std::runtime_error("native client stopped early");
+            }
+            if (arc::Clock::now() > until)
+                throw std::runtime_error(why);
+        }
+    };
+    try {
+        wait([&] { return capture.matches > 0; }, "H.264 picture missing");
+        require(input.key(4, true) && input.key(4, false));
+        wait([&] { return host.keys == 3; }, "input missing");
+        LocalCopy copy{LocalCopy::Kind::Changed, 1};
+        copy.content.formats["text/plain"] = "loopback text";
+        require(sharing.copy(std::move(copy)));
+        wait([&] { return console.pasted.load(); }, "clipboard text missing");
+        auto path = root / "example.txt";
+        std::ofstream(path, std::ios::binary) << "loopback file";
+        require(sharing.send({path}));
+        wait([&] { return helper.received.load(); }, "file transfer missing");
+        require(arc::test::read(root / "received" / path.filename()) == "loopback file");
+        stop.request_stop();
+        client.get();
+    } catch (...) {
+        stop.request_stop();
+        if (client.valid())
+            client.wait();
+        throw;
+    }
+    arc_client_set_video_sink(media.id(), nullptr, nullptr);
+}
+
+void run() {
+    arc::test::LoopTransport worker([](arc::direct::TransportSocket &stream) {
+        arc::direct::session(stream, {arc::ice::Policy::DirectOnly, arc::ice::ephemeral, "127.0.0.1", {}});
+    });
+    arc::test::Temp temp;
+    arc::client::SessionConfig config;
+    config.host = "127.0.0.1";
+    config.bind = config.host;
+    config.key = temp.root / "client.key";
+    config.paired = true;
+    auto host = Device::generate();
+    config.pin = host.public_key().fingerprint();
+    auto client = Device::load_or_create(config.key);
+    Access store({});
+    store.pair(client.public_key().fingerprint(), {{"Test", pb::ROLE_OWNER}, "test", 123});
+    pb::Hello policy;
+    policy.set_device_name("Loopback host");
+    policy.set_instance_id(123);
+    policy.add_sign_in_methods(pb::SIGN_IN_METHOD_PAIRED_DEVICE);
+    Host events;
+    events.clipboard.set_from_client(true);
+    events.files.set_allowed(true);
+    WorkerBridge bridge(host, store, events);
+    DirectService service(bridge, host, "localhost", {boost::asio::ip::address_v4::loopback(), 0}, policy,
+                          [] { return Context{arc::Clock::now(), 124}; }, {});
+    config.port = service.endpoint().port();
+    auto console = std::make_shared<Console>(service);
+    auto attached = service.attach_console(console);
+    auto helper = std::make_shared<Helper>(service, temp.root / "received");
+    pb::UserEvent ready;
+    ready.mutable_ready();
+    helper->post(ready, 0);
+    auto loop = std::async(std::launch::async, [&] { service.run(worker.service); });
+    try {
+        exercise(config, events, *console, *helper, temp.root);
+    } catch (...) {
+        service.stop();
+        loop.get();
+        throw;
+    }
+    service.stop();
+    loop.get();
+    worker.join();
+    require(events.successful == 1 && events.released == 1);
+}
+} // namespace
+int main() try {
+    arc::configure_sctp();
+    run();
+    rtc::Cleanup().get();
+    std::cout << "Native client and network session exchanged picture, key, text and file" << std::endl;
+    return 0;
+} catch (const std::exception &error) {
+    std::cerr << error.what() << std::endl;
+    return 1;
+}
