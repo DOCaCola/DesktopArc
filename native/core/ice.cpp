@@ -56,11 +56,8 @@ const std::optional<MappingWorker::Result> &LocalCandidates::mapping_status() {
             status = std::move(*latest);
     return status;
 }
-bool LocalCandidates::mapping_changed() {
-    if (!announced)
-        return false;
-    auto current = std::get_if<Lease>(&mapping_status().value());
-    return !current || current->external != *announced;
+MappingWorker::Notices LocalCandidates::take_notices() {
+    return mapping ? mapping->take_notices() : MappingWorker::Notices{};
 }
 
 bool LocalCandidates::poll(const rtc::PeerConnection &connection, const Publish &publish) {
@@ -91,7 +88,6 @@ bool LocalCandidates::poll(const rtc::PeerConnection &connection, const Publish 
             };
             if (std::ranges::none_of(candidates, same))
                 publish(lease->candidate());
-            announced = external;
         }
     }
     publish(std::nullopt);

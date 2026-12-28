@@ -9,6 +9,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 
 def mapped(address):
@@ -37,21 +38,20 @@ def serve(sock, protocol, internal=40401):
         assert request() == bytes(2)
         sock.sendto(b"\x00\x80\x00\x01" + bytes(8), source)
         return
-    worker = protocol in ("worker", "stable", "remap", "renew-failure")
-    if worker:
-        ports = (40999, 40999 if protocol == "stable" else 41000, 0)
-    else:
-        ports = (40999, 41000, 41000, 0)
+    session = protocol in ("stable", "remap", "renew-failure")
+    worker = protocol == "worker" or session
+    renewed = 40999 if protocol in ("stable", "renew-failure") else 41000
+    ports = (40999, renewed, 0) if protocol == "worker" else (40999, renewed, renewed, 0)
     for i, port in enumerate(ports):
         seconds = 600 if port else 0
         granted = 300 if port else 0
-        prior = (0, 40999, 41000, 0)[i]
-        if worker:
-            granted = 1 if not i else granted
-            if not port:
-                prior = 0
+        prior = ports[i - 1] if i and port else 0
+        if worker and port and i < len(ports) - 2:
+            granted = 1
         if protocol == "pcp" or worker:
             packet = request()
+            if worker and i and port:
+                assert time.monotonic() - sent >= 0.4, "early lease renewal"
             if nonce is None:
                 nonce = packet[24:36]
                 if internal is None:
@@ -76,7 +76,11 @@ def serve(sock, protocol, internal=40401):
                 sock.sendto(struct.pack("!II", 0x00800000, 1) + socket.inet_aton("203.0.113.7"), source)
             assert request() == struct.pack("!IHHI", 65536, 40401, prior if i else 40401, seconds)
             answer = struct.pack("!IIHHI", 0x00810000, 1, 40401, port, granted)
+        sent = time.monotonic()
         sock.sendto(answer, source)
+        if worker:
+            # Consecutive renewals may have identical suggested endpoints.
+            last = None
 
 
 SERVICE = "urn:schemas-upnp-org:service:WANIPConnection:2"
@@ -166,13 +170,12 @@ def stun(sock):
 
 
 if len(sys.argv) == 3:
-    # A stable renewal preserves the WebRTC session. An address change or
-    # a failed renewal makes the client request a fresh ICE generation.
+    # The direct session survives two renewals, including a retry after rejection.
     for mode in ("stable", "remap", "renew-failure"):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as gateway:
             gateway.bind(("127.0.0.1", 0))
             gateway.settimeout(12)
-            args = [sys.argv[1], str(gateway.getsockname()[1]), "stable" if mode == "stable" else "remap"]
+            args = [sys.argv[1], str(gateway.getsockname()[1]), mode]
             with subprocess.Popen(args, cwd=sys.argv[2]) as program:
                 try:
                     serve(gateway, mode, None)

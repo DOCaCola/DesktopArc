@@ -770,6 +770,16 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         return reply;
     }
     switch (request.operation_case()) {
+    case ipc::Request::kMappingNotice: {
+        const auto &notice = request.mapping_notice();
+        if (notice.renewal_failed())
+            log::write(log::Level::Warning, "router mapping renewal failed for connection " +
+                                               std::to_string(id) + ", retrying");
+        if (notice.endpoint_changed())
+            log::write(log::Level::Warning, "router mapping endpoint changed for connection " + std::to_string(id));
+        reply.set_accepted(true);
+        break;
+    }
     case ipc::Request::kResumeDisplay:
         require(connection.session.stage() == Stage::Active && connection.pending == Connection::Pending::None);
         apply(id, events.reselect(id), *reply.mutable_control());

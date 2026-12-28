@@ -14,7 +14,6 @@
 namespace arc::ice {
 namespace ip = boost::asio::ip;
 using Endpoint = ip::udp::endpoint;
-using Time = std::chrono::steady_clock::time_point;
 enum class Platform { Mac, Windows, Other };
 bool usable(Platform platform, std::string_view name, std::string_view description, ip::address address);
 bool external_address(ip::address_v4 address);
@@ -28,7 +27,7 @@ struct Network {
 Network default_network();
 struct Lease {
     Endpoint local, external;
-    Time renew_at;
+    std::chrono::milliseconds renew_after;
     Protocol protocol;
     std::string candidate() const;
 };
@@ -60,5 +59,10 @@ class MappingWorker {
     MappingWorker(Gateway gateway, std::vector<Endpoint> hosts, std::function<void()> notify = {});
     ~MappingWorker();
     std::optional<Result> poll();
+    struct Notices {
+        bool renewal_failed = false;
+        bool endpoint_changed = false;
+    };
+    Notices take_notices();
 };
 } // namespace arc::ice

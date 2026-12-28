@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "network_session.hpp"
+#include "log.hpp"
 #include "rtc_loop.hpp"
 #include "rtc_host_fixture.hpp"
 #include "channels.hpp"
@@ -32,8 +33,6 @@ struct Controller : VirtualGamepad {
 struct ControllerEvents : arc::client::SessionEvents {
     std::atomic_uint attached = 0, rumbling = 0;
     std::atomic_bool failed = false;
-    std::stop_source stop;
-    bool remapped = false;
     void gamepad_status(const pb::GamepadStatus &status) override {
         require(status.index() == 1 && status.emulated() == pb::GAMEPAD_KIND_XBOX);
         if (status.attached())
@@ -58,12 +57,7 @@ struct ControllerEvents : arc::client::SessionEvents {
     void capture_hint(const pb::CaptureHint &) override {}
     void microphone_sending(bool) override {}
     void microphone_unavailable(const std::string &) override { require(false); }
-    void reconnecting(uint32_t, const std::string &reason) override {
-        if (reason != "The router mapping changed. Reconnecting.")
-            throw std::runtime_error(reason);
-        remapped = true;
-        stop.request_stop();
-    }
+    void reconnecting(uint32_t, const std::string &reason) override { throw std::runtime_error(reason); }
 };
 
 struct Host : Events {
@@ -190,7 +184,7 @@ struct Helper : UserCommands, std::enable_shared_from_this<Helper> {
 };
 
 void exercise(arc::client::SessionConfig config, Host &host, Console &console, Helper &helper,
-              const std::filesystem::path &root, bool remap) {
+              const std::filesystem::path &root) {
     using namespace arc::client;
     ControllerEvents motors;
     config.events = &motors;
@@ -205,7 +199,7 @@ void exercise(arc::client::SessionConfig config, Host &host, Console &console, H
     config.preferences = &preferences;
     Capture capture;
     arc_client_set_video_sink(media.id(), Capture::receive, &capture);
-    auto &stop = motors.stop;
+    std::stop_source stop;
     auto client = std::async(std::launch::async, [&] { stream(config, media, input, stop.get_token()); });
     auto wait = [&](auto done, const char *why) {
         auto until = arc::Clock::now() + 10s;
@@ -220,13 +214,6 @@ void exercise(arc::client::SessionConfig config, Host &host, Console &console, H
     };
     try {
         wait([&] { return capture.matches > 0; }, "H.264 picture missing");
-        if (remap) {
-            require(client.wait_for(5s) == std::future_status::ready);
-            client.get();
-            require(motors.remapped);
-            arc_client_set_video_sink(media.id(), nullptr, nullptr);
-            return;
-        }
         require(input.key(4, true) && input.key(4, false));
         wait([&] { return host.keys == 3; }, "input missing");
         LocalCopy copy{LocalCopy::Kind::Changed, 1};
@@ -342,7 +329,7 @@ void exercise(arc::client::SessionConfig config, Host &host, Console &console, H
     arc_client_set_video_sink(media.id(), nullptr, nullptr);
 }
 
-void run(uint16_t gateway_port, bool remap) {
+void run(uint16_t gateway_port) {
     arc::ice::Options settings{arc::ice::Policy::DirectOnly, arc::ice::ephemeral, "127.0.0.1", {}};
     if (gateway_port) {
         settings.mapping_gateway = [gateway_port] {
@@ -386,7 +373,7 @@ void run(uint16_t gateway_port, bool remap) {
     helper->post(ready, 0);
     auto loop = std::async(std::launch::async, [&] { service.run(worker.service); });
     try {
-        exercise(config, events, *console, *helper, temp.root, remap);
+        exercise(config, events, *console, *helper, temp.root);
     } catch (...) {
         service.stop();
         loop.get();
@@ -399,10 +386,19 @@ void run(uint16_t gateway_port, bool remap) {
 }
 } // namespace
 int main(int argc, char **argv) try {
-    require(argc == 1 || (argc == 3 && (std::string_view(argv[2]) == "stable" ||
-                                       std::string_view(argv[2]) == "remap")));
+    require(argc == 1 || argc == 3);
+    std::string_view mode = argc == 3 ? argv[2] : "";
     arc::configure_sctp();
-    run(argc == 3 ? uint16_t(std::stoul(argv[1])) : 0, argc == 3 && std::string_view(argv[2]) == "remap");
+    arc::test::Temp logs;
+    {
+        arc::log::Writer writer(logs.root, "arc-host.log");
+        run(argc == 3 ? uint16_t(std::stoul(argv[1])) : 0);
+    }
+    std::string lines;
+    for (const auto &file : std::filesystem::directory_iterator(logs.root))
+        lines += arc::test::read(file.path());
+    require((lines.find("router mapping renewal failed") != std::string::npos) == (mode == "renew-failure"));
+    require((lines.find("router mapping endpoint changed") != std::string::npos) == (mode == "remap"));
     rtc::Cleanup().get();
     std::cout << "Native client and network session passed" << std::endl;
     return 0;

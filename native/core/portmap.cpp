@@ -209,7 +209,7 @@ struct Mapping::State {
         if (!port || !granted || !external_address(address))
             throw MappingError("unusable lease");
         current.external = {address, port};
-        current.renew_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(500LL * granted);
+        current.renew_after = std::chrono::milliseconds(500LL * granted);
         active = true;
     }
 };
@@ -242,13 +242,17 @@ struct MappingWorker::State {
     std::mutex mutex;
     std::condition_variable_any wake;
     std::optional<Result> latest;
+    Notices notices;
     std::function<void()> notify;
     std::jthread worker;
 
-    void publish(Result result) {
+    void publish(std::optional<Result> result, Notices events = {}) {
         {
             std::lock_guard lock(mutex);
-            latest = std::move(result);
+            if (result)
+                latest = std::move(result);
+            notices.renewal_failed |= events.renewal_failed;
+            notices.endpoint_changed |= events.endpoint_changed;
         }
         if (notify)
             notify();
@@ -260,15 +264,23 @@ struct MappingWorker::State {
             publish(lease);
             while (!stop.stop_requested()) {
                 std::unique_lock lock(mutex);
-                if (lease.renew_at == Time::max())
+                if (lease.renew_after == std::chrono::milliseconds::max())
                     wake.wait(lock, stop, [] { return false; });
                 else
-                    wake.wait_until(lock, stop, lease.renew_at, [] { return false; });
+                    wake.wait_for(lock, stop, lease.renew_after, [] { return false; });
                 lock.unlock();
                 if (stop.stop_requested())
                     break;
-                lease = mapping.renew();
-                publish(lease);
+                // A failed attempt leaves the last grant intact for retry and deletion.
+                auto previous = lease.external;
+                try {
+                    lease = mapping.renew();
+                } catch (const std::exception &) {
+                    if (!stop.stop_requested())
+                        publish(std::nullopt, {.renewal_failed = true});
+                    continue;
+                }
+                publish(lease, {.endpoint_changed = lease.external != previous});
             }
             mapping.remove();
         } catch (const std::exception &error) {
@@ -287,5 +299,9 @@ MappingWorker::~MappingWorker() = default;
 std::optional<MappingWorker::Result> MappingWorker::poll() {
     std::lock_guard lock(state->mutex);
     return std::exchange(state->latest, std::nullopt);
+}
+MappingWorker::Notices MappingWorker::take_notices() {
+    std::lock_guard lock(state->mutex);
+    return std::exchange(state->notices, {});
 }
 } // namespace arc::ice

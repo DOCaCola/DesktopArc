@@ -45,18 +45,16 @@ void session(TransportSocket &stream, const ice::Options &settings) {
     stream.answer(description());
     auto update_mapping = [&] {
         if (!candidates)
-            return true;
+            return;
         candidates->poll(connection, [&](auto line) { stream.candidate(std::move(line)); });
-        if (!candidates->mapping_changed())
-            return true;
-        // The end marker already went out. Resume with a fresh ICE generation.
-        stream.mapping_changed();
-        return false;
+        // Only ICE and session liveness can tell whether the selected path still works.
+        auto notices = candidates->take_notices();
+        if (notices.renewal_failed || notices.endpoint_changed)
+            stream.mapping_notice(notices.renewal_failed, notices.endpoint_changed);
     };
     std::optional<arc::Channels> opened;
     while (true) {
-        if (!update_mapping())
-            return;
+        update_mapping();
         opened = data->ready();
         if (opened)
             break;
@@ -103,8 +101,9 @@ void session(TransportSocket &stream, const ice::Options &settings) {
     bool read_media = false;
     while (!channels.closed() && !control->isClosed()) {
         stream.check_signaling();
-        if (connection.state() == rtc::PeerConnection::State::Failed || !update_mapping())
+        if (connection.state() == rtc::PeerConnection::State::Failed)
             return;
+        update_mapping();
         auto presence = data->get("presence");
         bool work = channels.flush();
         if (channels.closed())

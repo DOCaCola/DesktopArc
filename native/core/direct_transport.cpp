@@ -490,9 +490,12 @@ void TransportSocket::answer(std::string_view sdp) {
 void TransportSocket::candidate(std::optional<std::string> line) {
     send(wire::Json{{"type", "candidate"}, {"candidate", line ? wire::Json(*line) : wire::Json(nullptr)}}.dump());
 }
-void TransportSocket::mapping_changed() {
-    send(wire::Json{{"type", "bye"}, {"reason", "connection_lost"},
-                    {"message", "The router mapping changed. Reconnecting."}}.dump());
+void TransportSocket::mapping_notice(bool renewal_failed, bool endpoint_changed) {
+    Request request;
+    auto notice = request.mutable_mapping_notice();
+    notice->set_renewal_failed(renewal_failed);
+    notice->set_endpoint_changed(endpoint_changed);
+    check(stream->call(std::move(request)).accepted());
 }
 bool TransportSocket::files(std::string_view packet) {
     Request request;

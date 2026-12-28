@@ -36,7 +36,6 @@ class LocalCandidates {
     std::function<void()> notify;
     std::unique_ptr<MappingWorker> mapping;
     std::optional<MappingWorker::Result> status;
-    std::optional<Endpoint> announced;
     void start_mapping(const rtc::PeerConnection &, const std::vector<rtc::Candidate> &);
 
   public:
@@ -48,9 +47,7 @@ class LocalCandidates {
     using Publish = std::function<void(std::optional<std::string>)>;
     bool poll(const rtc::PeerConnection &connection, const Publish &publish);
     const std::optional<MappingWorker::Result> &mapping_status();
-    // A changed address needs a fresh ICE generation. No candidates can
-    // be sent after the end marker for the old generation.
-    bool mapping_changed();
+    MappingWorker::Notices take_notices();
 };
 
 // Only install descriptions after signature verification. Candidates can

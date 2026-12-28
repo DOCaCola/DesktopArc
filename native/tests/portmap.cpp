@@ -72,7 +72,7 @@ void gathering(Network network, std::string_view mode) {
     };
     while (!local.poll(connection, send))
         pause();
-    check(local.poll(connection, send) && done == 1 && !local.mapping_changed());
+    check(local.poll(connection, send) && done == 1 && !local.take_notices().endpoint_changed);
     const auto &status = local.mapping_status();
     if (mode == "relay") {
         check(!resolutions && !status && !hosts && !mapped);
@@ -87,7 +87,7 @@ void gathering(Network network, std::string_view mode) {
     }
     check(resolutions == 1 && mapped == 1);
     check(std::get<Lease>(status.value()).local == Endpoint(loopback, port));
-    while (!local.mapping_changed())
+    while (!local.take_notices().endpoint_changed)
         pause();
     check(std::get<Lease>(local.mapping_status().value()).external.port() == 41000);
     check(local.poll(connection, send) && mapped == 1 && done == 1);
@@ -154,19 +154,18 @@ int main(int argc, char **argv) {
         check(lease.local == hosts[1] && lease.external.port() == 40999);
         if (mode == "worker") {
             auto renewed = std::get<Lease>(next());
-            check(renewed.external.port() == 41000 && renewed.renew_at > lease.renew_at);
+            check(renewed.external.port() == 41000 && lease.renew_after == 500ms && renewed.renew_after == 150s);
         } else
-            check(lease.renew_at == Time::max() && lease.protocol == Protocol::Upnp);
+            check(lease.renew_after == std::chrono::milliseconds::max() && lease.protocol == Protocol::Upnp);
         return 0;
     }
     auto expected = mode == "pcp" ? Protocol::PCP : mode == "pmp" ? Protocol::NatPmp : Protocol::Upnp;
-    auto start = std::chrono::steady_clock::now();
     Mapping mapping(network, hosts);
     Lease lease = mapping.lease();
     check(lease.local == hosts[1] && lease.protocol == expected);
     check(lease.external == Endpoint(ip::make_address_v4("203.0.113.7"), 40999));
     auto delay = mode == "igd" ? 300s : 150s;
-    check(lease.renew_at >= start + delay && lease.renew_at <= std::chrono::steady_clock::now() + delay);
+    check(lease.renew_after == delay);
     rtc::Candidate candidate(lease.candidate());
     check(candidate.resolve() && candidate.type() == rtc::Candidate::Type::ServerReflexive &&
           candidate.port() == 40999 && candidate.address() == "203.0.113.7");

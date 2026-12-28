@@ -240,7 +240,7 @@ struct Igd::State {
             auto response = child(child(doc.document_element(), "Body"), "AddAnyPortMappingResponse");
             port = number(child(response, "NewReservedPort").child_value());
         }
-        auto renew = permanent ? Time::max() : std::chrono::steady_clock::now() + 300s;
+        auto renew = permanent ? std::chrono::milliseconds::max() : 300s;
         return {local, {address, port}, renew, Protocol::Upnp};
     }
 };
