@@ -17,6 +17,8 @@ struct HostChannels::Inbox {
         bool layout;
     };
     std::deque<Control> messages;
+    std::deque<std::string> clipboard;
+    size_t clipboard_bytes = 0;
     size_t pending_layouts = 0;
     std::optional<TransportSocket::Departure> departure;
     size_t pending = 0;
@@ -32,7 +34,17 @@ struct HostChannels::Inbox {
 
     void push(TransportSocket::Update event) {
         std::lock_guard lock(mutex);
-        if (auto request = std::get_if<pb::DisplayRequest>(&event)) {
+        if (auto packet = std::get_if<TransportSocket::Clipboard>(&event)) {
+            if (packet->bytes.empty()) {
+                clipboard.clear();
+                clipboard_bytes = 0;
+            } else {
+                if (clipboard_bytes + packet->bytes.size() > ChannelWriter::capacity)
+                    throw std::length_error("clipboard channel queue full");
+                clipboard_bytes += packet->bytes.size();
+                clipboard.push_back(std::move(packet->bytes));
+            }
+        } else if (auto request = std::get_if<pb::DisplayRequest>(&event)) {
             reselect = std::move(*request);
         } else if (std::holds_alternative<TransportSocket::MediaReady>(event)) {
             media_ready = true;
@@ -195,6 +207,36 @@ bool HostChannels::receive_microphone(rtc::Track &track) {
     // Control and RTP can cross in flight. The service checks each packet
     // against current input ownership and the live microphone grant.
     stream.microphone(packet->payload);
+    return true;
+}
+bool HostChannels::clipboard(rtc::DataChannel &channel) {
+    if (pending_clipboard.empty())
+        if (auto next = channel.receive()) {
+            auto bytes = std::get_if<rtc::binary>(&*next);
+            if (!bytes || bytes->empty() || bytes->size() > 65536 + 512)
+                throw std::invalid_argument("invalid clipboard packet");
+            pending_clipboard.assign(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+        }
+    bool work = false;
+    if (!pending_clipboard.empty() && stream.clipboard(pending_clipboard)) {
+        pending_clipboard.clear();
+        work = true;
+    }
+    std::string packet;
+    {
+        std::lock_guard lock(inbox->mutex);
+        if (inbox->clipboard.empty() || channel.bufferedAmount() > 128 * 1024)
+            return work;
+        packet = std::move(inbox->clipboard.front());
+        inbox->clipboard.pop_front();
+        inbox->clipboard_bytes -= packet.size();
+    }
+    desktoparc::v1::ClipboardMessage message;
+    if (!message.ParseFromString(packet))
+        throw std::invalid_argument("invalid host clipboard packet");
+    channel.sendBuffer(packet);
+    if (message.has_chunk())
+        stream.clipboard_consumed();
     return true;
 }
 bool HostChannels::receive_presence(rtc::DataChannel &channel) {

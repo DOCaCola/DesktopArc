@@ -17,6 +17,9 @@ bool AgentCommandQueue::enqueue(desktoparc::v1::AgentCommand command) noexcept {
         });
     }
     auto size = command.ByteSizeLong();
+    if (command.has_clipboard() && command.clipboard().has_chunk() &&
+        (bytes + size > max_frame / 2 || pending.size() >= capacity / 2))
+        return false; // Bulk sender retries. Leave room for input and stop commands.
     if (pending.size() == capacity || size > max_frame - bytes) {
         state = State::Overrun;
         ready.notify_one();

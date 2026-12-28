@@ -85,6 +85,7 @@ void Worker::disconnect(ConnectionId id, Time now, bool lost) {
     if (auto socket = direct.extract(id); !socket.empty())
         socket.mapped().endpoint->cancel();
     if (signed_in) {
+        refresh_clipboard();
         refresh_sound();
         participants();
     }
@@ -94,6 +95,7 @@ void Worker::disconnect(ConnectionId id, Time now, bool lost) {
 // before notifying the worker. Only the bounded final signaling write remains.
 void Worker::retire(ConnectionId id, ipc::Departure reason) {
     connections.erase(id);
+    refresh_clipboard();
     refresh_sound();
     events.ending(id, reason == ipc::REPLACED, Clock::now());
     if (auto link = direct.find(id); link != direct.end()) {
@@ -277,6 +279,55 @@ void Worker::stop_sound() noexcept {
     capture.reset();
     events.sound_rate(0);
 }
+void Worker::refresh_clipboard() {
+    ConnectionId owner = 0;
+    if (console && (events.clipboard.to_client() || events.clipboard.from_client()))
+        for (auto &[id, connection] : connections)
+            if (connection.session.controls()) {
+                owner = id;
+                break;
+            }
+    if (owner == clipboard_owner)
+        return;
+    if (connections.contains(clipboard_owner))
+        notice(clipboard_owner).set_clipboard("");
+    clipboard_owner = owner;
+    if (!console) {
+        clipboard_barriers = 0;
+        return;
+    }
+    pb::AgentCommand command;
+    *command.mutable_clipboard_settings() = owner ? events.clipboard : pb::ClipboardSettings{};
+    // On handoff the agent drops its old window state and acknowledges in
+    // order. Ignore late events until every settings change was applied.
+    if (console->enqueue(std::move(command)))
+        ++clipboard_barriers;
+    else
+        clipboard_owner = 0;
+}
+
+bool Worker::clipboard_allowed(pb::ClipboardMessage &message) const {
+    auto supported = [](const std::string &name) {
+        return name == "text/plain" || name == "text/html" || name == "text/rtf" || name == "image/png";
+    };
+    if (message.has_cancel())
+        return true;
+    if (message.has_request())
+        return events.clipboard.to_client() && message.request().mimes_size() <= 8 &&
+               std::ranges::all_of(message.request().mimes(), supported);
+    if (!events.clipboard.from_client())
+        return false;
+    if (message.has_chunk())
+        return supported(message.chunk().mime()) && message.chunk().data().size() <= 65536;
+    if (!message.has_offer() || message.offer().formats_size() > 8 ||
+        (message.offer().sensitive() && !events.clipboard.sync_sensitive()))
+        return false;
+    auto formats = message.mutable_offer()->mutable_formats();
+    for (int i = formats->size(); i-- > 0;)
+        if (!supported(formats->Get(i).mime()))
+            formats->DeleteSubrange(i, 1);
+    return !formats->empty();
+}
 void Worker::refresh_sound() {
     if (!console)
         return;
@@ -346,9 +397,11 @@ void Worker::attach_console(std::shared_ptr<AgentCommands> agent, const pb::Agen
     if (console)
         audio_endpoints(*console, std::nullopt);
     console = std::move(agent);
+    clipboard_barriers = 0;
     managed_console = ready != nullptr;
     if (ready)
         console_changed(console, *ready);
+    refresh_clipboard();
     refresh_sound();
 }
 void Worker::audio_endpoints(AgentCommands &source, std::optional<AudioReport> report) {
@@ -361,12 +414,23 @@ void Worker::audio_endpoints(AgentCommands &source, std::optional<AudioReport> r
         if (managed_console)
             console_changed({}, {});
         console.reset();
+        refresh_clipboard();
         publish_audio(AudioReport(pb::AudioEndpoints{}));
     }
 }
 void Worker::stream_event(AgentCommands &source, const pb::AgentEvent &event, Time now) {
     if (console.get() != &source)
         return;
+    if (event.has_clipboard()) {
+        auto &message = event.clipboard();
+        if (message.body_case() == pb::ClipboardMessage::BODY_NOT_SET) {
+            if (clipboard_barriers)
+                --clipboard_barriers;
+        } else if (clipboard_owner && !clipboard_barriers && message.ByteSizeLong() <= max_channel_message) {
+            notice(clipboard_owner).set_clipboard(message.SerializeAsString());
+        }
+        return;
+    }
     if (event.has_ready()) {
         console_changed(console, event.ready());
         return;
@@ -704,6 +768,22 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
             events.input(id, batch.records());
         }
         reply.set_accepted(allowed);
+        break;
+    }
+    case ipc::Request::kClipboard:
+    case ipc::Request::kClipboardConsumed: {
+        auto current = console && clipboard_owner == id && connection.session.controls();
+        pb::AgentCommand command;
+        auto message = command.mutable_clipboard();
+        if (request.has_clipboard()) {
+            current = current && message->ParseFromString(request.clipboard()) && clipboard_allowed(*message);
+        } else {
+            current = current && request.clipboard_consumed() && !clipboard_barriers;
+        }
+        if (current && !console->enqueue(std::move(command)))
+            reply.set_bulk_busy(true);
+        else
+            reply.set_accepted(current);
         break;
     }
     case ipc::Request::kMicrophonePacket: {

@@ -26,6 +26,7 @@ class HostChannels {
         uint32_t timestamp = 0;
     };
     std::optional<Sound> sound;
+    std::string pending_clipboard;
     bool ended = false;
     std::stop_token closing;
     std::stop_callback<std::function<void()>> notify_close;
@@ -46,6 +47,7 @@ class HostChannels {
     void send_audio(const arc::ipc::Frame &);
     bool resume_audio();
     bool receive_microphone(rtc::Track &);
+    bool clipboard(rtc::DataChannel &);
     bool receive_presence(rtc::DataChannel &);
     // Call after notification and on writable edges. Returns true if there
     // may be more immediately writable data.

@@ -183,13 +183,15 @@ class Router {
         }
         if (!h.request() &&
             (reply.has_control() || reply.has_participant_pointer() || reply.has_departure() ||
-             reply.has_media_ready() || reply.has_reselect())) {
+             reply.has_media_ready() || reply.has_clipboard() || reply.has_reselect())) {
             auto sink = updates.find(id);
             if (sink == updates.end())
                 return {};
             auto deliver = sink->second;
             lock.unlock();
-            if (reply.has_reselect()) {
+            if (reply.has_clipboard()) {
+                deliver(TransportSocket::Clipboard{std::move(*reply.mutable_clipboard())});
+            } else if (reply.has_reselect()) {
                 desktoparc::v1::DisplayRequest display;
                 check(display.ParseFromString(reply.reselect()));
                 deliver(std::move(display));
@@ -409,6 +411,18 @@ void TransportSocket::answer(std::string_view sdp) {
     check(decision.has_answer_signature());
     send(wire::Json{{"type", "answer"}, {"sdp", sdp}, {"signature", decision.answer_signature()}}.dump());
     stream->answered = true;
+}
+bool TransportSocket::clipboard(std::string_view packet) {
+    Request request;
+    request.set_clipboard(packet.data(), packet.size());
+    auto reply = stream->call(std::move(request));
+    check(reply.has_accepted() || reply.bulk_busy());
+    return !reply.bulk_busy();
+}
+void TransportSocket::clipboard_consumed() {
+    Request request;
+    request.set_clipboard_consumed(true);
+    check(stream->call(std::move(request)).has_accepted());
 }
 bool TransportSocket::offer_pending() const {
     return stream->pending.has_value();

@@ -45,8 +45,11 @@ class TransportSocket {
         std::string signal;
     };
     struct MediaReady {};
+    struct Clipboard { std::string bytes; };
+    bool clipboard(std::string_view packet);
+    void clipboard_consumed();
     using Update =
-        std::variant<desktoparc::v1::ControlMessage, desktoparc::v1::ParticipantPointer, Departure, MediaReady,
+        std::variant<desktoparc::v1::ControlMessage, desktoparc::v1::ParticipantPointer, Departure, MediaReady, Clipboard,
                      desktoparc::v1::DisplayRequest>;
     // Register before sign-in. Callbacks run on the pipe reader. Capture
     // shared queue state only and never call back into the socket.

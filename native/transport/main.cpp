@@ -161,6 +161,8 @@ void session(TransportSocket &stream, ice::Ports ports) {
         if (apply_layouts())
             throw std::invalid_argument("unnegotiated display track");
         work |= forward_input();
+        if (auto clipboard = data->get("clipboard"); clipboard && clipboard->isOpen())
+            work |= channels.clipboard(*clipboard);
         if (presence && channels.receive_presence(*presence))
             work = true;
         auto next = Clock::time_point::max();

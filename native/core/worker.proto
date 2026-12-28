@@ -118,6 +118,8 @@ message Request {
     // Finish an agent-initiated format change using the service's saved selection.
     // A client DisplayRequest always takes the ordinary control path.
     ResumeDisplay resume_display = 30;
+    bytes clipboard = 31;
+    bool clipboard_consumed = 32;
   }
 }
 
@@ -156,5 +158,8 @@ message Reply {
     // The old format disappeared. Re-submit the selected displays on
     // the transport session thread, between complete media records.
     bytes reselect = 28;
+    // Empty resets the previous owner's local delivery queue.
+    bytes clipboard = 31;
+    bool bulk_busy = 32;
   }
 }

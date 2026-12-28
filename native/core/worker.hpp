@@ -55,6 +55,7 @@ class ConsoleEvents {
 };
 struct ServiceEvents {
     GamepadFactory gamepad_factory;
+    pb::ClipboardSettings clipboard;
     std::filesystem::path log_directory;
     virtual ~ServiceEvents() = default;
     virtual ServiceResponse dispatch(ConnectionId, pb::ControlMessage) = 0;
@@ -156,6 +157,10 @@ class Worker {
     std::optional<MicrophoneCable> microphone_cable;
     std::optional<Sound> capture;
     void refresh_sound();
+    ConnectionId clipboard_owner = 0;
+    unsigned clipboard_barriers = 0;
+    void refresh_clipboard();
+    bool clipboard_allowed(pb::ClipboardMessage &) const;
     void stop_sound() noexcept;
     std::optional<std::string> endpoint_message;
     void publish_audio(AudioReport);

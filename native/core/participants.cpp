@@ -96,6 +96,7 @@ void Worker::changed(ConnectionId id, Stage before, bool controlled, Actions act
     }
     bool removed = !actions.empty() && std::holds_alternative<AccessRemoved>(actions.front());
     controls(id, std::move(actions), response);
+    refresh_clipboard();
     if (joined && endpoint_message)
         response.add_messages(*endpoint_message);
     if (removed) {

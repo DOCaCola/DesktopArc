@@ -516,6 +516,61 @@ struct Console final : AgentCommands {
         return true;
     }
 };
+void clipboard_owner() {
+    Shared f;
+    auto first = f.connect(f.service.client);
+    auto second = f.connect(Device::generate());
+    auto observer = f.connect(Device::generate());
+    auto console = std::make_shared<Console>();
+    f.service.clipboard.set_to_client(true);
+    f.service.clipboard.set_from_client(true);
+    f.service.clipboard.set_max_format_bytes(1024);
+    f.worker.attach_console(console);
+    pb::ClipboardMessage message;
+    auto offer = message.mutable_offer();
+    offer->set_sequence(1);
+    offer->add_formats()->set_mime("text/plain");
+    offer->add_formats()->set_mime("unsupported");
+    auto send = [&](ConnectionId id) {
+        auto request = f.service.next(id);
+        request.set_clipboard(message.SerializeAsString());
+        return f.service.send(f.worker, request).accepted();
+    };
+    check(!send(first));
+    f.login(first, "owner");
+    f.login(second, "owner");
+    f.login(observer, "viewer");
+    check(console->commands.size() == 1 && console->commands.front().clipboard_settings().to_client());
+    auto event = [&](bool barrier) {
+        pb::AgentEvent update;
+        auto packet = update.mutable_clipboard();
+        if (!barrier)
+            *packet = message;
+        f.worker.stream_event(*console, update, {});
+    };
+    event(true);
+    check(send(first) && !send(observer) && !send(second));
+    check(console->commands.back().clipboard().offer().formats_size() == 1);
+    offer->set_sensitive(true);
+    check(!send(first));
+    offer->set_sensitive(false);
+    check(f.take(second, true));
+    check(!send(first) && send(second));
+    f.worker.take_notices();
+    event(false);
+    check(f.worker.take_notices().empty());
+    event(true);
+    event(false);
+    auto notices = f.worker.take_notices();
+    check(notices.size() == 1 && notices[0].header().connection() == second &&
+          notices[0].clipboard() == message.SerializeAsString());
+    auto ack = f.service.next(second);
+    ack.set_clipboard_consumed(true);
+    check(f.service.send(f.worker, ack).accepted() && console->commands.back().has_clipboard() &&
+          !console->commands.back().clipboard().ByteSizeLong());
+    f.worker.disconnect(second, {});
+    check(!console->commands.back().clipboard_settings().to_client());
+}
 void shared_sound() {
     Shared f;
     auto first = f.connect(f.service.client, 8);
@@ -1216,6 +1271,7 @@ int main() try {
     session_limits();
     agent_commands();
     shared_sound();
+    clipboard_owner();
     microphone_permissions();
     gamepad_permissions();
     input_batches();
