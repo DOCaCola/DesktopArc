@@ -47,7 +47,11 @@ struct HostChannels::Inbox {
     };
     std::deque<Control> messages;
     std::deque<std::string> clipboard;
-    std::deque<TransportSocket::Files> files;
+    struct File {
+        TransportSocket::Files packet;
+        bool terminal;
+    };
+    std::deque<File> files;
     size_t file_bytes = 0;
     size_t clipboard_bytes = 0;
     bool reset_files = false, reset_clipboard = false, reset_presence = false;
@@ -76,9 +80,9 @@ struct HostChannels::Inbox {
         if (auto file = std::get_if<TransportSocket::Files>(&event)) {
             if (file->bytes.empty()) {
                 std::erase_if(files, [&](const auto &item) {
-                    if (terminal(item))
+                    if (item.terminal)
                         return false;
-                    file_bytes -= item.bytes.size();
+                    file_bytes -= item.packet.bytes.size();
                     return true;
                 });
                 reset_files = true;
@@ -87,7 +91,8 @@ struct HostChannels::Inbox {
                     file_bytes + file->bytes.size() > ChannelWriter::capacity)
                     throw std::length_error("file reply queue full");
                 file_bytes += file->bytes.size();
-                files.push_back(std::move(*file));
+                bool final_reply = terminal(*file);
+                files.push_back({std::move(*file), final_reply});
             }
         } else if (auto packet = std::get_if<TransportSocket::Clipboard>(&event)) {
             if (packet->bytes.empty()) {
@@ -294,9 +299,9 @@ bool HostChannels::files(rtc::DataChannel &channel) {
         reset_transfers();
         if (inbox->files.empty())
             return work;
-        auto &next = inbox->files.front();
-        auto accepted = Inbox::terminal(next) ? writer->submit_file_result(next.bytes, Clock::now())
-                                              : writer->submit("files", next.bytes, Clock::now());
+        auto &[next, terminal] = inbox->files.front();
+        auto accepted = terminal ? writer->submit_file_result(next.bytes, Clock::now())
+                                 : writer->submit("files", next.bytes, Clock::now());
         if (accepted != Admission::Accepted)
             return work;
         inbox->file_bytes -= next.bytes.size();
