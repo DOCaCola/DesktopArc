@@ -98,7 +98,7 @@ class Sessions final : public ServiceEvents {
     ServiceResponse offer();
     pb::DisplayStatus status(Viewer &) const;
     void release_held();
-    enum class SelectionOrigin { Client, Recovery, Reselect, Layout };
+    enum class SelectionOrigin { Client, Recovery, Reselect, Layout, Reclaim };
     ServiceResponse start(ConnectionId id, pb::DisplayRequest request, SelectionOrigin = SelectionOrigin::Client);
     void feedback(Viewer &, const ipc::VideoFeedback &);
     void pause(const Screen &);

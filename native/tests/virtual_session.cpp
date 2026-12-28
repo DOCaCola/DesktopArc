@@ -626,6 +626,42 @@ void shared_layout() {
     f.restored();
 }
 
+void resume_codec(bool virt) {
+    Fixture f;
+    auto &host = f.sessions;
+    auto lead = f.viewer;
+    lead.start = Time{} + 1s;
+    lead.client_hello.mutable_codecs(0)->set_codec(pb::CODEC_AV1);
+    host.ending(1, true, Time{} + 2s);
+    host.action(1, lead);
+    auto wanted = request();
+    if (virt) {
+        f.begin();
+        f.saved();
+        f.applied(1920);
+    } else {
+        f.monitor(1920, false);
+        wanted.Clear();
+        wanted.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+    }
+    *f.ready.add_encoders() = lead.client_hello.codecs(0);
+    host.console_changed(f.agent, f.ready);
+    auto first = virt ? host.reselect(1) : host.dispatch(1, wanted);
+    check(first.media && first.messages.at(0).display_status().displays(0).codec() == pb::CODEC_AV1,
+          "temporary lead starts AV1");
+    auto prior = f.viewer;
+    prior.method = pb::SignIn::kResumeToken;
+    host.action(2, prior);
+    auto back = host.dispatch(2, wanted);
+    check(back.media && back.stream_id != first.stream_id && f.agent->starts() == 2 &&
+          back.messages.at(0).display_status().displays(0).codec() == pb::CODEC_H264,
+          "resuming lead needs a compatible encoder");
+    check(f.device->starts == unsigned(virt) && !f.device->stops, "codec change preserves topology");
+    auto other = host.reselect(1);
+    check(other.messages.at(0).error().code() == pb::ERROR_CODE_ENCODER_FAILED,
+          "incompatible follower cannot change the lead codec");
+}
+
 void waiting_lead() {
     Fixture f;
     f.running();
@@ -713,6 +749,8 @@ void resume_lead(bool virt, bool within_window) {
 
 int main() try {
     ownership();
+    resume_codec(false);
+    resume_codec(true);
     waiting_lead();
     shared_layout();
     for (bool virt : {false, true})

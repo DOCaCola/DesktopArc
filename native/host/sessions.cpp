@@ -272,10 +272,15 @@ ServiceResponse Sessions::reclaim(ConnectionId id, const pb::DisplayRequest &req
     viewer.wanted = request;
     auto response = follow(id, true);
     if (response.stream_id) {
-        take_layout(id);
-        quality(viewer);
-        if (desktop.owner == id)
+        if (streaming != id) {
+            take_layout(id);
+            quality(viewer);
+        }
+        viewer.request = request;
+        if (desktop.owner == id) {
+            desktop.request = request;
             desktop.keep = desktop.keep_allowed && request.keep_after_disconnect();
+        }
     }
     return response;
 }
@@ -311,6 +316,8 @@ ServiceResponse Sessions::follow(ConnectionId id, bool negotiate) {
         encoding.set_chroma(track.chroma());
         encoding.set_bit_depth(track.bit_depth());
         if (!display::choose(std::span(&encoding, 1), decoders, {}, track.width_px(), track.height_px())) {
+            if (signed_in.front() == id)
+                return start(id, *viewer.wanted, SelectionOrigin::Reclaim);
             viewer.failed = true;
             return unavailable("This client cannot decode the shared desktop at its current resolution.",
                                pb::ERROR_CODE_ENCODER_FAILED);
@@ -396,7 +403,8 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
     if (streaming && !existing && signed_in.front() != id)
         return refused("Only the lead can change the running displays.");
     const bool managed = request.mode() == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY &&
-                         desktop.phase == Phase::Running && desktop.owner == id;
+                         desktop.phase == Phase::Running &&
+                         (desktop.owner == id || origin == SelectionOrigin::Reclaim);
     if (!managed && (request.mode() != pb::DISPLAY_MODE_HOST_DISPLAYS || request.virtual_displays_size()))
         return refused("choose host monitors");
     if (count > max_displays)
