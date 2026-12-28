@@ -11,6 +11,13 @@ struct Interface {
     bool trusted;
     bool operator==(const Interface &) const = default;
 };
+class IPv6Choice {
+    enum class Rank { None, LinkLocal, Temporary, Stable };
+    Rank best = Rank::None;
+  public:
+    std::optional<std::array<uint8_t, 16>> address;
+    void consider(const std::array<uint8_t, 16> &, bool link_local, bool random_suffix);
+};
 // Registration data that can change while the listener stays up.
 struct Advertisement {
     std::vector<std::string> macs;

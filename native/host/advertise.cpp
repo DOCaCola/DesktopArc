@@ -61,6 +61,7 @@ std::map<uint32_t, Advertisement> advertisements() {
         if (adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK || !trusted.contains(index))
             return;
         Advertisement addresses{macs};
+        IPv6Choice ipv6;
         for (auto item = adapter.FirstUnicastAddress; item; item = item->Next) {
             if (item->DadState != IpDadStatePreferred)
                 continue;
@@ -69,11 +70,12 @@ std::map<uint32_t, Advertisement> advertisements() {
                 addresses.v4 = reinterpret_cast<sockaddr_in *>(address)->sin_addr.s_addr;
             } else if (address->sa_family == AF_INET6) {
                 auto &ip = reinterpret_cast<sockaddr_in6 *>(address)->sin6_addr;
-                if (addresses.v6 && IN6_IS_ADDR_LINKLOCAL(&ip))
-                    continue;
-                std::memcpy(addresses.v6.emplace().data(), &ip, sizeof ip);
+                std::array<uint8_t, 16> bytes;
+                std::memcpy(bytes.data(), &ip, sizeof ip);
+                ipv6.consider(bytes, IN6_IS_ADDR_LINKLOCAL(&ip), item->SuffixOrigin == IpSuffixOriginRandom);
             }
         }
+        addresses.v6 = ipv6.address;
         if (addresses.v4 || addresses.v6)
             result.emplace(index, addresses);
     });
@@ -209,6 +211,14 @@ void run(std::stop_token cancel, discovery::Service service) {
         log::write(log::Level::Warning, "LAN removal timed out");
 }
 } // namespace
+
+void IPv6Choice::consider(const std::array<uint8_t, 16> &candidate, bool link_local, bool random_suffix) {
+    auto rank = link_local ? Rank::LinkLocal : random_suffix ? Rank::Temporary : Rank::Stable;
+    if (rank > best) {
+        address = candidate;
+        best = rank;
+    }
+}
 
 void PendingRemovals::add(uint32_t index, std::future<void> completed) {
     pending.emplace(index, std::move(completed));

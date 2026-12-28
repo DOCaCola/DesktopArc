@@ -61,6 +61,16 @@ broker_account = "fixture"
     next = original;
     next.macs.clear();
     check(next != original, "Wake-on-LAN change retained stale registration");
+    IPv6Choice ipv6;
+    std::array<uint8_t, 16> link{0xfe, 0x80}, temporary{0x20, 1, 1}, stable{0x20, 1, 2};
+    ipv6.consider(link, true, false);
+    check(ipv6.address == link, "link-local only interface");
+    ipv6.consider(temporary, false, true);
+    ipv6.consider(link, true, false);
+    check(ipv6.address == temporary, "link-local displaced routable address");
+    ipv6.consider(stable, false, false);
+    ipv6.consider(temporary, false, true);
+    check(ipv6.address == stable, "temporary address displaced stable address");
     PendingRemovals removing;
     std::promise<void> slow, fast;
     removing.add(2, slow.get_future());
