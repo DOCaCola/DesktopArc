@@ -3,6 +3,7 @@
 #include <string>
 #include <system_error>
 #ifdef _WIN32
+#include <filesystem>
 #include <windows.h>
 #endif
 
@@ -11,6 +12,20 @@ namespace arc {
 // localized messages in the process ANSI code page, including HRESULTs.
 inline std::string diagnostic(const std::exception &error) {
 #ifdef _WIN32
+    if (const auto *file = dynamic_cast<const std::filesystem::filesystem_error *>(&error)) {
+        // A filesystem exception can mix a localized system message with
+        // UTF-8 filenames. Convert the native paths independently.
+        auto message = diagnostic(std::system_error(file->code(), "filesystem"));
+        for (auto *path : {&file->path1(), &file->path2()}) {
+            if (!path->empty()) {
+                auto name = path->u8string();
+                message += " [";
+                message.append(reinterpret_cast<const char *>(name.data()), name.size());
+                message += "]";
+            }
+        }
+        return message;
+    }
     const auto *system = dynamic_cast<const std::system_error *>(&error);
     if (system && system->code().category() == std::system_category()) {
         const auto text = error.what();
