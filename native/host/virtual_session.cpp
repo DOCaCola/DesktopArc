@@ -1,12 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "sessions.hpp"
 #include "log.hpp"
+#include <format>
 
 namespace arc::host {
 namespace {
 std::string utf8(const std::filesystem::path &path) {
     auto bytes = path.u8string();
     return {bytes.begin(), bytes.end()};
+}
+void log_modes(const pb::TopologyApplied &result, const pb::VirtualDisplaySpec *before_resize = nullptr) {
+    std::string line = "virtual desktop running";
+    for (const auto &target : result.targets()) {
+        auto monitor = std::ranges::find(result.monitors(), target.device_name(), &pb::HostMonitor::device_name);
+        if (monitor == result.monitors().end() || !monitor->is_virtual())
+            return;
+        if (before_resize && before_resize->width_px() == monitor->width_px() &&
+            before_resize->height_px() == monitor->height_px() &&
+            display::hz(before_resize->refresh_mhz()) == display::hz(monitor->refresh_mhz()))
+            return;
+        line += std::format(", display {} {}x{} at {:.3f} Hz", target.display(), monitor->width_px(),
+                            monitor->height_px(), monitor->refresh_mhz() / 1000.0);
+    }
+    log::write(log::Level::Info, line);
 }
 pb::DisplayRequest primary() {
     pb::DisplayRequest request;
@@ -403,8 +419,10 @@ void Sessions::topology_event(const pb::AgentEvent &event) {
     if (previous == Phase::Resizing) {
         auto mode = std::exchange(desktop.resizing, {});
         auto &target = result.targets(0);
-        if (mode && mode->width_px() == target.width_px() && mode->height_px() == target.height_px())
+        if (mode && mode->width_px() == target.width_px() && mode->height_px() == target.height_px()) {
+            log_modes(result, &desktop.layout.displays.front());
             desktop.layout.displays = {*mode};
+        }
         check_outputs();
         fit_pending();
         return;
@@ -424,6 +442,7 @@ void Sessions::topology_event(const pb::AgentEvent &event) {
             }
             desktop.targets.push_back(found->device_name());
         }
+        log_modes(result);
     }
 }
 

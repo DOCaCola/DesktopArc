@@ -1,7 +1,47 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "virtual_fixture.hpp"
+#include "log.hpp"
+#include <cstdlib>
+#include <sstream>
 
 using namespace virtual_test;
+
+void startup_log() {
+    _putenv_s("DESKTOPARC_LOG", "info");
+    arc::test::Temp temp;
+    std::ostringstream terminal;
+    {
+        arc::log::Writer output(temp.root, "session", &terminal);
+        Fixture f;
+        f.running();
+        f.sessions.action(2, f.viewer);
+        auto joined = f.sessions.dispatch(2, request());
+        check(joined.stream_id != 0, "shared stream in log test");
+        pb::StreamStarted started;
+        started.set_stream_id(joined.stream_id);
+        started.set_encoder_name("test encoder");
+        started.set_codec(pb::CODEC_HEVC);
+        started.set_chroma(pb::CHROMA_FORMAT_444);
+        started.set_bit_depth(10);
+        started.set_width_px(1920);
+        started.set_height_px(1080);
+        started.set_refresh_mhz(59940);
+        for (auto id : {2, 1})
+            check(f.sessions.stream_started(id, started).has_value(), "stream status for each viewer");
+        f.sessions.dispatch(1, request(1280, true));
+        f.applied(1920); // Windows declined the resize.
+        f.sessions.dispatch(1, request(1280, true));
+        f.applied(1280);
+    }
+    const auto text = terminal.str();
+    auto once = [&](std::string_view what) {
+        return text.find(what) != text.npos && text.find(what) == text.rfind(what);
+    };
+    check(once("screen started with test encoder") &&
+          once("CODEC_HEVC 4:4:4 10-bit SDR, 1920x1080 at 59.940 Hz"), "one actual encoder per shared stream");
+    check(once("virtual desktop running, display 0 1920x1080 at 60.000 Hz") &&
+          once("virtual desktop running, display 0 1280x720 at 60.000 Hz"), "only confirmed display changes");
+}
 
 void ownership() {
     for (bool allowed : {false, true}) {
@@ -926,6 +966,7 @@ void resume_lead(bool virt, bool within_window) {
 }
 
 int main() try {
+    startup_log();
     ownership();
     for (bool virt : {false, true})
         for (bool dual : {false, true})

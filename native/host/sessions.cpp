@@ -2,6 +2,7 @@
 #include "sessions.hpp"
 #include "display.hpp"
 #include "log.hpp"
+#include <format>
 
 namespace arc::host {
 namespace {
@@ -716,7 +717,6 @@ void Sessions::input(ConnectionId, std::span<const Input> records) {
     send(std::move(command));
 }
 std::optional<pb::DisplayStatus> Sessions::stream_started(ConnectionId id, const pb::StreamStarted &started) {
-    log::write(log::Level::Info, "screen started with " + started.encoder_name());
     auto &viewer = viewers.at(id);
     auto it = viewer.screens.find(started.display());
     if (it == viewer.screens.end() || viewer.failed)
@@ -727,6 +727,16 @@ std::optional<pb::DisplayStatus> Sessions::stream_started(ConnectionId id, const
     track.set_refresh_mhz(started.refresh_mhz());
     track.set_encoder_name(started.encoder_name());
     track.set_hdr(started.hdr());
+    // The worker routes the same start event to every viewer of this stream.
+    if (streaming == id) {
+        const auto chroma = started.chroma() == pb::CHROMA_FORMAT_444 ? "4:4:4" :
+                            started.chroma() == pb::CHROMA_FORMAT_420 ? "4:2:0" : "unknown";
+        log::write(log::Level::Info, std::format(
+            "screen started with {}, stream {} display {}, {} {} {}-bit {}, {}x{} at {:.3f} Hz",
+            started.encoder_name(), started.stream_id(), started.display(), pb::Codec_Name(started.codec()),
+            chroma, started.bit_depth(), started.hdr() ? "HDR" : "SDR",
+            started.width_px(), started.height_px(), started.refresh_mhz() / 1000.0));
+    }
     if (desktop.phase == Phase::Running && desktop.owner == streaming && watching(viewer))
         update_mode(track, {});
     auto layout = status(viewer);
