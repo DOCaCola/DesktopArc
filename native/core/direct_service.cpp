@@ -360,9 +360,9 @@ void DirectService::run(std::shared_ptr<arc::ipc::WorkerChannel> worker) {
     }
     s.shutdown();
 }
-void DirectService::set_broker(std::string configured_url) {
-    asio::post(state->loop, [owner = state.get(), url = std::move(configured_url)] {
-        owner->bridge.set_broker(url, owner->policy.device_name(), pipe_deadline());
+void DirectService::set_broker(std::string configured_url, std::string proxy_url) {
+    asio::post(state->loop, [owner = state.get(), url = std::move(configured_url), proxy = std::move(proxy_url)]() mutable {
+        owner->bridge.set_broker(url, owner->policy.device_name(), std::move(proxy), pipe_deadline());
     });
 }
 void DirectService::answer(ApprovalId id, std::variant<Allow, Deny> decision) {

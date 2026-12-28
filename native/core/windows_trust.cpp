@@ -76,7 +76,7 @@ bool evaluate_server(X509_STORE_CTX *context, std::wstring name, HCERTCHAINENGIN
 
 int WindowsTrust::verify(X509_STORE_CTX *context, void *owner) noexcept {
     try {
-        bool ok = evaluate_server(context, static_cast<WindowsTrust *>(owner)->name, HCCE_CURRENT_USER);
+        bool ok = evaluate_server(context, static_cast<WindowsTrust *>(owner)->name, server_chain_engine());
         X509_STORE_CTX_set_error(context, ok ? X509_V_OK : X509_V_ERR_CERT_REJECTED);
         return ok;
     } catch (...) {

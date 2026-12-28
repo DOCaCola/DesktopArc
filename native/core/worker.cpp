@@ -35,7 +35,7 @@ struct Worker::BrokerAttempt {
     std::string host_name;
     bool answered = false;
 };
-void Worker::set_broker(std::string_view configured_url, std::string host_name) {
+void Worker::set_broker(std::string_view configured_url, std::string host_name, std::string proxy_url) {
     if (broker_attempt) {
         notice(broker_attempt->id).mutable_closed();
         broker_attempt.reset();
@@ -54,7 +54,9 @@ void Worker::set_broker(std::string_view configured_url, std::string host_name) 
         url += "#sha256=" + address.pin->hex();
     auto id = allocate();
     broker_attempt = std::make_unique<BrokerAttempt>(BrokerAttempt{id, std::move(address), std::move(host_name)});
-    notice(id).mutable_broker_open()->set_url(std::move(url));
+    auto open = notice(id).mutable_broker_open();
+    open->set_url(std::move(url));
+    open->set_proxy_url(std::move(proxy_url));
 }
 Worker::Worker(uint64_t id, const identity::Device &key, Access &store, ServiceEvents &owner)
     : signer(key), access(store), events(owner), generation(id) {

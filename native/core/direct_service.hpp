@@ -26,7 +26,7 @@ class DirectService {
     Endpoint endpoint() const;
     void run(std::shared_ptr<arc::ipc::WorkerChannel>);
     // Replace the current broker attempt. An empty URL withdraws it.
-    void set_broker(std::string configured_url);
+    void set_broker(std::string configured_url, std::string proxy_url = {});
     // Called by the host UI bridge. The service thread validates the prompt.
     void answer(ApprovalId, std::variant<Allow, Deny>);
     // Bind the agent event reader and command writer to the same launch.

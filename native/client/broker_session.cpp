@@ -2,9 +2,6 @@
 #include "broker_session.hpp"
 #include "session_end.hpp"
 #include "broker_ice.hpp"
-#include <boost/asio/write.hpp>
-#include <boost/beast/http.hpp>
-#include <boost/beast/core/flat_buffer.hpp>
 #include <algorithm>
 #include <utility>
 
@@ -49,19 +46,6 @@ broker::Profile client_profile(const identity::Device &key, const std::string &n
     constexpr auto platform = "linux";
 #endif
     return {key, wire::DeviceRole::Client, name, platform};
-}
-
-void open_tunnel(boost::asio::ip::tcp::socket &socket, const broker::Address &address,
-                 const rtc::ProxyServer &proxy) {
-    namespace http = boost::beast::http;
-    auto request = proxy_request(address.host, address.port, proxy);
-    boost::asio::write(socket, boost::asio::buffer(request));
-    boost::beast::flat_buffer data;
-    http::response_parser<http::empty_body> response;
-    response.skip(true);
-    http::read_header(socket, data, response);
-    if (response.get().result_int() != 200 || data.size())
-        throw std::runtime_error("broker proxy refused CONNECT");
 }
 
 struct BrokerChannel {

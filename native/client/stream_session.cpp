@@ -1022,7 +1022,7 @@ struct BrokerDial {
         guard.emplace(tcp.native_handle(), deadline);
         cancel.emplace(stop, [this] { guard->interrupt(); });
         if (proxy)
-            open_tunnel(tcp, address, *proxy);
+            broker::open_tunnel(tcp, proxy_request(address.host, address.port, *proxy), stop);
         return tcp;
     }
 };

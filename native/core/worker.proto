@@ -107,10 +107,11 @@ message MappingNotice {
 }
 
 // One service-allocated connection per broker dial. The worker receives only
-// the public target, including an optional certificate pin. The service builds
+// the target, optional certificate pin and configured proxy. The service builds
 // the authentication message from its own profile and the validated challenge.
 message BrokerOpen {
   string url = 1;
+  string proxy_url = 2;
 }
 message BrokerChallenge {
   enum Role {

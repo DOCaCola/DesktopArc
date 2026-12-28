@@ -22,6 +22,7 @@ Run the following tests on an isolated Windows runner after each change to the h
 | CTest name | Executable relative to the build directory |
 | --- | --- |
 | `virtual_driver_directory` | `virtual-driver-test.exe --service` |
+| `host_dial_service` | `host-dial-test.exe --service` |
 | `worker_process` | `ipc/worker-process-test.exe` |
 | `worker_bridge` | `worker-bridge-test.exe` |
 | `split_direct` | `split-direct-test.exe` |
@@ -31,6 +32,8 @@ Run the following tests on an isolated Windows runner after each change to the h
 | `host_store` | `identity/host-store-test.exe` |
 | `user_session_service` | `user-session-test.exe --service` |
 | `user_helper` | `user-helper-test.exe --service <path to arc-user.exe>` |
+
+The [host dial test](tests/host_dial.cpp) needs an installed DesktopArcNetwork account for its service variant. Stage the test executable in a protected directory readable by that account. The test launches a separate restricted worker using the installed account through the normal host launcher. It reads the machine proxy setting, serves a local PAC file through loopback and uses an isolated certificate chain engine. It makes no WPAD request and changes no trust store, proxy setting or enrollment. Run `host-dial-test.exe` without arguments for the same checks as the current user.
 
 The [helper test](tests/user_helper.cpp) starts the built `arc-user.exe` through the supervisor of the host and waits for its greeting. Someone must be signed in at the console, otherwise it is skipped. The helper runs in that session as a new standard account named `DesktopArcHelper`, because it clears its Send To entries and paste directory at startup. The test removes the account and its profile afterwards. It stops if the account already exists. After an interrupted run, delete the account and its profile by hand. The directory of `arc-user.exe` must be readable by Users.
 
@@ -447,7 +450,9 @@ Preserve stdout, stderr, exit status, build hash, OS version, CPU, power plan an
 
 ## Service boundary
 
-The host service can start or withdraw one broker connection attempt through [the worker bridge](core/worker_bridge.cpp). Each attempt receives a fresh connection ID within the current worker generation. A replacement cancels the previous attempt. The network process receives the canonical HTTPS origin and optional certificate pin. On its own thread it can submit one broker challenge through the [authentication callback](broker/link.hpp). The service checks the generation, connection ID, request order, host role, protocol major, origin and canonical 32-byte nonce. It builds the authentication message using its own host profile and device key. The worker cannot provide a signing payload or request an enrollment signature.
+The host service can start or withdraw one broker connection attempt through [the worker bridge](core/worker_bridge.cpp). Each attempt receives a fresh connection ID within the current worker generation. A replacement cancels the previous attempt. The network process receives the canonical HTTPS origin, optional certificate pin and configured proxy URL on each attempt. On its own thread it can submit one broker challenge through the [authentication callback](broker/link.hpp). The service checks the generation, connection ID, request order, host role, protocol major, origin and canonical 32-byte nonce. It builds the authentication message using its own host profile and device key. The worker cannot provide a signing payload or request an enrollment signature.
+
+The [Windows dialer](broker/host_dial.cpp) uses an explicit HTTP proxy first. Otherwise [WinHTTP](broker/windows_lookup.cpp) tries automatic discovery and consults the machine configuration if discovery fails. A successful DIRECT decision takes precedence over that configuration. The dialer exposes its selection for TURN over TCP or TLS. It resolves only the proxy when tunneling and verifies the target inside CONNECT. Each connection step has ten seconds and each handshake signal has twenty. Withdrawal cancels pending proxy, DNS and socket work. The DNS fixture simulates a late resolver callback. The PAC, CONNECT and TLS cancellation fixtures stall real loopback connections.
 
 The [worker test](tests/worker.cpp) counts signing calls using an ephemeral device. The [network session broker test](tests/network_session.cpp) verifies the response with the public key and stalls the broker thread while a direct client exchanges video, input, clipboard and files. Withdrawing the broker cancels the stalled operation. These tests use synthetic challenges. The installed host does not yet start the broker link.
 

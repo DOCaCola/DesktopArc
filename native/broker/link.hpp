@@ -10,6 +10,7 @@ namespace arc::broker {
 // verification and authentication always remain the link's responsibility.
 using Dial = std::function<boost::asio::ip::tcp::socket(boost::asio::io_context &, const Address &)>;
 boost::asio::ip::tcp::socket connect_tcp(boost::asio::io_context &, const Address &);
+void open_tunnel(boost::asio::ip::tcp::socket &, const std::string &request, std::stop_token);
 class Refused : public std::runtime_error {
   public:
     unsigned status;
@@ -23,7 +24,7 @@ class Link {
 
   public:
     Link(const Address &, const Profile &, const Dial & = connect_tcp);
-    Link(const Address &, const Authenticate &, const Dial & = connect_tcp);
+    Link(const Address &, const Authenticate &, const Dial & = connect_tcp, std::stop_token = {});
     Link(const Link &) = delete;
     Link &operator=(const Link &) = delete;
     ~Link();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "link.hpp"
+#include "dial_step.hpp"
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/asio/connect.hpp>
@@ -30,6 +31,17 @@ Tcp::socket connect_tcp(net::io_context &io, const Address &broker) {
     net::connect(socket, resolver.resolve(broker.host, std::to_string(broker.port)));
     return socket;
 }
+using namespace std::chrono_literals;
+void open_tunnel(Tcp::socket &socket, const std::string &request, std::stop_token stop) {
+    dial_step(socket, stop, 10s, [&](auto done) { net::async_write(socket, net::buffer(request), std::move(done)); });
+    boost::beast::flat_buffer data;
+    http::response_parser<http::empty_body> response;
+    response.skip(true);
+    dial_step(socket, stop, 10s, [&](auto done) { http::async_read_header(socket, data, response, std::move(done)); });
+    if (response.get().result_int() != 200 || data.size())
+        throw std::runtime_error("broker proxy refused CONNECT");
+}
+
 namespace {
 struct Transport {
     net::io_context io;
@@ -39,7 +51,7 @@ struct Transport {
     arc::tls::WindowsTrust system_trust;
 #endif
     ssl::context context{ssl::context::tls_client};
-    ssl::stream<Tcp::socket> connect(const Address &broker, const Dial &dial) {
+    ssl::stream<Tcp::socket> connect(const Address &broker, const Dial &dial, std::stop_token stop = {}) {
         if (!broker.pin) {
 #if defined(__APPLE__) || defined(_WIN32)
             system_trust.configure(context.native_handle(), broker.host);
@@ -74,7 +86,9 @@ struct Transport {
             stream.set_verify_callback(ssl::host_name_verification(broker.host));
 #endif
         stream.next_layer().set_option(Tcp::no_delay(true));
-        stream.handshake(ssl::stream_base::client);
+        dial_step(stream.next_layer(), stop, 10s, [&](auto done) {
+            stream.async_handshake(ssl::stream_base::client, std::move(done));
+        });
         return stream;
     }
 };
@@ -117,23 +131,38 @@ struct Link::Connection {
     beast::flat_buffer incoming;
     std::string outgoing;
     ws::stream<ssl::stream<Tcp::socket>, false> socket;
-    Connection(const Address &broker, const Dial &dial) : socket(tls.connect(broker, dial)) {
+    std::stop_token stop;
+    Connection(const Address &broker, const Dial &dial, std::stop_token token)
+        : socket(tls.connect(broker, dial, token)), stop(token) {
         socket.read_message_max(max_frame);
         socket.text(true);
-        socket.handshake(broker.authority, connect_path);
+        dial_step(beast::get_lowest_layer(socket), stop, 10s, [&](auto done) {
+            socket.async_handshake(broker.authority, connect_path, std::move(done));
+        });
     }
 };
 Link::Link(const Address &broker, const Profile &profile, const Dial &dial)
     : Link(broker, [&profile](const Address &address, View nonce) {
           return profile.authenticate(address, nonce);
       }, dial) {}
-Link::Link(const Address &broker, const Authenticate &authenticate, const Dial &dial)
-    : connection(std::make_unique<Connection>(broker, dial)) {
-    auto request = receive();
+Link::Link(const Address &broker, const Authenticate &authenticate, const Dial &dial, std::stop_token stop)
+    : connection(std::make_unique<Connection>(broker, dial, stop)) {
+    auto &socket = connection->socket;
+    auto &tcp = beast::get_lowest_layer(socket);
+    auto signal = [&] {
+        beast::flat_buffer data;
+        dial_step(tcp, stop, 20s, [&](auto done) { socket.async_read(data, std::move(done)); });
+        if (!socket.got_text())
+            throw std::invalid_argument("binary broker signal");
+        return wire::parse(wire::Link::FromBroker, beast::buffers_to_string(data.data()));
+    };
+    auto request = signal();
     if (request.at("type") != "challenge")
         throw std::invalid_argument("expected broker challenge");
-    send(authenticate(broker, request.at("nonce").get_ref<const std::string &>()));
-    welcome = receive();
+    auto response = authenticate(broker, request.at("nonce").get_ref<const std::string &>()).dump();
+    wire::parse(wire::Link::ToBroker, response);
+    dial_step(tcp, stop, 20s, [&](auto done) { socket.async_write(net::buffer(response), std::move(done)); });
+    welcome = signal();
     if (welcome.at("type") == "unknown_device")
         throw Refused(403, "unknown device");
     if (welcome.at("type") != "welcome")
@@ -165,6 +194,7 @@ void Link::dispatch(const std::function<std::optional<std::string>()> &next,
     // No sync operations follow this call. Throwing out of run_one
     // retires this link, including any pending operations, as a unit.
     io.restart();
+    std::stop_callback withdraw(connection->stop, [&] { io.stop(); });
     socket.set_option(ws::stream_base::timeout{ws::stream_base::none(), 60s, false});
     net::steady_timer ping(io);
     bool reading = false, writing = false, scheduled = false, ping_due = false;
@@ -212,7 +242,8 @@ void Link::dispatch(const std::function<std::optional<std::string>()> &next,
                 });
             }
         }
-        io.run_one();
+        if (!io.run_one())
+            throw boost::system::system_error(net::error::operation_aborted);
     }
 }
 CloseResult Link::close() {

@@ -159,7 +159,7 @@ class Router {
     }
     struct Open {
         Id id;
-        std::optional<std::string> broker_url;
+        std::optional<rpc::BrokerOpen> broker;
     };
     std::optional<Open> receive() {
         auto reply = unframe<Reply>(channel.receive_next(5s));
@@ -176,7 +176,7 @@ class Router {
             live.try_emplace(id);
             Open open{id, {}};
             if (reply.has_broker_open())
-                open.broker_url = reply.broker_open().url();
+                open.broker = std::move(*reply.mutable_broker_open());
             return open;
         }
         check(id <= latest);
@@ -721,9 +721,9 @@ bool TransportSocket::media(const std::function<void(arc::ipc::Frame)> &consume,
     return true;
 }
 namespace {
-void broker_dial(Router &router, Id id, const std::string &url, const Transport::Broker &dial) {
+void broker_dial(Router &router, Id id, const rpc::BrokerOpen &target, const Transport::Broker &dial) {
     check(bool(dial));
-    auto address = broker::Address::parse(url);
+    auto address = broker::Address::parse(target.url());
     auto authenticate = [&router, id](const broker::Address &target, broker::View nonce) {
         Request request;
         auto proof = request.mutable_broker_challenge();
@@ -737,7 +737,7 @@ void broker_dial(Router &router, Id id, const std::string &url, const Transport:
         check(reply.has_broker_authentication());
         return wire::parse(wire::Link::ToBroker, reply.broker_authentication());
     };
-    dial(address, authenticate, router.close_token(id));
+    dial(address, target.proxy_url(), authenticate, router.close_token(id));
 }
 } // namespace
 
@@ -757,17 +757,18 @@ void Transport::run(arc::ipc::WorkerChannel &channel, Session session, Failure f
             });
             // Broker DNS, proxy and WebSocket I/O never run on the pipe reader
             // or on a direct session thread.
-            if (open->broker_url) {
-                handlers.push_back(std::async(std::launch::async, [&, key = open->id, url = *open->broker_url] {
+            if (open->broker) {
+                auto run = [&, key = open->id, target = std::move(*open->broker)] {
                     try {
-                        broker_dial(router, key, url, dial);
+                        broker_dial(router, key, target, dial);
                     } catch (const Terminated &) {
                         return;
                     } catch (...) {
                         fail(std::current_exception());
                     }
                     router.close(key);
-                }));
+                };
+                handlers.push_back(std::async(std::launch::async, std::move(run)));
                 continue;
             }
             handlers.push_back(std::async(std::launch::async, [&, key = open->id] {

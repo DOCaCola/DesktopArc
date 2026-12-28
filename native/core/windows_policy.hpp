@@ -6,6 +6,7 @@
 #include <string>
 
 namespace arc::tls {
-// Only the platform test supplies a private chain engine with a fixture root.
+// The restricted worker test links a private chain engine with an isolated fixture root.
+HCERTCHAINENGINE server_chain_engine();
 bool evaluate_server(X509_STORE_CTX *, std::wstring name, HCERTCHAINENGINE);
 } // namespace arc::tls

@@ -13,7 +13,6 @@
 
 namespace arc::client {
 broker::Profile client_profile(const identity::Device &, const std::string &name);
-void open_tunnel(boost::asio::ip::tcp::socket &, const broker::Address &, const rtc::ProxyServer &);
 
 // Authentication, first directory and resume are under the setup deadline.
 // After that the same cancellation token interrupts an active connection.
