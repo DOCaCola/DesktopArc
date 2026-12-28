@@ -50,6 +50,17 @@ broker_account = "fixture"
     check(!eligible(profiles).contains(2), "LAN profile change retained registration");
     check(instance_label("Example.office") == L"Example-office" &&
           instance_label(std::string(62, 'a') + "é").size() == 62, "invalid DNS label");
+    Advertisement original{{"00:01:02:03:04:05"}, 1, std::array<uint8_t, 16>{}};
+    auto next = original;
+    check(next == original, "unchanged interface would register again");
+    next.v6->back() = 1;
+    check(next != original, "temporary IPv6 rotation retained stale registration");
+    next = original;
+    next.v4 = 2;
+    check(next != original, "IPv4 change retained stale registration");
+    next = original;
+    next.macs.clear();
+    check(next != original, "Wake-on-LAN change retained stale registration");
     auto rules = host_rules(data, HostConfig::load(data));
     check(rules.size() == 2 && rules[0].udp && rules[0].public_profile && rules[0].ports == L"42401-42499" &&
           rules[0].application == data / "arc-network.exe" && !rules[1].udp && !rules[1].public_profile &&

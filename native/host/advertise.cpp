@@ -52,19 +52,15 @@ std::vector<Interface> profiles() {
     return interfaces;
 }
 
-struct Addresses {
-    std::optional<IP4_ADDRESS> v4;
-    std::optional<std::array<unsigned char, 16>> v6;
-    bool operator==(const Addresses &) const = default;
-};
-std::map<uint32_t, Addresses> local_addresses() {
+std::map<uint32_t, Advertisement> advertisements() {
     auto trusted = eligible(profiles());
-    std::map<uint32_t, Addresses> result;
+    auto macs = wake_mac_addresses();
+    std::map<uint32_t, Advertisement> result;
     visit_adapters([&](auto &adapter) {
         auto index = adapter.IfIndex ? adapter.IfIndex : adapter.Ipv6IfIndex;
         if (adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK || !trusted.contains(index))
             return;
-        Addresses addresses;
+        Advertisement addresses{macs};
         for (auto item = adapter.FirstUnicastAddress; item; item = item->Next) {
             if (item->DadState != IpDadStatePreferred)
                 continue;
@@ -84,7 +80,8 @@ std::map<uint32_t, Addresses> local_addresses() {
     return result;
 }
 using Instance = std::unique_ptr<DNS_SERVICE_INSTANCE, decltype(&DnsServiceFreeInstance)>;
-Instance build(const discovery::Service &service, Addresses addresses) {
+Instance build(discovery::Service service, const Advertisement &addresses) {
+    service.adapters = addresses.macs;
     auto name = instance_label(service.instance) + L"._desktoparc._tcp.local.";
     auto host = wide(service.hostname());
     std::vector<std::wstring> keys, values;
@@ -97,11 +94,12 @@ Instance build(const discovery::Service &service, Addresses addresses) {
         names.push_back(keys[i].c_str());
         data.push_back(values[i].c_str());
     }
+    IP4_ADDRESS ipv4 = addresses.v4.value_or(0);
     IP6_ADDRESS ipv6{};
     if (addresses.v6)
         std::memcpy(&ipv6, addresses.v6->data(), sizeof ipv6);
     Instance instance(DnsServiceConstructInstance(name.c_str(), host.c_str(),
-                      addresses.v4 ? &*addresses.v4 : nullptr, addresses.v6 ? &ipv6 : nullptr, service.port, 0,
+                      addresses.v4 ? &ipv4 : nullptr, addresses.v6 ? &ipv6 : nullptr, service.port, 0,
                       0, DWORD(names.size()), names.data(), data.data()), DnsServiceFreeInstance);
     if (!instance)
         throw std::runtime_error("construct LAN advertisement");
@@ -115,7 +113,7 @@ struct Registration : std::enable_shared_from_this<Registration> {
     std::promise<void> done;
     std::atomic<bool> retired{false}, registered{false}, failed{false}, removing{false};
     using Reference = std::shared_ptr<Registration>;
-    Registration(uint32_t index, const discovery::Service &service, Addresses addresses)
+    Registration(uint32_t index, const discovery::Service &service, const Advertisement &addresses)
         : instance(build(service, addresses)) {
         request.Version = DNS_QUERY_REQUEST_VERSION1;
         request.InterfaceIndex = index;
@@ -167,23 +165,20 @@ void run(std::stop_token cancel, discovery::Service service) {
     check(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     struct Cleanup { ~Cleanup() { CoUninitialize(); } } cleanup;
     struct Record {
-        std::vector<std::string> macs;
-        Addresses addresses;
+        Advertisement advertisement;
         Registration::Reference registration;
     };
     std::map<uint32_t, Record> active;
     std::mutex mutex;
     std::condition_variable_any wait;
     while (!cancel.stop_requested()) {
-        std::map<uint32_t, Addresses> wanted;
-        log::attempt([&] { wanted = local_addresses(); });
-        service.adapters = wake_mac_addresses();
+        std::map<uint32_t, Advertisement> wanted;
+        log::attempt([&] { wanted = advertisements(); });
         std::erase_if(active, [&](auto &item) {
             auto &[index, record] = item;
             if (record.registration->failed)
                 log::write(log::Level::Warning, "LAN registration failed");
-            else if (wanted.contains(index) && record.macs == service.adapters &&
-                     record.addresses == wanted.at(index))
+            else if (wanted.contains(index) && record.advertisement == wanted.at(index))
                 return false;
             record.registration->remove();
             return true;
@@ -193,7 +188,7 @@ void run(std::stop_token cancel, discovery::Service service) {
                 continue;
             log::attempt([&] {
                 auto registration = std::make_shared<Registration>(index, service, addresses);
-                active.emplace(index, Record{service.adapters, addresses, registration});
+                active.emplace(index, Record{addresses, registration});
                 registration->submit(false);
             });
         }
