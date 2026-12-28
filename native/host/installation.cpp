@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-#include "installation.hpp"
+#include "setup.hpp"
+#include "state_file.hpp"
+#include <nlohmann/json.hpp>
+#include <chrono>
+#include <thread>
 #include "service_config.hpp"
 #include "virtual_driver.hpp"
 #include "win_pipe.hpp"
@@ -41,33 +45,30 @@ constexpr auto ice = L"DesktopArc Host (WebRTC UDP)";
 constexpr auto tcp = L"DesktopArc Host (direct connections TCP)";
 constexpr auto mdns = L"DesktopArc Host (local discovery UDP)";
 
-void firewall(const std::vector<Rule> &wanted) {
+void apply_rule(const wchar_t *name, const Rule *spec) {
     Apartment com;
     ComPtr<INetFwPolicy2> policy;
     require(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&policy)));
     ComPtr<INetFwRules> rules;
     require(policy->get_Rules(&rules));
-    for (auto name : {ice, tcp, mdns}) {
-        auto spec = std::ranges::find(wanted, name, &Rule::name);
-        if (spec == wanted.end()) {
-            require(rules->Remove(Text(name)));
-            continue;
-        }
-        ComPtr<INetFwRule> entry;
-        require(CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&entry)));
-        require(entry->put_Name(Text(name)));
-        require(entry->put_ApplicationName(Text(spec->application.c_str())));
-        require(entry->put_Protocol(spec->udp ? NET_FW_IP_PROTOCOL_UDP : NET_FW_IP_PROTOCOL_TCP));
-        require(entry->put_LocalPorts(Text(spec->ports.c_str())));
-        require(entry->put_Direction(NET_FW_RULE_DIR_IN));
-        require(entry->put_Action(NET_FW_ACTION_ALLOW));
-        require(entry->put_Profiles(spec->public_profile ? NET_FW_PROFILE2_ALL :
-                                    NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_DOMAIN));
-        require(entry->put_Grouping(Text(L"DesktopArc")));
-        require(entry->put_Enabled(VARIANT_TRUE));
+    if (!spec) {
         require(rules->Remove(Text(name)));
-        require(rules->Add(entry.Get()));
+        return;
     }
+    ComPtr<INetFwRule> entry;
+    require(CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&entry)));
+    require(entry->put_Name(Text(name)));
+    require(entry->put_ApplicationName(Text(spec->application.c_str())));
+    require(entry->put_Protocol(spec->udp ? NET_FW_IP_PROTOCOL_UDP : NET_FW_IP_PROTOCOL_TCP));
+    require(entry->put_LocalPorts(Text(spec->ports.c_str())));
+    require(entry->put_Direction(NET_FW_RULE_DIR_IN));
+    require(entry->put_Action(NET_FW_ACTION_ALLOW));
+    require(entry->put_Profiles(spec->public_profile ? NET_FW_PROFILE2_ALL :
+                                NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_DOMAIN));
+    require(entry->put_Grouping(Text(L"DesktopArc")));
+    require(entry->put_Enabled(VARIANT_TRUE));
+    require(rules->Remove(Text(name)));
+    require(rules->Add(entry.Get()));
 }
 // Existing installations can retain the installing administrator as owner.
 // Check direct membership by SID, independently of the localized group name.
@@ -106,12 +107,6 @@ void prepare_directory(const fs::path &data) {
     if (!CreateDirectoryW(data.c_str(), &security) && GetLastError() != ERROR_ALREADY_EXISTS)
         fail("create protected host directory");
     check_directory(data);
-}
-void stopped(SC_HANDLE service) {
-    SERVICE_STATUS status{};
-    check(QueryServiceStatus(service, &status), "query host service");
-    if (status.dwCurrentState != SERVICE_STOPPED)
-        throw std::runtime_error("stop DesktopArc Host before changing the installation");
 }
 } // namespace
 
@@ -178,63 +173,268 @@ void check_directory(const fs::path &data) {
             throw std::runtime_error("host directory grants access outside SYSTEM and Administrators");
     }
 }
-void install_host(const fs::path &root) {
+namespace setup {
+namespace {
+struct Windows final : Machine {
+    bool stop() override {
+        using namespace std::chrono;
+        Sc manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+        check(manager.value != nullptr, "open service control manager");
+        Sc service{OpenServiceW(manager, service_name, SERVICE_QUERY_STATUS | SERVICE_STOP)};
+        if (!service.value) {
+            if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST)
+                return false;
+            fail("open host service");
+        }
+        SERVICE_STATUS status{};
+        bool requested = false;
+        auto deadline = steady_clock::now() + seconds(30);
+        for (;;) {
+            check(QueryServiceStatus(service, &status), "query host service");
+            if (status.dwCurrentState == SERVICE_STOPPED)
+                return requested;
+            if (steady_clock::now() >= deadline)
+                throw std::runtime_error("host service did not stop in 30 seconds");
+            if (!requested && status.dwCurrentState != SERVICE_STOP_PENDING &&
+                status.dwCurrentState != SERVICE_START_PENDING) {
+                if (!ControlService(service, SERVICE_CONTROL_STOP, &status)) {
+                    if (GetLastError() == ERROR_SERVICE_NOT_ACTIVE)
+                        return false;
+                    fail("stop host service");
+                }
+                requested = true;
+            }
+            std::this_thread::sleep_for(milliseconds(250));
+        }
+    }
+    void prepare_display_directory() override {
+        auto previous = VirtualDriver::install_settings(VirtualDriver::settings_directory);
+        if (!previous.empty())
+            std::wcout << L"Previous virtual display settings preserved in " << previous << std::endl;
+    }
+    void account(const fs::path &data, bool install) override {
+        if (install)
+            install_account(data);
+        else
+            uninstall_account(data);
+    }
+    void firewall(const wchar_t *name, const Rule *rule) override { apply_rule(name, rule); }
+    void configure(const fs::path &root, bool &created) override {
+        Sc manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)};
+        check(manager.value != nullptr, "open service control manager");
+        constexpr DWORD access = SERVICE_CHANGE_CONFIG | SERVICE_START;
+        Sc service{OpenServiceW(manager, service_name, access)};
+        if (!service.value && GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST)
+            fail("open host service");
+        auto command = L"\"" + (root / L"arc-host.exe").native() + L"\" run";
+        if (service.value) {
+            check(ChangeServiceConfigW(service, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                  command.c_str(), nullptr, nullptr, nullptr, L"LocalSystem", nullptr, L"DesktopArc Host"),
+                  "update host service");
+        } else {
+            service.value = CreateServiceW(manager, service_name, L"DesktopArc Host", access, SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, command.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+            check(service.value != nullptr, "install host service");
+            created = true;
+        }
+        wchar_t text[] = L"Hosts remote desktop sessions for DesktopArc clients.";
+        SERVICE_DESCRIPTIONW description{text};
+        check(ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &description), "describe host service");
+        configure_preshutdown(service, ChangeServiceConfig2W);
+        SC_ACTION restart[]{{SC_ACTION_RESTART, 3000}, {SC_ACTION_RESTART, 15000}, {SC_ACTION_RESTART, 30000}};
+        SERVICE_FAILURE_ACTIONSW recovery{86400, nullptr, nullptr, DWORD(std::size(restart)), restart};
+        check(ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &recovery), "set host failure recovery");
+        configure_failure_flag(service, ChangeServiceConfig2W);
+    }
+    void start() override {
+        Sc manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+        check(manager.value != nullptr, "open service control manager");
+        Sc service{OpenServiceW(manager, service_name, SERVICE_START)};
+        check(service.value != nullptr, "open host service");
+        check(StartServiceW(service, 0, nullptr), "start host service");
+    }
+    void remove_service() override {
+        Sc manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+        check(manager.value != nullptr, "open service control manager");
+        Sc service{OpenServiceW(manager, service_name, DELETE)};
+        if (service.value)
+            check(DeleteService(service), "uninstall host service");
+        else if (GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST)
+            fail("open host service");
+    }
+};
+
+struct Failures {
+    std::string message;
+    void attempt(const char *step, auto action) {
+        try {
+            std::clog << step << std::endl;
+            action();
+        } catch (const std::exception &error) {
+            if (!message.empty())
+                message += "; ";
+            message += std::string(step) + ": " + error.what();
+        }
+    }
+    void finish() const {
+        if (!message.empty())
+            throw std::runtime_error(message);
+    }
+};
+using Json = nlohmann::json;
+constexpr auto file = "install-state.json";
+std::string rule_name(std::wstring_view name) {
+    return {name.begin(), name.end()};
+}
+} // namespace
+
+Record Record::load(const fs::path &data) {
+    Record record;
+    if (auto text = state::read(data / file)) {
+        auto json = Json::parse(*text);
+        record.firewall_rules = json.value("firewall_rules", std::vector<std::string>{});
+        record.sas_changed = json.value("sas_changed", false);
+        if (!json["sas_previous"].is_null())
+            record.sas_previous = json.at("sas_previous").get<DWORD>();
+        record.vdd_installed_by_us = json.value("vdd_installed_by_us", false);
+        if (!json["vdd_published_inf"].is_null())
+            record.vdd_published_inf = json.at("vdd_published_inf").get<std::string>();
+        if (!json["vdd_package_hash"].is_null())
+            record.vdd_package_hash = json.at("vdd_package_hash").get<std::string>();
+        record.service_installed = json.value("service_installed", false);
+        record.credential_provider_registered = json.value("credential_provider_registered", false);
+    }
+    return record;
+}
+void Record::save(const fs::path &data) const {
+    auto nullable = [](const auto &field) { return field ? Json(*field) : Json(nullptr); };
+    Json json{{"firewall_rules", firewall_rules}, {"sas_changed", sas_changed},
+              {"sas_previous", nullable(sas_previous)}, {"vdd_installed_by_us", vdd_installed_by_us},
+              {"vdd_published_inf", nullable(vdd_published_inf)}, {"vdd_package_hash", nullable(vdd_package_hash)},
+              {"service_installed", service_installed}, {"credential_provider_registered", credential_provider_registered}};
+    state::publish(data / file, json.dump(2));
+}
+Options options(std::span<const std::wstring_view> args) {
+    Options opts;
+    for (auto arg : args) {
+        if ((arg == L"--advertise" || arg == L"--no-advertise") && !opts.advertise)
+            opts.advertise = arg == L"--advertise";
+        else
+            throw std::invalid_argument("unknown or conflicting installation options");
+    }
+    return opts;
+}
+
+void install(Machine &os, const fs::path &root, const fs::path &data, const Options &opts) {
     for (auto name : {"arc-host.exe", "arc-network.exe", "arc-agent.exe", "arc-user.exe"})
         if (!fs::is_regular_file(root / name))
             throw std::runtime_error("incomplete DesktopArc installation directory");
-    Sc manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)};
-    check(manager.value != nullptr, "open service control manager");
-    constexpr DWORD access = SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | SERVICE_START;
-    Sc service{OpenServiceW(manager, service_name, access)};
-    if (service.value)
-        stopped(service);
-    else if (GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST)
-        fail("open host service");
+    const auto before = Record::load(data);
+    auto record = before;
+    bool created = false, account = false, edited = false;
+    std::optional<std::string> original;
+    const auto path = data / "host.toml";
+    std::vector<const wchar_t *> added;
+    const bool running = os.stop();
+    try {
+        original = state::read(path);
+        auto config = HostConfig::load(data);
+        std::clog << "Virtual display directory" << std::endl;
+        os.prepare_display_directory();
+        std::clog << "Worker account" << std::endl;
+        account = !fs::exists(data / account_record);
+        os.account(data, true);
+        std::clog << "Firewall rules" << std::endl;
+        auto wanted = host_rules(root, config);
+        for (auto name : {ice, tcp, mdns}) {
+            auto rule = std::ranges::find(wanted, name, &Rule::name);
+            os.firewall(name, rule == wanted.end() ? nullptr : &*rule);
+            auto text = rule_name(name);
+            std::erase(record.firewall_rules, text);
+            if (rule != wanted.end()) {
+                record.firewall_rules.push_back(text);
+                if (std::ranges::find(before.firewall_rules, text) == before.firewall_rules.end())
+                    added.push_back(name);
+            }
+        }
+        std::clog << "Host service" << std::endl;
+        os.configure(root, created);
+        record.service_installed = true;
+        if (!original || opts.advertise) {
+            HostConfig::update_installation(data, opts.advertise, std::nullopt);
+            edited = true;
+        }
+        record.save(data);
+        os.start();
+    } catch (const std::exception &error) {
+        Failures errors{std::string("install failed: ") + error.what()};
+        if (created) {
+            record.service_installed = true;
+            errors.attempt("remove new service", [&] {
+                os.remove_service();
+                record.service_installed = false;
+            });
+        }
+        for (auto name : added)
+            errors.attempt("remove new firewall rule", [&] {
+                os.firewall(name, nullptr);
+                std::erase(record.firewall_rules, rule_name(name));
+            });
+        if (account && fs::exists(data / account_record))
+            errors.attempt("remove new account", [&] { os.account(data, false); });
+        if (edited)
+            errors.attempt("restore settings", [&] {
+                if (original)
+                    state::publish(path, *original);
+                else
+                    fs::remove(path);
+            });
+        errors.attempt("save rollback state", [&] { record.save(data); });
+        if (running)
+            errors.attempt("restart previous service", [&] { os.start(); });
+        errors.finish();
+    }
+}
+
+void uninstall(Machine &os, const fs::path &data) {
+    bool present = fs::exists(data);
+    auto record = present ? Record::load(data) : Record{};
+    Failures errors;
+    errors.attempt("service removal", [&] {
+        os.stop();
+        os.remove_service();
+        record.service_installed = false;
+    });
+    if (present)
+        errors.attempt("account removal", [&] { os.account(data, false); });
+    for (auto name : {ice, tcp, mdns})
+        errors.attempt("firewall rule removal", [&] {
+            os.firewall(name, nullptr);
+            std::erase(record.firewall_rules, rule_name(name));
+        });
+    if (present)
+        errors.attempt("save uninstall state", [&] { record.save(data); });
+    errors.finish();
+}
+
+void command(const fs::path &root, std::span<const std::wstring_view> args) {
+    Windows os;
+    if (args.front() == L"stop" && args.size() == 1) {
+        os.stop();
+        return;
+    }
     auto data = host_directory();
-    prepare_directory(data);
-    auto previous = VirtualDriver::install_settings(VirtualDriver::settings_directory);
-    if (!previous.empty())
-        std::wcout << L"Previous virtual display settings preserved in " << previous << std::endl;
-    auto config = HostConfig::load(data);
-    if (!fs::exists(data / L"host.toml"))
-        config.save(data);
-    install_account(data);
-    firewall(host_rules(root, config));
-    auto command = L"\"" + (root / L"arc-host.exe").native() + L"\" run";
-    if (service.value) {
-        check(ChangeServiceConfigW(service, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-              command.c_str(), nullptr, nullptr, nullptr, L"LocalSystem", nullptr, L"DesktopArc Host"),
-              "update host service");
+    if (args.front() == L"install") {
+        auto opts = options(args.subspan(1));
+        prepare_directory(data);
+        install(os, root, data, opts);
+    } else if (args.front() == L"uninstall" && args.size() == 1) {
+        if (fs::exists(data))
+            check_directory(data);
+        uninstall(os, data);
     } else {
-        service.value = CreateServiceW(manager, service_name, L"DesktopArc Host", access, SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, command.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
-        check(service.value != nullptr, "install host service");
+        throw std::invalid_argument("invalid setup command");
     }
-    wchar_t text[] = L"Hosts remote desktop sessions for DesktopArc clients.";
-    SERVICE_DESCRIPTIONW description{text};
-    check(ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &description), "describe host service");
-    configure_preshutdown(service, ChangeServiceConfig2W);
-    SC_ACTION restart[]{{SC_ACTION_RESTART, 3000}, {SC_ACTION_RESTART, 15000}, {SC_ACTION_RESTART, 30000}};
-    SERVICE_FAILURE_ACTIONSW recovery{86400, nullptr, nullptr, DWORD(std::size(restart)), restart};
-    check(ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &recovery), "set host failure recovery");
-    configure_failure_flag(service, ChangeServiceConfig2W);
-    check(StartServiceW(service, 0, nullptr), "start host service");
 }
-void uninstall_host() {
-    Sc manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
-    check(manager.value != nullptr, "open service control manager");
-    Sc service{OpenServiceW(manager, service_name, SERVICE_QUERY_STATUS | DELETE)};
-    if (service.value)
-        stopped(service);
-    else if (GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST)
-        fail("open host service");
-    auto data = host_directory();
-    if (fs::exists(data)) {
-        check_directory(data);
-        uninstall_account(data);
-    }
-    firewall({});
-    if (service.value)
-        check(DeleteService(service), "uninstall host service");
-}
+} // namespace setup
 } // namespace arc::host

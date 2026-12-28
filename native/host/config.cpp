@@ -130,8 +130,7 @@ HostConfig HostConfig::load(const std::filesystem::path &directory) {
     return parse_config(toml::parse(state::read(directory / L"host.toml").value_or("")));
 }
 
-HostConfig HostConfig::update_broker(const std::filesystem::path &directory, std::string url,
-                                     std::string device_id, std::string account) {
+static HostConfig edit_settings(const std::filesystem::path &directory, auto edit_fields) {
     auto path = directory / L"host.toml";
     auto text = state::read(path).value_or("");
     auto table = toml::parse(text);
@@ -142,7 +141,7 @@ HostConfig HostConfig::update_broker(const std::filesystem::path &directory, std
     };
     std::vector<Edit> edits;
     std::string insert;
-    auto change = [&](const char *key, std::string &field, std::string value) {
+    auto change = [&](const char *key, auto &field, auto value) {
         field = std::move(value);
         std::ostringstream encoded;
         encoded << toml::value(field);
@@ -153,9 +152,7 @@ HostConfig HostConfig::update_broker(const std::filesystem::path &directory, std
             insert += std::string(key) + " = " + encoded.str() + (text.find("\r\n") != text.npos ? "\r\n" : "\n");
         }
     };
-    change("broker_url", config.broker_url, std::move(url));
-    change("broker_device_id", config.broker_device_id, std::move(device_id));
-    change("broker_account", config.broker_account, std::move(account));
+    edit_fields(config, change);
     std::ranges::sort(edits, std::greater{}, &Edit::begin);
     for (const auto &edit : edits)
         text.replace(edit.begin, edit.end - edit.begin, edit.value);
@@ -166,6 +163,23 @@ HostConfig HostConfig::update_broker(const std::filesystem::path &directory, std
     return config;
 }
 
+HostConfig HostConfig::update_broker(const std::filesystem::path &directory, std::string url,
+                                     std::string device_id, std::string account) {
+    return edit_settings(directory, [&](auto &config, auto change) {
+        change("broker_url", config.broker_url, std::move(url));
+        change("broker_device_id", config.broker_device_id, std::move(device_id));
+        change("broker_account", config.broker_account, std::move(account));
+    });
+}
+HostConfig HostConfig::update_installation(const std::filesystem::path &directory, std::optional<bool> advertise,
+                                            std::optional<bool> virtual_displays) {
+    return edit_settings(directory, [&](auto &config, auto change) {
+        if (advertise)
+            change("advertise", config.advertise, *advertise);
+        if (virtual_displays)
+            change("virtual_displays", config.virtual_displays, *virtual_displays);
+    });
+}
 void HostConfig::save(const std::filesystem::path &directory) const {
     toml::table table;
     fields(*this, [&](std::string_view key, const auto &value, const auto &...names) {

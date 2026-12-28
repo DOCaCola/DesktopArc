@@ -11,7 +11,6 @@
 namespace arc::host {
 namespace {
 using namespace arc::ipc::win;
-constexpr wchar_t record[] = L"worker-account.dpapi";
 struct Record {
     wchar_t password[65]{};
     DWORD sid_bytes = 0;
@@ -106,13 +105,13 @@ struct Rights {
 
 void install_account(const fs::path &data) {
     Secret account;
-    if (auto saved = state::read(data / record)) {
+    if (auto saved = state::read(data / account_record)) {
         account.load(*saved);
         if (identify(account, Lookup::Optional)) {
             Rights().apply(account.sid, true);
             return;
         }
-        fs::remove(data / record);
+        fs::remove(data / account_record);
     }
     account.generate();
     USER_INFO_1 user{};
@@ -123,7 +122,7 @@ void install_account(const fs::path &data) {
     status(NetUserAdd(nullptr, 1, reinterpret_cast<LPBYTE>(&user), nullptr), "create dedicated network account");
     try {
         (void)identify(account, Lookup::Created);
-        account.save(data / record);
+        account.save(data / account_record);
     } catch (...) {
         status(NetUserDel(nullptr, account_name), "remove incomplete network account");
         throw;
@@ -131,7 +130,7 @@ void install_account(const fs::path &data) {
     Rights().apply(account.sid, true);
 }
 void uninstall_account(const fs::path &data) {
-    if (auto saved = state::read(data / record)) {
+    if (auto saved = state::read(data / account_record)) {
         Secret account;
         account.load(*saved);
         if (identify(account, Lookup::Optional)) {
@@ -140,11 +139,11 @@ void uninstall_account(const fs::path &data) {
             if (result != NERR_UserNotFound)
                 status(result, "remove installed network account");
         }
-        fs::remove(data / record);
+        fs::remove(data / account_record);
     }
 }
 std::shared_ptr<arc::ipc::WorkerProcess> network(const fs::path &program) {
-    auto saved = state::read(host_directory() / record);
+    auto saved = state::read(host_directory() / account_record);
     if (!saved)
         throw std::runtime_error("network account has not been installed");
     Secret account;

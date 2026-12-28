@@ -2,6 +2,7 @@
 #pragma once
 #include "desktoparc.pb.h"
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,8 @@ struct HostConfig {
     static HostConfig load(const std::filesystem::path &directory);
     static HostConfig update_broker(const std::filesystem::path &directory, std::string url,
                                     std::string device_id, std::string account);
+    static HostConfig update_installation(const std::filesystem::path &directory, std::optional<bool> advertise,
+                                          std::optional<bool> virtual_displays);
     void save(const std::filesystem::path &directory) const;
     void sign_in_methods(desktoparc::v1::Hello &) const;
     desktoparc::v1::ClipboardSettings clipboard(bool sharing) const;

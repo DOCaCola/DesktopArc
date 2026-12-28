@@ -16,6 +16,8 @@
 #include "installation.hpp"
 #ifndef ARC_PREVIEW
 #include "advertise.hpp"
+#include "setup.hpp"
+#include <shellapi.h>
 #include "admin.hpp"
 #include "auth.hpp"
 #include <sas.h>
@@ -499,10 +501,6 @@ int command(std::string_view verb) {
         auto data = host_directory();
         check_directory(data);
         install_account(data);
-    } else if (verb == "install") {
-        install_host(program_directory());
-    } else if (verb == "uninstall") {
-        uninstall_host();
     } else if (verb == "provision-tpm" || verb == "provision-dpapi") {
         require_system();
         auto data = host_directory();
@@ -518,7 +516,7 @@ int command(std::string_view verb) {
     } else if (verb == "--version") {
         std::cout << version << std::endl;
     } else {
-        std::cerr << "arc-host run | console | prepare-worker | install | uninstall | restore-displays | "
+        std::cerr << "arc-host run | console | prepare-worker | stop | install [options] | uninstall | restore-displays | "
                      "enroll <url> [--token T] | leave | status | provision-tpm | provision-dpapi | --version" << std::endl;
         return 2;
     }
@@ -533,6 +531,16 @@ int main(int argc, char **argv) {
         std::string_view verb = argc >= 2 ? argv[1] : "";
         if (verb == "enroll" || verb == "status" || verb == "leave")
             return arc::host::admin::command(argc, argv);
+        if (verb == "install" || verb == "uninstall" || verb == "stop") {
+            int count;
+            auto wide = CommandLineToArgvW(GetCommandLineW(), &count);
+            if (!wide)
+                arc::ipc::win::fail("read setup arguments");
+            std::unique_ptr<void, decltype(&LocalFree)> release(wide, LocalFree);
+            std::vector<std::wstring_view> args(wide + 1, wide + count);
+            arc::host::setup::command(arc::host::program_directory(), args);
+            return 0;
+        }
         return arc::host::command(argc == 2 ? verb : "");
     } catch (const std::exception &error) {
         std::cerr << arc::diagnostic(error) << std::endl;
