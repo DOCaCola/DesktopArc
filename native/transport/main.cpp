@@ -39,7 +39,7 @@ struct Video {
     static constexpr uint32_t primary = 100;
     rtp::Pacer pacer;
     SendBudget capture{pacer.feedback_log.kbps, Clock::now()};
-    std::chrono::milliseconds repair_rtt{100};
+    std::optional<std::chrono::milliseconds> initial_rtt;
     rtp::Reports reports{primary};
     rtp::KeyframeRequests keyframes{primary};
     std::shared_ptr<rtc::Track> track;
@@ -51,9 +51,9 @@ struct Video {
 
     Video(rtc::PeerConnection &connection, const pb::StreamedDisplay &display) {
         if (auto initial = connection.rtt()) {
-            repair_rtt = std::max(*initial, 1ms);
+            initial_rtt = std::max(*initial, 1ms);
             auto now = Clock::now();
-            pacer.feedback_log.round_trip(repair_rtt, now);
+            pacer.feedback_log.round_trip(*initial_rtt, now);
             capture.set_rate(pacer.feedback_log.kbps, now);
         }
         rtc::Description::Video desc(display.mid(), rtc::Description::Direction::SendOnly);
@@ -104,7 +104,7 @@ struct Video {
                 pacer.feedback_log.update(item.packet, item.arrival);
                 capture.set_rate(pacer.feedback_log.kbps, Clock::now());
             } else if (kind == 0x81cd)
-                refresh(pacer.nack(item.packet, item.arrival, reports.rtt.value_or(repair_rtt)));
+                refresh(pacer.nack(item.packet, item.arrival, reports.rtt.value_or(initial_rtt.value_or(100ms))));
             else if (kind == 0x81ce || kind == 0x84ce) {
                 if (keyframes.accept(item.packet))
                     refresh(pacer.keyframe_requested(primary));
@@ -113,7 +113,8 @@ struct Video {
             }
         }
         auto now = Clock::now();
-        if (now >= next_report) {
+        const bool reporting = now >= next_report;
+        if (reporting) {
             reports.request_report();
             if (reports.rtt) {
                 pacer.feedback_log.round_trip(*reports.rtt, now);
@@ -124,8 +125,9 @@ struct Video {
         auto &estimate = pacer.feedback_log;
         const auto kbps = uint32_t(estimate.kbps * (1 - estimate.reserve()));
         bool hold = capture.poll(now) || pacer.stalled(now);
-        if (key || paused != hold || std::abs(double(kbps) - rate) > rate * 0.05) {
-            if (!stream.video_feedback(0, key, kbps, hold))
+        if (reporting || key || paused != hold || std::abs(double(kbps) - rate) > rate * 0.05) {
+            const auto measured = reports.rtt.value_or(initial_rtt.value_or(0ms));
+            if (!stream.video_feedback(0, key, kbps, hold, measured, float(estimate.loss.value_or(0))))
                 throw std::runtime_error("video subscription ended");
             paused = hold;
             rate = kbps;

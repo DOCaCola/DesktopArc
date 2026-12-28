@@ -32,6 +32,12 @@ struct Service : ServiceEvents {
     std::shared_ptr<const arc::ipc::Frame> sample;
     MediaWake pending_media;
     std::vector<ipc::VideoFeedback> feedback;
+    std::optional<pb::HostStatistics> statistics(ConnectionId, const pb::EncoderStatistics &sample,
+                                                  Time) override {
+        pb::HostStatistics report;
+        report.set_frame_rate(sample.frames());
+        return report;
+    }
     pb::Hello client_hello;
     std::optional<MediaEnd> media_end;
     ServiceResponse dispatch(ConnectionId, pb::ControlMessage command) override {
@@ -1013,6 +1019,20 @@ void media_negotiation() {
             failure.set_code(pb::ERROR_CODE_ENCODER_FAILED);
             failure.set_message("encoder rejected a picture");
             Console old;
+            pb::EncoderStatistics sample;
+            sample.set_frames(81);
+            worker.statistics(old, sample, s.context.now);
+            sample.set_display(1);
+            worker.statistics(*console, sample, s.context.now);
+            check(worker.take_notices().empty());
+            sample.set_display(0);
+            worker.statistics(*console, sample, s.context.now);
+            auto reports = worker.take_notices();
+            pb::ControlMessage stats;
+            check(reports.size() == 1 && reports.front().header().connection() == id &&
+                  reports.front().control().messages_size() == 1 &&
+                  stats.ParseFromString(reports.front().control().messages(0)) &&
+                  stats.statistics().frame_rate() == 81);
             worker.stream_failed(old, failure);
             failure.set_display(1);
             worker.stream_failed(*console, failure);

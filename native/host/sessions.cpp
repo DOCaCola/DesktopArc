@@ -95,9 +95,10 @@ ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &reque
     screen->set_bit_depth(codec->bit_depth());
     screen->set_encoder_name(codec->name());
 
+    if (retry && codec->codec() != viewer.codec)
+        return unavailable("the selected monitor needs a different video codec");
+    viewer.statistics_at.reset();
     if (retry) {
-        if (codec->codec() != viewer.codec)
-            return unavailable("the selected monitor needs a different video codec");
         // The negotiated track and audio subscription are still live.
         send(std::move(command));
         viewer.failed = false;
@@ -123,10 +124,16 @@ void Sessions::feedback(Viewer &viewer, const ipc::VideoFeedback &report) {
         viewer.network_paused = report.paused();
         pause(viewer);
     }
+    viewer.round_trip_us = report.round_trip_us();
+    viewer.loss_fraction = report.loss_fraction();
+    const auto previous = bitrate(viewer.settings, viewer.rate);
     viewer.rate = report.bitrate_kbps();
-    pb::AgentCommand rate;
-    rate.mutable_set_bitrate()->set_bitrate_kbps(bitrate(viewer.settings, viewer.rate));
-    send(std::move(rate));
+    const auto target = bitrate(viewer.settings, viewer.rate);
+    if (target != previous) {
+        pb::AgentCommand rate;
+        rate.mutable_set_bitrate()->set_bitrate_kbps(target);
+        send(std::move(rate));
+    }
     if (report.keyframe()) {
         pb::AgentCommand refresh;
         refresh.mutable_request_keyframe()->set_display(report.display());
@@ -196,6 +203,32 @@ void Sessions::stream_failed(ConnectionId id, uint32_t display) {
     pb::AgentCommand stop;
     stop.set_stop_stream(true);
     send(std::move(stop));
+}
+std::optional<pb::HostStatistics> Sessions::statistics(ConnectionId id, const pb::EncoderStatistics &sample,
+                                                        Time now) {
+    if (streaming != id || sample.display() != 0)
+        return std::nullopt;
+    auto &viewer = viewers.at(id);
+    if (viewer.failed)
+        return std::nullopt;
+    pb::HostStatistics report;
+    report.set_display(sample.display());
+    report.set_encoder_name(sample.encoder_name());
+    report.set_frame_rate(sample.frames());
+    report.set_encode_p50_us(sample.encode_p50_us());
+    report.set_encode_p95_us(sample.encode_p95_us());
+    report.set_target_kbps(bitrate(viewer.settings, viewer.rate));
+    report.set_estimate_kbps(viewer.rate);
+    report.set_round_trip_us(viewer.round_trip_us);
+    report.set_loss_fraction(viewer.loss_fraction);
+    // The first sample sets the boundary. It can include pictures from
+    // startup or the previous stream, so never report a rate for it.
+    const auto bytes = media.take_video_bytes(uint8_t(sample.display()));
+    if (auto since = std::exchange(viewer.statistics_at, now)) {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - *since).count();
+        report.set_actual_kbps(uint32_t(bytes * 8 / std::max<int64_t>(1, ms)));
+    }
+    return report;
 }
 void Sessions::release(ConnectionId id) noexcept {
     viewers.erase(id);

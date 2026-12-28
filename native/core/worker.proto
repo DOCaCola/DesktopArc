@@ -79,6 +79,8 @@ message VideoFeedback {
   bool keyframe = 2;
   uint32 bitrate_kbps = 3;
   bool paused = 4;
+  uint32 round_trip_us = 5;
+  float loss_fraction = 6;
 }
 
 message Request {

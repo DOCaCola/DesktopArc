@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "ring.hpp"
+#include <array>
 #include <bitset>
 #include <functional>
 #include <memory>
@@ -30,11 +31,13 @@ class AgentMedia {
     std::mutex mutex;
     std::vector<std::weak_ptr<Reader>> readers;
     FrameRef format;
+    std::array<uint64_t, 256> video_bytes{};
     bool stopped = false;
 
   public:
     MediaFeed attach(std::bitset<256> video, bool audio);
     void publish(arc::ipc::Frame);
+    uint64_t take_video_bytes(uint8_t display);
     void stop();
 };
 } // namespace arc::host

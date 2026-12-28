@@ -16,6 +16,9 @@ class Sessions final : public ServiceEvents {
         bool paused = false;
         bool network_paused = false;
         uint32_t rate = 4500;
+        uint32_t round_trip_us = 0;
+        float loss_fraction = 0;
+        std::optional<Time> statistics_at;
     };
     std::map<ConnectionId, Viewer> viewers;
     std::optional<ConnectionId> streaming;
@@ -36,6 +39,7 @@ class Sessions final : public ServiceEvents {
     void action(ConnectionId, Action) override;
     void input(ConnectionId, std::span<const Input>) override;
     void stream_failed(ConnectionId, uint32_t) override;
+    std::optional<pb::HostStatistics> statistics(ConnectionId, const pb::EncoderStatistics &, Time) override;
     void release(ConnectionId) noexcept override;
 };
 } // namespace arc::host

@@ -177,7 +177,9 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
                 if (event.has_error() && (event.error().code() == pb::ERROR_CODE_ENCODER_FAILED ||
                                           event.error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE))
                     service.stream_failed(commands, event.error());
-                if (!console.dispatch(event))
+                if (event.has_encoder_statistics())
+                    service.statistics(commands, std::move(*event.mutable_encoder_statistics()));
+                else if (!console.dispatch(event))
                     sessions.event(event);
             }
         });

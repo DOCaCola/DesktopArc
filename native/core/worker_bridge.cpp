@@ -32,6 +32,10 @@ void WorkerBridge::stream_failed(AgentCommands &source, const pb::AgentError &er
     dispatcher->stream_failed(source, error);
     flush_notices(deadline);
 }
+void WorkerBridge::statistics(AgentCommands &source, const pb::EncoderStatistics &sample, Time now, Time deadline) {
+    dispatcher->statistics(source, sample, now);
+    flush_notices(deadline);
+}
 void WorkerBridge::attach_console(std::shared_ptr<AgentCommands> agent, Time deadline) {
     dispatcher->attach_console(std::move(agent));
     flush_notices(deadline);

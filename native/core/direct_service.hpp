@@ -29,6 +29,7 @@ class DirectService {
     // Bind the agent event reader and command writer to the same launch.
     ConsoleEvents attach_console(std::shared_ptr<AgentCommands>);
     void stream_failed(std::shared_ptr<AgentCommands>, pb::AgentError);
+    void statistics(std::shared_ptr<AgentCommands>, pb::EncoderStatistics);
     void stop();
 };
 } // namespace arc::host

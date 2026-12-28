@@ -29,7 +29,8 @@ class TransportSocket {
     std::string receive();
     void send(std::string_view message);
     std::vector<desktoparc::v1::ControlMessage> control(const desktoparc::v1::ControlMessage &);
-    bool video_feedback(uint8_t display, bool keyframe, uint32_t bitrate_kbps, bool paused);
+    bool video_feedback(uint8_t display, bool keyframe, uint32_t bitrate_kbps, bool paused,
+                        std::chrono::milliseconds rtt, float loss);
     bool microphone(std::span<const std::byte> packet);
     bool input(std::span<const uint8_t> bytes);
     // The reader signals closure even while the worker is sleeping between

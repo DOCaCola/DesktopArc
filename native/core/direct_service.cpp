@@ -324,6 +324,12 @@ void DirectService::stream_failed(std::shared_ptr<AgentCommands> source, pb::Age
         owner->bridge.stream_failed(*source, error, pipe_deadline());
     });
 }
+void DirectService::statistics(std::shared_ptr<AgentCommands> source, pb::EncoderStatistics sample) {
+    auto owner = state.get();
+    asio::post(owner->loop, [owner, source = std::move(source), sample = std::move(sample)] {
+        owner->bridge.statistics(*source, sample, Clock::now(), pipe_deadline());
+    });
+}
 void DirectService::stop() {
     state->loop.stop();
 }

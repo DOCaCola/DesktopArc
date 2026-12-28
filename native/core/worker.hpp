@@ -59,6 +59,9 @@ struct ServiceEvents {
     virtual void action(ConnectionId, Action) = 0;
     virtual void input(ConnectionId, std::span<const Input>) = 0;
     virtual void stream_failed(ConnectionId, uint32_t) {}
+    virtual std::optional<pb::HostStatistics> statistics(ConnectionId, const pb::EncoderStatistics &, Time) {
+        return std::nullopt;
+    }
     virtual void release(ConnectionId) noexcept = 0;
 };
 
@@ -176,6 +179,7 @@ class Worker {
     void attach_console(std::shared_ptr<AgentCommands>);
     void audio_endpoints(AgentCommands &, std::optional<AudioReport>);
     void stream_failed(AgentCommands &, const pb::AgentError &);
+    void statistics(AgentCommands &, const pb::EncoderStatistics &, Time now);
     // Only the service can resolve a prompt. IDs are unique across worker restarts.
     bool answer(ApprovalId, std::variant<Allow, Deny>, Context);
     Time deadline() const;

@@ -104,6 +104,8 @@ void AgentMedia::publish(arc::ipc::Frame record) {
             throw std::logic_error("console media generation has ended");
         if (item->kind == Kind::AudioFormat)
             format = item;
+        if (item->kind == Kind::Video)
+            video_bytes[item->display] += item->data.size();
         for (auto &entry : readers)
             if (auto reader = entry.lock())
                 if (auto wake = reader->deliver(item))
@@ -111,6 +113,10 @@ void AgentMedia::publish(arc::ipc::Frame record) {
     }
     for (auto &wake : ready)
         wake();
+}
+uint64_t AgentMedia::take_video_bytes(uint8_t display) {
+    std::lock_guard lock(mutex);
+    return std::exchange(video_bytes[display], 0);
 }
 void AgentMedia::stop() {
     std::vector<MediaWake> ready;

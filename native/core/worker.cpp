@@ -323,6 +323,21 @@ void Worker::stream_failed(AgentCommands &source, const pb::AgentError &error) {
         notice(id).mutable_control()->add_messages(message.SerializeAsString());
     }
 }
+void Worker::statistics(AgentCommands &source, const pb::EncoderStatistics &sample, Time now) {
+    if (console.get() != &source || sample.display() >= max_displays)
+        return;
+    for (auto &[id, connection] : connections) {
+        if (connection.session.stage() != Stage::Active || !connection.feed ||
+            !connection.feed->video.test(sample.display()))
+            continue;
+        if (auto report = events.statistics(id, sample, now)) {
+            pb::ControlMessage message;
+            *message.mutable_statistics() = std::move(*report);
+            if (message.ByteSizeLong() <= max_channel_message)
+                notice(id).mutable_control()->add_messages(message.SerializeAsString());
+        }
+    }
+}
 void Worker::publish_audio(AudioReport report) {
     if (endpoint_message == report.message)
         return;
@@ -545,6 +560,7 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         const auto &feedback = request.video_feedback();
         const bool allowed = connection.session.stage() == Stage::Active &&
                              connection.pending == Connection::Pending::None && connection.feedback &&
+                             feedback.loss_fraction() >= 0 && feedback.loss_fraction() <= 1 &&
                              connection.feed && feedback.display() < connection.feed->video.size() &&
                              connection.feed->video.test(feedback.display());
         if (allowed)
