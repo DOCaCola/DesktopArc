@@ -23,6 +23,8 @@ Run the following tests on an isolated Windows runner after each change to the h
 | --- | --- |
 | `virtual_driver_directory` | `virtual-driver-test.exe --service` |
 | `host_dial_service` | `host-dial-test.exe --service` |
+| `console_sign_in_service` | `console-sign-in-test.exe --service` |
+| `routed_session_service` | `routed-session-test.exe --service` |
 | `worker_process` | `ipc/worker-process-test.exe` |
 | `worker_bridge` | `worker-bridge-test.exe` |
 | `split_direct` | `split-direct-test.exe` |
@@ -32,6 +34,8 @@ Run the following tests on an isolated Windows runner after each change to the h
 | `host_store` | `identity/host-store-test.exe` |
 | `user_session_service` | `user-session-test.exe --service` |
 | `user_helper` | `user-helper-test.exe --service <path to arc-user.exe>` |
+
+The [console sign-in test](tests/console_sign_in.cpp) runs a stand-in provider on an isolated pipe. The [routed session test](tests/routed_session.cpp) needs `arc-network.exe` beside it. Both launch a restricted worker with the installed DesktopArcNetwork account. Neither contacts LogonUI.
 
 The [host dial test](tests/host_dial.cpp) needs an installed DesktopArcNetwork account for its service variant. Stage the test executable in a protected directory readable by that account. The test launches a separate restricted worker using the installed account through the normal host launcher. It reads the machine proxy setting, serves a local PAC file through loopback and uses an isolated certificate chain engine. It makes no WPAD request and changes no trust store, proxy setting or enrollment. Run `host-dial-test.exe` without arguments for the same checks as the current user.
 

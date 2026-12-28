@@ -2,6 +2,7 @@
 #include "console_sign_in.hpp"
 #include "control_secrets.hpp"
 #include "log.hpp"
+#include "diagnostic.hpp"
 #include "win_pipe.hpp"
 #include <boost/asio/post.hpp>
 #include <boost/asio/read_until.hpp>
@@ -105,8 +106,11 @@ struct ConsoleSignIn::State::Provider : std::enable_shared_from_this<Provider> {
         Error ignored;
         pipe.close(ignored);
         timer.cancel();
-        if (session)
-            owner.ready.erase(*session);
+        if (session) {
+            auto current = owner.ready.find(*session);
+            if (current != owner.ready.end() && current->second == this)
+                owner.ready.erase(current);
+        }
         if (pending)
             owner.complete(std::move(*pending), false, reason);
         owner.peers.erase(shared_from_this());
@@ -145,10 +149,12 @@ struct ConsoleSignIn::State::Provider : std::enable_shared_from_this<Provider> {
             ULONG actual;
             if (value.at("type") != "ready" || !value.at("session").is_number_unsigned() ||
                 !GetNamedPipeClientSessionId(pipe.native_handle(), &actual) ||
-                value.at("session").get<uint64_t>() != actual || owner.ready.contains(actual))
+                value.at("session").get<uint64_t>() != actual)
                 return close(invalid);
             session = actual;
-            owner.ready.emplace(actual, this);
+            // LogonUI can be replaced while its predecessor is still
+            // reporting a submitted account. Only new work moves over.
+            owner.ready.insert_or_assign(actual, this);
         } else {
             if (!pending || value.at("type") != "result" || !value.at("signed_in").is_boolean() ||
                 !value.at("message").is_string() || value.at("message").get_ref<const std::string &>().size() > 4096)
@@ -206,8 +212,8 @@ void ConsoleSignIn::State::accept(bool first) {
         try {
             // Keep the pipe name owned throughout the handoff.
             accept(false);
-        } catch (const std::exception &) {
-            log::write(log::Level::Error, "Console provider listener unavailable");
+        } catch (const std::exception &error) {
+            log::write(log::Level::Error, "Console provider listener unavailable: " + arc::diagnostic(error));
             return;
         }
         if (error || peers.size() >= 16)
@@ -224,6 +230,9 @@ void ConsoleSignIn::State::accept(bool first) {
     auto error = GetLastError();
     if (error == ERROR_PIPE_CONNECTED)
         operation.complete({}, 0);
+    else if (error == ERROR_NO_DATA)
+        // The client connected and left before ConnectNamedPipe.
+        operation.complete(Error(error, boost::system::system_category()), 0);
     else if (error == ERROR_IO_PENDING)
         operation.release();
     else

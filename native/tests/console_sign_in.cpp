@@ -126,6 +126,26 @@ void exercise(const std::wstring &name, Audit &audit) {
         silent.closed();
     }
     {
+        Provider older(name);
+        older.ready(session);
+        auto first = submit(service, older);
+        Provider newer(name);
+        newer.ready(session);
+        // Wait for the service to read ready before the old result.
+        auto connection = newer.pipe.release();
+        require(FlushFileBuffers(connection.get()));
+        newer.pipe = Pipe(std::move(connection));
+        older.answer(true, "Original result");
+        require(receive(std::move(first)).message() == "Original result");
+        auto second = submit(service, newer);
+        older.pipe.close();
+        newer.answer(true, "New result");
+        require(receive(std::move(second)).message() == "New result");
+        auto third = submit(service, newer);
+        newer.answer(true, "Still reachable");
+        require(receive(std::move(third)).message() == "Still reachable");
+    }
+    {
         Provider provider(name);
         provider.ready(session);
         auto pending = submit(service, provider);

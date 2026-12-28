@@ -456,8 +456,8 @@ void production() {
             try {
                 sign_in.emplace(host.audit);
                 hello.set_console_sign_in(true);
-            } catch (const std::exception &) {
-                log::write(log::Level::Warning, "Console sign-in pipe unavailable");
+            } catch (const std::exception &error) {
+                log::write(log::Level::Warning, "Console sign-in pipe unavailable: " + arc::diagnostic(error));
             }
         }
         supervise(root, logs, host.identity.device, host.access, endpoint, hello, settings, config, &host.audit,
