@@ -93,6 +93,8 @@ class Sessions final : public ServiceEvents {
     ServiceResponse follow(ConnectionId, bool negotiate);
     void take_layout(ConnectionId);
     ServiceResponse reclaim(ConnectionId, const pb::DisplayRequest &);
+    ServiceResponse finish_selection(ConnectionId);
+    void advance_selection();
     void update_followers(ConnectionId);
     bool watching(const Viewer &) const;
     void quality(const Viewer &);

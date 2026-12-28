@@ -111,14 +111,14 @@ ServiceResponse Sessions::resume(ConnectionId id) {
     if (desktop.busy() || desktop.stopping || desktop.missing != Time::max())
         return {};
     if (desktop.selection || desktop.waiting) {
-        // Completing this selection wakes queued viewers via update_followers.
+        // Only the owner completes the pending change. The lead may be waiting for it.
         if (desktop.owner != id)
             return {};
         ServiceResponse response;
         response.reselect = desktop.waiting ? desktop.waiting : desktop.selection;
         return response;
     }
-    if (viewer.wanted && signed_in.front() == id && streaming && *streaming != id) {
+    if (viewer.wanted && signed_in.front() == id && streaming != id) {
         ServiceResponse response;
         response.reselect = viewer.wanted;
         return response;
@@ -151,8 +151,25 @@ ServiceResponse Sessions::reselect(ConnectionId id) {
     layout_updates.erase(id);
     if (follower(id))
         return follow(id, true);
-    if (desktop.owner == id && desktop.waiting) {
+    if (desktop.owner == id && (desktop.waiting || desktop.selection)) {
+        auto result = finish_selection(id);
+        advance_selection();
+        return result;
+    }
+    if (viewer.wanted && streaming != id) {
+        auto request = std::exchange(viewer.wanted, {});
+        return select(id, *request);
+    }
+    if (streaming != id || !viewer.interrupted)
+        return {};
+    return start(id, viewer.request, SelectionOrigin::Reselect);
+}
+
+ServiceResponse Sessions::finish_selection(ConnectionId id) {
+    auto &viewer = viewers.at(id);
+    if (desktop.waiting) {
         auto request = std::exchange(desktop.waiting, {});
+        desktop.selection.reset();
         // This selection was accepted before any fit queued during restore.
         auto fit = std::exchange(viewer.pending_fit, {});
         auto result = display_request(id, *request, SelectionOrigin::Layout);
@@ -160,33 +177,45 @@ ServiceResponse Sessions::reselect(ConnectionId id) {
             viewer.pending_fit = std::move(fit);
         return result;
     }
-    if (desktop.owner == id && desktop.selection) {
-        viewer.wanted.reset();
-        auto request = std::move(*desktop.selection);
-        desktop.selection.reset();
-        viewer.notice = std::exchange(desktop.notice, {});
-        auto response = start(id, std::move(request), SelectionOrigin::Layout);
-        if (desktop.phase == Phase::Idle)
-            desktop.owner.reset();
-        else if (!response.stream_id)
-            restore_layout("The virtual display could not be streamed.");
-        return response;
+    viewer.wanted.reset();
+    auto request = std::move(*desktop.selection);
+    desktop.selection.reset();
+    viewer.notice = std::exchange(desktop.notice, {});
+    auto response = start(id, std::move(request), SelectionOrigin::Layout);
+    if (desktop.phase == Phase::Idle)
+        desktop.owner.reset();
+    else if (!response.stream_id)
+        restore_layout("The virtual display could not be streamed.");
+    return response;
+}
+
+// A pending selection may finish with a picture, an error, or the loss
+// of its owner. Only inherit it if the successor has no request of its own.
+void Sessions::advance_selection() {
+    const bool transfer = desktop.owner && !viewers.contains(*desktop.owner);
+    if (transfer) {
+        desktop.owner = streaming;
+        if (!desktop.owner && !signed_in.empty())
+            desktop.owner = signed_in.front();
+        if (!desktop.owner || viewers.at(*desktop.owner).wanted) {
+            desktop.selection.reset();
+            desktop.waiting.reset();
+            desktop.error.clear();
+            desktop.notice.clear();
+            // The old topology command can still reply. A deferred request
+            // takes precedence over the selection produced by that reply.
+            if (desktop.owner)
+                desktop.waiting = std::exchange(viewers.at(*desktop.owner).wanted, {});
+        }
     }
-    if (viewer.wanted && streaming && *streaming != id) {
-        auto request = std::exchange(viewer.wanted, {});
-        return select(id, *request);
+    if (signed_in.empty() || desktop.busy() || desktop.stopping || desktop.missing != Time::max())
+        return;
+    if (desktop.selection || desktop.waiting) {
+        if (transfer)
+            layout_updates.insert(*desktop.owner);
+    } else if (viewers.at(signed_in.front()).wanted) {
+        layout_updates.insert(signed_in.front());
     }
-    if (viewer.wanted && !streaming && desktop.phase == Phase::Running && desktop.owner == id) {
-        viewer.wanted.reset();
-        return select(id, desktop.request);
-    }
-    if (viewer.wanted && !streaming) {
-        auto request = std::exchange(viewer.wanted, {});
-        return select(id, *request);
-    }
-    if (streaming != id || !viewer.interrupted)
-        return {};
-    return start(id, viewer.request, SelectionOrigin::Reselect);
 }
 
 pb::DisplayStatus Sessions::status(Viewer &viewer) const {
@@ -856,7 +885,8 @@ void Sessions::release(ConnectionId id) noexcept {
 void Sessions::ending(ConnectionId id, bool lost, Time now) {
     if (!viewers.contains(id))
         return;
-    bool was_lead = signed_in.front() == id;
+    const bool was_lead = signed_in.front() == id;
+    const bool was_streaming = streaming == id;
     std::erase(signed_in, id);
     layout_updates.erase(id);
     if (!signed_in.empty()) {
@@ -864,29 +894,15 @@ void Sessions::ending(ConnectionId id, bool lost, Time now) {
         // video yet. A watching participant can carry the running stream
         // until the lead requests its own tracks.
         auto next = signed_in.front();
-        if (streaming == id) {
+        if (was_streaming) {
             auto active = std::ranges::find_if(signed_in, [&](auto other) { return watching(viewers.at(other)); });
             if (active != signed_in.end()) {
                 streaming = *active;
                 viewers.at(*active).wanted.reset();
             }
         }
-        if (desktop.owner == id)
-            desktop.owner = streaming && *streaming != id ? *streaming : next;
-        if (was_lead) {
-            auto &successor = viewers.at(next);
-            if (streaming == next)
-                quality(successor);
-            else if (successor.wanted)
-                layout_updates.insert(next);
-        }
-    }
-    if (desktop.owner == id) {
-        desktop.owner.reset();
-        desktop.selection.reset();
-        desktop.waiting.reset();
-        desktop.error.clear();
-        desktop.notice.clear();
+        if (was_lead && streaming == next)
+            quality(viewers.at(next));
     }
     if (streaming == id) {
         streaming.reset();
@@ -900,6 +916,8 @@ void Sessions::ending(ConnectionId id, bool lost, Time now) {
     }
     bool subscribed = viewers.at(id).stream != 0;
     viewers.erase(id);
+    if (was_lead || desktop.owner == id || was_streaming)
+        advance_selection();
     if (subscribed && streaming && !viewers.at(*streaming).failed) {
         auto &lead = viewers.at(*streaming);
         rates(lead);

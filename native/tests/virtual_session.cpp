@@ -738,6 +738,83 @@ void waiting_rate() {
           "a lead without video must not cap the watching viewer");
 }
 
+enum class Primary { Available, Missing, ViewerLeft, LeftAfterRestore, NoRequest };
+void pending_primary(Primary outcome) {
+    Choosing f;
+    auto &host = f.sessions;
+    f.lose_display();
+    const bool own = outcome != Primary::NoRequest;
+    const bool left = outcome == Primary::ViewerLeft || !own;
+    if (own)
+        check(!host.dispatch(2, request(1280)).stream_id, "queue virtual selection during restore");
+    if (left)
+        host.release(3);
+    f.restored();
+    if (outcome == Primary::Missing) {
+        f.ready.clear_monitors();
+        host.console_changed(f.agent, f.ready);
+    } else {
+        f.monitor(1920, false);
+    }
+    host.layout_updates.clear();
+    if (outcome == Primary::LeftAfterRestore) {
+        host.release(3);
+        check(host.layout_updates.contains(2), "wake the lead on departure without another topology event");
+    } else if (left) {
+        auto next = host.resume(2);
+        check(next.reselect.has_value(), "wake successor when restore finishes");
+        if (!own) {
+            check(host.reselect(2).stream_id && f.agent->starts() == 2, "inherit primary when still choosing");
+            return;
+        }
+        check(next.reselect->mode() == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY,
+              "an inherited primary must not replace the lead's queued virtual selection");
+    } else {
+        check(!host.resume(2).reselect && host.resume(3).reselect, "finish the pending primary first");
+        auto result = host.reselect(3);
+        if (outcome == Primary::Missing)
+            check(!result.stream_id && result.messages.at(0).has_error(), "primary unavailable");
+        else
+            check(result.stream_id, "resume the available primary");
+        check(host.layout_updates.contains(2), "wake the queued lead on either primary result");
+    }
+    auto before = f.agent->starts();
+    host.reselect(2);
+    check(f.agent->last().has_save_topology() && f.agent->starts() == before,
+          "begin the requested virtual selection directly");
+    f.saved();
+    check(f.agent->last().apply_topology().virtual_displays(0).width_px() == 1280,
+          "keep the requested virtual width");
+    f.applied(1280);
+    auto active = host.reselect(2);
+    check(active.stream_id && active.messages.at(0).display_status().displays(0).width_px() == 1280 &&
+          !host.resume(2).reselect, "complete the lead's request exactly once");
+}
+
+void departure_during_apply() {
+    Fixture f;
+    auto &host = f.sessions;
+    auto temporary = f.viewer;
+    temporary.start = Time{} + 1s;
+    host.action(1, temporary);
+    f.running();
+    host.dispatch(1, request(1600));
+    check(f.agent->last().has_apply_topology(), "temporary lead is applying a virtual change");
+    auto returning = f.viewer;
+    returning.method = pb::SignIn::kResumeToken;
+    host.action(2, returning);
+    check(host.dispatch(2, request(1280)).messages.empty(), "queue lead request during apply");
+    host.release(1);
+    f.applied(1600);
+    auto next = host.resume(2);
+    check(next.reselect && next.reselect->virtual_displays(0).width_px() == 1280,
+          "late topology result must not replace the successor's request");
+    host.reselect(2);
+    check(f.agent->last().has_apply_topology() && f.agent->starts() == 1, "apply the queued size before capture");
+    f.applied(1280);
+    check(host.reselect(2).stream_id && f.agent->starts() == 2, "resume on requested virtual layout");
+}
+
 void restore_while_choosing(bool shortcut, bool early_request) {
     Fixture f;
     f.running();
@@ -887,6 +964,10 @@ int main() try {
         for (bool early : {false, true})
             restore_while_choosing(shortcut, early);
     resume_during_restore();
+    for (auto outcome : {Primary::Available, Primary::ViewerLeft, Primary::LeftAfterRestore,
+                         Primary::Missing, Primary::NoRequest})
+        pending_primary(outcome);
+    departure_during_apply();
     waiting_rate();
     waiting_lead();
     shared_layout();
