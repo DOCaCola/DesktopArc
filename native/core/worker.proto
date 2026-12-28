@@ -53,6 +53,7 @@ enum Departure {
 message DirectOpen {}
 message DirectRead {}
 message ReadMedia {}
+message ResumeDisplay {}
 message MediaReady {}
 enum MediaFailure {
   MEDIA_FAILURE_UNSPECIFIED = 0;
@@ -108,6 +109,9 @@ message Request {
     // One encoded packet. The service alone selects the console endpoint.
     bytes microphone_packet = 28;
     VideoFeedback video_feedback = 29;
+    // Finish an agent-initiated format change using the service's saved selection.
+    // A client DisplayRequest always takes the ordinary control path.
+    ResumeDisplay resume_display = 30;
   }
 }
 

@@ -91,7 +91,7 @@ ServiceResponse Sessions::resume(ConnectionId id) {
     auto &viewer = viewers.at(id);
     if (streaming == id) {
         if (viewer.interrupted)
-            return start(id, viewer.request, true);
+            return start(id, viewer.request, SelectionOrigin::Recovery);
         if (!viewer.failed) {
             pb::ControlMessage update;
             auto layout = status(viewer);
@@ -106,20 +106,27 @@ ServiceResponse Sessions::resume(ConnectionId id) {
     return {};
 }
 
-pb::DisplayStatus Sessions::status(const Viewer &viewer) const {
+ServiceResponse Sessions::reselect(ConnectionId id) {
+    auto &viewer = viewers.at(id);
+    if (streaming != id || !viewer.interrupted)
+        return {};
+    return start(id, viewer.request, SelectionOrigin::Reselect);
+}
+
+pb::DisplayStatus Sessions::status(Viewer &viewer) const {
     pb::DisplayStatus layout;
     layout.set_mode(viewer.request.mode());
-    layout.set_notice(viewer.notice);
     *layout.mutable_monitors() = inventory.monitors();
     for (const auto &[number, screen] : viewer.screens) {
         const auto &monitors = inventory.monitors();
         auto monitor = std::ranges::find(monitors, screen.device, &pb::HostMonitor::device_name);
         if (monitor == monitors.end())
-            continue;
+            return {}; // Keep the entire layout until capture confirms removal.
         auto track = layout.add_displays();
         *track = screen.track;
         track->set_monitor_index(monitor->index());
     }
+    layout.set_notice(std::exchange(viewer.notice, {}));
     return layout;
 }
 
@@ -169,13 +176,21 @@ Format choose_format(const pb::AgentReady &inventory, const pb::Hello &hello, co
 constexpr auto removed = "A streamed monitor was disconnected.";
 } // namespace
 
-ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, bool restoring) {
+ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, SelectionOrigin origin) {
     auto &viewer = viewers.at(id);
     viewer.offered = true;
     if (!commands)
         return offline();
-    const bool retry = streaming == id && viewer.failed;
-    const bool resume = retry && viewer.interrupted;
+    const bool existing = streaming == id;
+    const bool resume = origin != SelectionOrigin::Client;
+    auto unchanged = [&](ServiceResponse result) {
+        if (existing && !viewer.failed) {
+            auto layout = status(viewer);
+            if (!layout.displays().empty())
+                *result.messages.emplace_back().mutable_display_status() = std::move(layout);
+        }
+        return result;
+    };
     const int count = std::max({1, request.host_monitor_indexes_size(), request.virtual_displays_size()});
     auto refused = [&](std::string reason, pb::ErrorCode code = pb::ERROR_CODE_DISPLAY_UNAVAILABLE) {
         auto result = unavailable(std::move(reason), code);
@@ -187,9 +202,9 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, boo
             for (int i = 0; i < count; ++i)
                 error->add_displays(i);
         }
-        return result;
+        return unchanged(std::move(result));
     };
-    if (streaming && !retry)
+    if (streaming && !existing)
         return refused("a display stream is already running");
     if (request.mode() != pb::DISPLAY_MODE_HOST_DISPLAYS || request.virtual_displays_size())
         return refused("choose host monitors");
@@ -232,17 +247,21 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, boo
     }
     if (selected.empty())
         return refused("the requested monitors are unavailable");
-    const auto *prior = retry ? &viewer.screens.begin()->second.track : nullptr;
+    const auto *prior = existing ? &viewer.screens.begin()->second.track : nullptr;
     auto format = choose_format(inventory, viewer.hello, selected, prior);
     const auto &codec = format.codec;
     auto &active = format.displays;
     if (active.none() && missing.empty())
         return refused("no common codec for the requested displays", pb::ERROR_CODE_ENCODER_FAILED);
-    const bool replace = retry && (prior->codec() != codec.codec() || prior->chroma() != codec.chroma() ||
-        prior->bit_depth() != codec.bit_depth() || std::ranges::any_of(selected, [&](auto &entry) {
-            return active.test(entry.first) && !viewer.screens.contains(entry.first);
-        }));
-    if (active.any() && replace && restoring) {
+    auto reuse = [&](uint32_t number) {
+        auto it = viewer.negotiated.find(number);
+        return it != viewer.negotiated.end() && it->second.codec() == codec.codec() &&
+               it->second.chroma() == codec.chroma() && it->second.bit_depth() == codec.bit_depth();
+    };
+    const bool negotiate = std::ranges::any_of(selected, [&](const auto &entry) {
+        return active.test(entry.first) && !reuse(entry.first);
+    });
+    if (negotiate && origin == SelectionOrigin::Recovery) {
         ServiceResponse response;
         response.reselect = std::move(request);
         return response;
@@ -261,7 +280,7 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, boo
         if (!active.test(number))
             failed(number, pb::ERROR_CODE_ENCODER_FAILED, "no common codec for this monitor at its native size");
     if (active.none())
-        return response;
+        return unchanged(std::move(response));
 
     const auto stream_id = next_stream++;
     pb::AgentCommand command;
@@ -292,10 +311,10 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, boo
             screen.paused = old->second.paused;
             screen.network_paused = old->second.network_paused;
         }
-        if (replace)
+        if (reuse(number))
+            track.set_mid(viewer.negotiated.at(number).mid());
+        else if (existing)
             track.set_mid("screen-" + std::to_string(stream_id) + "-" + std::to_string(number));
-        else if (retry)
-            track.set_mid(viewer.screens.at(number).track.mid());
         else
             track.set_mid(number ? "screen-" + std::to_string(number) : "screen");
         track.set_width_px(monitor->width_px() & ~1u);
@@ -308,7 +327,7 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, boo
         track.set_encoder_name(codec.name());
     }
 
-    if (!retry || replace) {
+    if (negotiate) {
         response.media = media.attach(active, true);
         response.feedback = [this, id](const auto &report) { feedback(viewers.at(id), report); };
     }
@@ -321,7 +340,12 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, boo
     viewer.screens = std::move(screens);
     viewer.failed = false;
     viewer.interrupted = false;
-    if (retry)
+    if (negotiate) {
+        viewer.negotiated.clear();
+        for (auto &[number, screen] : viewer.screens)
+            viewer.negotiated.emplace(number, screen.track);
+    }
+    if (existing)
         for (auto &[number, screen] : viewer.screens)
             pause(screen);
     response.input_displays = active;

@@ -177,7 +177,13 @@ void displays() {
     agent.mutable_monitors()->RemoveLast();
     sessions.console_changed(replacement, agent);
     auto current = sessions.resume(1);
-    check(current.messages.at(0).display_status().displays_size() == 1, "no stale index after removal");
+    check(current.messages.empty(), "hold complete layout during temporary monitor loss");
+    monitor("second");
+    sessions.console_changed(replacement, agent);
+    check(sessions.resume(1).messages.at(0).display_status().displays_size() == 2, "temporary loss restored");
+    agent.mutable_monitors()->RemoveLast();
+    sessions.console_changed(replacement, agent);
+    check(sessions.resume(1).messages.empty(), "wait for capture timeout");
     pb::AgentError lost;
     lost.set_code(pb::ERROR_CODE_DISPLAY_UNAVAILABLE);
     lost.set_display(1);
@@ -185,6 +191,7 @@ void displays() {
     const auto &single = remaining.messages.at(0).display_status();
     check(single.displays_size() == 1 && single.displays(0).display() == 3 && !single.notice().empty() &&
           !remaining.stream_id && !remaining.media, "survivor continues without restart");
+    check(sessions.resume(1).messages.at(0).display_status().notice().empty(), "notice only once");
     check(!sessions.statistics(1, stats, arc::Clock::now()), "retired statistics");
     stats.set_display(3);
     check(sessions.statistics(1, stats, arc::Clock::now())->target_kbps() == 8000, "survivor gets full budget");
@@ -204,12 +211,31 @@ void displays() {
     sessions.resume(1);
     auto change = sessions.stream_failed(1, lost);
     check(change.reselect.has_value(), "new format needs renegotiation");
-    pb::ControlMessage retry;
-    *retry.mutable_display_request() = *change.reselect;
-    auto switched = sessions.dispatch(1, retry);
+    auto switched = sessions.reselect(1);
     auto &new_track = switched.messages.at(0).display_status().displays(0);
     check(switched.media && switched.input_displays == 8 && new_track.codec() == pb::CODEC_AV1 &&
           new_track.mid() != single.displays(0).mid(), "new primary uses a compatible codec");
+    monitor("choice");
+    sessions.console_changed(replacement, agent);
+    sessions.stream_failed(1, lost);
+    auto choice = sessions.dispatch(1, request({1}));
+    auto &chosen = choice.messages.at(0).display_status().displays(0);
+    check(chosen.display() == 0 && chosen.monitor_index() == 1, "explicit choice overrides interrupted layout");
+    check(sessions.reselect(1).messages.empty(), "late automatic reselect ignored");
+    auto other = sessions.dispatch(1, request({0}));
+    auto &zero = other.messages.at(0).display_status().displays(0);
+    check(!other.media && zero.mid() == chosen.mid() && zero.monitor_index() == 0, "change monitor on same MID");
+    auto both = sessions.dispatch(1, request({0, 1}));
+    auto &pair = both.messages.at(0).display_status();
+    check(both.media && pair.displays_size() == 2 && pair.displays(0).mid() == zero.mid(), "add only new track");
+    auto invalid = sessions.dispatch(1, request({9}));
+    check(invalid.messages.size() == 2 && invalid.messages[0].has_error() &&
+          invalid.messages[1].display_status().SerializeAsString() == pair.SerializeAsString() &&
+          !invalid.stream_id && !invalid.media, "refusal leaves active layout intact");
+    auto reduced = sessions.dispatch(1, request({1}));
+    auto again = sessions.dispatch(1, request({0, 1}));
+    check(!reduced.media && !again.media && again.messages.at(0).display_status().displays(1).mid() ==
+          pair.displays(1).mid(), "reactivate idle negotiated track without new offer");
     replacement->close();
     std::vector<pb::AgentCommand> commands;
     replacement->forward([&](auto frame) { commands.push_back(arc::unframe<pb::AgentCommand>(frame)); });

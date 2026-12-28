@@ -114,7 +114,7 @@ void client(TransportSocket &socket) {
                 std::lock_guard lock(updates->mutex);
                 *request.mutable_display_request() = updates->reselect;
             }
-            auto reply = socket.control(request);
+            auto reply = socket.resume_display();
             const auto &track = reply.at(0).display_status().displays(0);
             require(track.codec() == pb::CODEC_AV1 && track.mid() != "screen");
             require(socket.offer_pending() && socket.negotiate(sdp('B')) == sdp('A'));

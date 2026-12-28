@@ -64,6 +64,7 @@ struct ServiceEvents {
     // a connection still owns its negotiated tracks.
     virtual void console_changed(std::shared_ptr<AgentCommands>, const pb::AgentReady &) {}
     virtual ServiceResponse resume(ConnectionId) { return {}; }
+    virtual ServiceResponse reselect(ConnectionId) { return {}; }
     virtual std::optional<pb::DisplayStatus> stream_started(ConnectionId, const pb::StreamStarted &) {
         return std::nullopt;
     }
@@ -178,6 +179,7 @@ class Worker {
     std::optional<ipc::Reply> dispatch(const ipc::Request &, Context);
     void read_media(ConnectionId, Connection &, ipc::Reply &);
     void microphone(ConnectionId, bool on, ipc::Controls &);
+    void apply(ConnectionId, ServiceResponse, ipc::Controls &);
     void controls(ConnectionId, Actions, ipc::Controls &);
     void logs(ConnectionId, LogsRead, ipc::Controls &);
 

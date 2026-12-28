@@ -373,6 +373,9 @@ void TransportSocket::answer(std::string_view sdp) {
 bool TransportSocket::offer_pending() const {
     return stream->pending.has_value();
 }
+std::vector<desktoparc::v1::ControlMessage> TransportSocket::resume_display(bool forward) {
+    return control(nullptr, forward);
+}
 std::string TransportSocket::negotiate(std::string_view sdp) {
     check(offer_pending() && sdp.size() <= max_frame &&
           identity::dtls_fingerprint(sdp) == stream->local_fingerprint);
@@ -405,17 +408,22 @@ void TransportSocket::send(std::string_view message) {
 }
 std::vector<desktoparc::v1::ControlMessage>
 TransportSocket::control(const desktoparc::v1::ControlMessage &message) {
-    return control(message, false);
+    return control(&message, false);
 }
 void TransportSocket::forward_control(const desktoparc::v1::ControlMessage &message) {
-    control(message, true);
+    control(&message, true);
 }
 std::vector<desktoparc::v1::ControlMessage>
-TransportSocket::control(const desktoparc::v1::ControlMessage &message, bool forward) {
+TransportSocket::control(const desktoparc::v1::ControlMessage *message, bool forward) {
     Request request;
-    auto size = message.ByteSizeLong();
-    check(stream->answered && !offer_pending() && size && size <= 64 * 1024);
-    request.set_control(message.SerializeAsString());
+    check(stream->answered && !offer_pending());
+    if (message) {
+        auto size = message->ByteSizeLong();
+        check(size && size <= 64 * 1024);
+        request.set_control(message->SerializeAsString());
+    } else {
+        request.mutable_resume_display();
+    }
     auto reply = stream->call(std::move(request), forward);
     check(reply.has_control());
     if (reply.control().has_offer()) {

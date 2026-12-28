@@ -17,7 +17,7 @@ class TransportSocket {
     std::unique_ptr<Stream> stream;
     explicit TransportSocket(std::unique_ptr<Stream>);
     friend class Transport;
-    std::vector<desktoparc::v1::ControlMessage> control(const desktoparc::v1::ControlMessage &, bool forward);
+    std::vector<desktoparc::v1::ControlMessage> control(const desktoparc::v1::ControlMessage *, bool forward);
 
   public:
     ~TransportSocket();
@@ -25,6 +25,7 @@ class TransportSocket {
     void answer(std::string_view local_sdp);
     // The service authorizes a track change in its control response.
     bool offer_pending() const;
+    std::vector<desktoparc::v1::ControlMessage> resume_display(bool forward = false);
     std::string negotiate(std::string_view local_sdp);
     std::string receive();
     void send(std::string_view message);

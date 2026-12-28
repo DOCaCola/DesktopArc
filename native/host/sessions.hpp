@@ -18,6 +18,7 @@ class Sessions final : public ServiceEvents {
         pb::StreamSettings settings;
         pb::DisplayRequest request;
         std::map<uint32_t, Screen> screens;
+        std::map<uint32_t, pb::StreamedDisplay> negotiated;
         std::string notice;
         bool interrupted = false;
         bool offered = false;
@@ -36,9 +37,10 @@ class Sessions final : public ServiceEvents {
     pb::AgentReady inventory;
     bool send(pb::AgentCommand command);
     ServiceResponse offer();
-    pb::DisplayStatus status(const Viewer &) const;
+    pb::DisplayStatus status(Viewer &) const;
     void release_held();
-    ServiceResponse start(ConnectionId id, pb::DisplayRequest request, bool restoring = false);
+    enum class SelectionOrigin { Client, Recovery, Reselect };
+    ServiceResponse start(ConnectionId id, pb::DisplayRequest request, SelectionOrigin = SelectionOrigin::Client);
     void feedback(Viewer &, const ipc::VideoFeedback &);
     void pause(const Screen &);
     void rates(const Viewer &);
@@ -47,6 +49,7 @@ class Sessions final : public ServiceEvents {
     AgentMedia media;
     void console_changed(std::shared_ptr<AgentCommands>, const pb::AgentReady &) override;
     ServiceResponse resume(ConnectionId) override;
+    ServiceResponse reselect(ConnectionId) override;
     ServiceResponse dispatch(ConnectionId, pb::ControlMessage) override;
     void action(ConnectionId, Action) override;
     void input(ConnectionId, std::span<const Input>) override;

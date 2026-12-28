@@ -85,16 +85,18 @@ void session(TransportSocket &stream, ice::Ports ports) {
             return;
         bool work = false;
         pb::ControlMessage command;
-        if (auto request = channels.take_reselection()) {
-            *command.mutable_display_request() = std::move(*request);
-        } else if (auto packet = control->receive()) {
+        const bool restoring = channels.take_reselection().has_value();
+        if (auto packet = restoring ? std::nullopt : control->receive()) {
             auto &bytes = std::get<rtc::binary>(*packet);
             if (bytes.size() > 65536 || !command.ParseFromArray(bytes.data(), int(bytes.size())) ||
                 command.body_case() == pb::ControlMessage::BODY_NOT_SET)
                 throw std::invalid_argument("malformed control message");
         }
-        if (command.body_case() != pb::ControlMessage::BODY_NOT_SET) {
-            channels.forward(command);
+        if (restoring || command.body_case() != pb::ControlMessage::BODY_NOT_SET) {
+            if (restoring)
+                stream.resume_display(true);
+            else
+                channels.forward(command);
             while (channels.flush(*control, presence.get())) {}
             work = true;
             if (stream.offer_pending()) {

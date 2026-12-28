@@ -434,6 +434,37 @@ void Worker::microphone(ConnectionId id, bool on, ipc::Controls &reply) {
     auto &session = connection.session;
     events.action(id, MicrophoneStarted{session.fingerprint(), session.account_name(), cable->render_id});
 }
+void Worker::apply(ConnectionId id, ServiceResponse result, ipc::Controls &reply) {
+    auto &connection = connections.at(id);
+    for (auto &message : result.messages)
+        reply.add_messages(message.SerializeAsString());
+    if (!result.media && result.input_displays.any()) {
+        // Restart a failed display on the same negotiated track.
+        require(connection.feed && (result.input_displays & ~connection.feed->video).none());
+        connection.displays = result.input_displays;
+    }
+    if (result.stream_id || result.media) {
+        require(result.media || connection.feed);
+        connection.stream_id = result.stream_id;
+        connection.live_video = result.media ? result.media->video : result.input_displays;
+    }
+    if (result.media) {
+        require(connection.session.stage() == Stage::Active && connection.verified() &&
+                !connection.outstanding);
+        connection.waiting_for_media = 0;
+        require((result.input_displays & ~result.media->video).none());
+        connection.displays = result.input_displays;
+        connection.feedback = std::move(result.feedback);
+        connection.feed = std::move(result.media);
+        connection.compatible_audio = false;
+        connection.subscribe();
+        auto offer = reply.mutable_offer();
+        offer->set_negotiation(connection.begin(Connection::Pending::Confirmation));
+        offer->set_signature(signer.sign(dtls(identity::Role::Host, connection.local_fingerprint)));
+        if (auto link = direct.find(id); link != direct.end())
+            link->second.endpoint->negotiating();
+    }
+}
 void Worker::controls(ConnectionId id, Actions actions, ipc::Controls &reply) {
     for (auto &action : actions) {
         if (auto outbound = std::get_if<pb::ControlMessage>(&action))
@@ -471,35 +502,7 @@ void Worker::controls(ConnectionId id, Actions actions, ipc::Controls &reply) {
                 connection.subscribe();
                 refresh_sound();
             }
-            auto result = events.dispatch(id, std::move(request->message));
-            for (auto &message : result.messages)
-                reply.add_messages(message.SerializeAsString());
-            if (!result.media && result.input_displays.any()) {
-                // Restart a failed display on the same negotiated track.
-                require(connection.feed && (result.input_displays & ~connection.feed->video).none());
-                connection.displays = result.input_displays;
-            }
-            if (result.stream_id || result.media) {
-                require(result.media || connection.feed);
-                connection.stream_id = result.stream_id;
-                connection.live_video = result.media ? result.media->video : result.input_displays;
-            }
-            if (result.media) {
-                require(connection.session.stage() == Stage::Active && connection.verified() &&
-                        !connection.outstanding);
-                connection.waiting_for_media = 0;
-                require((result.input_displays & ~result.media->video).none());
-                connection.displays = result.input_displays;
-                connection.feedback = std::move(result.feedback);
-                connection.feed = std::move(result.media);
-                connection.compatible_audio = false;
-                connection.subscribe();
-                auto offer = reply.mutable_offer();
-                offer->set_negotiation(connection.begin(Connection::Pending::Confirmation));
-                offer->set_signature(signer.sign(dtls(identity::Role::Host, connection.local_fingerprint)));
-                if (auto link = direct.find(id); link != direct.end())
-                    link->second.endpoint->negotiating();
-            }
+            apply(id, events.dispatch(id, std::move(request->message)), reply);
         } else {
             if (std::holds_alternative<InputReleased>(action) || std::holds_alternative<End>(action))
                 connections.at(id).release_input();
@@ -602,6 +605,10 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         return reply;
     }
     switch (request.operation_case()) {
+    case ipc::Request::kResumeDisplay:
+        require(connection.session.stage() == Stage::Active && connection.pending == Connection::Pending::None);
+        apply(id, events.reselect(id), *reply.mutable_control());
+        break;
     case ipc::Request::kControl: {
         const auto &bytes = request.control();
         pb::ControlMessage message;
