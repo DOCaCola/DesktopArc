@@ -176,7 +176,11 @@ message BrokerEvent {
     UNSPECIFIED = 0;
     WELCOME = 1;
     UNKNOWN_DEVICE = 2;
-    INVALID_PROXY = 3;
+    CONNECTION = 3;
+    PROXY = 4;
+    CERTIFICATE = 5;
+    TIMEOUT = 6;
+    PROTOCOL = 7;
   }
   Kind kind = 1;
   string device_id = 2;

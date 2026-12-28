@@ -103,6 +103,9 @@ inline void check(const Json &v, Field field) {
     }
     throw std::invalid_argument("invalid protocol field");
 }
+struct UnknownBrokerMessage : std::invalid_argument {
+    UnknownBrokerMessage() : std::invalid_argument("unknown broker signal") {}
+};
 inline Json parse(Link link, std::string_view text) {
     if (text.size() > max_frame)
         throw std::length_error("signal too large");
@@ -166,9 +169,18 @@ inline Json parse(Link link, std::string_view text) {
         } else if (tag == "session_ended")
             fields(msg, {{"session_id", String}});
         else if (tag != "unknown_device")
-            throw std::invalid_argument("unknown broker signal");
+            throw UnknownBrokerMessage();
     }
     return msg;
+}
+// Only the established link permits extensions. A malformed known
+// message or an unexpected authentication response is still an error.
+inline std::optional<Json> broker_update(std::string_view text) {
+    try {
+        return parse(Link::FromBroker, text);
+    } catch (const UnknownBrokerMessage &) {
+        return {};
+    }
 }
 // Keep the envelope in protocol order and the forwarded signal opaque.
 inline std::string broker_signal(std::string_view session_id, const Json &signal) {

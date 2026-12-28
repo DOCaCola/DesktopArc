@@ -15,6 +15,12 @@ void reject(auto fn) {
     throw std::runtime_error("accepted invalid broker data");
 }
 int main() {
+    using arc::wire::broker_update;
+    check(!broker_update(R"({"type":"future_extension","value":17})"));
+    check(broker_update(R"({"type":"session_ended","session_id":"fixture"})").has_value());
+    reject([] { broker_update(R"({"type":"session_ended","session_id":1})"); });
+    reject([] { broker_update(R"({"type":3})"); });
+    reject([] { arc::wire::parse(arc::wire::Link::FromBroker, R"({"type":"future_extension"})"); });
     auto broker = Address::parse("https://Broker.example.com:443/");
     check(broker.origin == "https://broker.example.com" && broker.authority == "broker.example.com" &&
           broker.host == broker.authority && broker.port == 443 && !broker.pin);

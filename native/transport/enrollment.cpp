@@ -2,10 +2,7 @@
 #include "enrollment.hpp"
 #include "host_dial.hpp"
 #include "session.hpp"
-#include <boost/asio/ssl/error.hpp>
-#include <openssl/ssl.h>
-#include <openssl/err.h>
-#include <windows.h>
+#include "broker_failure.hpp"
 
 namespace arc::broker {
 namespace {
@@ -65,23 +62,14 @@ void serve_enrollment(ipc::WorkerChannel &channel, const BrokerOpen &target) {
                              : error == "expired_token"       ? Result::EXPIRED
                                                               : Result::HTTP);
             result.set_http_status(failure.status);
-        } catch (const ProxyRefused &) {
-            result.set_error(Result::PROXY);
-        } catch (const std::invalid_argument &) {
-            result.set_error(Result::INVALID_ADDRESS);
-        } catch (const boost::system::system_error &failure) {
-            auto ec = failure.code();
-            if (ec == boost::asio::error::timed_out)
-                result.set_error(Result::TIMEOUT);
-            else if (ec.category() == boost::asio::error::get_ssl_category() &&
-                     ERR_GET_REASON(ec.value()) == SSL_R_CERTIFICATE_VERIFY_FAILED)
-                result.set_error(Result::CERTIFICATE);
-            else
-                result.set_error(Result::CONNECTION);
-        } catch (const std::system_error &failure) {
-            result.set_error(failure.code().value() == ERROR_TIMEOUT ? Result::TIMEOUT : Result::CONNECTION);
         } catch (const std::exception &) {
-            result.set_error(Result::FAILED);
+            switch (failure_kind(std::current_exception(), !dial)) {
+            case BrokerEvent::PROXY: result.set_error(Result::PROXY); break;
+            case BrokerEvent::CERTIFICATE: result.set_error(Result::CERTIFICATE); break;
+            case BrokerEvent::TIMEOUT: result.set_error(Result::TIMEOUT); break;
+            case BrokerEvent::CONNECTION: result.set_error(Result::CONNECTION); break;
+            default: result.set_error(Result::FAILED); break;
+            }
         }
         channel.send(frame(result), std::chrono::steady_clock::now() + 5s);
         if (!result.has_code() && result.error() != Result::PENDING && result.error() != Result::SLOW_DOWN)

@@ -174,11 +174,11 @@ class Worker {
     struct BrokerAttempt;
     std::unique_ptr<BrokerAttempt> broker_attempt;
     std::shared_ptr<BrokerState> broker_state;
-    std::string broker_host;
+    std::string broker_host, last_broker_failure;
     Time broker_retry = Time::max();
     std::chrono::seconds broker_delay{1};
     void dial_broker();
-    void broker_lost(Time);
+    void broker_lost(Time, ipc::BrokerEvent::Kind = ipc::BrokerEvent::CONNECTION);
     ipc::BrokerPresence broker_presence() const;
     void publish_presence();
     void stop_broker();

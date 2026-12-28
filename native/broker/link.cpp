@@ -210,7 +210,8 @@ void Link::dispatch(const std::function<std::optional<std::string>()> &next,
                 auto text = beast::buffers_to_string(data.data());
                 data.consume(data.size());
                 reading = false;
-                received(wire::parse(wire::Link::FromBroker, text));
+                if (auto message = wire::broker_update(text))
+                    received(std::move(*message));
             });
         }
         if (!scheduled && !ping_due) {

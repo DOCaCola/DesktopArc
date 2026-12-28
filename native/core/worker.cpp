@@ -2,6 +2,7 @@
 #include "log.hpp"
 #include "worker.hpp"
 #include "protocol.hpp"
+#include "proxy_address.hpp"
 #include "audio_rate.hpp"
 #include <algorithm>
 #include <limits>
@@ -65,19 +66,31 @@ void Worker::stop_broker() {
 void Worker::start_broker(std::shared_ptr<BrokerState> state, std::string host_name) {
     broker_state = std::move(state);
     broker_host = std::move(host_name);
+    last_broker_failure.clear();
     broker_delay = std::chrono::seconds(1);
     // A worker restart retries a lost dial, but must not reactivate an
     // unknown device. Only a new configuration replaces that stopped state.
     if (broker_state->status().phase != BrokerStatus::Stopped)
         dial_broker();
 }
-void Worker::broker_lost(Time now) {
+void Worker::broker_lost(Time now, ipc::BrokerEvent::Kind cause) {
     using namespace std::chrono_literals;
     if (broker_attempt->connected && now - *broker_attempt->connected >= 60s)
         broker_delay = 1s;
+    std::string reason;
+    switch (cause) {
+    case ipc::BrokerEvent::CONNECTION: reason = "Name resolution or connection failed."; break;
+    case ipc::BrokerEvent::PROXY: reason = "Proxy discovery or connection failed."; break;
+    case ipc::BrokerEvent::CERTIFICATE: reason = "The broker certificate is not trusted."; break;
+    case ipc::BrokerEvent::TIMEOUT: reason = "The broker timed out."; break;
+    default: reason = "Broker protocol error."; break;
+    }
+    if (last_broker_failure != reason)
+        log::write(log::Level::Warning, "Broker link lost origin=" + broker_attempt->address.origin + " " + reason);
+    last_broker_failure = reason;
     broker_attempt.reset();
     broker_retry = now + broker_delay;
-    broker_state->publish({BrokerStatus::Waiting, broker_retry});
+    broker_state->publish({BrokerStatus::Waiting, broker_retry, std::move(reason)});
     broker_delay = std::min(broker_delay * 2, 60s);
 }
 void Worker::dial_broker() {
@@ -94,6 +107,14 @@ void Worker::dial_broker() {
     } catch (const std::invalid_argument &) {
         broker_state->publish({BrokerStatus::Stopped, Time::max(), "Invalid broker address."});
         log::write(log::Level::Warning, "invalid broker address");
+        return;
+    }
+    try {
+        if (!broker_state->proxy.empty())
+            address::proxy(broker_state->proxy);
+    } catch (const std::invalid_argument &) {
+        broker_state->publish({BrokerStatus::Stopped, Time::max(), "Invalid proxy address."});
+        log::write(log::Level::Warning, "Invalid broker proxy setting origin=" + address.origin);
         return;
     }
     auto url = address.origin;
@@ -790,17 +811,25 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         auto &attempt = *broker_attempt;
         if (request.has_broker_event()) {
             auto &event = request.broker_event();
-            if ((!attempt.answered && event.kind() == ipc::BrokerEvent::INVALID_PROXY) ||
-                (attempt.answered && event.kind() == ipc::BrokerEvent::UNKNOWN_DEVICE)) {
-                broker_state->publish({BrokerStatus::Stopped, Time::max(), attempt.answered
-                    ? "The broker no longer knows this device. Enroll again." : "Invalid proxy address."});
+            if (event.kind() >= ipc::BrokerEvent::CONNECTION && event.kind() <= ipc::BrokerEvent::PROTOCOL) {
+                broker_lost(context.now, event.kind());
+                reply.mutable_closed();
+                return reply;
+            }
+            if (attempt.answered && event.kind() == ipc::BrokerEvent::UNKNOWN_DEVICE) {
+                log::write(log::Level::Warning, "Broker does not know this device origin=" + attempt.address.origin);
+                broker_state->publish({BrokerStatus::Stopped, Time::max(),
+                                       "The broker no longer knows this device. Enroll again."});
                 broker_attempt.reset();
                 reply.mutable_closed();
                 return reply;
             }
             if (attempt.answered && !attempt.connected && event.kind() == ipc::BrokerEvent::WELCOME &&
                 !event.device_id().empty() && event.device_id().size() <= 4096 &&
-                (broker_state->device_id.empty() || event.device_id() == broker_state->device_id)) {
+                std::ranges::none_of(event.device_id(), [](unsigned char ch) { return ch < 32 || ch == 127; })) {
+                last_broker_failure.clear();
+                log::write(log::Level::Info, "Broker connected origin=" + attempt.address.origin +
+                           " device_id=" + event.device_id());
                 attempt.connected = context.now;
                 broker_state->publish({BrokerStatus::Connected});
                 auto snapshot = reply.mutable_broker_snapshot();
@@ -826,7 +855,7 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
                 log::write(log::Level::Warning, "broker authentication failed: " + arc::diagnostic(error));
             }
         }
-        broker_lost(context.now);
+        broker_lost(context.now, request.has_close() ? ipc::BrokerEvent::CONNECTION : ipc::BrokerEvent::PROTOCOL);
         reply.mutable_closed();
         return reply;
     }

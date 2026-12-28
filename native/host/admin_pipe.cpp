@@ -179,7 +179,7 @@ int command(int argc, char **argv) {
                       << " as " << result.at("email").get<std::string>() << ", device ID "
                       << result.at("device_id").get<std::string>() << "." << std::endl;
         if (result.at("state") == "waiting")
-            std::cout << "Waiting to reconnect in " << result.at("retry_in") << " seconds." << std::endl;
+            std::cout << result.at("reason").get<std::string>() << " Waiting to reconnect in " << result.at("retry_in") << " seconds." << std::endl;
         else if (result.at("state") == "connected")
             std::cout << "Connected to the broker." << std::endl;
         else if (result.at("state") == "connecting")

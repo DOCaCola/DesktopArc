@@ -1662,7 +1662,7 @@ void broker_lifecycle() {
     Service s;
     auto &now = s.context.now;
     const std::string url = "https://broker.test";
-    auto state = std::make_shared<BrokerState>(url, "", "fixture", false);
+    auto state = std::make_shared<BrokerState>(url, "", "previous-id", false);
     Worker worker(7, s.key, s.access, s);
     auto opening = [&](Worker &w) {
         auto events = w.take_notices();
@@ -1701,6 +1701,14 @@ void broker_lifecycle() {
         check(next > link && state->status().phase == BrokerStatus::Connecting);
         link = next;
     };
+    check(event(ipc::BrokerEvent::PROXY).has_closed());
+    check(state->status().phase == BrokerStatus::Waiting && state->status().reason.starts_with("Proxy"));
+    now += 1s;
+    worker.expire(s.context);
+    link = opening(worker);
+    authenticate();
+    check(event(ipc::BrokerEvent::WELCOME).has_broker_snapshot());
+    now += 60s;
     for (auto delay : {1s, 2s, 4s, 8s, 16s, 32s, 60s, 60s})
         lose(delay);
     authenticate();
@@ -1740,6 +1748,9 @@ void broker_lifecycle() {
     now += 61s;
     restarted.expire(s.context);
     check(restarted.deadline() == Time::max() && restarted.take_notices().empty());
+    auto invalid = std::make_shared<BrokerState>(url, "socks://fixture");
+    restarted.set_broker(invalid, "Fixture");
+    check(invalid->status().phase == BrokerStatus::Stopped && restarted.take_notices().empty());
     auto oversized = std::make_shared<BrokerState>(url, std::string(65537, 'x'));
     restarted.set_broker(oversized, "Fixture");
     check(oversized->status().phase == BrokerStatus::Stopped && restarted.take_notices().empty());

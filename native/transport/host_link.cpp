@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "host_link.hpp"
 #include "host_dial.hpp"
+#include "broker_failure.hpp"
 #include <deque>
 #include <mutex>
 
@@ -38,13 +39,14 @@ std::string presence(const rpc::BrokerPresence &value) {
 }
 } // namespace
 
-void host_link(const rpc::BrokerOpen &target, const Transport::BrokerChannel &service, std::stop_token stop) {
+static void run_link(const rpc::BrokerOpen &target, const Transport::BrokerChannel &service, std::stop_token stop) {
     auto address = broker::Address::parse(target.url());
     std::optional<broker::HostDial> dial;
     try {
         dial.emplace(address, target.proxy_url(), stop);
-    } catch (const std::invalid_argument &) {
-        service.report(rpc::BrokerEvent::INVALID_PROXY, {});
+    } catch (const std::exception &) {
+        if (!stop.stop_requested())
+            service.report(broker::failure_kind(std::current_exception(), true), {});
         return;
     }
     std::shared_ptr<broker::Link> link;
@@ -89,5 +91,13 @@ void host_link(const rpc::BrokerOpen &target, const Transport::BrokerChannel &se
         outgoing.push_back(wire::broker_signal(message.at("session_id").get<std::string>(),
                             {{"type", "bye"}, {"reason", "error"}, {"message", reason}}));
     });
+}
+void host_link(const rpc::BrokerOpen &target, const Transport::BrokerChannel &service, std::stop_token stop) {
+    try {
+        run_link(target, service, stop);
+    } catch (const std::exception &) {
+        if (!stop.stop_requested())
+            service.report(broker::failure_kind(std::current_exception(), false), {});
+    }
 }
 } // namespace arc::direct

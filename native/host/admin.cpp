@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "admin.hpp"
 #include "log.hpp"
+#include "proxy_address.hpp"
 #include "session.hpp"
 #include "worker.pb.h"
 #include <windows.h>
@@ -36,6 +37,12 @@ Enrollment enroll(const Launch &launch, const broker::Profile &profile, const st
     } catch (const std::invalid_argument &) {
         throw Failure("Invalid broker address. Use an HTTPS URL and check the certificate pin.");
     }
+    try {
+        if (!proxy.empty())
+            address::proxy(proxy);
+    } catch (const std::invalid_argument &) {
+        throw Failure("Invalid proxy address. Check proxy_url in host.toml.");
+    }
     active(stop);
     // This channel owns an independent, kill-on-close network job. A single
     // budget covers each request even if a platform lookup never returns.
@@ -68,7 +75,7 @@ Enrollment enroll(const Launch &launch, const broker::Profile &profile, const st
                 break;
             case Result::INVALID_ADDRESS: throw Failure("Invalid broker or proxy address.");
             case Result::CONNECTION: throw Failure("Could not resolve the name or connect to the broker or proxy.");
-            case Result::PROXY: throw Failure("The proxy refused the connection to the broker.");
+            case Result::PROXY: throw Failure("Proxy discovery failed or the proxy refused the connection to the broker.");
             case Result::CERTIFICATE: throw Failure("The broker certificate is not trusted. Check the name and pin.");
             case Result::TIMEOUT: throw Failure("Broker request timed out.");
             case Result::HTTP:
@@ -142,6 +149,7 @@ Json Account::handle(const Json &request, std::stop_token stop, const Reply &sho
             break;
         case BrokerStatus::Waiting:
             reply["state"] = "waiting";
+            reply["reason"] = link.reason;
             reply["retry_in"] = std::chrono::ceil<std::chrono::seconds>(
                 std::max(Clock::duration::zero(), link.retry - Clock::now())).count();
             break;

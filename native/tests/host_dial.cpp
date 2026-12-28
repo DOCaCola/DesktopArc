@@ -8,6 +8,7 @@
 #include "rtc_loop.hpp"
 #include "direct_service.hpp"
 #include "host_link.hpp"
+#include "broker_failure.hpp"
 #include "temp.hpp"
 #include "agent_fixture.hpp"
 #include "windows_policy.hpp"
@@ -83,19 +84,30 @@ void selection() {
     check(select_proxy(address, {}, {}, missing, machine) == "http://machine.test:3128" && defaults == 1);
     // Read the machine configuration without using it for a connection.
     (void)machine_proxy();
-    Listener pac;
-    auto script = pac.url + "/fixture.pac";
-    auto request = std::async(std::launch::async, [&] {
-        return select_proxy(address, {}, {}, [&](const Address &target, std::stop_token stop) {
-            return win::automatic(target, stop, std::wstring(script.begin(), script.end()).c_str());
-        }, machine);
-    });
-    auto socket = pac.accept();
-    check(header(socket) == "GET /fixture.pac");
-    std::string body = R"(function FindProxyForURL(url,host){return "SOCKS 127.0.0.1:1080; PROXY 127.0.0.1:8123; DIRECT";})";
-    write(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nConnection: close\r\nContent-Length: " +
-                  std::to_string(body.size()) + "\r\n\r\n" + body);
-    check(request.get() == "http://127.0.0.1:8123" && defaults == 1);
+    for (bool usable : {false, true}) {
+        Listener pac;
+        auto script = pac.url + "/fixture.pac";
+        auto request = std::async(std::launch::async, [&] {
+            return select_proxy(address, {}, {}, [&](const Address &target, std::stop_token stop) {
+                return win::automatic(target, stop, std::wstring(script.begin(), script.end()).c_str());
+            }, machine);
+        });
+        auto socket = pac.accept();
+        check(header(socket) == "GET /fixture.pac");
+        std::string body = R"(function FindProxyForURL(url,host){return "SOCKS 127.0.0.1:1080)" + std::string(usable ? "; PROXY 127.0.0.1:8123; DIRECT" : "") + R"(";})";
+        write(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nConnection: close\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body);
+        if (usable) {
+            check(request.get() == "http://127.0.0.1:8123" && defaults == 1);
+        } else {
+            try {
+                request.get();
+                check(false);
+            } catch (const std::invalid_argument &) {
+                check(failure_kind(std::current_exception(), true) == desktoparc::worker::v1::BrokerEvent::PROXY);
+            }
+        }
+    }
 }
 
 // A deterministic outstanding Winsock operation. Never send a DNS query
@@ -553,7 +565,7 @@ void persistent(std::shared_ptr<arc::ipc::WorkerChannel> channel) {
                           [] { return Context{Clock::now(), 124}; }, {});
     auto settings = [&] {
         return std::make_shared<BrokerState>("https://" + name + "#sha256=" + server.pin(),
-                                              proxy.url, "fixture", false, ipc::BrokerOpen::DIRECT_ONLY);
+                                              proxy.url, "old-id", false, ipc::BrokerOpen::DIRECT_ONLY);
     };
     auto state = settings();
     auto expect = [&](BrokerStatus::Phase phase) {
@@ -573,6 +585,7 @@ void persistent(std::shared_ptr<arc::ipc::WorkerChannel> channel) {
                 return arc::wire::parse(arc::wire::Link::ToBroker, beast::buffers_to_string(data.data()));
             };
             ws.write(net::buffer(welcome.dump()));
+            ws.write(net::buffer(Json{{"type", "future_extension"}}.dump()));
             auto resume = receive();
             check(resume.at("type") == "resume" && resume.at("session_ids").empty());
             auto presence = receive();
@@ -589,6 +602,7 @@ void persistent(std::shared_ptr<arc::ipc::WorkerChannel> channel) {
                   bye.at("signal").at("message").get<std::string>().find("incompatible") != View::npos);
         });
         expect(BrokerStatus::Waiting);
+        check(!state->status().reason.empty());
         auto retry = state->status().retry;
         serve(proxy.accept(), server, name, false, true, [&](WebSocket &ws, const Json &) {
             check(Clock::now() >= retry);
