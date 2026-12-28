@@ -52,7 +52,7 @@ message EnrollmentResult {
     SLOW_DOWN = 2;
     DENIED = 3;
     EXPIRED = 4;
-    INVALID_ADDRESS = 5;
+    reserved 5;
     CONNECTION = 6;
     PROXY = 7;
     CERTIFICATE = 8;

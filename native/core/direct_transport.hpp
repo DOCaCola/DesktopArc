@@ -10,8 +10,14 @@
 #include <vector>
 #include <variant>
 #include <stop_token>
+#include <stdexcept>
 
 namespace arc::direct {
+// The service has already closed this connection. No more IPC is valid.
+struct Terminated : std::runtime_error {
+    Terminated() : std::runtime_error("transport connection ended") {}
+};
+
 // A transport-side session never receives a TLS socket or the host key.
 // The session callback owns synchronous WebSocket operations on its thread.
 class TransportSocket {

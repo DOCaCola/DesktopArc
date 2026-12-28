@@ -13,6 +13,7 @@
 #include "agent_fixture.hpp"
 #include "windows_policy.hpp"
 #include "broker_fixture.hpp"
+#include <atomic>
 #include <future>
 #include <iostream>
 #include <source_location>
@@ -596,9 +597,29 @@ int main(int argc, char **argv) try {
     }
     if (argc == 1) {
         run(std::cout);
-        arc::test::LoopTransport loop({}, arc::direct::host_link);
+        // UNKNOWN_DEVICE closes the service connection in its reply. The
+        // resulting Terminated must not trigger a second failure report.
+        std::atomic_uint after_close = 0, propagated = 0;
+        arc::test::LoopTransport loop({}, [&](const auto &target, const auto &channel, auto stop) {
+            auto tracked = channel;
+            bool closed = false;
+            tracked.report = [&](auto kind, auto device) {
+                if (closed)
+                    ++after_close;
+                closed = kind == desktoparc::worker::v1::BrokerEvent::UNKNOWN_DEVICE;
+                return channel.report(kind, std::move(device));
+            };
+            try {
+                arc::direct::host_link(target, tracked, stop);
+            } catch (const arc::direct::Terminated &) {
+                if (closed)
+                    ++propagated;
+                throw;
+            }
+        });
         persistent(loop.service);
         loop.join();
+        check(after_close == 0 && propagated == 1);
         Registration local(local_worker, false);
         arc::test::Temp logs;
         {

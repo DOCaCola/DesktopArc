@@ -133,6 +133,8 @@ static void run_link(const rpc::BrokerOpen &target, const Transport::BrokerChann
 void host_link(const rpc::BrokerOpen &target, const Transport::BrokerChannel &service, std::stop_token stop) {
     try {
         run_link(target, service, stop);
+    } catch (const Terminated &) {
+        throw;
     } catch (const std::exception &) {
         if (!stop.stop_requested())
             service.report(broker::failure_kind(std::current_exception(), false), {});

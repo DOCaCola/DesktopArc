@@ -26,9 +26,6 @@ using Header = rpc::Header;
 using Request = rpc::Request;
 using Reply = rpc::Reply;
 using Id = uint64_t;
-struct Terminated : std::runtime_error {
-    Terminated() : std::runtime_error("direct connection ended") {}
-};
 void check(bool valid) {
     if (!valid)
         throw std::invalid_argument("invalid direct worker exchange");

@@ -73,7 +73,6 @@ Enrollment enroll(const Launch &launch, const broker::Profile &profile, const st
             case Result::PENDING:
                 check(op == EnrollmentPost::POLL);
                 break;
-            case Result::INVALID_ADDRESS: throw Failure("Invalid broker or proxy address.");
             case Result::CONNECTION: throw Failure("Could not resolve the name or connect to the broker or proxy.");
             case Result::PROXY: throw Failure("Proxy discovery failed or the proxy refused the connection to the broker.");
             case Result::CERTIFICATE: throw Failure("The broker certificate is not trusted. Check the name and pin.");
