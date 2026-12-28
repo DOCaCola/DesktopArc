@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "runtime.hpp"
 #include "installation.hpp"
+#include "advertise.hpp"
 #include "temp.hpp"
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -28,6 +29,15 @@ local_use_refusal_seconds = 20
 broker_account = "fixture"
 )";
     std::ofstream(journal) << "layout fixture";
+    std::vector<Interface> profiles{{0, true, {}}, {1, false, {}}, {2, true, "00:11:22:33:44:55"},
+                                    {3, true, {}}, {3, false, {}}, {4, true, {}}};
+    auto eligible_networks = eligible(profiles);
+    check(eligible_networks.size() == 2 && eligible_networks.contains(4) &&
+          eligible_networks.at(2).at(0) == profiles[2].mac, "LAN scopes include an untrusted interface");
+    profiles[2].trusted = false;
+    check(!eligible(profiles).contains(2), "LAN profile change retained registration");
+    check(instance_label("Example.office") == L"Example-office" &&
+          instance_label(std::string(62, 'a') + "é").size() == 62, "invalid DNS label");
     auto rules = host_rules(data, HostConfig::load(data));
     check(rules.size() == 2 && rules[0].udp && rules[0].public_profile && rules[0].ports == L"42401-42499" &&
           rules[0].application == data / "arc-network.exe" && !rules[1].udp && !rules[1].public_profile &&

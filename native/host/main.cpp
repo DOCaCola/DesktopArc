@@ -13,6 +13,7 @@
 #include "user_process.hpp"
 #ifndef ARC_PREVIEW
 #include "installation.hpp"
+#include "advertise.hpp"
 #include <iostream>
 #endif
 #include <atomic>
@@ -227,6 +228,9 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
     }
 }
 
+#ifndef ARC_PREVIEW
+std::string computer_name();
+#endif
 void run_transport(const fs::path &root, const fs::path &logs, const identity::Device &device,
                    Access &store, DirectService::Endpoint endpoint, const pb::Hello &hello,
                    WorkerSettings settings, const HostConfig &config, Audit *audit, bool &started_once) {
@@ -248,6 +252,12 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
         return session_context(config, Clock::now(), sessions.local_activity, uint64_t(std::time(nullptr)));
     }, {});
     auto worker = network(root / "arc-network.exe");
+#ifndef ARC_PREVIEW
+    std::jthread advertising;
+    if (config.advertise)
+        advertising = advertise({hello.device_name(), computer_name(), service.endpoint().port(),
+                                 device.public_key().fingerprint().short_id(), discovery::OS::Windows, {}});
+#endif
     worker->send(frame(settings.encode()), Clock::now() + 5s);
     std::stop_callback stop(stopping.get_token(), [&] { service.stop(); });
     auto supervisor = std::make_shared<Supervisor>();
