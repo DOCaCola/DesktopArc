@@ -138,7 +138,7 @@ The agent creates the D3D11 device on the adapter that owns the captured output.
 
 If an encoder fails, [DisplayStream](../native/console/display_stream.cpp) tries the next compatible encoder in the same session, starting with the current picture. The stream statistics identify the active encoder. If no compatible encoder remains, the agent reports an encoding failure.
 
-Direct NVIDIA and Intel paths for HEVC 4:4:4 need separate integration and testing. Measure them on the capture adapter at native resolution. A codec name alone does not identify an encoding path.
+HEVC 4:4:4 uses [NVENC](../native/encode/nvenc.cpp) on NVIDIA GPUs and [Intel VPL](../native/encode/vpl.cpp) on Intel GPUs. Both run on the capture adapter and support 8 and 10 bits where the GPU does. Measure them at native resolution. A codec name alone does not identify an encoding path.
 
 ### Display management
 

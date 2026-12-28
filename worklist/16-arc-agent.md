@@ -1,11 +1,11 @@
 # 16 Console agent
 
-DisplayStream schedules capture and encoding for one output. The console libraries provide audio, input, cursor and priority support.
+The agent runs in the console session. It reports monitors and encoders, runs capture and encoding for each display, applies input, and owns the clipboard, sound and microphone.
 
-See [native/console/display_stream.hpp](../native/console/display_stream.hpp).
+See [native/agent/main.cpp](../native/agent/main.cpp) and [native/console/display_stream.hpp](../native/console/display_stream.hpp).
 
 ## Work and verification
 
-- [ ] Bind the process to its launch, report capabilities and monitors, handle topology changes and deliver media and commands through the agent link.
-- [ ] Run multiple displays, handle lock and unlock, restart after device loss and release resources on shutdown.
-- [ ] Wire clipboard ownership, physical restore shortcut, full-screen application signals, game-mode settings and unresponsive application notices.
+- [ ] Forward the cursor shape and position, capture hints and lock key state to the client. The agent reports them, and the service drops them.
+- [ ] Name the application that set a display resolution. Report when input targets an unresponsive application and when it responds again.
+- [ ] Run multiple displays, handle lock and unlock, restart after device loss and release resources on shutdown on real hardware.

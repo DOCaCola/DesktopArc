@@ -46,7 +46,7 @@ The [simulator](../native/linksim) exercises competing traffic, losses and capac
 |---|---|---|---|---|
 | H.264 4:2:0 8-bit | Baseline | Media Foundation, optional OpenH264 | VideoToolbox target | VideoToolbox on Mac |
 | HEVC 4:2:0 | Higher compression and 10-bit color | Media Foundation where supported | VideoToolbox target | Hardware probe per format |
-| HEVC 4:4:4 | Text and color detail | Direct encoder integration remains open | Verify per device | Hardware probe per format |
+| HEVC 4:4:4 | Text and color detail | NVENC or Intel VPL | Verify per device | Hardware probe per format |
 | AV1 4:2:0 | High resolution at lower rates | Hardware Media Foundation transform | Outside the Mac host target | Hardware probe per format |
 
 The client offers the formats its hardware can decode. The host selects a compatible encoder on the capture adapter. Windows hardware support needs a check on each target GPU.

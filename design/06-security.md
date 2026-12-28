@@ -135,7 +135,7 @@ The daemon's socket admits only processes signed by DesktopArc's Developer ID te
 
 ### Both hosts
 
-The Windows [service boundary](../native/README.md#service-boundary) ties each worker connection to its launch generation. Service code checks commands and limits which records each viewer receives. Windows token and ACL behavior needs a test under the actual service accounts.
+The Windows [service boundary](../native/README.md#service-boundary) ties each worker connection to its launch generation. Service code checks commands and limits which records each viewer receives. The [LocalSystem tests](../native/README.md#required-windows-localsystem-tests) check token and ACL behavior under the service accounts.
 
 The [native tests](../native/tests) exercise framing, signaling, transport feedback and media reassembly. Fuzz targets cover protocol and discovery inputs. These tests do not establish end-to-end process isolation.
 

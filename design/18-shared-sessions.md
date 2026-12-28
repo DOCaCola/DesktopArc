@@ -56,4 +56,4 @@ The Windows host encodes each display once and sends the same encoded stream to 
 
 ## Status
 
-The [participant logic](../native/core/participants.cpp) tracks membership and control. The [session tests](../native/tests/split_rtc.cpp) exercise the policy. Windows service integration still needs a multi-client check. Join in both orders, verify independent tracks and pointer relay in each direction, transfer control, then disconnect the controller. Include unequal bandwidth and a joiner without a decoder for the active codec.
+The [participant logic](../native/core/participants.cpp) tracks membership and control. The [host session logic](../native/host/sessions.cpp) shares displays between clients. The [transport test](../native/tests/split_rtc.cpp) and the [shared session test](../native/tests/shared_session.cpp) exercise the policy. A check with several clients on a real host is open. Join in both orders, verify independent tracks and pointer relay in each direction, transfer control, then disconnect the controller. Include unequal bandwidth and a joiner without a decoder for the active codec.

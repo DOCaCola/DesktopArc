@@ -1,10 +1,10 @@
 # 11 Windows process boundaries
 
-AgentListener and AgentLink bind commands, events and a media ring to an agent launch. WorkerProcess needs a service-logon token and the expected account SID.
+AgentListener and AgentLink bind commands, events and a media ring to an agent launch. WorkerProcess starts the network worker with the restricted account that the installer creates.
 
-See [native/ipc/agent.hpp](../native/ipc/agent.hpp).
+See [native/ipc/agent.hpp](../native/ipc/agent.hpp) and [native/host/account.cpp](../native/host/account.cpp).
 
 ## Work and verification
 
-- [ ] Provision the restricted worker account. Check endpoint ACLs, peer identity, handle inheritance and user-session isolation.
-- [ ] Test crash, blocked I/O, ring overflow, cancellation, session switch and restart. Revoke a stopped agent’s feeds before accepting the next launch.
+- [ ] Run the LocalSystem tests after each change. They check endpoint ACLs, peer identity, handle inheritance and token restrictions.
+- [ ] Test crash, blocked I/O, ring overflow, cancellation, session switch and restart on an installed host.

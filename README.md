@@ -6,7 +6,7 @@ Computers connect directly where the network allows it and through a relay other
 
 ## Status
 
-DesktopArc is in development and has no release yet. The Mac app and the broker build from this repository. The Windows host is not complete yet. A Windows client and a macOS host are planned.
+DesktopArc is in development and has no release yet. The Mac app, the broker and the Windows host build from this repository. The host has no setup program yet, and the [worklist](worklist/README.md) lists the functions that are still missing. A Windows client and a macOS host are planned.
 
 ## Code
 

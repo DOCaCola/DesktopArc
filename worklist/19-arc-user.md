@@ -1,10 +1,10 @@
 # 19 User helper
 
-UserFiles applies transfer policy and tracks local paste requests. The helper runs file operations under the signed-in user’s token.
+The helper runs under the signed-in user's token. It shows approval requests, transfers files, provides pasted files to Explorer and maintains the Send to entries.
 
-See [native/user/user_files.hpp](../native/user/user_files.hpp).
+See [native/user/session_windows.cpp](../native/user/session_windows.cpp) and [native/user/user_files.hpp](../native/user/user_files.hpp).
 
 ## Work and verification
 
-- [ ] Wire approval prompts, private pipes, download location and cleanup. Reject requests from another account.
-- [ ] Handle copied file lists, on-demand Explorer paste, interruption and cache removal. Create and withdraw per-client Send to entries. Test installation and sign-out.
+- [ ] Keep the helper running when another program holds the clipboard or a pasted path is too long.
+- [ ] Test on-demand Explorer paste, interruption, cache removal, Send to entries and sign-out on an installed host. Reject requests from another account.

@@ -33,6 +33,8 @@ New libraries need a permissive license or MPL 2.0. Platform frameworks and runt
 | nlohmann JSON, pugixml | MIT | Signaling and gateway XML |
 | Screen estimator | [MIT notice](../native/core/LICENSE-str0m.txt) | C++ bandwidth estimation |
 | VDD | Verify the signed package and its notices | Optional Windows virtual displays |
+| NVENC interface header | MIT | Direct HEVC 4:4:4 encoding on NVIDIA GPUs. The GPU driver supplies the encoder |
+| Intel VPL headers | MIT | Direct HEVC 4:4:4 encoding on Intel GPUs. The GPU driver supplies the encoder |
 | OpenH264 | BSD-2-Clause | Software encoder, used as the binary downloaded from Cisco, which carries Cisco's patent coverage |
 | Inno Setup | Inno Setup License, a permissive license that allows commercial use | Builds the Windows setup programs and ships inside them as Setup's runtime ([14](14-windows-installers.md)) |
 | libopus | BSD-3-Clause | Audio encoding and decoding |

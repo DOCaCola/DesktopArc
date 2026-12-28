@@ -1,11 +1,11 @@
 # 14 Windows encoders
 
-Media Foundation and optional OpenH264 provide encoder paths. Direct hardware support for HEVC 4:4:4 is required.
+Media Foundation provides hardware encoders for 4:2:0, with optional OpenH264 for H.264. NVENC and Intel VPL provide HEVC 4:4:4.
 
-See [native/encode/encoder.hpp](../native/encode/encoder.hpp).
+See [native/encode/encoder.hpp](../native/encode/encoder.hpp) and [native/encode/encoders.cpp](../native/encode/encoders.cpp).
 
 ## Work and verification
 
-- [ ] Implement direct NVIDIA and Intel encoding on the capture adapter with surface conversion, bitrate updates and keyframe requests. Verify negotiated format and depth.
+- [ ] Verify each encoder on real GPUs, including the negotiated format and depth, bitrate updates and keyframe requests.
 - [ ] Measure input and picture delay, frame sizes, sharpness and recovery at native resolution, including motion after idle periods.
 - [ ] Evaluate direct 4:2:0 paths, AMD support, reference invalidation and long-term references separately.
