@@ -19,6 +19,12 @@ int main() try {
         return TRUE;
     });
     check(configured, "allow time for restore and agent exit");
+    configured = false;
+    configure_failure_flag(nullptr, [&](SC_HANDLE, DWORD level, SERVICE_FAILURE_ACTIONS_FLAG *flag) {
+        configured = level == SERVICE_CONFIG_FAILURE_ACTIONS_FLAG && flag->fFailureActionsOnNonCrashFailures;
+        return TRUE;
+    });
+    check(configured, "recover when the service reports a failed start or stop");
     RestartDelay retry;
     for (auto expected : {1s, 2s, 4s, 8s, 16s, 30s, 30s})
         check(retry.failed(59s) == expected, "bounded restart delay");

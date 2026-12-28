@@ -59,8 +59,9 @@ broker_account = "fixture"
     relay.connection_mode = ConnectionMode::RelayOnly;
     relay.ice_port_first = relay.ice_port_last = 0;
     rules = host_rules(data, relay);
-    check(rules.size() == 1 && rules[0].ports == L"5353" && !rules[0].public_profile,
-          "relay-only or ephemeral ports opened an inbound range");
+    check(rules.size() == 2 && !rules[0].udp && rules[0].ports == std::to_wstring(relay.signaling_port) &&
+          !rules[0].public_profile && rules[1].ports == L"5353" && !rules[1].public_profile,
+          "broker relay policy must preserve direct signaling without opening ephemeral ports");
     auto device = arc::identity::Device::generate();
     auto client = arc::identity::Device::generate();
     auto peer = client.public_key().fingerprint();

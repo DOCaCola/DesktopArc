@@ -62,16 +62,21 @@ void status(NET_API_STATUS code, const char *operation) {
     if (code != NERR_Success)
         fail(operation, code);
 }
-void identify(Secret &account, bool creating) {
+enum class Lookup { Created, Installed, Optional };
+[[nodiscard]] bool identify(Secret &account, Lookup lookup) {
     LPBYTE raw;
-    status(NetUserGetInfo(nullptr, account_name, 23, &raw), "find installed network account");
+    auto result = NetUserGetInfo(nullptr, account_name, 23, &raw);
+    if (lookup == Lookup::Optional && result == NERR_UserNotFound)
+        return false;
+    status(result, "find installed network account");
     std::unique_ptr<void, decltype(&NetApiBufferFree)> info(raw, NetApiBufferFree);
     auto sid = reinterpret_cast<USER_INFO_23 *>(raw)->usri23_user_sid;
-    if (creating) {
+    if (lookup == Lookup::Created) {
         account.sid_bytes = GetLengthSid(sid);
         check(CopySid(sizeof account.sid, account.sid, sid), "save network account SID");
     } else if (!EqualSid(account.sid, sid))
         throw std::runtime_error("network account has changed identity");
+    return true;
 }
 struct Rights {
     LSA_HANDLE handle{};
@@ -103,9 +108,11 @@ void install_account(const fs::path &data) {
     Secret account;
     if (auto saved = state::read(data / record)) {
         account.load(*saved);
-        identify(account, false);
-        Rights().apply(account.sid, true);
-        return;
+        if (identify(account, Lookup::Optional)) {
+            Rights().apply(account.sid, true);
+            return;
+        }
+        fs::remove(data / record);
     }
     account.generate();
     USER_INFO_1 user{};
@@ -115,7 +122,7 @@ void install_account(const fs::path &data) {
     user.usri1_flags = UF_SCRIPT | UF_NORMAL_ACCOUNT | UF_DONT_EXPIRE_PASSWD | UF_PASSWD_CANT_CHANGE;
     status(NetUserAdd(nullptr, 1, reinterpret_cast<LPBYTE>(&user), nullptr), "create dedicated network account");
     try {
-        identify(account, true);
+        (void)identify(account, Lookup::Created);
         account.save(data / record);
     } catch (...) {
         status(NetUserDel(nullptr, account_name), "remove incomplete network account");
@@ -127,9 +134,12 @@ void uninstall_account(const fs::path &data) {
     if (auto saved = state::read(data / record)) {
         Secret account;
         account.load(*saved);
-        identify(account, false);
-        Rights().apply(account.sid, false);
-        status(NetUserDel(nullptr, account_name), "remove installed network account");
+        if (identify(account, Lookup::Optional)) {
+            Rights().apply(account.sid, false);
+            auto result = NetUserDel(nullptr, account_name);
+            if (result != NERR_UserNotFound)
+                status(result, "remove installed network account");
+        }
         fs::remove(data / record);
     }
 }
@@ -139,7 +149,7 @@ std::shared_ptr<arc::ipc::WorkerProcess> network(const fs::path &program) {
         throw std::runtime_error("network account has not been installed");
     Secret account;
     account.load(*saved);
-    identify(account, false);
+    (void)identify(account, Lookup::Installed);
     HANDLE raw;
     check(LogonUserW(account_name, L".", account.password, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &raw),
           "open network service logon");

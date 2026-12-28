@@ -14,6 +14,11 @@ inline void configure_preshutdown(SC_HANDLE service, auto change) {
     if (!change(service, SERVICE_CONFIG_PRESHUTDOWN_INFO, &budget))
         throw std::system_error(GetLastError(), std::system_category(), "configure service preshutdown");
 }
+inline void configure_failure_flag(SC_HANDLE service, auto change) {
+    SERVICE_FAILURE_ACTIONS_FLAG flag{TRUE};
+    if (!change(service, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &flag))
+        throw std::system_error(GetLastError(), std::system_category(), "enable recovery on reported failure");
+}
 inline void configure_installed_service(const wchar_t *name) {
     struct Handle {
         SC_HANDLE value;

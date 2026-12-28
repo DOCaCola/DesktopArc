@@ -32,16 +32,25 @@ struct DirectService::State {
     Limits limits;
     asio::io_context loop;
     asio::ssl::context tls{asio::ssl::context::tls_server};
-    Tcp::acceptor listener{loop};
-    asio::steady_timer retry{loop}, motors{loop}, timer{loop};
+    struct Listener {
+        Tcp::acceptor socket;
+        asio::steady_timer retry;
+        explicit Listener(asio::io_context &loop) : socket(loop), retry(loop) {}
+        void close() {
+            Error ignored;
+            socket.close(ignored);
+            retry.cancel();
+        }
+    };
+    Listener primary{loop}, ipv6{loop};
+    asio::steady_timer motors{loop}, timer{loop};
     asio::steady_timer shutdown_timer{loop};
     bool stopping = false, timer_armed = false;
     void stop() {
         if (!stopping) {
             stopping = true;
-            Error ignored;
-            listener.close(ignored);
-            retry.cancel();
+            primary.close();
+            ipv6.close();
             bridge.shutdown_clients(pipe_deadline());
         }
         if (bridge.shutdown_displays() && !bridge.departing())
@@ -64,11 +73,26 @@ struct DirectService::State {
         : bridge(bridge), policy(std::move(policy)), context(std::move(context)), limits(limits) {
         direct::configure_tls(tls);
         identity.configure_server(tls.native_handle(), {&host, 1});
-        listener.open(local.protocol());
-        if (local.protocol() == Tcp::v6() && local.address().is_unspecified())
-            listener.set_option(asio::ip::v6_only(false));
-        listener.bind(local);
-        listener.listen();
+        // The wildcard host endpoint requires IPv4. A specific address
+        // (including preview and loopback) never widens the bind scope.
+        bool wildcard = local.protocol() == Tcp::v6() && local.address().is_unspecified();
+        primary.socket.open(wildcard ? Tcp::v4() : local.protocol());
+        primary.socket.bind(wildcard ? Endpoint(Tcp::v4(), local.port()) : local);
+        primary.socket.listen();
+        if (wildcard) {
+            Error error;
+            ipv6.socket.open(Tcp::v6(), error);
+            if (!error)
+                ipv6.socket.set_option(asio::ip::v6_only(true), error);
+            if (!error)
+                ipv6.socket.bind(Endpoint(Tcp::v6(), primary.socket.local_endpoint().port()), error);
+            if (!error)
+                ipv6.socket.listen(asio::socket_base::max_listen_connections, error);
+            if (error) {
+                ipv6.close();
+                log::write(log::Level::Warning, "IPv6 listener unavailable: " + error.message());
+            }
+        }
     }
     void feedback() {
         auto due = bridge.feedback(Clock::now(), pipe_deadline());
@@ -97,7 +121,7 @@ struct DirectService::State {
             }
         });
     }
-    void accept();
+    void accept(Listener &);
     void next() {
         // Queue one receive only. The reader cannot accumulate an unbounded
         // list of requests while the owner is processing another operation.
@@ -259,19 +283,19 @@ struct DirectService::State::Client final : DirectEndpoint, std::enable_shared_f
                           });
     }
 };
-void DirectService::State::accept() {
+void DirectService::State::accept(Listener &listener) {
     if (stopping)
         return;
-    listener.async_accept([this](Error error, Tcp::socket tcp) {
+    listener.socket.async_accept([this, &listener](Error error, Tcp::socket tcp) {
         if (stopping)
             return;
         if (error) {
             if (error == asio::error::operation_aborted)
                 return;
-            retry.expires_after(100ms);
-            retry.async_wait([this](Error ec) {
+            listener.retry.expires_after(100ms);
+            listener.retry.async_wait([this, &listener](Error ec) {
                 if (!ec)
-                    accept();
+                    accept(listener);
             });
             return;
         }
@@ -284,7 +308,7 @@ void DirectService::State::accept() {
                 client->start();
             }
         }
-        accept();
+        accept(listener);
     });
 }
 void DirectService::State::shutdown() {
@@ -294,8 +318,8 @@ void DirectService::State::shutdown() {
         auto client = *clients.begin();
         client->cancel();
     }
-    Error ignored;
-    listener.close(ignored);
+    primary.close();
+    ipv6.close();
     channel->interrupt();
     reader.join();
     channel.reset();
@@ -308,7 +332,7 @@ DirectService::DirectService(WorkerBridge &bridge, const identity::Device &ident
 }
 DirectService::~DirectService() = default;
 DirectService::Endpoint DirectService::endpoint() const {
-    return state->listener.local_endpoint();
+    return state->primary.socket.local_endpoint();
 }
 void DirectService::run(std::shared_ptr<arc::ipc::WorkerChannel> worker) {
     auto &s = *state;
@@ -322,7 +346,9 @@ void DirectService::run(std::shared_ptr<arc::ipc::WorkerChannel> worker) {
                 });
         });
         s.bridge.on_motors([owner = &s] { asio::post(owner->loop, [owner] { owner->feedback(); }); });
-        s.accept();
+        s.accept(s.primary);
+        if (s.ipv6.socket.is_open())
+            s.accept(s.ipv6);
         s.next();
         s.loop.run();
     } catch (...) {

@@ -94,7 +94,7 @@ std::vector<Rule> host_rules(const fs::path &root, const HostConfig &config) {
             ports += L"-" + std::to_wstring(config.ice_port_last);
         rules.push_back({ice, root / "arc-network.exe", ports, true, true});
     }
-    if (config.connection_mode != ConnectionMode::RelayOnly && config.signaling_port)
+    if (config.signaling_port)
         rules.push_back({tcp, program, std::to_wstring(config.signaling_port), false, false});
     if (config.advertise)
         rules.push_back({mdns, program, L"5353", true, false});
@@ -177,10 +177,15 @@ void install_host(const fs::path &root) {
             SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, command.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
         check(service.value != nullptr, "install host service");
     }
+    wchar_t text[] = L"Hosts remote desktop sessions for DesktopArc clients.";
+    SERVICE_DESCRIPTIONW description{text};
+    check(ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &description), "describe host service");
     configure_preshutdown(service, ChangeServiceConfig2W);
     SC_ACTION restart[]{{SC_ACTION_RESTART, 3000}, {SC_ACTION_RESTART, 15000}, {SC_ACTION_RESTART, 30000}};
     SERVICE_FAILURE_ACTIONSW recovery{86400, nullptr, nullptr, DWORD(std::size(restart)), restart};
     check(ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &recovery), "set host failure recovery");
+    configure_failure_flag(service, ChangeServiceConfig2W);
+    check(StartServiceW(service, 0, nullptr), "start host service");
 }
 void uninstall_host() {
     Sc manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};

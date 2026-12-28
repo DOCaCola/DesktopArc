@@ -380,10 +380,13 @@ void WINAPI service_main(DWORD argc, wchar_t **argv) {
 }
 #else
 std::string computer_name() {
-    wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1];
-    DWORD size = DWORD(std::size(buffer));
-    check(GetComputerNameW(buffer, &size), "read computer name");
-    auto name = fs::path(std::wstring(buffer, size)).u8string();
+    DWORD size = 0;
+    GetComputerNameExW(ComputerNameDnsHostname, nullptr, &size);
+    check(size != 0, "measure DNS host name");
+    std::wstring buffer(size, 0);
+    check(GetComputerNameExW(ComputerNameDnsHostname, buffer.data(), &size), "read DNS host name");
+    buffer.resize(size);
+    auto name = fs::path(buffer).u8string();
     return {name.begin(), name.end()};
 }
 void production() {
@@ -397,8 +400,6 @@ void production() {
     try {
         InstalledHost host(data, windows_account);
         auto &config = host.config;
-        if (config.connection_mode == ConnectionMode::RelayOnly)
-            throw std::runtime_error("direct listening prohibited by relay-only host policy");
         auto hello = greeting();
         configure_greeting(hello, config, computer_name());
         const DirectService::Endpoint endpoint{boost::asio::ip::address_v6::any(), config.signaling_port};
