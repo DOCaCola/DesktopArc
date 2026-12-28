@@ -16,15 +16,19 @@ def mapped(address):
 
 
 def serve(sock, protocol):
-    source = nonce = None
+    source = nonce = last = None
 
     def request():
-        nonlocal source
-        packet, peer = sock.recvfrom(1100)
-        if source is None:
-            source = peer
-        assert source == peer
-        return packet
+        nonlocal source, last
+        while True:
+            packet, peer = sock.recvfrom(1100)
+            if source is None:
+                source = peer
+            assert source == peer
+            # The worker repeats a request that is not answered within 250 ms.
+            if packet != last:
+                last = packet
+                return packet
 
     if protocol in ("pmp", "igd", "permanent", "foreign"):
         assert request()[:2] == b"\x02\x01"
