@@ -40,8 +40,12 @@ void transport(WorkerChannel &link, std::string_view mode, std::string client_pr
             event.permit().negotiation() == 1);
 #ifndef _WIN32
     if (mode == "truncated" || mode == "oversized") {
-        std::string bytes =
-            mode == "truncated" ? std::string("\x08\0\0\0x", 5) : std::string("\0\0\x02\0", 4);
+        uint32_t length = mode == "truncated" ? 8 : arc::ipc::worker_request_limit;
+        std::string bytes(4, '\0');
+        for (size_t i = 0; i < bytes.size(); ++i)
+            bytes[i] = char(length >> (8 * i));
+        if (mode == "truncated")
+            bytes += 'x';
         static_cast<Stream &>(link).write(bytes, deadline());
         return;
     }
