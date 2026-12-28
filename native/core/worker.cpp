@@ -576,14 +576,27 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         require(bytes.size() <= 64 * 1024);
         auto batch = InputBatch::decode({reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
         auto permitted = [&](const Input &record) {
-            // The frame marker has no display. Each contact carries its own.
-            return connection.session.permits(record) &&
-                   (record.kind == Input::TouchFrame ? connection.displays.any()
-                                                     : connection.displays.test(record.display));
+            if (!connection.session.permits(record))
+                return false;
+            switch (record.kind) {
+            case Input::PointerMove:
+            case Input::ButtonDown:
+            case Input::PenMove:
+            case Input::Touch:
+                return connection.displays.test(record.display);
+            case Input::RelativeMove:
+            case Input::Wheel:
+                return connection.displays.any();
+            default:
+                // Keys and text have no display. Key/button up, pen leave,
+                // release-all and the empty touch frame must survive its loss.
+                return true;
+            }
         };
         bool allowed = connection.session.controls() && std::ranges::all_of(batch.records(), permitted);
         if (allowed) {
             activity(id, context.now);
+            batch.restrict_releases(connection.displays);
             events.input(id, batch.records());
         }
         reply.set_accepted(allowed);

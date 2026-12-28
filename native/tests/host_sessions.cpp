@@ -71,10 +71,10 @@ int main() try {
     queue->close();
     std::vector<pb::AgentCommand> commands;
     queue->forward([&](auto frame) { commands.push_back(arc::unframe<pb::AgentCommand>(frame)); });
-    check(commands.size() == 9 && commands[0].has_start_stream() && commands[1].stop_stream() &&
-              commands[2].has_start_stream() && commands[3].has_pause_capture() &&
-              commands[4].stop_stream() && commands[5].reset_input() && commands[6].has_start_stream() &&
-              commands[7].stop_stream() && commands[8].reset_input(), "stop, restart and release order");
+    check(commands.size() == 10 && commands[0].has_start_stream() && commands[1].release_all_input() &&
+              commands[2].stop_stream() && commands[3].has_start_stream() && commands[4].has_pause_capture() &&
+              commands[5].stop_stream() && commands[6].reset_input() && commands[7].has_start_stream() &&
+              commands[8].stop_stream() && commands[9].reset_input(), "release before stopping a failed stream");
 } catch (const std::exception &error) {
     std::cerr << error.what() << std::endl;
     return 1;

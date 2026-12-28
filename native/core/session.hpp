@@ -158,6 +158,14 @@ class InputBatch {
         return result;
     }
 
+    // A button release remains valid after its display grant ends, but
+    // must not move the pointer to a position on an ungranted monitor.
+    void restrict_releases(const std::bitset<256> &displays) {
+        auto records = multiple.empty() ? std::span<Input>(&single, 1) : std::span<Input>(multiple);
+        for (auto &record : records)
+            if (record.kind == Input::ButtonUp && !displays.test(record.display))
+                record.display = max_displays;
+    }
     std::span<const Input> records() const & {
         if (multiple.empty())
             return {&single, 1};

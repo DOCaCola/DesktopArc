@@ -765,6 +765,10 @@ void input_batches() {
     worker.disconnect(unsupported, s.context.now);
     auto id = open(true);
     check(!send(id, {a, b, end}) && s.inputs.empty());
+    using I = arc::Input;
+    check(send(id, {{I::KeyDown, 0, 30}, {I::KeyUp, 0, 30}, {I::Text, 0, 0, 'a'}}));
+    check(s.inputs.size() == 3);
+    s.inputs.clear();
     check(send(id, {a, end}) && s.inputs == std::vector{a, end});
     worker.select_displays(id, std::array<uint8_t, 2>{1, 2});
     check(send(id, {a, b, end}) && send(id, {end}));
@@ -923,6 +927,8 @@ void direct_contract() {
 void media_negotiation() {
     for (int test = 0; test < 13; ++test) {
         Service s;
+        s.policy.set_touch_input(true);
+        s.policy.set_pen_input(true);
         Worker worker(7, s.key, s.access, s);
         auto id = worker.open(s.client.public_key(), s.policy, {});
         auto first = s.proof(worker, id);
@@ -937,7 +943,7 @@ void media_negotiation() {
             return s.send(worker, request).control();
         };
         check(!display().has_offer() && s.signer->calls == calls);
-        s.login(worker, id, "viewer");
+        s.login(worker, id, test == 12 ? "owner" : "viewer");
         check(s.client_hello.preferred_codec() == pb::CODEC_HEVC);
         auto report = [&](uint32_t index) {
             auto request = s.next(id);
@@ -1015,6 +1021,17 @@ void media_negotiation() {
             auto console = std::make_shared<Console>();
             worker.attach_console(console);
             worker.take_notices();
+            using I = arc::Input;
+            auto input = [&](std::initializer_list<I> records) {
+                auto operation = s.next(id);
+                for (auto record : records) {
+                    auto bytes = record.encode();
+                    operation.mutable_input()->append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+                }
+                return s.send(worker, operation).accepted();
+            };
+            check(input({{I::KeyDown, 0, 30}, {I::ButtonDown, 0, 1}, {I::PenMove, 0, 1, 0, 5, 6, 1},
+                         {I::Touch, 0, 1}, {I::TouchFrame}}));
             pb::AgentError failure;
             failure.set_code(pb::ERROR_CODE_ENCODER_FAILED);
             failure.set_message("encoder rejected a picture");
@@ -1039,6 +1056,11 @@ void media_negotiation() {
             check(worker.take_notices().empty());
             failure.set_display(0);
             worker.stream_failed(*console, failure);
+            check(!input({{I::PointerMove}}) && !input({{I::ButtonDown, 0, 1}}) &&
+                  !input({{I::PenMove}}) && !input({{I::Touch, 0, 1}, {I::TouchFrame}}));
+            check(input({{I::KeyUp, 0, 30}, {I::ButtonUp, 0, 1}, {I::PenLeave}, {I::TouchFrame},
+                         {I::ReleaseAll}}));
+            check(s.inputs.size() == 10 && s.inputs[6].display == arc::max_displays);
             auto errors = worker.take_notices();
             pb::ControlMessage reason;
             check(errors.size() == 1 && errors.front().header().connection() == id &&

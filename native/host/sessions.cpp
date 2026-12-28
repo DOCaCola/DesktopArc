@@ -200,6 +200,10 @@ void Sessions::stream_failed(ConnectionId id, uint32_t display) {
     auto &viewer = viewers.at(id);
     viewer.failed = true;
     viewer.network_paused = false;
+    // The client may have lost its picture before it could send any ups.
+    pb::AgentCommand release;
+    release.set_release_all_input(true);
+    send(std::move(release));
     pb::AgentCommand stop;
     stop.set_stop_stream(true);
     send(std::move(stop));
