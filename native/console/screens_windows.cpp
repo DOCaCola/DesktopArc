@@ -12,10 +12,10 @@ namespace {
 class WindowsScreens : public Screens {
     const wasapi::Apartment apartment;
     std::optional<TimerResolution> resolution;
-    const std::filesystem::path openh264;
+    const encode::Catalog &catalog;
 
   public:
-    explicit WindowsScreens(const std::filesystem::path &openh264) : openh264(openh264) {
+    explicit WindowsScreens(const encode::Catalog &catalog) : catalog(catalog) {
         log::attempt([] { raise_thread(THREAD_PRIORITY_ABOVE_NORMAL); });
         log::attempt([&] { resolution.emplace(); });
     }
@@ -27,11 +27,11 @@ class WindowsScreens : public Screens {
         return screen;
     }
     std::vector<encode::Candidate> encoders(const capture::Capture &screen) override {
-        return encode::find_encoders(static_cast<const capture::Duplicator &>(screen).adapter(), openh264);
+        return catalog.find(static_cast<const capture::Duplicator &>(screen).adapter());
     }
 };
 } // namespace
-std::unique_ptr<Screens> open_screens(const std::filesystem::path &openh264) {
-    return std::make_unique<WindowsScreens>(openh264);
+std::unique_ptr<Screens> open_screens(const encode::Catalog &catalog) {
+    return std::make_unique<WindowsScreens>(catalog);
 }
 } // namespace arc::console

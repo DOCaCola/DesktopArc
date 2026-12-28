@@ -7,7 +7,7 @@
 #include <iterator>
 
 namespace arc::encode {
-std::vector<Candidate> find_encoders(LUID adapter, const std::filesystem::path &openh264) {
+std::vector<Candidate> Catalog::find(LUID adapter) const {
     std::vector<Candidate> result;
     // Trouble with one interface leaves the encoders of the others.
     auto add = [&](auto find) {

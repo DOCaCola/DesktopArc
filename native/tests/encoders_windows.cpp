@@ -3,7 +3,6 @@
 // OpenH264 library at this path.
 #include "direct3d.hpp"
 #include "encoders.hpp"
-#include "media_foundation.hpp"
 #include "stats.hpp"
 #include <array>
 #include <chrono>
@@ -80,7 +79,7 @@ void draw(ID3D11DeviceContext &context, ID3D11Texture2D &picture, const Settings
     context.UpdateSubresource(&picture, 0, nullptr, pixels.data(), settings.width * 4, 0);
 }
 void test(const Candidate &candidate, ID3D11Device &device, ID3D11DeviceContext &context, uint32_t width,
-          uint32_t height) {
+          uint32_t height, bool startup) {
     const Settings settings{width, height, 60, 20'000, candidate.capability.bit_depth(), candidate.capability.chroma(),
                             false};
     std::array<ComPtr<ID3D11Texture2D>, 2> pictures;
@@ -107,6 +106,11 @@ void test(const Candidate &candidate, ID3D11Device &device, ID3D11DeviceContext 
         captured += 16'667;
         return video;
     };
+    if (startup) {
+        draw(context, *pictures[0].Get(), settings, 0);
+        encode(0, FrameKind::Keyframe);
+        return;
+    }
     arc::stats::RollingWindow times(100);
     size_t regular = 0;
     for (unsigned n = 0; n < 60; ++n) {
@@ -134,10 +138,13 @@ void test(const Candidate &candidate, ID3D11Device &device, ID3D11DeviceContext 
 }
 } // namespace
 
-int main() try {
+int main(int argc, char **argv) try {
     check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "start COM");
-    const MediaFoundation media;
+    const bool startup = argc == 2 && std::string_view(argv[1]) == "--startup";
     const auto openh264 = _wgetenv(L"ARC_OPENH264");
+    // Use the agent's initialization path in a fresh process. A separate
+    // MFStartup here would hide a missing runtime in the agent.
+    const Catalog catalog(startup || !openh264 ? L"" : openh264);
     ComPtr<IDXGIFactory1> factory;
     check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "list the GPUs");
     ComPtr<IDXGIAdapter1> adapter;
@@ -154,9 +161,11 @@ int main() try {
                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, &level, 1,
                                 D3D11_SDK_VERSION, &device, nullptr, &context),
               "create a Direct3D device");
-        for (auto &candidate : find_encoders(about.AdapterLuid, openh264 ? openh264 : L"")) {
-            test(candidate, *device.Get(), *context.Get(), 1920, 1080);
-            test(candidate, *device.Get(), *context.Get(), 1367, 769);
+        for (auto &candidate : catalog.find(about.AdapterLuid)) {
+            test(candidate, *device.Get(), *context.Get(), 1920, 1080, startup);
+            if (startup)
+                return 0;
+            test(candidate, *device.Get(), *context.Get(), 1367, 769, false);
             ++tested;
         }
     }

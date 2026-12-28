@@ -13,6 +13,10 @@
 #include <mutex>
 #include <thread>
 
+namespace arc::encode {
+class Catalog;
+}
+
 namespace arc::console {
 // The screens and encoders of the computer
 struct Screens {
@@ -26,8 +30,7 @@ struct Screens {
 // Runs on the thread of the stream.
 using OpenScreens = std::function<std::unique_ptr<Screens>()>;
 #ifdef _WIN32
-// The path of the OpenH264 library is empty if it is not installed.
-std::unique_ptr<Screens> open_screens(const std::filesystem::path &openh264);
+std::unique_ptr<Screens> open_screens(const encode::Catalog &catalog);
 #endif
 
 struct PointerInput {

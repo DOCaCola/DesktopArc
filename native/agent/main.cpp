@@ -26,7 +26,7 @@ void report(std::exception_ptr error) {
     }
 }
 
-pb::AgentReady inventory(std::wstring_view instance, const std::filesystem::path &openh264) {
+pb::AgentReady inventory(std::wstring_view instance, const encode::Catalog &catalog) {
     pb::AgentReady ready;
     DWORD session;
     ipc::win::check(ProcessIdToSessionId(GetCurrentProcessId(), &session), "identify console session");
@@ -38,7 +38,7 @@ pb::AgentReady inventory(std::wstring_view instance, const std::filesystem::path
         const auto &name = (primary == screens.end() ? screens.front() : *primary).device_name();
         log::attempt([&] {
             auto adapter = capture::adapter_of(std::wstring(name.begin(), name.end()));
-            for (auto &candidate : encode::find_encoders(adapter, openh264))
+            for (auto &candidate : catalog.find(adapter))
                 *ready.add_encoders() = std::move(candidate.capability);
         });
     }
@@ -48,7 +48,7 @@ pb::AgentReady inventory(std::wstring_view instance, const std::filesystem::path
 }
 
 class Console {
-    const std::filesystem::path openh264;
+    const encode::Catalog catalog;
     const std::wstring instance;
     Events events;
     ConsoleInput input{open_input, ipc::now_micros, report};
@@ -117,7 +117,7 @@ class Console {
             const auto &target = request.targets(i);
             next.emplace(target.display(), std::make_unique<DisplayStream>(
                 target, request.encoder(), selected[i]->refresh_mhz(), selected[i]->scale_percent(),
-                [this] { return open_screens(openh264); }, sink));
+                [this] { return open_screens(catalog); }, sink));
         }
         input.set_displays(std::move(areas));
         streams = std::move(next);
@@ -169,7 +169,7 @@ class Console {
   public:
     Console(ipc::AgentLink &link, std::filesystem::path codec, std::wstring adapter,
             std::optional<std::string> microphone)
-        : openh264(std::move(codec)), instance(std::move(adapter)), events(link),
+        : catalog(std::move(codec)), instance(std::move(adapter)), events(link),
           audio(link, std::move(microphone), [this](auto event) { events.publish(std::move(event)); }, report),
           sink{[this](auto event) { events.publish(std::move(event)); },
                [&link](const auto &picture) { return link.push(picture); },
@@ -177,7 +177,7 @@ class Console {
                ipc::now_micros} {}
     void run() {
         pb::AgentEvent event;
-        *event.mutable_ready() = inventory(instance, openh264);
+        *event.mutable_ready() = inventory(instance, catalog);
         events.publish(std::move(event));
         std::jthread devices([this](std::stop_token stop) { audio.run(stop); });
         std::jthread desktop([this](std::stop_token stop) { watch(stop); });
