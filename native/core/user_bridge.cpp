@@ -101,7 +101,7 @@ void Worker::cancel_files() {
 }
 void Worker::refresh_files() {
     ConnectionId owner = 0;
-    if (helper && console)
+    if (helper)
         for (auto &[id, connection] : connections)
             if (connection.session.controls()) {
                 owner = id;

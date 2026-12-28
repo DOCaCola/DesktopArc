@@ -34,7 +34,7 @@ wchar_t service_name[] = L"DesktopArcPreview";
 SERVICE_STATUS_HANDLE registration;
 std::stop_source stopping;
 std::mutex console_mutex;
-std::weak_ptr<Supervisor> active_console;
+std::weak_ptr<Supervisor> active_console, active_helper;
 
 void status(DWORD state, DWORD error = 0) {
     if (!registration)
@@ -55,8 +55,11 @@ DWORD WINAPI control(DWORD code, DWORD, void *, void *) {
         stopping.request_stop();
     } else if (code == SERVICE_CONTROL_SESSIONCHANGE) {
         std::lock_guard lock(console_mutex);
+        auto session = WTSGetActiveConsoleSessionId();
         if (auto supervisor = active_console.lock())
-            supervisor->console_changed(WTSGetActiveConsoleSessionId());
+            supervisor->console_changed(session);
+        if (auto helper = active_helper.lock())
+            helper->console_changed(session);
     } else if (code != SERVICE_CONTROL_INTERROGATE)
         return ERROR_CALL_NOT_IMPLEMENTED;
     return NO_ERROR;
@@ -248,19 +251,29 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
     worker->send(frame(settings.encode()), Clock::now() + 5s);
     std::stop_callback stop(stopping.get_token(), [&] { service.stop(); });
     auto supervisor = std::make_shared<Supervisor>();
+    auto helper = preview ? nullptr : std::make_shared<Supervisor>();
     {
         std::lock_guard lock(console_mutex);
         active_console = supervisor;
+        active_helper = helper;
     }
+    // A capture restart must not dismiss a prompt or break a file transfer.
+    std::jthread user;
+    if (helper)
+        user = std::jthread([&](std::stop_token token) {
+            std::stop_callback cancel(token, [&] { helper->stop(); });
+            helper->run(WTSGetActiveConsoleSessionId,
+                        [&](DWORD session, std::stop_token stop) {
+                            supervise_user(root / "arc-user.exe", service, session, stop);
+                        },
+                        [](const std::exception &error) {
+                            log::write(log::Level::Error, "restarting user helper after " + arc::diagnostic(error));
+                        });
+        });
     std::jthread monitor([&](std::stop_token token) {
         std::stop_callback cancel(token, [&] { supervisor->stop(); });
         supervisor->run(WTSGetActiveConsoleSessionId,
                         [&](DWORD session, std::stop_token stop) {
-                            std::jthread helper;
-                            if (!preview)
-                                helper = std::jthread([&, session](std::stop_token cancel) {
-                                    supervise_user(root / "arc-user.exe", service, session, cancel);
-                                });
                             run_agent(root, logs, sessions, service, session, stop, config);
                         },
                         [](const std::exception &error) {

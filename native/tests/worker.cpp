@@ -617,6 +617,15 @@ void helper_session() {
     check(f.control(guest, request).empty());
     auto ask = helper->last().ask_approval();
     check(ask.control() && ask.seconds() == 60 && ask.request());
+    auto restart_agent = [&] {
+        auto count = helper->inbox.size();
+        f.worker.audio_endpoints(*console, {});
+        console = std::make_shared<Console>();
+        f.worker.attach_console(console);
+        check(helper->inbox.size() == count);
+        f.worker.take_notices();
+    };
+    restart_agent();
     pb::UserEvent reply;
     reply.mutable_approval_reply()->set_choice(pb::APPROVAL_CHOICE_ALLOW_VIEW_ONLY);
     reply.mutable_approval_reply()->set_request(ask.request() + 1);
@@ -647,6 +656,7 @@ void helper_session() {
     check(transfer(first).bulk_busy());
     helper->full = false;
     check(transfer(first).accepted() && helper->last().files().size() == arc::max_channel_message);
+    restart_agent();
     f.worker.take_notices();
     pb::UserEvent data;
     data.set_files("file record");
