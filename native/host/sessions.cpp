@@ -835,22 +835,27 @@ void Sessions::ending(ConnectionId id, bool lost, Time now) {
     bool was_lead = signed_in.front() == id;
     std::erase(signed_in, id);
     layout_updates.erase(id);
-    if (was_lead && !signed_in.empty()) {
-        // Prefer a participant already decoding this layout to someone
-        // still choosing displays or unable to decode the current codec.
-        auto active = std::ranges::find_if(signed_in, [&](auto other) { return watching(viewers.at(other)); });
-        if (active != signed_in.end())
-            std::rotate(signed_in.begin(), active, active + 1);
+    if (!signed_in.empty()) {
+        // Keep the sign-in order even if the new lead has not asked for
+        // video yet. A watching participant can carry the running stream
+        // until the lead requests its own tracks.
         auto next = signed_in.front();
-        auto &successor = viewers.at(next);
+        if (streaming == id) {
+            auto active = std::ranges::find_if(signed_in, [&](auto other) { return watching(viewers.at(other)); });
+            if (active != signed_in.end()) {
+                streaming = *active;
+                viewers.at(*active).wanted.reset();
+            }
+        }
         if (desktop.owner == id)
-            desktop.owner = next;
-        if (streaming == id && watching(successor)) {
-            streaming = next;
-            successor.wanted.reset();
-            quality(successor);
-        } else if (successor.wanted)
-            layout_updates.insert(next);
+            desktop.owner = streaming && *streaming != id ? *streaming : next;
+        if (was_lead) {
+            auto &successor = viewers.at(next);
+            if (streaming == next)
+                quality(successor);
+            else if (successor.wanted)
+                layout_updates.insert(next);
+        }
     }
     if (desktop.owner == id) {
         desktop.owner.reset();

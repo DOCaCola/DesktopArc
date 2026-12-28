@@ -131,6 +131,8 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
     if (request.host_monitor_indexes_size() > max_displays || request.virtual_displays_size() > max_displays)
         return error("Too many displays requested.", pb::ERROR_CODE_INVALID_MESSAGE);
     if (signed_in.front() != id) {
+        if (streaming == id)
+            return resume(id);
         viewers.at(id).wanted = request;
         return follow(id, true);
     }

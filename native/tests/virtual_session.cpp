@@ -623,6 +623,36 @@ void shared_layout() {
     f.restored();
 }
 
+void waiting_lead() {
+    Fixture f;
+    f.running();
+    auto &host = f.sessions;
+    for (unsigned id = 2; id <= 4; ++id) {
+        auto participant = f.viewer;
+        participant.start = Time{} + id * 1s;
+        host.action(id, participant);
+    }
+    // The earliest remaining sign-in is still choosing displays. Two
+    // later viewers are watching and must keep the original capture.
+    auto joined = host.dispatch(3, request());
+    check(joined.media && host.dispatch(4, request()).media, "later viewers joined");
+    host.release(1);
+    auto before = f.agent->sent.size();
+    host.dispatch(3, request(1280, true));
+    check(f.agent->sent.size() == before, "watching earlier cannot override sign-in order");
+    host.release(3);
+    auto back = host.dispatch(2, request());
+    check(back.media && back.stream_id == joined.stream_id && f.agent->starts() == 1,
+          "reuse the capture across both departures");
+    host.dispatch(2, request(1280, true));
+    check(f.agent->last().has_resize_virtual_displays(), "earliest remaining sign-in leads");
+    f.applied(1280);
+    host.release(2);
+    host.release(4);
+    check(f.agent->last().has_restore_topology(), "last viewer restores the desktop");
+    f.restored();
+}
+
 void resume_lead(bool virt, bool within_window) {
     Fixture f;
     auto &host = f.sessions;
@@ -680,7 +710,7 @@ void resume_lead(bool virt, bool within_window) {
 
 int main() try {
     ownership();
-    shared_layout();
+    waiting_lead();    shared_layout();
     for (bool virt : {false, true})
         for (bool resumed : {false, true})
             resume_lead(virt, resumed);
