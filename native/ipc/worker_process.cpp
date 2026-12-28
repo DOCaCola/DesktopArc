@@ -58,23 +58,47 @@ std::vector<LUID_AND_ATTRIBUTES> excess_privileges(HANDLE token) {
     }
     return remove;
 }
+// Match the three general restricting SIDs of a Windows restricted service.
+// The logon SID, unlike the account SID, identifies this service logon.
+struct Restrictions {
+    alignas(SID) BYTE write[SECURITY_MAX_SID_SIZE], world[SECURITY_MAX_SID_SIZE];
+    std::vector<BYTE> groups;
+    SID_AND_ATTRIBUTES entries[3]{{write, 0}, {world, 0}, {}};
+
+    explicit Restrictions(HANDLE token) : groups(information(token, TokenGroups)) {
+        DWORD size = sizeof write;
+        check(CreateWellKnownSid(WinWriteRestrictedCodeSid, nullptr, write, &size), "create write restriction");
+        size = sizeof world;
+        check(CreateWellKnownSid(WinWorldSid, nullptr, world, &size), "create world SID");
+        auto list = reinterpret_cast<TOKEN_GROUPS *>(groups.data());
+        for (DWORD i = 0; i < list->GroupCount; ++i) {
+            const auto &group = list->Groups[i];
+            if ((group.Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID)
+                entries[2].Sid = group.Sid;
+        }
+        require(entries[2].Sid != nullptr, "missing worker logon SID");
+    }
+};
+
 void verify_restrictions(HANDLE token) {
+    Restrictions expected(token);
     auto restrictions = information(token, TokenRestrictedSids);
     auto list = reinterpret_cast<TOKEN_GROUPS *>(restrictions.data());
-    require(list->GroupCount == 1 && IsWellKnownSid(list->Groups[0].Sid, WinWriteRestrictedCodeSid),
-            "worker write restriction missing");
+    require(list->GroupCount == std::size(expected.entries), "unexpected worker restrictions");
+    for (auto &entry : expected.entries) {
+        auto match = [&](const auto &group) { return EqualSid(group.Sid, entry.Sid); };
+        require(std::any_of(list->Groups, list->Groups + list->GroupCount, match),
+                "worker write restriction missing");
+    }
     require(excess_privileges(token).empty(), "unexpected privilege on restricted worker token");
 }
 Handle restrict_token(HANDLE token, PSID account) {
     verify_identity(token, account);
-    alignas(SID) BYTE buffer[SECURITY_MAX_SID_SIZE];
-    DWORD size = sizeof buffer;
-    check(CreateWellKnownSid(WinWriteRestrictedCodeSid, nullptr, buffer, &size), "create write restriction");
-    SID_AND_ATTRIBUTES restricted{buffer, 0};
+    Restrictions restricted(token);
     HANDLE result;
     auto remove = excess_privileges(token);
-    check(CreateRestrictedToken(token, WRITE_RESTRICTED, 0, nullptr, DWORD(remove.size()), remove.data(), 1,
-                                &restricted, &result),
+    check(CreateRestrictedToken(token, WRITE_RESTRICTED, 0, nullptr, DWORD(remove.size()), remove.data(),
+                                DWORD(std::size(restricted.entries)), restricted.entries, &result),
           "restrict worker account");
     Handle child(result);
     verify_identity(child.get(), account);
@@ -150,8 +174,9 @@ Handle launch(const std::filesystem::path &program, HANDLE token, HANDLE job, HA
     auto args = L"\"" + program.native() + L"\" --transport-worker " + arg(input) + L" " + arg(output);
     Environment environment(token);
     PROCESS_INFORMATION process{};
+    // The worker communicates over pipes and needs no console in the restricted service logon.
     check(CreateProcessAsUserW(token, program.c_str(), args.data(), nullptr, nullptr, TRUE,
-                               EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                               EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
                                environment.block, directory.c_str(), &startup.StartupInfo, &process),
           "start restricted transport worker");
     CloseHandle(process.hThread);

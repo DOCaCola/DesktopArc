@@ -56,6 +56,9 @@ void child(int argc, char **argv) {
             GetLastError() == ERROR_ACCESS_DENIED);
     require(!OpenEventW(EVENT_MODIFY_STATE, FALSE, names.signal().c_str()) &&
             GetLastError() == ERROR_ACCESS_DENIED);
+    auto account_event = names.signal() + L"-account";
+    require(!OpenEventW(EVENT_MODIFY_STATE, FALSE, account_event.c_str()) &&
+            GetLastError() == ERROR_ACCESS_DENIED);
     auto pipe = CreateFileW(names.commands().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
                             SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
     require(pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
@@ -116,6 +119,15 @@ void parent() {
     Handle self(own_token);
     denied(self.get(), system);
     AgentListener agent;
+    // The LocalService account can signal this event. A write-restricted
+    // worker must fail the additional access check.
+    SECURITY_ATTRIBUTES grant{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+    check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+              L"D:P(A;;GA;;;SY)(A;;0x2;;;LS)", SDDL_REVISION_1, &grant.lpSecurityDescriptor, nullptr),
+          "create account-only test descriptor");
+    std::unique_ptr<void, decltype(&LocalFree)> descriptor(grant.lpSecurityDescriptor, LocalFree);
+    auto name = agent.names().signal() + L"-account";
+    auto account_event = created(CreateEventW(&grant, FALSE, FALSE, name.c_str()), "create account event");
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     auto sentinel = own(CreateEventW(&security, FALSE, FALSE, nullptr), "create unrelated inheritable event");
     check(SetEnvironmentVariableW(L"ARC_TEST_SERVICE_SECRET", L"private"), "set service-only environment");
@@ -125,7 +137,15 @@ void parent() {
         worker->send(block(std::to_string(reinterpret_cast<uintptr_t>(sentinel.get())) + " " +
                            std::string(name.begin(), name.end())),
                      deadline());
-        require(worker->receive(deadline()) == block("ready"));
+        try {
+            require(worker->receive(deadline()) == block("ready"));
+        } catch (...) {
+            DWORD code;
+            if (WaitForSingleObject(worker->process(), 1000) == WAIT_OBJECT_0 &&
+                GetExitCodeProcess(worker->process(), &code))
+                std::cerr << "worker fixture exited with 0x" << std::hex << code << std::endl;
+            throw;
+        }
         return worker;
     };
     {

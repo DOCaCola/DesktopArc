@@ -15,6 +15,30 @@ ctest --test-dir target/native-windows/build-x86_64 --output-on-failure -E '^(sc
 
 Reserve `screen_capture` for an idle desktop because it moves the pointer. The `encoders` test exercises the GPU. The process isolation tests require a separate LocalSystem runner.
 
+### Required Windows LocalSystem tests
+
+Run the following seven tests on an isolated Windows runner after each change to the host, agent, worker or their dependencies. An administrator session still skips these tests. Exit code 77 means skipped. Require seven passes.
+
+| CTest name | Executable relative to the build directory |
+| --- | --- |
+| `worker_process` | `ipc/worker-process-test.exe` |
+| `worker_bridge` | `worker-bridge-test.exe` |
+| `split_direct` | `split-direct-test.exe` |
+| `split_media` | `split-media-test.exe` |
+| `agent_ipc` | `ipc/agent-ipc-test.exe` |
+| `console_commands` | `console-commands-test.exe` |
+| `host_store` | `identity/host-store-test.exe` |
+
+For a local run, stage the seven reviewed executables together in an administrator-controlled directory readable by LocalService. Start a demand-start test service as LocalSystem through the Service Control Manager. The test service launches each executable without arguments in session zero, waits for completion and records stdout, stderr and the exit code. Fail the run on a missing executable, timeout or any nonzero exit. Remove the test service and staging directory afterwards. Keep the installation and its keys out of the test directory.
+
+On a dedicated CI runner whose agent service already runs as LocalSystem, use a protected build tree and run the same set directly.
+
+```sh
+ctest --test-dir target/native-windows/build-x86_64 --output-on-failure --no-tests=error -R '^(worker_process|worker_bridge|split_direct|split_media|agent_ipc|console_commands|host_store)$'
+```
+
+Check the test count and the skipped section even when CTest exits successfully.
+
 ## Linux
 
 Run these commands from the repository root with Git, Bash and Docker installed.
@@ -392,7 +416,7 @@ Preserve stdout, stderr, exit status, build hash, OS version, CPU, power plan an
 
 The [worker protocol](core/worker.proto) has a dedicated protobuf schema. The [service dispatcher](core/worker.cpp) accepts a bounded subset of requests on a service-owned connection. It checks worker generation, request order, peer proof and a one-use negotiation number before signing a host fingerprint. The host state machine checks sign-in and input ownership. The dispatcher checks the selected display and outstanding media credit. The [worker test](tests/worker.cpp) runs the contract in process. The test counts signing calls on accepted and rejected requests and checks revocation if the signer fails during renegotiation. The [service bridge](core/worker_bridge.cpp) sends a connection and one-use negotiation permit over a [framed channel](ipc/worker_channel.hpp). A command may occupy at most 65 KiB including its header. The service checks that limit before allocating the body. A pipe timeout, malformed worker command or loss of the worker revokes the generation and releases its sessions before the bridge drops the channel. The next launch uses a new generation. Stale service callbacks cannot authorize a negotiation on a reused connection ID.
 
-The [Windows launcher](ipc/worker_process.cpp) takes the trusted executable path, primary service logon token and expected account SID from the service. It requires a session-zero service identity, rejects administrative, SYSTEM and NetworkService tokens, removes all privileges except directory traversal and applies a write restriction. It constructs a fresh environment and connects two local one-way pipes before launch. The child inherits only the two worker endpoints through the explicit handle list. A single-process job assigned at creation terminates the worker when the service drops its last job handle. The installer still needs to provision the dedicated service account and supply the trusted SID. The service entry point, automatic restart policy and live console integration remain open.
+The [Windows launcher](ipc/worker_process.cpp) takes the trusted executable path, primary service logon token and expected account SID from the service. It requires a session-zero service identity, rejects administrative, SYSTEM and NetworkService tokens, removes all privileges except directory traversal and starts a detached process with a write restriction. The restricting SIDs are World, the service logon SID and Write Restricted Code. Objects writable only by the service account fail the second access check. It constructs a fresh environment and connects two local one-way pipes before launch. The child inherits only the two worker endpoints through the explicit handle list. A single-process job assigned at creation terminates the worker when the service drops its last job handle. The installer still needs to provision the dedicated service account and supply the trusted SID. The preview service launches the console agent and worker. Automatic restart and the production service remain open.
 
 [DirectService](core/direct_service.cpp) owns the listener, TLS keys and sessions for one worker generation. Its default limits allow 64 concurrent connections, including at most 32 awaiting a verified offer. TLS, WebSocket upgrade, identification and the first signed answer each have ten seconds. Writes have a separate ten-second deadline. For each TLS peer the worker can request at most one outstanding read and one write, each up to 16 KiB. IPC waits indefinitely between messages. The first byte starts a five-second deadline for the rest of the frame. Call stop from another thread and join the run thread before destroying the service.
 
