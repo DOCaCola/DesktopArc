@@ -83,7 +83,7 @@ impl EventSender {
     pub fn error(&self, code: ErrorCode, display_id: u32, message: impl Into<String>) {
         let message = message.into();
         tracing::warn!(?code, display = display_id, %message, "agent error");
-        self.send(Body::Error(AgentError { code: code as i32, message, display: display_id }));
+        self.send(Body::Error(AgentError { stream_id: 0, code: code as i32, message, display: display_id }));
     }
 }
 

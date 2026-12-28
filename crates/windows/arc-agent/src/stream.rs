@@ -451,6 +451,7 @@ impl Stream {
             "stream started"
         );
         self.shared.events.send(Event::StreamStarted(StreamStarted {
+            stream_id: 0,
             display: self.target.display,
             codec: encoder.codec() as i32,
             width_px: width,
@@ -547,6 +548,7 @@ impl Stream {
         }
         let percentiles = self.encode_us.percentiles();
         self.shared.events.send(Event::EncoderStatistics(EncoderStatistics {
+            stream_id: 0,
             display: self.target.display,
             frames: std::mem::take(&mut self.frames),
             encode_p50_us: percentiles.p50 as u32,

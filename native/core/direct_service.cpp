@@ -318,16 +318,10 @@ ConsoleEvents DirectService::attach_console(std::shared_ptr<AgentCommands> comma
             });
     });
 }
-void DirectService::stream_failed(std::shared_ptr<AgentCommands> source, pb::AgentError error) {
+void DirectService::stream_event(std::shared_ptr<AgentCommands> source, pb::AgentEvent event) {
     auto owner = state.get();
-    asio::post(owner->loop, [owner, source = std::move(source), error = std::move(error)] {
-        owner->bridge.stream_failed(*source, error, pipe_deadline());
-    });
-}
-void DirectService::statistics(std::shared_ptr<AgentCommands> source, pb::EncoderStatistics sample) {
-    auto owner = state.get();
-    asio::post(owner->loop, [owner, source = std::move(source), sample = std::move(sample)] {
-        owner->bridge.statistics(*source, sample, Clock::now(), pipe_deadline());
+    asio::post(owner->loop, [owner, source = std::move(source), event = std::move(event)] {
+        owner->bridge.stream_event(*source, event, pipe_deadline());
     });
 }
 void DirectService::stop() {

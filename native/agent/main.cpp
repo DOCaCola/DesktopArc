@@ -96,7 +96,7 @@ class Console {
         input.set_displays({});
     }
     void start(const pb::StartStream &request) {
-        if (!request.has_encoder() || !request.targets_size() || request.targets_size() > max_displays)
+        if (!request.stream_id() || !request.has_encoder() || !request.targets_size() || request.targets_size() > max_displays)
             throw std::invalid_argument("invalid display stream request");
         auto monitors = display::monitors(instance);
         std::map<uint8_t, Area> areas;
@@ -116,7 +116,7 @@ class Console {
         for (int i = 0; i < request.targets_size(); ++i) {
             const auto &target = request.targets(i);
             next.emplace(target.display(), std::make_unique<DisplayStream>(
-                target, request.encoder(), selected[i]->refresh_mhz(), selected[i]->scale_percent(),
+                request.stream_id(), target, request.encoder(), selected[i]->refresh_mhz(), selected[i]->scale_percent(),
                 [this] { return open_screens(catalog); }, sink));
         }
         input.set_displays(std::move(areas));
@@ -191,6 +191,8 @@ class Console {
                 pb::AgentEvent failure;
                 failure.mutable_error()->set_code(command.has_start_stream() ? pb::ERROR_CODE_DISPLAY_UNAVAILABLE
                                                                             : pb::ERROR_CODE_INVALID_MESSAGE);
+                if (command.has_start_stream())
+                    failure.mutable_error()->set_stream_id(command.start_stream().stream_id());
                 failure.mutable_error()->set_message(arc::diagnostic(error));
                 events.publish(std::move(failure));
             }

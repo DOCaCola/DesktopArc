@@ -1006,9 +1006,11 @@ message ResizeVirtualDisplays {
   repeated VirtualDisplaySpec virtual_displays = 1;
 }
 
+// A nonzero stream_id binds events to one start, including on an existing track.
 message StartStream {
   repeated StreamTarget targets = 1;
   EncoderSettings encoder = 2;
+  uint64 stream_id = 3;
 }
 
 message SetBitrate {
@@ -1126,12 +1128,14 @@ message StreamStarted {
   uint32 bit_depth = 8;
   // PQ transfer function and BT.2020 primaries, see StreamedDisplay.
   bool hdr = 9;
+  uint64 stream_id = 10;
 }
 
 message AgentError {
   ErrorCode code = 1;
   string message = 2;
   uint32 display = 3;
+  uint64 stream_id = 4;
 }
 
 message DesktopChanged {
@@ -1146,6 +1150,7 @@ message EncoderStatistics {
   uint32 encode_p50_us = 3;
   uint32 encode_p95_us = 4;
   string encoder_name = 5;
+  uint64 stream_id = 6;
 }
 
 message AgentEvent {

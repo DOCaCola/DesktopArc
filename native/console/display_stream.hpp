@@ -50,6 +50,7 @@ struct StreamSink {
 
 class DisplayStream {
     using Clock = FrameSchedule::Clock;
+    const uint64_t stream_id;
     const desktoparc::v1::StreamTarget target;
     const desktoparc::v1::EncoderSettings settings;
     const uint32_t refresh_mhz, scale_percent;
@@ -84,7 +85,7 @@ class DisplayStream {
     void fail(desktoparc::v1::ErrorCode, const std::string &message) const;
 
   public:
-    DisplayStream(desktoparc::v1::StreamTarget target, desktoparc::v1::EncoderSettings settings,
+    DisplayStream(uint64_t stream_id, desktoparc::v1::StreamTarget target, desktoparc::v1::EncoderSettings settings,
                   uint32_t refresh_mhz, uint32_t scale_percent, OpenScreens screens, StreamSink sink);
     ~DisplayStream();
     void set_bitrate(uint32_t kbps) {

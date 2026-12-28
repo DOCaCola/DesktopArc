@@ -302,40 +302,47 @@ void Worker::audio_endpoints(AgentCommands &source, std::optional<AudioReport> r
         publish_audio(AudioReport(pb::AudioEndpoints{}));
     }
 }
-void Worker::stream_failed(AgentCommands &source, const pb::AgentError &error) {
-    const auto display = error.display();
-    if (console.get() != &source || display >= max_displays)
+void Worker::stream_event(AgentCommands &source, const pb::AgentEvent &event, Time now) {
+    if (console.get() != &source)
         return;
-    pb::ControlMessage message;
-    auto *reason = message.mutable_error();
-    reason->set_code(error.code());
-    reason->set_message(error.message());
-    if (message.ByteSizeLong() > max_channel_message)
-        reason->set_message("the console could not start the display stream");
-    for (auto &[id, connection] : connections) {
-        if (connection.session.stage() != Stage::Active || !connection.feed ||
-            !connection.feed->video.test(display))
-            continue;
-        // Leave the media read and its credit intact. A frame can be in
-        // flight, and the same feed also carries sound and other displays.
-        connection.displays.reset(display);
-        events.stream_failed(id, display);
-        notice(id).mutable_control()->add_messages(message.SerializeAsString());
-    }
-}
-void Worker::statistics(AgentCommands &source, const pb::EncoderStatistics &sample, Time now) {
-    if (console.get() != &source || sample.display() >= max_displays)
-        return;
-    for (auto &[id, connection] : connections) {
-        if (connection.session.stage() != Stage::Active || !connection.feed ||
-            !connection.feed->video.test(sample.display()))
-            continue;
-        if (auto report = events.statistics(id, sample, now)) {
-            pb::ControlMessage message;
-            *message.mutable_statistics() = std::move(*report);
-            if (message.ByteSizeLong() <= max_channel_message)
-                notice(id).mutable_control()->add_messages(message.SerializeAsString());
+    auto route = [&](const auto &sample, auto deliver) {
+        if (!sample.stream_id() || sample.display() >= max_displays)
+            return;
+        for (auto &[id, connection] : connections) {
+            if (connection.session.stage() == Stage::Active && connection.stream_id == sample.stream_id() &&
+                connection.live_video.test(sample.display()))
+                deliver(id, connection);
         }
+    };
+    if (event.has_stream_started()) {
+        const auto &started = event.stream_started();
+        route(started, [&](ConnectionId id, Connection &) { events.stream_started(id, started); });
+    } else if (event.has_error()) {
+        const auto &error = event.error();
+        route(error, [&](ConnectionId id, Connection &connection) {
+            pb::ControlMessage message;
+            auto *reason = message.mutable_error();
+            reason->set_code(error.code());
+            reason->set_message(error.message());
+            if (message.ByteSizeLong() > max_channel_message)
+                reason->set_message("the console could not start the display stream");
+            // Keep the negotiated track, outstanding media credit, sound
+            // and other displays intact. Retire only this start and display.
+            connection.live_video.reset(error.display());
+            connection.displays.reset(error.display());
+            events.stream_failed(id, error);
+            notice(id).mutable_control()->add_messages(message.SerializeAsString());
+        });
+    } else if (event.has_encoder_statistics()) {
+        const auto &sample = event.encoder_statistics();
+        route(sample, [&](ConnectionId id, Connection &) {
+            if (auto report = events.statistics(id, sample, now)) {
+                pb::ControlMessage message;
+                *message.mutable_statistics() = std::move(*report);
+                if (message.ByteSizeLong() <= max_channel_message)
+                    notice(id).mutable_control()->add_messages(message.SerializeAsString());
+            }
+        });
     }
 }
 void Worker::publish_audio(AudioReport report) {
@@ -424,6 +431,11 @@ void Worker::controls(ConnectionId id, Actions actions, ipc::Controls &reply) {
                 // Restart a failed display on the same negotiated track.
                 require(connection.feed && (result.input_displays & ~connection.feed->video).none());
                 connection.displays = result.input_displays;
+            }
+            if (result.stream_id || result.media) {
+                require(result.media || connection.feed);
+                connection.stream_id = result.stream_id;
+                connection.live_video = result.media ? result.media->video : connection.feed->video;
             }
             if (result.media) {
                 require(connection.session.stage() == Stage::Active && connection.verified() &&

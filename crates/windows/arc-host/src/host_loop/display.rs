@@ -894,6 +894,7 @@ fn start_command(encoders: &[CodecCapability], session: &mut Session, openh264_p
     let codec = codec::choose(encoders, decoders, preferred, width, height)?;
     session.display_kbps = shared_display_kbps(session)?;
     Some(StartStream {
+        stream_id: 0,
         targets: session.targets.clone(),
         encoder: Some(EncoderSettings {
             codec: codec.codec,

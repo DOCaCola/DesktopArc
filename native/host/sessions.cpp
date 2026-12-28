@@ -31,14 +31,8 @@ void Sessions::event(const pb::AgentEvent &event) {
     if (event.has_monitors_changed()) {
         std::lock_guard lock(inventory_lock);
         *inventory.mutable_monitors() = event.monitors_changed().monitors();
-    } else if (event.has_stream_started()) {
-        log::write(log::Level::Info, "screen started with " + event.stream_started().encoder_name());
     } else if (event.has_error()) {
         log::write(log::Level::Error, event.error().message());
-    } else if (event.has_frame_dropped()) {
-        pb::AgentCommand command;
-        command.mutable_request_keyframe()->set_display(event.frame_dropped());
-        send(std::move(command));
     }
 }
 
@@ -97,20 +91,22 @@ ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &reque
 
     if (retry && codec->codec() != viewer.codec)
         return unavailable("the selected monitor needs a different video codec");
+    const auto stream_id = next_stream++;
+    start->set_stream_id(stream_id);
     viewer.statistics_at.reset();
     if (retry) {
         // The negotiated track and audio subscription are still live.
         send(std::move(command));
         viewer.failed = false;
         pause(viewer);
-        return {{std::move(reply)}, {}, 1};
+        return {{std::move(reply)}, {}, 1, {}, stream_id};
     }
     viewer.codec = codec->codec();
     auto feed = media.attach(1, true);
     send(std::move(command));
     streaming = id;
     return {{std::move(reply)}, std::move(feed), 1,
-            [this, id](const auto &report) { feedback(viewers.at(id), report); }};
+            [this, id](const auto &report) { feedback(viewers.at(id), report); }, stream_id};
 }
 void Sessions::pause(const Viewer &viewer) {
     pb::AgentCommand command;
@@ -194,10 +190,14 @@ void Sessions::input(ConnectionId id, std::span<const Input> records) {
     }
     send(std::move(command));
 }
-void Sessions::stream_failed(ConnectionId id, uint32_t display) {
-    if (streaming != id || display != 0)
+void Sessions::stream_started(ConnectionId, const pb::StreamStarted &started) {
+    log::write(log::Level::Info, "screen started with " + started.encoder_name());
+}
+void Sessions::stream_failed(ConnectionId id, const pb::AgentError &error) {
+    if (streaming != id || error.display() != 0)
         return;
     auto &viewer = viewers.at(id);
+    log::write(log::Level::Error, error.message());
     viewer.failed = true;
     viewer.network_paused = false;
     // The client may have lost its picture before it could send any ups.

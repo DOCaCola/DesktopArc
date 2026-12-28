@@ -56,7 +56,7 @@ int main() try {
               stats.round_trip_us() == 12000 && stats.loss_fraction() == .125f &&
               stats.encoder_name() == "AV1" && stats.frame_rate() == 100 &&
               stats.encode_p50_us() == 701 && stats.encode_p95_us() == 1100, "per-display statistics");
-    sessions.stream_failed(1, 0);
+    sessions.stream_failed(1, {});
     check(!sessions.statistics(1, sample, now + 1s), "late report after failure");
     first.feedback({});
     check(sessions.dispatch(2, request).messages.at(0).has_error(), "no stream takeover");
@@ -65,13 +65,18 @@ int main() try {
           "retry on existing negotiated track");
     publish(Kind::Video, 0);
     check(sessions.statistics(1, sample, now + 2s).value().actual_kbps() == 0, "fresh retry boundary");
+    check(first.stream_id && retry.stream_id > first.stream_id, "retry has a new stream identity");
     sessions.release(1);
-    check(sessions.dispatch(2, request).media.has_value(), "next session can stream");
+    auto successor = sessions.dispatch(2, request);
+    check(successor.media && successor.stream_id > retry.stream_id, "successor has a new stream identity");
     sessions.release(2);
     queue->close();
     std::vector<pb::AgentCommand> commands;
     queue->forward([&](auto frame) { commands.push_back(arc::unframe<pb::AgentCommand>(frame)); });
-    check(commands.size() == 10 && commands[0].has_start_stream() && commands[1].release_all_input() &&
+    check(commands.size() == 10 && commands[0].start_stream().stream_id() == first.stream_id &&
+              commands[3].start_stream().stream_id() == retry.stream_id &&
+              commands[7].start_stream().stream_id() == successor.stream_id, "start identifiers on agent pipe");
+    check(commands[0].has_start_stream() && commands[1].release_all_input() &&
               commands[2].stop_stream() && commands[3].has_start_stream() && commands[4].has_pause_capture() &&
               commands[5].stop_stream() && commands[6].reset_input() && commands[7].has_start_stream() &&
               commands[8].stop_stream() && commands[9].reset_input(), "release before stopping a failed stream");

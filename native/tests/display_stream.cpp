@@ -230,7 +230,7 @@ std::unique_ptr<DisplayStream> Computer::stream(pb::EncoderSettings settings) {
     target.set_display(3);
     target.set_device_name("\\\\.\\DISPLAY1");
     return std::make_unique<DisplayStream>(
-        target, settings, 60'000, 150, [this] { return std::make_unique<TestScreens>(*this); },
+        42, target, settings, 60'000, 150, [this] { return std::make_unique<TestScreens>(*this); },
         console::StreamSink{[this](pb::AgentEvent event) { update([&] { events.push_back(std::move(event)); }); },
                             [this](const ipc::Frame &frame) {
                                 return update([&] {
@@ -255,6 +255,7 @@ void first_picture() {
             "the settings of the encoder");
     const auto event = computer.next_event(pb::AgentEvent::kStreamStarted);
     const auto &started = event.stream_started();
+    require(started.stream_id() == 42, "started stream identity");
     require(started.display() == 3 && started.codec() == pb::CODEC_HEVC && started.width_px() == 1920 &&
                 started.height_px() == 1080 && started.refresh_mhz() == 60'000 && started.encoder_name() == "first" &&
                 started.bit_depth() == 8 && started.chroma() == pb::CHROMA_FORMAT_420,
@@ -264,7 +265,7 @@ void first_picture() {
     require(video == ipc::Frame{ipc::Kind::Video, 3, true, uint8_t(pb::CODEC_HEVC), job.captured, 1000, 5000, {1, 2, 3}},
             "the video of the first picture");
     const auto statistics = computer.next_event(pb::AgentEvent::kEncoderStatistics).encoder_statistics();
-    require(statistics.display() == 3 && statistics.frames() == 1 && statistics.encode_p50_us() == 4000 &&
+    require(statistics.stream_id() == 42 && statistics.display() == 3 && statistics.frames() == 1 && statistics.encode_p50_us() == 4000 &&
                 statistics.encoder_name() == "first",
             "the statistics");
 }
@@ -412,7 +413,7 @@ void broken_encoder() {
     computer.finish();
     computer.update([&] { computer.broken = "second"; });
     const auto error = computer.next_event(pb::AgentEvent::kError).error();
-    require(error.code() == pb::ERROR_CODE_ENCODER_FAILED && error.display() == 3 &&
+    require(error.stream_id() == 42 && error.code() == pb::ERROR_CODE_ENCODER_FAILED && error.display() == 3 &&
                 error.message() == "second: the encoder failed",
             "the end of the stream");
 }

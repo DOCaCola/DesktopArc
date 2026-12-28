@@ -28,12 +28,8 @@ void WorkerBridge::media_ready(WorkerConnection connection, uint64_t request, Ti
     dispatcher->media_ready(connection.id, request);
     flush_notices(deadline);
 }
-void WorkerBridge::stream_failed(AgentCommands &source, const pb::AgentError &error, Time deadline) {
-    dispatcher->stream_failed(source, error);
-    flush_notices(deadline);
-}
-void WorkerBridge::statistics(AgentCommands &source, const pb::EncoderStatistics &sample, Time now, Time deadline) {
-    dispatcher->statistics(source, sample, now);
+void WorkerBridge::stream_event(AgentCommands &source, const pb::AgentEvent &event, Time deadline) {
+    dispatcher->stream_event(source, event, Clock::now());
     flush_notices(deadline);
 }
 void WorkerBridge::attach_console(std::shared_ptr<AgentCommands> agent, Time deadline) {

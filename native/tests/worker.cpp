@@ -31,6 +31,9 @@ struct Service : ServiceEvents {
     Service() { policy.add_sign_in_methods(pb::SIGN_IN_METHOD_HOST_ACCOUNT); }
     std::shared_ptr<const arc::ipc::Frame> sample;
     MediaWake pending_media;
+    uint64_t stream_id = 0;
+    unsigned started = 0;
+    void stream_started(ConnectionId, const pb::StreamStarted &) override { ++started; }
     std::vector<ipc::VideoFeedback> feedback;
     std::optional<pb::HostStatistics> statistics(ConnectionId, const pb::EncoderStatistics &sample,
                                                   Time) override {
@@ -54,7 +57,7 @@ struct Service : ServiceEvents {
             return std::exchange(sample, {});
         }};
         return {{std::move(response)}, std::move(feed), 1,
-                [this](const auto &report) { feedback.push_back(report); }};
+                [this](const auto &report) { feedback.push_back(report); }, ++stream_id};
     }
     void action(ConnectionId id, Action value) override {
         if (auto start = std::get_if<MicrophoneStarted>(&value))
@@ -1032,35 +1035,48 @@ void media_negotiation() {
             };
             check(input({{I::KeyDown, 0, 30}, {I::ButtonDown, 0, 1}, {I::PenMove, 0, 1, 0, 5, 6, 1},
                          {I::Touch, 0, 1}, {I::TouchFrame}}));
-            pb::AgentError failure;
+            pb::AgentEvent failed, started, statistics;
+            auto &failure = *failed.mutable_error();
+            failure.set_stream_id(s.stream_id + 1);
+            worker.stream_event(*console, failed, s.context.now);
+            started.mutable_stream_started()->set_stream_id(s.stream_id + 1);
+            worker.stream_event(*console, started, s.context.now);
+            check(!s.started && worker.take_notices().empty());
+            started.mutable_stream_started()->set_stream_id(s.stream_id);
+            worker.stream_event(*console, started, s.context.now);
+            check(s.started == 1);
+            failure.set_stream_id(s.stream_id);
             failure.set_code(pb::ERROR_CODE_ENCODER_FAILED);
             failure.set_message("encoder rejected a picture");
             Console old;
-            pb::EncoderStatistics sample;
+            auto &sample = *statistics.mutable_encoder_statistics();
+            sample.set_stream_id(s.stream_id);
             sample.set_frames(81);
-            worker.statistics(old, sample, s.context.now);
+            worker.stream_event(old, statistics, s.context.now);
             sample.set_display(1);
-            worker.statistics(*console, sample, s.context.now);
+            worker.stream_event(*console, statistics, s.context.now);
             check(worker.take_notices().empty());
             sample.set_display(0);
-            worker.statistics(*console, sample, s.context.now);
+            worker.stream_event(*console, statistics, s.context.now);
             auto reports = worker.take_notices();
             pb::ControlMessage stats;
             check(reports.size() == 1 && reports.front().header().connection() == id &&
                   reports.front().control().messages_size() == 1 &&
                   stats.ParseFromString(reports.front().control().messages(0)) &&
                   stats.statistics().frame_rate() == 81);
-            worker.stream_failed(old, failure);
+            worker.stream_event(old, failed, s.context.now);
             failure.set_display(1);
-            worker.stream_failed(*console, failure);
+            worker.stream_event(*console, failed, s.context.now);
             check(worker.take_notices().empty());
             failure.set_display(0);
-            worker.stream_failed(*console, failure);
+            worker.stream_event(*console, failed, s.context.now);
             check(!input({{I::PointerMove}}) && !input({{I::ButtonDown, 0, 1}}) &&
                   !input({{I::PenMove}}) && !input({{I::Touch, 0, 1}, {I::TouchFrame}}));
             check(input({{I::KeyUp, 0, 30}, {I::ButtonUp, 0, 1}, {I::PenLeave}, {I::TouchFrame},
                          {I::ReleaseAll}}));
             check(s.inputs.size() == 10 && s.inputs[6].display == arc::max_displays);
+            worker.stream_event(*console, failed, s.context.now);
+            worker.stream_event(*console, statistics, s.context.now);
             auto errors = worker.take_notices();
             pb::ControlMessage reason;
             check(errors.size() == 1 && errors.front().header().connection() == id &&
@@ -1073,6 +1089,10 @@ void media_negotiation() {
             s.media_end.reset();
             check(read().has_media());
             check(display().offer().negotiation() == 3);
+            worker.stream_event(*console, failed, s.context.now);
+            worker.stream_event(*console, started, s.context.now);
+            worker.stream_event(*console, statistics, s.context.now);
+            check(s.started == 1 && worker.take_notices().empty() && s.click(worker, id, 0));
             s.pending_media();
             check(worker.take_notices().empty());
             worker.disconnect(id, s.context.now);

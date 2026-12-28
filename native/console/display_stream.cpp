@@ -24,9 +24,9 @@ uint32_t scale(int32_t position, uint32_t size) {
 }
 } // namespace
 
-DisplayStream::DisplayStream(pb::StreamTarget display, pb::EncoderSettings encoder, uint32_t refresh, uint32_t percent,
+DisplayStream::DisplayStream(uint64_t id, pb::StreamTarget display, pb::EncoderSettings encoder, uint32_t refresh, uint32_t percent,
                              OpenScreens screens, StreamSink receiver)
-    : target(std::move(display)), settings(std::move(encoder)), refresh_mhz(refresh), scale_percent(percent),
+    : stream_id(id), target(std::move(display)), settings(std::move(encoder)), refresh_mhz(refresh), scale_percent(percent),
       sink(std::move(receiver)), schedule(settings, refresh), encode_times(kept_times) {
     thread = std::thread([this, screens = std::move(screens)] { run(screens); });
 }
@@ -38,6 +38,7 @@ void DisplayStream::fail(pb::ErrorCode code, const std::string &message) const {
     pb::AgentEvent event;
     auto &error = *event.mutable_error();
     error.set_code(code);
+    error.set_stream_id(stream_id);
     error.set_display(target.display());
     error.set_message(message);
     sink.event(std::move(event));
@@ -100,6 +101,7 @@ std::unique_ptr<encode::Encoder> DisplayStream::open_encoder(capture::Capture &s
         {[this](const encode::Encoded &video) { deliver(video); }, [this] { update([] {}); }});
     pb::AgentEvent event;
     auto &started = *event.mutable_stream_started();
+    started.set_stream_id(stream_id);
     started.set_display(target.display());
     started.set_codec(settings.codec());
     started.set_width_px(wanted.coded_width());
@@ -262,6 +264,7 @@ void DisplayStream::report(const std::string &encoder) {
         statistics.set_encode_p95_us(uint32_t(times.p95));
         statistics.set_frames(std::exchange(pictures, 0));
     }
+    statistics.set_stream_id(stream_id);
     statistics.set_display(target.display());
     statistics.set_encoder_name(encoder);
     sink.event(std::move(event));

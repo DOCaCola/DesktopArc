@@ -22,6 +22,7 @@ class Sessions final : public ServiceEvents {
     };
     std::map<ConnectionId, Viewer> viewers;
     std::optional<ConnectionId> streaming;
+    uint64_t next_stream = 1;
     std::shared_ptr<AgentCommandQueue> commands;
     std::mutex inventory_lock;
     pb::AgentReady inventory;
@@ -38,7 +39,8 @@ class Sessions final : public ServiceEvents {
     ServiceResponse dispatch(ConnectionId, pb::ControlMessage) override;
     void action(ConnectionId, Action) override;
     void input(ConnectionId, std::span<const Input>) override;
-    void stream_failed(ConnectionId, uint32_t) override;
+    void stream_started(ConnectionId, const pb::StreamStarted &) override;
+    void stream_failed(ConnectionId, const pb::AgentError &) override;
     std::optional<pb::HostStatistics> statistics(ConnectionId, const pb::EncoderStatistics &, Time) override;
     void release(ConnectionId) noexcept override;
 };

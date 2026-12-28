@@ -174,11 +174,9 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
         supervise([&] {
             while (!token.stop_requested()) {
                 auto event = unframe<pb::AgentEvent>(link.receive(pipes::Deadline::max(), interrupted.get()));
-                if (event.has_error() && (event.error().code() == pb::ERROR_CODE_ENCODER_FAILED ||
-                                          event.error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE))
-                    service.stream_failed(commands, event.error());
-                if (event.has_encoder_statistics())
-                    service.statistics(commands, std::move(*event.mutable_encoder_statistics()));
+                if (event.has_stream_started() || event.has_encoder_statistics() ||
+                    (event.has_error() && event.error().stream_id()))
+                    service.stream_event(commands, std::move(event));
                 else if (!console.dispatch(event))
                     sessions.event(event);
             }
