@@ -623,9 +623,67 @@ void shared_layout() {
     f.restored();
 }
 
+void resume_lead(bool virt, bool within_window) {
+    Fixture f;
+    auto &host = f.sessions;
+    auto wanted = request();
+    if (virt) {
+        f.running();
+    } else {
+        f.monitor(1920, false);
+        wanted.Clear();
+        wanted.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+        check(host.dispatch(1, wanted).stream_id, "initial physical capture");
+    }
+    auto second = f.viewer;
+    second.start = Time{} + 1s;
+    host.action(2, second);
+    auto joined = host.dispatch(2, wanted);
+    check(joined.media.has_value(), "participant joined");
+    auto lost = Time{} + 2s;
+    host.ending(1, true, lost);
+    host.expire_displays(lost + (within_window ? 60s : 61s));
+    // The sign-in layer returns the original start only for a valid
+    // grant. After expiry the client needs a fresh authenticated login.
+    auto returning = f.viewer;
+    returning.method = within_window ? pb::SignIn::kResumeToken : pb::SignIn::kPairedDevice;
+    returning.start = within_window ? Time{} : lost + 61s;
+    host.action(3, returning);
+    pb::ControlMessage settings;
+    settings.mutable_stream_settings()->set_frame_rate_limit(30);
+    host.dispatch(3, settings);
+    auto back = host.dispatch(3, wanted);
+    check(back.media && back.stream_id == joined.stream_id && f.agent->starts() == 1,
+          "return reused the running stream");
+    settings.mutable_stream_settings()->set_frame_rate_limit(42);
+    host.dispatch(3, settings);
+    check((f.agent->last().has_frame_rate_limit() && f.agent->last().frame_rate_limit() == 42) == within_window,
+          "only a valid resume regains the frame rate");
+    if (virt) {
+        host.dispatch(3, request(1280, true));
+        check(f.agent->last().has_resize_virtual_displays() == within_window, "virtual layout ownership on resume");
+        if (within_window)
+            f.applied(1280);
+    } else {
+        auto other = f.ready.add_monitors();
+        other->set_device_name("second");
+        other->set_index(1);
+        other->set_width_px(1280);
+        other->set_height_px(720);
+        host.console_changed(f.agent, f.ready);
+        wanted.mutable_display_request()->add_host_monitor_indexes(1);
+        auto chosen = host.dispatch(3, wanted);
+        check(chosen.messages.at(0).display_status().displays(0).monitor_index() == (within_window ? 1 : 0),
+              "physical layout ownership on resume");
+    }
+}
+
 int main() try {
     ownership();
     shared_layout();
+    for (bool virt : {false, true})
+        for (bool resumed : {false, true})
+            resume_lead(virt, resumed);
     fallback(true);
     fallback(false);
     changes();

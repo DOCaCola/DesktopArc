@@ -21,6 +21,7 @@ class Sessions final : public ServiceEvents {
         pb::DisplayRequest request;
         std::optional<pb::DisplayRequest> wanted;
         uint64_t stream = 0;
+        Time signed_in_at{};
         std::map<uint32_t, Screen> screens;
         std::map<uint32_t, pb::StreamedDisplay> negotiated;
         std::string notice;
@@ -82,6 +83,8 @@ class Sessions final : public ServiceEvents {
     struct Sample { Time at; uint64_t bytes; };
     std::map<uint32_t, Sample> samples;
     ServiceResponse follow(ConnectionId, bool negotiate);
+    void take_layout(ConnectionId);
+    ServiceResponse reclaim(ConnectionId, const pb::DisplayRequest &);
     void update_followers(ConnectionId);
     bool watching(const Viewer &) const;
     void quality(const Viewer &);

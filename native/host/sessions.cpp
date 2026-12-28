@@ -110,6 +110,11 @@ ServiceResponse Sessions::resume(ConnectionId id) {
     }
     if (desktop.busy() || desktop.stopping || desktop.missing != Time::max())
         return {};
+    if (viewer.wanted && signed_in.front() == id && streaming && *streaming != id) {
+        ServiceResponse response;
+        response.reselect = viewer.wanted;
+        return response;
+    }
     if (desktop.owner == id && (desktop.selection || desktop.waiting)) {
         ServiceResponse response;
         response.reselect = desktop.waiting ? desktop.waiting : desktop.selection;
@@ -165,6 +170,10 @@ ServiceResponse Sessions::reselect(ConnectionId id) {
         else if (!response.stream_id)
             restore_layout("The virtual display could not be streamed.");
         return response;
+    }
+    if (viewer.wanted && streaming && *streaming != id) {
+        auto request = std::exchange(viewer.wanted, {});
+        return select(id, *request);
     }
     if (viewer.wanted && !streaming && desktop.phase == Phase::Running && desktop.owner == id) {
         viewer.wanted.reset();
@@ -247,6 +256,29 @@ bool Sessions::watching(const Viewer &viewer) const {
            viewer.stream == viewers.at(*streaming).stream;
 }
 
+void Sessions::take_layout(ConnectionId id) {
+    if (streaming && *streaming != id) {
+        auto &previous = viewers.at(*streaming);
+        previous.wanted = previous.request;
+    }
+    streaming = id;
+    viewers.at(id).wanted.reset();
+    if (desktop.owner)
+        desktop.owner = id;
+}
+
+ServiceResponse Sessions::reclaim(ConnectionId id, const pb::DisplayRequest &request) {
+    auto &viewer = viewers.at(id);
+    viewer.wanted = request;
+    auto response = follow(id, true);
+    if (response.stream_id) {
+        take_layout(id);
+        quality(viewer);
+        if (desktop.owner == id)
+            desktop.keep = desktop.keep_allowed && request.keep_after_disconnect();
+    }
+    return response;
+}
 void Sessions::update_followers(ConnectionId lead) {
     for (auto &[id, viewer] : viewers)
         if (id != lead && viewer.wanted)
@@ -361,8 +393,8 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
         }
         return unchanged(std::move(result));
     };
-    if (streaming && !existing)
-        return refused("a display stream is already running");
+    if (streaming && !existing && signed_in.front() != id)
+        return refused("Only the lead can change the running displays.");
     const bool managed = request.mode() == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY &&
                          desktop.phase == Phase::Running && desktop.owner == id;
     if (!managed && (request.mode() != pb::DISPLAY_MODE_HOST_DISPLAYS || request.virtual_displays_size()))
@@ -491,7 +523,7 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
     }
     if (!send(std::move(command)))
         return offline();
-    streaming = id;
+    take_layout(id);
     viewer.stream = stream_id;
     samples.clear();
     update_followers(id);
@@ -609,7 +641,7 @@ ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) 
         }
         if (watching(viewer)) {
             rates(viewer);
-            if (streaming == id)
+            if (streaming == id && signed_in.front() == id)
                 quality(viewer);
         }
     } else if (message.has_display_request()) {
@@ -650,9 +682,16 @@ void Sessions::action(ConnectionId id, Action action) {
     if (audit && !std::holds_alternative<Approval>(action))
         audit->action(id, action);
     if (auto login = std::get_if<SignedIn>(&action)) {
-        if (!viewers.contains(id))
-            signed_in.push_back(id);
-        viewers[id].hello = std::move(login->client_hello);
+        auto &viewer = viewers[id];
+        viewer.signed_in_at = login->start;
+        viewer.hello = std::move(login->client_hello);
+        // A valid resume carries the original sign-in time. The connection
+        // number is new and does not determine who directs the desktop.
+        std::erase(signed_in, id);
+        auto position = std::ranges::find_if(signed_in, [&](auto other) {
+            return viewers.at(other).signed_in_at > login->start;
+        });
+        signed_in.insert(position, id);
         log::write(log::Level::Info, "client signed in");
     } else if (auto denied = std::get_if<Denied>(&action)) {
         log::write(log::Level::Warning, "sign-in declined " + std::to_string(denied->reason.code));

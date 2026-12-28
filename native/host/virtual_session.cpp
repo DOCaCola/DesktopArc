@@ -134,6 +134,11 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
         viewers.at(id).wanted = request;
         return follow(id, true);
     }
+    const bool returning = streaming && *streaming != id;
+    if (returning && (desktop.busy() || desktop.selection || desktop.waiting || desktop.missing != Time::max())) {
+        viewers.at(id).wanted = request;
+        return {};
+    }
     const bool restoring = desktop.phase == Phase::Restoring || desktop.phase == Phase::Refreshing;
     auto defer = [&] {
         desktop.owner = id;
@@ -151,6 +156,21 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
             return error("A display change is in progress.");
         viewers.at(id).pending_fit.reset();
         if (desktop.phase == Phase::Idle) {
+            if (returning) {
+                auto &lead = viewers.at(*streaming);
+                auto &monitors = inventory.monitors();
+                size_t count = std::max(1, request.host_monitor_indexes_size());
+                bool same = !lead.failed && count == lead.screens.size();
+                for (auto &[slot, screen] : lead.screens) {
+                    auto monitor = std::ranges::find(monitors, screen.device, &pb::HostMonitor::device_name);
+                    if (monitor == monitors.end() || slot >= count ||
+                        (request.host_monitor_indexes_size() ? request.host_monitor_indexes(slot) != monitor->index()
+                                                             : !monitor->primary()))
+                        same = false;
+                }
+                if (same)
+                    return reclaim(id, request);
+            }
             desktop.selection.reset();
             desktop.owner.reset();
             return start(id, request);
@@ -188,6 +208,11 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
         return defer();
     if (desktop.busy())
         return error("A display change is in progress.");
+    if (returning && desktop.phase == Phase::Running && !viewers.at(*streaming).failed &&
+        std::ranges::equal(layout.displays, desktop.layout.displays, [](auto &a, auto &b) {
+            return a.SerializeAsString() == b.SerializeAsString();
+        }))
+        return reclaim(id, request);
     std::error_code ec;
     const bool save_needed = desktop.phase == Phase::Idle && !std::filesystem::exists(desktop.journal, ec);
     if (ec)
