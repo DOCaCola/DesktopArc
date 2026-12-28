@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "session_windows.hpp"
+#include "agent_fixture.hpp"
 #include "user_link.hpp"
 #include "temp.hpp"
 #include <iostream>
 #include <future>
 #include <thread>
+#include <userenv.h>
 
 namespace {
 using namespace arc::user;
@@ -28,7 +30,11 @@ void session() {
     auto cache = temp.root / "clipboard";
     fs::create_directories(cache / "old");
     std::ofstream(cache / "old" / "paste") << "stale";
-    helper = std::async(std::launch::async, [&] { run_session(pid, nonce, downloads, temp.root, cache); });
+    DWORD server_session;
+    check(ProcessIdToSessionId(pid, &server_session), "identify test session");
+    helper = std::async(std::launch::async, [&] {
+        run_session(pid, server_session, nonce, downloads, temp.root, cache);
+    });
     commands.accept(nullptr, pid, until);
     events.accept(nullptr, pid, until);
     auto receive = [&] {
@@ -106,10 +112,73 @@ void session() {
     helper.get();
     require(!fs::exists(temp.root / "Peer (DesktopArc).lnk"), "menu entry leaked");
 }
+
+// The ordinary test runs both ends as the same user. This isolated service
+// fixture runs the helper loop as LocalService, with no interactive desktop,
+// real clipboard subscription, Send To directory or user profile data.
+void service_session() {
+    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+    check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+              L"D:P(A;;GA;;;SY)(A;;GRGW;;;LS)", SDDL_REVISION_1, &security.lpSecurityDescriptor, nullptr),
+          "create test pipe permissions");
+    std::unique_ptr<void, decltype(&LocalFree)> acl(security.lpSecurityDescriptor, LocalFree);
+    std::random_device random;
+    auto nonce = (uint64_t(random()) << 32) | random();
+    Pipe commands(user_pipe(nonce) + L"-commands", true, &security);
+    Pipe events(user_pipe(nonce) + L"-events", false, &security);
+
+    HANDLE raw;
+    check(LogonUserW(L"LocalService", L"NT AUTHORITY", nullptr, LOGON32_LOGON_SERVICE,
+                     LOGON32_PROVIDER_DEFAULT, &raw), "create helper test logon");
+    Handle token(raw);
+    std::wstring path(32768, L'\0');
+    auto length = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+    require(length && length < path.size(), "locate helper test");
+    path.resize(length);
+    std::wstring args = L"\"" + path + L"\" --child " + std::to_wstring(GetCurrentProcessId()) +
+                        L" " + std::to_wstring(nonce);
+    LPVOID block;
+    check(CreateEnvironmentBlock(&block, token.get(), FALSE), "build helper test environment");
+    std::unique_ptr<void, decltype(&DestroyEnvironmentBlock)> environment(block, DestroyEnvironmentBlock);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION child{};
+    check(CreateProcessAsUserW(token.get(), path.c_str(), args.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, block, nullptr, &startup, &child),
+          "start helper test");
+    CloseHandle(child.hThread);
+    Handle process(child.hProcess);
+    auto until = steady_clock::now() + 10s;
+    commands.accept(process.get(), child.dwProcessId, until);
+    events.accept(process.get(), child.dwProcessId, until);
+    auto packet = receive_user(events, nullptr, until);
+    pb::UserEvent hello;
+    require(packet.has_event() && hello.ParseFromString(packet.event()) && hello.has_ready() &&
+                hello.ready().process_id() == child.dwProcessId && hello.ready().session_id() == 0,
+            "wrong cross-account helper greeting");
+    pb::UserCommand stop;
+    stop.set_shutdown(true);
+    Packet request;
+    request.set_command(stop.SerializeAsString());
+    send_user(commands, request, nullptr);
+    DWORD code;
+    require(WaitForSingleObject(process.get(), 5000) == WAIT_OBJECT_0 &&
+                GetExitCodeProcess(process.get(), &code) && !code, "helper did not exit cleanly");
+}
 } // namespace
-int main() {
+int main(int argc, char **argv) {
     try {
-        session();
+        if (argc == 2 && std::string_view(argv[1]) == "--service") {
+            if (!agent_test::system_user())
+                return 77;
+            service_session();
+        } else if (argc == 4 && std::string_view(argv[1]) == "--child") {
+            arc::test::Temp temp;
+            run_session(std::stoul(argv[2]), 0, std::stoull(argv[3]), temp.root, {}, temp.root / "clipboard");
+        } else {
+            require(argc == 1, "unexpected arguments");
+            session();
+        }
     } catch (const std::exception &error) {
         std::cerr << error.what() << std::endl;
         return 1;

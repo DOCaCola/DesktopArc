@@ -335,9 +335,10 @@ class Session {
         return DefWindowProcW(hwnd, id, w, l);
     }
   public:
-    Session(DWORD service, uint64_t nonce, fs::path downloads, fs::path send_to, fs::path clipboard)
-        : input(user_pipe(nonce) + L"-commands", false, service),
-          output(user_pipe(nonce) + L"-events", true, service),
+    Session(DWORD service, DWORD server_session, uint64_t nonce, fs::path downloads, fs::path send_to,
+            fs::path clipboard)
+        : input(user_pipe(nonce) + L"-commands", false, service, server_session),
+          output(user_pipe(nonce) + L"-events", true, service, server_session),
           files(std::move(downloads)), menu(std::move(send_to)), cache(std::move(clipboard)) {}
     ~Session() {
         SetEvent(stopped.get());
@@ -382,9 +383,10 @@ class Session {
 };
 } // namespace
 
-void run_session(DWORD service, uint64_t nonce, fs::path downloads, fs::path send_to, fs::path clipboard) {
+void run_session(DWORD service, DWORD server_session, uint64_t nonce, fs::path downloads, fs::path send_to,
+                 fs::path clipboard) {
     Ole ole;
-    Session(service, nonce, std::move(downloads), std::move(send_to), std::move(clipboard)).run();
+    Session(service, server_session, nonce, std::move(downloads), std::move(send_to), std::move(clipboard)).run();
 }
 
 SendResult send_selection(int argc, wchar_t **argv) {

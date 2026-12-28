@@ -94,6 +94,15 @@ class Pipe {
         if (actual != service_pid)
             fail("wrong IPC pipe server", ERROR_ACCESS_DENIED);
     }
+    Pipe(const std::wstring &name, bool writer, DWORD service_pid, DWORD server_session)
+        : Pipe(name, writer, service_pid) {
+        // A signed-in user cannot necessarily query a LocalSystem process.
+        // Check the session on the same connected endpoint as the server PID.
+        ULONG actual;
+        check(GetNamedPipeServerSessionId(file.get(), &actual), "identify IPC server session");
+        if (actual != server_session)
+            fail("wrong IPC server session", ERROR_ACCESS_DENIED);
+    }
     void accept(HANDLE process, DWORD pid, Deadline deadline) {
         OVERLAPPED operation{};
         operation.hEvent = event.get();

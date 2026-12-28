@@ -478,6 +478,8 @@ if(WIN32)
     target_link_libraries(user-session-test PRIVATE arc-user-shell)
     add_test(NAME user_session COMMAND user-session-test)
     set_tests_properties(user_session PROPERTIES TIMEOUT 20)
+    add_test(NAME user_session_service COMMAND user-session-test --service)
+    set_tests_properties(user_session_service PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
   endif()
 endif()
 
