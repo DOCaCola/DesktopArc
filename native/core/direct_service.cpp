@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "direct_service.hpp"
 #include "tls_context.hpp"
+#include "log.hpp"
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/thread_pool.hpp>
@@ -103,6 +104,15 @@ struct DirectService::State::Client final : DirectEndpoint, std::enable_shared_f
     std::optional<WorkerConnection> connection;
     bool closed = false, pending = true;
     uint64_t reading = 0;
+    Time accepted = Clock::now();
+    std::optional<Time> hello;
+    static void tls_message(int writing, int, int type, const void *data, size_t size, SSL *,
+                            void *context) noexcept {
+        auto &client = *static_cast<Client *>(context);
+        if (!writing && type == SSL3_RT_HANDSHAKE && size && !client.hello &&
+            *static_cast<const unsigned char *>(data) == SSL3_MT_CLIENT_HELLO)
+            client.hello = Clock::now();
+    }
     Client(State &service, Tcp::socket tcp)
         : owner(service), socket(std::move(tcp), service.tls), stage(service.loop),
           write_timer(service.loop) {}
@@ -115,11 +125,23 @@ struct DirectService::State::Client final : DirectEndpoint, std::enable_shared_f
     }
     void start() {
         deadline();
+        SSL_set_msg_callback_arg(socket.native_handle(), this);
+        SSL_set_msg_callback(socket.native_handle(), tls_message);
         socket.async_handshake(asio::ssl::stream_base::server, [self = shared_from_this()](Error error) {
+            SSL_set_msg_callback(self->socket.native_handle(), nullptr);
             if (self->closed)
                 return;
             if (error)
                 return self->cancel();
+            if (self->hello) {
+                using std::chrono::duration_cast;
+                using std::chrono::microseconds;
+                const auto wait = duration_cast<microseconds>(*self->hello - self->accepted);
+                const auto handshake = duration_cast<microseconds>(Clock::now() - *self->hello);
+                log::write(log::Level::Info, "direct TLS completed accept_to_client_hello_us=" +
+                               std::to_string(wait.count()) + " client_hello_to_tls_us=" +
+                               std::to_string(handshake.count()));
+            }
             auto peer = self->socket.next_layer().remote_endpoint(error);
             if (error)
                 return self->cancel();

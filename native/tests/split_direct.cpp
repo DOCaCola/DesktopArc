@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "direct_service.hpp"
+#include "log.hpp"
+#include "temp.hpp"
 #include "direct_transport.hpp"
 #include "socket.hpp"
 #include "signals.hpp"
@@ -358,7 +360,16 @@ int main(int argc, char **argv) try {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     if (argc == 1) {
-        parent_test(argv[0]);
+        arc::test::Temp temp;
+        {
+            arc::log::Writer log(temp.root, "direct");
+            parent_test(argv[0]);
+        }
+        std::string timing;
+        for (auto &file : std::filesystem::directory_iterator(temp.root))
+            timing += arc::test::read(file.path());
+        require(timing.find("accept_to_client_hello_us=") != std::string::npos &&
+                timing.find("client_hello_to_tls_us=") != std::string::npos);
         std::cout << "TLS, worker WebSocket, signing, timeout and concurrent sessions passed\n";
         return 0;
     }
