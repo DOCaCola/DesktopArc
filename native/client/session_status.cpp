@@ -112,13 +112,6 @@ std::optional<std::string> Presence::take(Time now) {
     next = now + 33ms;
     return bytes;
 }
-bool valid_shape(const pb::CursorShape &shape) {
-    auto w = uint64_t(shape.width()), h = uint64_t(shape.height());
-    if (!w || !h || !shape.scale_percent() || w * h > max_channel_message / 4 ||
-        shape.argb().size() != w * h * 4)
-        return false;
-    return shape.inversion_mask().empty() || shape.inversion_mask().size() == ((w + 7) / 8) * h;
-}
 bool LogRequest::accept(const pb::HostLogTail &log) {
     if (!valid_log(log))
         return false;

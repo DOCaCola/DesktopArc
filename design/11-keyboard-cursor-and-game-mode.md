@@ -88,6 +88,7 @@ Windows hosts read shapes from Desktop Duplication, which reports three shape ty
 | Monochrome | A 1-bit AND mask followed by a 1-bit XOR mask | Sent as ARGB plus an inversion mask, with the pixels that have both bits set marked as inverting |
 
 - The agent converts every shape to ARGB with an optional 1-bit inversion mask, keyed by a 64-bit hash over its size, hotspot, pixels, mask, and the scale it was drawn for. The same pixels drawn for displays with different scales are different shapes, since the client shows them at different sizes. The agent passes every shape change to the host. The client keeps the last 64 shapes in the order their pixels arrived, and the host follows that order for each client, so it sends a shape's pixels only the first time on a connection and its hash afterwards. A client that signs in gets the current shape at once, and a reconnect starts with an empty cache. Animated cursors such as the busy cursor arrive as a series of shape changes and cost only their hashes after the first cycle, which spike S4 confirms.
+- A shape has at most 65,536 pixels, for example 256 × 256. The host logs a warning about a larger one and the previous pointer stays. While the network has not confirmed a shape, only the newest of the following ones waits.
 - Each shape carries its hotspot and the scale it was drawn for. Windows renders cursors at the display's scale factor and at the size set in the accessibility settings, so large cursors arrive large.
 - The Windows client rebuilds inverting cursors exactly with `CreateIconIndirect` and a monochrome mask. `NSCursor` takes images only, so the Mac client draws inverting pixels black with a one-pixel white outline, which keeps the I-beam of Windows text fields readable on dark and light backgrounds.
 - Mac hosts read shapes from `NSCursor.currentSystemCursor` and send its highest-resolution image ([08](08-macos-host.md)).
@@ -111,6 +112,7 @@ A client setting shows the cursor at its normal size instead. The client then di
 - The client then moves its own cursor to the reported position, with `CGWarpMouseCursorPosition` on the Mac and `SetCursorPos` on Windows, while the session window has focus and the pointer is inside the video.
 - Clients without input ownership, such as observers, draw the host cursor as an image over the video at the reported position.
 - Position updates carry the display index, so the cursor follows the host across displays.
+- Every signed-in client gets the positions. On a slow or stalled path only the latest one of each display waits.
 
 ## Game mode
 

@@ -218,7 +218,8 @@ class Router {
         }
         if (!h.request() &&
             (reply.has_control() || reply.has_participant_pointer() || reply.has_departure() ||
-             reply.has_media_ready() || reply.has_clipboard() || reply.has_files() || reply.has_reselect())) {
+             reply.has_media_ready() || reply.has_clipboard() || reply.has_files() || reply.has_reselect() ||
+             reply.has_cursor() || reply.has_cursor_position())) {
             auto sink = updates.find(id);
             if (sink == updates.end())
                 return {};
@@ -232,6 +233,14 @@ class Router {
                 desktoparc::v1::DisplayRequest display;
                 check(display.ParseFromString(reply.reselect()));
                 deliver(std::move(display));
+            } else if (reply.has_cursor()) {
+                desktoparc::v1::CursorShape shape;
+                check(shape.ParseFromString(reply.cursor()));
+                deliver(std::move(shape));
+            } else if (reply.has_cursor_position()) {
+                desktoparc::v1::CursorPosition position;
+                check(position.ParseFromString(reply.cursor_position()));
+                deliver(position);
             } else if (reply.has_media_ready()) {
                 deliver(TransportSocket::MediaReady{});
             } else if (reply.has_departure()) {

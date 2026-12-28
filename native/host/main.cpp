@@ -209,7 +209,8 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
             auto event = unframe<pb::AgentEvent>(link.receive(pipes::Deadline::max(), interrupted.get()));
             if (event.has_ready() || event.has_local_input_age_ms() || event.has_client_file_list() || event.has_clipboard() || event.has_stream_started() || event.has_encoder_statistics() ||
                 event.has_topology_saved() || event.has_topology_applied() || event.has_topology_restored() ||
-                event.has_local_restore_requested() || (event.has_error() &&
+                event.has_local_restore_requested() || event.has_cursor() || event.has_cursor_position() ||
+                event.has_capture_hint() || event.has_lock_keys() || (event.has_error() &&
                     (event.error().stream_id() || event.error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE)))
                 service.stream_event(commands, std::move(event));
             else if (!console.dispatch(event) && event.has_error())

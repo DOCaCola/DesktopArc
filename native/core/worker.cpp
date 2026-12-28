@@ -662,6 +662,8 @@ void Worker::stream_event(AgentCommands &source, const pb::AgentEvent &event, Ti
                 recover(id, connection, events.resume(id));
         return;
     }
+    if (publish_pointer(event))
+        return;
     auto route = [&](const auto &sample, auto deliver) {
         if (!sample.stream_id() || sample.display() >= max_displays)
             return;

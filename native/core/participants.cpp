@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "worker.hpp"
+#include "log.hpp"
 #include <limits>
 
 namespace arc::host {
@@ -113,8 +114,13 @@ void Worker::changed(ConnectionId id, Stage before, bool controlled, Actions act
     if (events.audit && controlled != session.controls())
         events.audit->owner(session.controls() ? id : 0);
     refresh_clipboard();
-    if (joined && endpoint_message)
-        response.add_messages(*endpoint_message);
+    if (joined) {
+        for (const auto &message : {endpoint_message, capture_hint, lock_keys})
+            if (message)
+                response.add_messages(*message);
+        if (cursor)
+            notice(id).set_cursor(*cursor);
+    }
     if (removed) {
         retire(id, ipc::ACCESS_REMOVED);
         participants();
@@ -168,6 +174,39 @@ bool Worker::presence(ConnectionId id, const std::string &bytes) {
     for (auto &[other, connection] : connections)
         if (other != id && connection.session.stage() == Stage::Active)
             notice(other).set_participant_pointer(data);
+    return true;
+}
+// The session shares one pointer, and viewers see it as well.
+bool Worker::publish_pointer(const pb::AgentEvent &event) {
+    auto publish = [&](auto set) {
+        for (auto &[id, connection] : connections)
+            if (connection.session.stage() == Stage::Active)
+                set(notice(id));
+    };
+    if (event.has_cursor_position()) {
+        const auto position = event.cursor_position().SerializeAsString();
+        publish([&](ipc::Reply &out) { out.set_cursor_position(position); });
+    } else if (event.has_cursor()) {
+        const auto &shape = event.cursor();
+        if (!valid_shape(shape)) {
+            log::write(log::Level::Warning, "ignored a pointer shape of " + std::to_string(shape.width()) + " x " +
+                                                std::to_string(shape.height()) + " pixels");
+            return true;
+        }
+        cursor = shape.SerializeAsString();
+        publish([&](ipc::Reply &out) { out.set_cursor(*cursor); });
+    } else if (event.has_capture_hint() || event.has_lock_keys()) {
+        pb::ControlMessage message;
+        if (event.has_capture_hint())
+            *message.mutable_capture_hint() = event.capture_hint();
+        else
+            *message.mutable_lock_keys() = event.lock_keys();
+        auto &current = event.has_capture_hint() ? capture_hint : lock_keys;
+        current = message.SerializeAsString();
+        publish([&](ipc::Reply &out) { out.mutable_control()->add_messages(*current); });
+    } else {
+        return false;
+    }
     return true;
 }
 } // namespace arc::host

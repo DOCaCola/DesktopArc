@@ -302,6 +302,9 @@ message Reply {
     BrokerSnapshot broker_snapshot = 40;
     BrokerPresence broker_presence = 41;
     BrokerAccepted broker_accepted = 43;
+    // Unsolicited, to every active session. A CursorShape and a CursorPosition.
+    bytes cursor = 44;
+    bytes cursor_position = 45;
   }
 }
 

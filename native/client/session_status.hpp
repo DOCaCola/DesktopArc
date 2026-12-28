@@ -90,8 +90,6 @@ class Presence {
     std::optional<std::string> take(Time now);
 };
 
-// Validate dimensions before AppKit indexes the shape or inversion mask.
-bool valid_shape(const desktoparc::v1::CursorShape &shape);
 // An owner request permits at most one tail from each host process.
 class LogRequest {
     bool host = false, agent = false;

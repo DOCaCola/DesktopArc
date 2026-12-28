@@ -335,13 +335,14 @@ std::optional<Route> selected_route(rtc::PeerConnection &connection) {
     }
     return route;
 }
-template <class Message, class Handler> bool receive_update(rtc::DataChannel &channel, Handler handler) {
+template <class Message, class Handler> bool receive_update(const Channels &streams, size_t index, Handler handler) {
+    auto &channel = *streams[index];
     auto packet = channel.receive();
     if (!packet)
         return false;
     auto bytes = std::get_if<rtc::binary>(&*packet);
     Message value;
-    if (!bytes || bytes->size() > max_channel_message ||
+    if (!bytes || bytes->size() > channels[index].max_message ||
         !value.ParseFromArray(bytes->data(), static_cast<int>(bytes->size())))
         throw std::runtime_error("invalid host data on " + channel.label());
     handler(std::move(value));
@@ -390,17 +391,17 @@ bool receive_pointers(const Channels &channels, const Participants &participants
     auto valid = [&](auto &point) {
         return layout.local(point) && point.x() <= UINT16_MAX && point.y() <= UINT16_MAX;
     };
-    bool read = receive_update<pb::CursorMessage>(*channels[4], [&](auto message) {
+    bool read = receive_update<pb::CursorMessage>(channels, 4, [&](auto message) {
         if (events && (message.has_shape_hash() || (message.has_shape() && valid_shape(message.shape()))))
             events->host_update(std::move(message));
     });
-    read |= receive_update<pb::CursorPosition>(*channels[5], [&](auto position) {
+    read |= receive_update<pb::CursorPosition>(channels, 5, [&](auto position) {
         if (events && valid(position)) {
             position.set_visible(position.visible() && !position.suppressed());
             events->host_update(std::move(position));
         }
     });
-    read |= receive_update<pb::ParticipantPointer>(*channels[6], [&](auto pointer) {
+    read |= receive_update<pb::ParticipantPointer>(channels, 6, [&](auto pointer) {
         if (events && valid(pointer) && participants.includes(pointer.participant()))
             events->host_update(std::move(pointer));
     });

@@ -65,7 +65,7 @@ class TransportSocket {
     void clipboard_consumed();
     using Update =
         std::variant<desktoparc::v1::ControlMessage, desktoparc::v1::ParticipantPointer, Departure, MediaReady, Clipboard, Files,
-                     desktoparc::v1::DisplayRequest>;
+                     desktoparc::v1::DisplayRequest, desktoparc::v1::CursorShape, desktoparc::v1::CursorPosition>;
     // Register before sign-in. Callbacks run on the pipe reader. Capture
     // shared queue state only and never call back into the socket.
     void on_session_update(std::function<void(Update)> deliver);

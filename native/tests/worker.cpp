@@ -851,6 +851,136 @@ void shared_sound() {
     f.worker.stop();
     check(console->commands.size() == 6 && console->commands.back().stop_audio());
 }
+// The session shares one pointer. Every active client follows it, and a later
+// one starts with the current values.
+void pointer_messages() {
+    Shared f;
+    auto agent = std::make_shared<Console>();
+    f.worker.attach_console(agent);
+    using Notices = std::map<ConnectionId, ipc::Reply>;
+    auto collect = [&] {
+        Notices result;
+        for (auto &notice : f.worker.take_notices()) {
+            check(!notice.header().request() && result.emplace(notice.header().connection(), notice).second);
+        }
+        return result;
+    };
+    auto send = [&](Console &source, const pb::AgentEvent &event) {
+        f.worker.stream_event(source, event, f.service.context.now);
+        return collect();
+    };
+    auto shape = [](uint32_t width, uint32_t height, uint64_t hash) {
+        pb::AgentEvent event;
+        auto &image = *event.mutable_cursor();
+        image.set_hash(hash);
+        image.set_width(width);
+        image.set_height(height);
+        image.set_scale_percent(100);
+        image.set_argb(std::string(size_t(width) * height * 4, char(hash)));
+        image.set_inversion_mask(std::string(size_t(width + 7) / 8 * height, '\1'));
+        return event;
+    };
+    auto parse = [](const std::string &bytes) {
+        pb::ControlMessage message;
+        check(message.ParseFromString(bytes));
+        return message;
+    };
+    auto first = f.connect(f.service.client), second = f.connect(Device::generate());
+    auto waiting = f.connect(Device::generate());
+    f.login(first, "owner");
+    f.login(second, "viewer");
+    f.worker.take_notices();
+    auto both = [&](const Notices &notices) {
+        return notices.size() == 2 && notices.contains(first) && notices.contains(second);
+    };
+
+    const auto arrow = shape(32, 32, 1);
+    auto notices = send(*agent, arrow);
+    check(both(notices));
+    for (auto &[id, notice] : notices)
+        check(notice.cursor() == arrow.cursor().SerializeAsString());
+    pb::AgentEvent moved;
+    moved.mutable_cursor_position()->set_display(1);
+    moved.mutable_cursor_position()->set_x(500);
+    moved.mutable_cursor_position()->set_last_pointer_sequence(9);
+    notices = send(*agent, moved);
+    check(both(notices));
+    for (auto &[id, notice] : notices)
+        check(notice.cursor_position() == moved.cursor_position().SerializeAsString());
+    pb::AgentEvent hint, keys;
+    hint.mutable_capture_hint()->set_cursor_confined(true);
+    keys.mutable_lock_keys()->set_num_lock(true);
+    notices = send(*agent, hint);
+    check(both(notices));
+    for (auto &[id, notice] : notices)
+        check(notice.control().messages_size() == 1 &&
+              parse(notice.control().messages(0)).capture_hint().cursor_confined());
+    notices = send(*agent, keys);
+    check(both(notices));
+    for (auto &[id, notice] : notices)
+        check(notice.control().messages_size() == 1 && parse(notice.control().messages(0)).lock_keys().num_lock());
+
+    // Of the four, only the position waits for the next change.
+    auto joins = [&](ConnectionId id, const pb::AgentEvent &expected, bool confined, bool locked) {
+        unsigned hints = 0, locks = 0, shapes = 0;
+        for (auto &message : f.login(id, "viewer")) {
+            if (message.has_capture_hint()) {
+                ++hints;
+                check(message.capture_hint().cursor_confined() == confined);
+            }
+            if (message.has_lock_keys()) {
+                ++locks;
+                check(message.lock_keys().num_lock() == locked);
+            }
+        }
+        for (auto &notice : f.worker.take_notices()) {
+            check(!notice.has_cursor_position());
+            if (notice.has_cursor()) {
+                ++shapes;
+                check(notice.header().connection() == id &&
+                      notice.cursor() == expected.cursor().SerializeAsString());
+            }
+        }
+        check(hints == 1 && locks == 1 && shapes == 1);
+    };
+    joins(waiting, arrow, true, true);
+
+    // The largest pointer fits. Above it the previous one stays.
+    const auto largest = shape(256, 256, 2), narrow = shape(1, 65536, 3);
+    for (auto &event : {largest, narrow}) {
+        notices = send(*agent, event);
+        check(notices.size() == 3 && notices.at(first).cursor() == event.cursor().SerializeAsString());
+        pb::CursorMessage message;
+        *message.mutable_shape() = event.cursor();
+        check(message.ByteSizeLong() <= arc::max_cursor_message);
+    }
+    check(send(*agent, shape(257, 256, 4)).empty());
+    auto damaged = shape(32, 32, 5);
+    damaged.mutable_cursor()->mutable_argb()->pop_back();
+    check(send(*agent, damaged).empty());
+
+    // The values stay while the agent restarts. Its late events do not count.
+    auto replacement = std::make_shared<Console>();
+    f.worker.audio_endpoints(*agent, std::nullopt);
+    f.worker.attach_console(replacement);
+    f.worker.take_notices();
+    check(send(*agent, arrow).empty() && send(*agent, moved).empty() && send(*agent, hint).empty());
+    joins(f.connect(Device::generate()), narrow, true, true);
+    hint.mutable_capture_hint()->set_cursor_confined(false);
+    keys.mutable_lock_keys()->set_num_lock(false);
+    check(send(*replacement, hint).size() == 4 && send(*replacement, keys).size() == 4 &&
+          send(*replacement, arrow).size() == 4);
+    f.worker.disconnect(waiting, f.service.context.now);
+    f.worker.take_notices();
+    joins(f.connect(Device::generate()), arrow, false, false);
+
+    // The network process cannot send these to the service.
+    ipc::Reply forged;
+    *forged.mutable_header() = f.service.next(first).header();
+    forged.set_cursor(arrow.cursor().SerializeAsString());
+    refused([&] { f.worker.receive(arc::frame(forged), f.service.context); });
+    check(!f.worker.running());
+}
 void microphone_permissions() {
     Shared f;
     auto first = f.connect(f.service.client), second = f.connect(Device::generate());
@@ -1926,6 +2056,7 @@ int main() try {
     helper_session();
     file_outcomes();
     shared_sound();
+    pointer_messages();
     clipboard_owner();
     microphone_permissions();
     gamepad_permissions();

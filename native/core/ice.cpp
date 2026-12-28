@@ -11,7 +11,7 @@ rtc::Configuration Options::configuration() const {
     rtc::Configuration config;
     config.disableAutoNegotiation = true;
     config.forceMediaTransport = true;
-    config.maxMessageSize = max_channel_message;
+    config.maxMessageSize = max_cursor_message;
     config.portRangeBegin = ports.first;
     config.portRangeEnd = ports.last;
     config.bindAddress = bind;

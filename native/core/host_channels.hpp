@@ -2,6 +2,7 @@
 #pragma once
 #include "direct_transport.hpp"
 #include "channels.hpp"
+#include <deque>
 #include <mutex>
 #include "audio_sender.hpp"
 #include "session_wake.hpp"
@@ -44,6 +45,11 @@ class HostChannels {
     };
     std::optional<Sound> sound;
     std::string pending_clipboard, pending_files;
+    // The shapes that this client keeps, in the order their pixels left. It
+    // applies the same rule to the pixels that it receives.
+    static constexpr size_t max_shapes = 64;
+    std::deque<uint64_t> shapes;
+    void send_pointer(Clock::time_point now);
     bool ended = false;
     std::stop_token closing;
     std::stop_callback<std::function<void()>> notify_close;

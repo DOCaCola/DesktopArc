@@ -24,6 +24,13 @@ class ChannelWriter {
     std::function<rtc::SctpProgress()> measure;
     std::array<std::deque<Pending>, channels.size()> pending;
     std::array<uint64_t, channels.size()> counts{};
+    // Pointer messages in SCTP. The end counts all bytes that SCTP accepted
+    // on this connection up to and including the message.
+    struct Unconfirmed {
+        uint64_t end;
+        size_t bytes;
+    };
+    std::array<std::deque<Unconfirmed>, channels.size()> unconfirmed;
     size_t queued = 0, bulk_cursor = 0;
     uint64_t submitted = 0;
     BulkShare share;
@@ -63,6 +70,9 @@ class ChannelWriter {
     void discard_input();
     bool presence_open() const { return streams[index("presence")]->isOpen(); }
     void discard_presence() { discard("presence"); }
+    // True if a pointer message of this size would leave at once. SCTP cannot
+    // replace a message, so the caller keeps the latest one until then.
+    bool ready(std::string_view label, size_t bytes);
     void discard_transfers();
     // Terminal replies survive a change of input owner. Drop only the
     // previous grant's data that has not been handed to SCTP yet.

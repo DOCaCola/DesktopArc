@@ -5,6 +5,9 @@ namespace {
 bool bulk(std::string_view label) {
     return label == "files" || label == "clipboard";
 }
+bool pointer(std::string_view label) {
+    return label == "cursor" || label == "cursor-pos";
+}
 } // namespace
 void configure_sctp() {
     rtc::SctpSettings settings;
@@ -92,7 +95,7 @@ void ChannelWriter::discard_slot(size_t channel, uint32_t slot) {
 Admission ChannelWriter::enqueue(std::string_view label, std::string_view bytes, Clock::time_point now,
                                  bool owned, uint32_t slot) {
     auto i = index(label);
-    if (bytes.size() > streams[i]->maxMessageSize() || bytes.size() > max_channel_message)
+    if (bytes.size() > streams[i]->maxMessageSize() || bytes.size() > channels[i].max_message)
         throw std::length_error("data channel message too large");
     auto &queue = pending[i];
     // Count empty protocol messages against the byte limit too.
@@ -105,6 +108,27 @@ Admission ChannelWriter::enqueue(std::string_view label, std::string_view bytes,
     queue.push_back({rtc::binary(raw.begin(), raw.end()), now, owned, slot, submitted++});
     queued += cost;
     return Admission::Accepted;
+}
+bool ChannelWriter::ready(std::string_view label, size_t bytes) {
+    // One packet. A path that confirms less than this gets no more.
+    constexpr size_t packet = 1200, chunk_header = 20;
+    const auto i = index(label);
+    if (!pending[i].empty() || streams[i]->bufferedAmount() || bytes > streams[i]->maxMessageSize() ||
+        backlog() + bytes > capacity)
+        return false;
+    auto &sent = unconfirmed[i];
+    if (sent.empty())
+        return true;
+    const auto queue = connection.sctpQueue();
+    // A lost position is never confirmed. It leaves this list once SCTP holds
+    // nothing, or once later messages were confirmed.
+    std::erase_if(sent, [&](const auto &message) {
+        return !queue.bytesPending || message.end <= queue.bytesAcknowledged;
+    });
+    size_t waiting = 0;
+    for (const auto &message : sent)
+        waiting += message.bytes + chunk_header;
+    return waiting < packet;
 }
 void ChannelWriter::discard_input() {
     std::erase_if(pending[index("control")], [&](const Pending &record) {
@@ -179,8 +203,13 @@ size_t ChannelWriter::flush(Clock::time_point now) {
             return;
         if (!streams[i]->isOpen())
             throw std::runtime_error("data channel closed");
+        const auto size = message.bytes.size();
         // Even a false result transfers ownership to libdatachannel.
         streams[i]->send(std::move(message.bytes));
+        if (pointer(channels[i].label)) {
+            const auto queue = connection.sctpQueue();
+            unconfirmed[i].push_back({queue.bytesAcknowledged + queue.bytesPending + buffered(), size});
+        }
         ++counts[i];
         ++sent;
     };

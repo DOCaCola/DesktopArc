@@ -69,6 +69,9 @@ struct HostChannels::Inbox {
         std::string bytes;
     };
     std::map<uint32_t, Sample> pointers;
+    std::optional<pb::CursorMessage> shape;
+    // The latest one of each display. The client keeps only the last display.
+    std::deque<pb::CursorPosition> positions;
     std::array<std::optional<Sample>, max_gamepads> motors;
     std::bitset<max_gamepads> reset_motors;
 
@@ -125,6 +128,11 @@ struct HostChannels::Inbox {
             reselect = std::move(*request);
         } else if (std::holds_alternative<TransportSocket::MediaReady>(event)) {
             media_ready = true;
+        } else if (auto image = std::get_if<pb::CursorShape>(&event)) {
+            *shape.emplace().mutable_shape() = std::move(*image);
+        } else if (auto position = std::get_if<pb::CursorPosition>(&event)) {
+            std::erase_if(positions, [&](const auto &old) { return old.display() == position->display(); });
+            positions.push_back(*position);
         } else if (auto end = std::get_if<TransportSocket::Departure>(&event)) {
             departure = std::move(*end);
         } else if (auto message = std::get_if<pb::ControlMessage>(&event)) {
@@ -421,6 +429,29 @@ void HostChannels::reset_transfers() {
         writer->discard_clipboard();
     }
 }
+// Requires the inbox lock.
+void HostChannels::send_pointer(Clock::time_point now) {
+    if (auto &shape = inbox->shape) {
+        if (shape->has_shape() && std::ranges::find(shapes, shape->shape().hash()) != shapes.end())
+            shape->set_shape_hash(shape->shape().hash());
+        if (writer->ready("cursor", shape->ByteSizeLong())) {
+            if (shape->has_shape()) {
+                shapes.push_back(shape->shape().hash());
+                if (shapes.size() > max_shapes)
+                    shapes.pop_front();
+            }
+            writer->submit("cursor", shape->SerializeAsString(), now);
+            shape.reset();
+        }
+    }
+    if (!inbox->positions.empty()) {
+        const auto bytes = inbox->positions.front().SerializeAsString();
+        if (writer->ready("cursor-pos", bytes.size())) {
+            writer->submit("cursor-pos", bytes, now);
+            inbox->positions.pop_front();
+        }
+    }
+}
 bool HostChannels::flush() {
     std::unique_lock lock(inbox->mutex);
     if (inbox->departure) {
@@ -464,6 +495,7 @@ bool HostChannels::flush() {
                 writer->submit_presence(peer, point.bytes, point.at);
         inbox->pointers.clear();
     }
+    send_pointer(now);
     lock.unlock();
     return writer->flush(now) != 0;
 }

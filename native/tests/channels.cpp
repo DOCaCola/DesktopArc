@@ -482,6 +482,24 @@ void run() {
         check(inbox->order == order, "order of interactive messages");
         inbox->data.clear();
         inbox->files_before_control.clear();
+        inbox->order.clear();
+    }
+    {
+        // This peer states a smaller limit than the largest pointer shape.
+        ChannelWriter writer(sender, streams);
+        check(writer.ready("cursor", 256 * 1024) && !writer.ready("cursor", 256 * 1024 + 1),
+              "size that the peer accepts");
+        // The next shape waits until the peer confirms this one.
+        const std::string shape(100000, 's');
+        check(writer.submit("cursor", shape, Clock::now()) == Admission::Accepted &&
+              !writer.ready("cursor", 1), "shape admission");
+        writer.flush(Clock::now());
+        check(!writer.ready("cursor", 1) && writer.ready("cursor-pos", 1), "shape in SCTP");
+        wait([&] { return writer.ready("cursor", 1); });
+        std::lock_guard guard(inbox->mutex);
+        check(inbox->data["cursor"].size() == 1 && inbox->data["cursor"][0] == shape, "confirmed shape");
+        inbox->data.clear();
+        inbox->order.clear();
     }
     {
         // The client opened the channels. Keep a host file ready while a

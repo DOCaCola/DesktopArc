@@ -215,6 +215,9 @@ class Worker {
     void stop_sound() noexcept;
     std::optional<std::string> endpoint_message;
     void publish_audio(AudioReport);
+    // The agent reports only changes. A client that signs in later needs these.
+    std::optional<std::string> cursor, capture_hint, lock_keys;
+    bool publish_pointer(const pb::AgentEvent &);
     std::function<void()> motor_wake;
     std::function<void(ConnectionId, uint64_t)> media_wake;
     GamepadFactory gamepads;

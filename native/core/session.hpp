@@ -14,15 +14,19 @@
 
 namespace arc {
 inline constexpr size_t max_channel_message = 256 * 1024;
+// The largest shape has four bytes and at most one mask byte for each pixel.
+inline constexpr size_t max_cursor_pixels = 256 * 256;
+inline constexpr size_t max_cursor_message = 5 * max_cursor_pixels + 256;
 struct Channel {
     std::string_view label;
     bool unreliable;
+    size_t max_message = max_channel_message;
 };
 inline constexpr std::array<Channel, 10> channels{{{"control", false},
                                                    {"input", false},
                                                    {"pointer", true},
                                                    {"gamepad", true},
-                                                   {"cursor", false},
+                                                   {"cursor", false, max_cursor_message},
                                                    {"cursor-pos", true},
                                                    {"presence", true},
                                                    {"clipboard", false},
@@ -43,6 +47,14 @@ inline std::optional<desktoparc::v1::ErrorReport> check_version(unsigned major, 
 }
 inline std::string refusal(const desktoparc::v1::ErrorReport &report) {
     return report.message() + " (update the " + report.update_side() + ")";
+}
+
+// Both sides apply this, so they count the same shapes.
+inline bool valid_shape(const desktoparc::v1::CursorShape &shape) {
+    const auto w = uint64_t(shape.width()), h = uint64_t(shape.height());
+    if (!w || !h || !shape.scale_percent() || w * h > max_cursor_pixels || shape.argb().size() != w * h * 4)
+        return false;
+    return shape.inversion_mask().empty() || shape.inversion_mask().size() == ((w + 7) / 8) * h;
 }
 
 inline std::string frame(const google::protobuf::MessageLite &message) {
