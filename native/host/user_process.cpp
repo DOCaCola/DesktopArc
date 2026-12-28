@@ -35,6 +35,25 @@ class Sender : public UserCommands {
     size_t bytes = 0;
     Handle stop = own(CreateEventW(nullptr, TRUE, FALSE, nullptr), "helper stop event");
   public:
+    const DWORD session;
+    explicit Sender(DWORD session) : session(session) {}
+    std::optional<std::string> unlocked_user() const override {
+        LPWSTR buffer;
+        DWORD bytes;
+        if (WTSGetActiveConsoleSessionId() != session ||
+            !WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session, WTSSessionInfoEx, &buffer, &bytes))
+            return {};
+        std::unique_ptr<void, decltype(&WTSFreeMemory)> info(buffer, WTSFreeMemory);
+        auto data = reinterpret_cast<WTSINFOEXW *>(buffer);
+        if (bytes < sizeof(WTSINFOEXW) || data->Level != 1)
+            return {};
+        auto &state = data->Data.WTSInfoExLevel1;
+        if (state.SessionId != session || state.SessionFlags != WTS_SESSIONSTATE_UNLOCK || !state.UserName[0])
+            return {};
+        auto length = wcsnlen(state.UserName, std::size(state.UserName));
+        auto user = std::filesystem::path(std::wstring(state.UserName, length)).u8string();
+        return std::string(user.begin(), user.end());
+    }
     HANDLE cancelled() const { return stop.get(); }
     void interrupt() { SetEvent(stop.get()); }
     bool enqueue(Packet packet) override {
@@ -101,7 +120,7 @@ void run(const std::filesystem::path &program, DirectService &service, uint32_t 
     if (BCryptGenRandom(nullptr, PUCHAR(&nonce), sizeof nonce, BCRYPT_USE_SYSTEM_PREFERRED_RNG))
         throw std::runtime_error("create helper pipe name");
     std::optional<Child> child;
-    auto sender = std::make_shared<Sender>();
+    auto sender = std::make_shared<Sender>(session);
     std::stop_callback stop(cancel, [&] { sender->interrupt(); });
     Pipe commands(user_pipe(nonce) + L"-commands", true, &acl.security);
     Pipe events(user_pipe(nonce) + L"-events", false, &acl.security);

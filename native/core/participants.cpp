@@ -57,8 +57,9 @@ void Worker::changed(ConnectionId id, Stage before, bool controlled, Actions act
                 throw std::overflow_error("approval sequence exhausted");
             auto &request = std::get<Approval>(actions.front());
             request.id = {generation, ++last_prompt};
-            if (!events.attended_helper || ask(request, context.now))
-                prompt = Prompt{id, request.id, request.deadline};
+            auto account = helper ? helper->unlocked_user() : std::nullopt;
+            if (!events.attended_helper || (account && ask(request, context.now)))
+                prompt = Prompt{id, request.id, request.deadline, account.value_or("")};
             else
                 actions = session.answer(Deny::Absent, context);
         }

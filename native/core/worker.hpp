@@ -56,6 +56,7 @@ class ConsoleEvents {
 };
 struct UserCommands {
     virtual ~UserCommands() = default;
+    virtual std::optional<std::string> unlocked_user() const = 0;
     virtual bool enqueue(ipc::UserPacket) = 0;
 };
 struct ServiceEvents {
@@ -195,6 +196,7 @@ class Worker {
         ConnectionId connection;
         ApprovalId id;
         Time deadline;
+        std::string account;
     };
     std::optional<Prompt> prompt;
     std::vector<ipc::Reply> notices;

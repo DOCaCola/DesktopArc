@@ -572,6 +572,8 @@ void clipboard_owner() {
     check(!console->commands.back().clipboard_settings().to_client());
 }
 struct Helper : UserCommands {
+    std::optional<std::string> user = "Fixture";
+    std::optional<std::string> unlocked_user() const override { return user; }
     std::vector<ipc::UserPacket> inbox;
     bool full = false;
     bool enqueue(ipc::UserPacket packet) override {
@@ -608,6 +610,10 @@ void helper_session() {
     auto guest = f.connect(Device::generate());
     pb::ControlMessage request;
     request.mutable_sign_in()->mutable_attended()->set_control(true);
+    helper->user.reset();
+    check(f.control(guest, request).at(0).sign_in_result().failure() == pb::SIGN_IN_FAILURE_NO_ONE_PRESENT);
+    check(helper->inbox.empty());
+    helper->user = "Fixture";
     check(f.control(guest, request).empty());
     auto ask = helper->last().ask_approval();
     check(ask.control() && ask.seconds() == 60 && ask.request());
@@ -619,7 +625,10 @@ void helper_session() {
     reply.mutable_approval_reply()->set_request(ask.request());
     event(reply);
     check(helper->last().close_approval() == ask.request() && !f.click(guest));
-    check(f.worker.take_notices().size() == 1);
+    auto answers = f.worker.take_notices();
+    pb::ControlMessage accepted;
+    check(answers.size() == 1 && accepted.ParseFromString(answers[0].control().messages(0)) &&
+          accepted.sign_in_result().account_name() == "Fixture" && accepted.sign_in_result().role() == pb::ROLE_VIEWER);
     f.worker.disconnect(guest, f.service.context.now);
     f.login(first, "owner");
     f.login(other, "owner");

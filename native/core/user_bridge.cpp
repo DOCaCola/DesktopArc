@@ -152,8 +152,10 @@ void Worker::user_event(std::shared_ptr<UserCommands> source, const ipc::UserPac
         auto &result = event.approval_reply();
         if (!events.attended_helper || !prompt || prompt->id.serial != result.request())
             return;
-        if (result.choice() == pb::APPROVAL_CHOICE_ALLOW || result.choice() == pb::APPROVAL_CHOICE_ALLOW_VIEW_ONLY)
-            answer(prompt->id, Allow{"Attended", result.choice() == pb::APPROVAL_CHOICE_ALLOW}, context);
+        if (helper->unlocked_user() != prompt->account)
+            answer(prompt->id, Deny::Absent, context);
+        else if (result.choice() == pb::APPROVAL_CHOICE_ALLOW || result.choice() == pb::APPROVAL_CHOICE_ALLOW_VIEW_ONLY)
+            answer(prompt->id, Allow{prompt->account, result.choice() == pb::APPROVAL_CHOICE_ALLOW}, context);
         else
             answer(prompt->id, Deny::Declined, context);
         return;
