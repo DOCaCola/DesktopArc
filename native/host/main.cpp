@@ -32,14 +32,15 @@ void status(DWORD state, DWORD error = 0) {
     SERVICE_STATUS info{};
     info.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     info.dwCurrentState = state;
-    info.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SESSIONCHANGE : 0;
+    info.dwControlsAccepted = state == SERVICE_RUNNING
+        ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SESSIONCHANGE | SERVICE_ACCEPT_PRESHUTDOWN : 0;
     info.dwWin32ExitCode = error;
     if (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING)
         info.dwWaitHint = 20000;
     SetServiceStatus(registration, &info);
 }
 DWORD WINAPI control(DWORD code, DWORD, void *, void *) {
-    if (code == SERVICE_CONTROL_STOP) {
+    if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_PRESHUTDOWN) {
         status(SERVICE_STOP_PENDING);
         stopping.request_stop();
     } else if (code == SERVICE_CONTROL_SESSIONCHANGE) {
@@ -73,7 +74,7 @@ struct Agent {
     pipes::AgentListener listener;
     const DWORD session;
     Handle process;
-    Agent(const fs::path &path, const fs::path &logs, DWORD active) : session(active) {
+    Agent(const fs::path &path, const fs::path &logs, DWORD active, const std::wstring &adapter) : session(active) {
         HANDLE raw;
         check(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &raw), "open service token");
         Handle current(raw);
@@ -85,7 +86,7 @@ struct Agent {
         args << L'"' << path.native() << L'"' << L' ' << listener.names().suffix << L' '
              << GetCurrentProcessId() << L' ' << L'"' << logs.native() << L'"';
         // OpenH264 path, virtual adapter and microphone endpoint.
-        args << LR"( "" "" "")";
+        args << LR"( "" ")" << adapter << LR"(" "")";
         auto line = args.str();
         STARTUPINFOW startup{};
         startup.cb = sizeof startup;
@@ -135,7 +136,7 @@ void log_exit(const char *process, HANDLE handle) {
 
 void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, DirectService &service,
                DWORD session, std::stop_token cancel) {
-    Agent agent(root / "arc-agent.exe", logs, session);
+    Agent agent(root / "arc-agent.exe", logs, session, sessions.adapter());
     auto link = std::move(agent.listener).accept(agent.process.get(), Clock::now() + 10s);
     auto interrupted = own(CreateEventW(nullptr, TRUE, FALSE, nullptr), "agent reader shutdown");
     std::stop_callback interrupt(cancel, [&] { SetEvent(interrupted.get()); });
@@ -169,7 +170,9 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
         while (!cancel.stop_requested()) {
             auto event = unframe<pb::AgentEvent>(link.receive(pipes::Deadline::max(), interrupted.get()));
             if (event.has_ready() || event.has_stream_started() || event.has_encoder_statistics() ||
-                (event.has_error() && event.error().stream_id()))
+                event.has_topology_saved() || event.has_topology_applied() || event.has_topology_restored() ||
+                event.has_local_restore_requested() || (event.has_error() &&
+                    (event.error().stream_id() || event.error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE)))
                 service.stream_event(commands, std::move(event));
             else if (!console.dispatch(event) && event.has_error())
                 log::write(log::Level::Error, event.error().message());
@@ -188,8 +191,11 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
 
 void run_transport(const fs::path &root, const fs::path &logs, const identity::Device &device,
                    Access &store, DirectService::Endpoint endpoint, const pb::Hello &hello,
-                   WorkerSettings settings) {
-    Sessions sessions;
+                   WorkerSettings settings, const HostConfig &config) {
+    // A side-by-side preview must never claim the installed host's driver,
+    // including the orphan recovery path.
+    Sessions sessions = config.virtual_displays ? Sessions(config, logs.parent_path(), VirtualDriver::find())
+                                               : Sessions{};
     sessions.log_directory = logs;
     WorkerBridge bridge(device, store, sessions);
     DirectService service(bridge, device, "desktoparc-preview", endpoint, hello, [] {
@@ -230,6 +236,7 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
     preview.ice_port_first = 41401;
     preview.ice_port_last = 41499;
     preview.advertise = false;
+    preview.virtual_displays = false;
     preview.port_mapping = false;
     const DirectService::Endpoint endpoint{bind, preview.signaling_port};
     const WorkerSettings settings{preview.ice_port_first, preview.ice_port_last};
@@ -247,7 +254,7 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
     while (!stopping.stop_requested()) {
         auto started = Clock::now();
         try {
-            run_transport(root, logs, device, store, endpoint, hello, settings);
+            run_transport(root, logs, device, store, endpoint, hello, settings, preview);
         } catch (const std::exception &error) {
             if (!stopping.stop_requested())
                 log::write(log::Level::Error, "restarting network worker after " + arc::diagnostic(error));

@@ -30,8 +30,11 @@ void Sessions::release_held() {
 void Sessions::console_changed(std::shared_ptr<AgentCommands> next, const pb::AgentReady &ready) {
     if (next && commands == next) {
         inventory = ready;
+        topology_updated();
         return;
     }
+    if (commands)
+        topology_lost();
     commands = std::move(next);
     if (!commands) {
         previous_session = inventory.session_id();
@@ -46,6 +49,7 @@ void Sessions::console_changed(std::shared_ptr<AgentCommands> next, const pb::Ag
         return;
     }
     inventory = ready;
+    topology_attached();
     // The old process might have died between down and up. Only release
     // controls on the same desktop, never inject them into another session.
     if (previous_session == ready.session_id() && (!held_keys.empty() || !held_buttons.empty())) {
@@ -66,14 +70,25 @@ void Sessions::console_changed(std::shared_ptr<AgentCommands> next, const pb::Ag
 ServiceResponse Sessions::offer() {
     if (!commands)
         return offline();
-    if (inventory.monitors().empty())
+    if (!desktop.device && inventory.monitors().empty())
         return unavailable("No monitors are active on the Windows desktop.");
-    if (inventory.encoders().empty())
+    if (!desktop.device && inventory.encoders().empty())
         return unavailable("No video encoder is available on the Windows desktop.", pb::ERROR_CODE_ENCODER_FAILED);
     pb::ControlMessage reply;
     auto offer = reply.mutable_display_offer();
-    offer->add_modes(pb::DISPLAY_MODE_HOST_DISPLAYS);
-    offer->set_virtual_display_absence(pb::VIRTUAL_DISPLAY_ABSENCE_TURNED_OFF);
+    if (!inventory.monitors().empty() && !inventory.encoders().empty())
+        offer->add_modes(pb::DISPLAY_MODE_HOST_DISPLAYS);
+    if (desktop.device) {
+        offer->add_modes(pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY);
+        offer->set_keeps_virtual_displays(desktop.keep_allowed);
+        offer->set_max_virtual_displays(max_displays);
+        offer->set_max_virtual_width(display::max_virtual_width);
+        offer->set_max_virtual_height(display::max_virtual_height);
+        offer->set_default_scale_percent(100);
+    } else {
+        offer->set_virtual_display_absence(desktop.journal.empty() ? pb::VIRTUAL_DISPLAY_ABSENCE_TURNED_OFF
+                                                                  : pb::VIRTUAL_DISPLAY_ABSENCE_NOT_INSTALLED);
+    }
     *offer->mutable_monitors() = inventory.monitors();
     return {{std::move(reply)}, {}};
 }
@@ -81,9 +96,28 @@ ServiceResponse Sessions::resume(ConnectionId id) {
     if (!commands)
         return offline();
     auto &viewer = viewers.at(id);
+    if (desktop.owner == id && !desktop.error.empty()) {
+        auto response = unavailable(std::exchange(desktop.error, {}));
+        if (!desktop.busy() && desktop.selection)
+            response.reselect = desktop.selection;
+        if (desktop.phase == Phase::Idle && !desktop.selection && !desktop.waiting)
+            desktop.owner.reset();
+        return response;
+    }
+    if (desktop.busy() || desktop.stopping)
+        return {};
+    if (desktop.owner == id && (desktop.selection || desktop.waiting)) {
+        ServiceResponse response;
+        response.reselect = desktop.waiting ? desktop.waiting : desktop.selection;
+        return response;
+    }
     if (streaming == id) {
-        if (viewer.interrupted)
-            return start(id, viewer.request, SelectionOrigin::Recovery);
+        if (viewer.interrupted) {
+            auto result = start(id, viewer.request, SelectionOrigin::Recovery);
+            if (desktop.owner == id && desktop.phase == Phase::Running && !result.stream_id && !result.reselect)
+                restore_layout("The virtual displays could not be resumed.");
+            return result;
+        }
         if (!viewer.failed) {
             pb::ControlMessage update;
             auto layout = status(viewer);
@@ -100,6 +134,27 @@ ServiceResponse Sessions::resume(ConnectionId id) {
 
 ServiceResponse Sessions::reselect(ConnectionId id) {
     auto &viewer = viewers.at(id);
+    if (desktop.busy() || desktop.stopping)
+        return {};
+    if (desktop.owner == id && desktop.waiting) {
+        pb::ControlMessage message;
+        *message.mutable_display_request() = std::move(*desktop.waiting);
+        desktop.waiting.reset();
+        return dispatch(id, std::move(message));
+    }
+    if (desktop.owner == id && desktop.selection) {
+        auto request = std::move(*desktop.selection);
+        desktop.selection.reset();
+        viewer.notice = std::exchange(desktop.notice, {});
+        auto response = start(id, std::move(request), SelectionOrigin::Layout);
+        if (desktop.phase == Phase::Idle)
+            desktop.owner.reset();
+        else if (!response.stream_id)
+            restore_layout("The virtual display could not be streamed.");
+        else if (desktop.queued)
+            fit(std::move(*std::exchange(desktop.queued, {})));
+        return response;
+    }
     if (streaming != id || !viewer.interrupted)
         return {};
     return start(id, viewer.request, SelectionOrigin::Reselect);
@@ -174,7 +229,7 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
     if (!commands)
         return offline();
     const bool existing = streaming == id;
-    const bool resume = origin != SelectionOrigin::Client;
+    const bool resume = origin == SelectionOrigin::Recovery || origin == SelectionOrigin::Reselect;
     auto unchanged = [&](ServiceResponse result) {
         if (existing && !viewer.failed) {
             auto layout = status(viewer);
@@ -198,7 +253,9 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
     };
     if (streaming && !existing)
         return refused("a display stream is already running");
-    if (request.mode() != pb::DISPLAY_MODE_HOST_DISPLAYS || request.virtual_displays_size())
+    const bool managed = request.mode() == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY &&
+                         desktop.phase == Phase::Running && desktop.owner == id;
+    if (!managed && (request.mode() != pb::DISPLAY_MODE_HOST_DISPLAYS || request.virtual_displays_size()))
         return refused("choose host monitors");
     if (count > max_displays)
         return refused("too many displays requested", pb::ERROR_CODE_INVALID_MESSAGE);
@@ -326,7 +383,7 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
     if (!send(std::move(command)))
         return offline();
     streaming = id;
-    if (!resume)
+    if (origin == SelectionOrigin::Client)
         viewer.notice.clear();
     viewer.request = std::move(request);
     viewer.screens = std::move(screens);
@@ -340,6 +397,8 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
     if (existing)
         for (auto &[number, screen] : viewer.screens)
             pause(screen);
+    if (managed)
+        update_modes();
     response.input_displays = active;
     response.stream_id = stream_id;
     *response.messages.emplace_back().mutable_display_status() = status(viewer);
@@ -416,7 +475,24 @@ ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) 
             send(std::move(limit));
         }
     } else if (message.has_display_request()) {
-        return start(id, message.display_request());
+        auto &request = message.display_request();
+        auto response = select(id, request);
+        // Preflight can fail before start() chooses any monitors. Scope
+        // these refusals to the requested slots just like encoder failures.
+        if (response.messages.size() == 1 && response.messages.front().has_error()) {
+            auto reason = response.messages.front().mutable_error();
+            if (reason->code() != pb::ERROR_CODE_AGENT_UNAVAILABLE && reason->displays().empty()) {
+                const int count = std::max({1, request.host_monitor_indexes_size(), request.virtual_displays_size()});
+                for (int i = 0; i < count; ++i)
+                    reason->add_displays(i);
+                if (streaming == id && !viewer.failed) {
+                    auto current = status(viewer);
+                    if (!current.displays().empty())
+                        *response.messages.emplace_back().mutable_display_status() = std::move(current);
+                }
+            }
+        }
+        return response;
     } else if (message.has_video_pause() && streaming == id) {
         if (auto it = viewer.screens.find(message.video_pause().display()); it != viewer.screens.end()) {
             it->second.paused = message.video_pause().paused();
@@ -469,14 +545,24 @@ std::optional<pb::DisplayStatus> Sessions::stream_started(ConnectionId id, const
     track.set_refresh_mhz(started.refresh_mhz());
     track.set_encoder_name(started.encoder_name());
     track.set_hdr(started.hdr());
+    if (desktop.phase == Phase::Running && desktop.owner == id) {
+        const auto &expected = desktop.layout.displays.at(started.display());
+        track.set_resolution_set_by_app(track.width_px() != expected.width_px() ||
+                                        track.height_px() != expected.height_px() ||
+                                        display::hz(track.refresh_mhz()) != display::hz(expected.refresh_mhz()));
+    }
     auto layout = status(viewer);
     if (layout.displays().empty())
         return {};
     return layout;
 }
 ServiceResponse Sessions::stream_failed(ConnectionId id, const pb::AgentError &error) {
-    if (streaming != id)
+    if (streaming != id || desktop.busy())
         return {};
+    if (desktop.phase == Phase::Running && desktop.owner == id) {
+        restore_layout("The virtual display is no longer available.");
+        return {};
+    }
     auto &viewer = viewers.at(id);
     auto screen = viewer.screens.find(error.display());
     if (screen == viewer.screens.end() || viewer.failed)
@@ -537,7 +623,17 @@ std::optional<pb::HostStatistics> Sessions::statistics(ConnectionId id, const pb
     return report;
 }
 void Sessions::release(ConnectionId id) noexcept {
-    viewers.erase(id);
+    log::attempt([&] { ending(id, false, Clock::now()); });
+}
+void Sessions::ending(ConnectionId id, bool lost, Time now) {
+    if (desktop.owner == id) {
+        desktop.owner.reset();
+        desktop.selection.reset();
+        desktop.waiting.reset();
+        desktop.queued.reset();
+        desktop.error.clear();
+        desktop.notice.clear();
+    }
     if (streaming == id) {
         streaming.reset();
         pb::AgentCommand stop, reset;
@@ -547,6 +643,14 @@ void Sessions::release(ConnectionId id) noexcept {
         if (send(std::move(reset)))
             release_held();
         log::write(log::Level::Info, "screen session ended");
+    }
+    viewers.erase(id);
+    if (viewers.empty() && !desktop.owner && desktop.phase != Phase::Idle &&
+        !desktop.keep && desktop.expires == Time::max()) {
+        if (lost)
+            desktop.expires = now + resume_window;
+        else
+            restore_layout();
     }
 }
 } // namespace arc::host

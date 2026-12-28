@@ -6,19 +6,26 @@
 
 namespace arc::host {
 // The owner thread holds one device instance throughout a topology change.
-class VirtualDriver {
+struct VirtualDevice {
+    virtual ~VirtualDevice() = default;
+    virtual const std::wstring &instance_id() const = 0;
+    virtual bool disabled() const = 0;
+    virtual void start(const display::VirtualCatalog &) = 0;
+    virtual void stop() = 0;
+};
+class VirtualDriver final : public VirtualDevice {
     struct Device;
     std::unique_ptr<Device> device;
     explicit VirtualDriver(std::unique_ptr<Device>);
 
   public:
-    ~VirtualDriver();
+    ~VirtualDriver() override;
     static std::unique_ptr<VirtualDriver> find();
-    const std::wstring &instance_id() const;
-    bool disabled() const;
+    const std::wstring &instance_id() const override;
+    bool disabled() const override;
     static void write_settings(const std::filesystem::path &directory, const display::VirtualCatalog &);
     // Only after the console has saved its physical topology.
-    void start(const display::VirtualCatalog &);
-    void stop();
+    void start(const display::VirtualCatalog &) override;
+    void stop() override;
 };
 } // namespace arc::host

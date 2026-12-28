@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-#include "topology.hpp"
+#include "configuration.hpp"
 #include <algorithm>
 #include <cwctype>
 #include <set>
@@ -14,16 +14,14 @@ void check(LONG status, const char *operation) {
         throw std::system_error(status, std::system_category(), operation);
 }
 
-struct Configuration {
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
-};
-
 Configuration query(UINT32 flags) {
     Configuration config;
     for (;;) {
         UINT32 paths, modes;
         check(GetDisplayConfigBufferSizes(flags, &paths, &modes), "GetDisplayConfigBufferSizes");
+        // QueryDisplayConfig requires both pointers even for a headless desktop.
+        paths = std::max(paths, 1u);
+        modes = std::max(modes, 1u);
         config.paths.resize(paths);
         config.modes.resize(modes);
         DISPLAYCONFIG_TOPOLOGY_ID topology;
@@ -64,8 +62,8 @@ bool virtual_adapter(LUID adapter, const std::wstring &fragment) {
 
 // DisplayConfig reports offsets from the recommended DPI step. The query
 // is undocumented and some drivers do not expose it.
+constexpr uint32_t steps[] = {100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500};
 uint32_t scale(const DISPLAYCONFIG_PATH_SOURCE_INFO &source) {
-    constexpr uint32_t steps[] = {100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500};
     struct {
         DISPLAYCONFIG_DEVICE_INFO_HEADER header;
         int32_t minimum, current, maximum;
@@ -78,9 +76,43 @@ uint32_t scale(const DISPLAYCONFIG_PATH_SOURCE_INFO &source) {
 }
 } // namespace
 
-std::vector<desktoparc::v1::HostMonitor> monitors(std::wstring_view instance_id) {
-    std::wstring fragment(instance_id);
+WindowsDisplays::WindowsDisplays(std::wstring_view instance) : fragment(instance) {
     std::replace(fragment.begin(), fragment.end(), L'\\', L'#');
+}
+Configuration WindowsDisplays::read(UINT32 flags) { return query(flags); }
+bool WindowsDisplays::managed(LUID adapter) { return virtual_adapter(adapter, fragment); }
+DWORD WindowsDisplays::boot() {
+    DWORD id, size = sizeof id;
+    check(RegGetValueW(HKEY_LOCAL_MACHINE,
+                       LR"(SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters)",
+                       L"BootId", RRF_RT_REG_DWORD, nullptr, &id, &size), "read Windows boot ID");
+    return id;
+}
+void WindowsDisplays::apply(Configuration config, UINT32 flags) {
+    check(SetDisplayConfig(UINT32(config.paths.size()), config.paths.empty() ? nullptr : config.paths.data(),
+                           UINT32(config.modes.size()), config.modes.empty() ? nullptr : config.modes.data(), flags),
+          "apply display configuration");
+}
+bool WindowsDisplays::scale(const DISPLAYCONFIG_PATH_SOURCE_INFO &source, uint32_t percent) {
+    struct {
+        DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        int32_t minimum, current, maximum;
+    } dpi{};
+    dpi.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3), sizeof dpi, source.adapterId, source.id};
+    if (DisplayConfigGetDeviceInfo(&dpi.header) != ERROR_SUCCESS || dpi.minimum > dpi.maximum)
+        return false;
+    auto step = std::ranges::min_element(steps, {}, [=](auto value) { return std::abs(int(value) - int(percent)); });
+    struct {
+        DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        int32_t offset;
+    } set{};
+    set.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4), sizeof set, source.adapterId, source.id};
+    set.offset = std::clamp(dpi.minimum + int(step - steps), dpi.minimum, dpi.maximum);
+    return set.offset == dpi.current || DisplayConfigSetDeviceInfo(&set.header) == ERROR_SUCCESS;
+}
+
+std::vector<desktoparc::v1::HostMonitor> monitors(std::wstring_view instance_id) {
+    WindowsDisplays displays(instance_id);
     const auto config = query(QDC_ONLY_ACTIVE_PATHS);
     std::vector<desktoparc::v1::HostMonitor> result;
     std::set<std::tuple<LONG, DWORD, UINT32>> seen;
@@ -114,7 +146,7 @@ std::vector<desktoparc::v1::HostMonitor> monitors(std::wstring_view instance_id)
         const auto rate = target.refreshRate;
         if (rate.Denominator)
             monitor.set_refresh_mhz(uint32_t(uint64_t(rate.Numerator) * 1000 / rate.Denominator));
-        monitor.set_is_virtual(virtual_adapter(target.adapterId, fragment));
+        monitor.set_is_virtual(displays.managed(target.adapterId));
     }
     return result;
 }

@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "sessions.hpp"
+#include "temp.hpp"
+#include <fstream>
+#include <iostream>
+
+using namespace arc::host;
+using namespace std::chrono_literals;
+void check(bool ok, const char *why) {
+    if (!ok)
+        throw std::runtime_error(why);
+}
+struct Commands final : AgentCommands {
+    std::vector<pb::AgentCommand> sent;
+    bool enqueue(pb::AgentCommand command) noexcept override {
+        sent.push_back(std::move(command));
+        return true;
+    }
+    const auto &last() const { return sent.at(sent.size() - 1); }
+    int starts() const { return int(std::ranges::count_if(sent, &pb::AgentCommand::has_start_stream)); }
+};
+struct Device final : VirtualDevice {
+    std::filesystem::path journal;
+    std::wstring name = L"test";
+    int starts = 0, stops = 0;
+    bool fail = false, enabled = false;
+    bool disabled() const override { return !enabled; }
+    explicit Device(std::filesystem::path file) : journal(std::move(file)) {}
+    const std::wstring &instance_id() const override { return name; }
+    void start(const arc::display::VirtualCatalog &) override {
+        check(exists(journal), "driver before save");
+        ++starts;
+        enabled = true;
+        if (fail)
+            throw std::runtime_error("driver failure");
+    }
+    void stop() override { ++stops; enabled = false; }
+};
+pb::ControlMessage request(unsigned width = 1920, bool fit = false) {
+    pb::ControlMessage message;
+    auto change = message.mutable_display_request();
+    change->set_mode(pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY);
+    change->set_sizing(pb::VIRTUAL_DISPLAY_SIZING_FIXED);
+    change->set_fit_running_modes(fit);
+    auto screen = change->add_virtual_displays();
+    screen->set_width_px(width);
+    screen->set_height_px(width * 9 / 16);
+    screen->set_refresh_mhz(60000);
+    for (auto size : {1280u, 1600u}) {
+        auto anticipated = change->add_anticipated_sizes();
+        *anticipated = *screen;
+        anticipated->set_width_px(size);
+        anticipated->set_height_px(size * 9 / 16);
+    }
+    return message;
+}
+struct Fixture {
+    arc::test::Temp temp;
+    std::filesystem::path journal = temp.root / "display-restore.json";
+    Device *device = new Device(journal);
+    Sessions sessions;
+    std::shared_ptr<Commands> agent = std::make_shared<Commands>();
+    pb::AgentReady ready;
+    SignedIn viewer{};
+    explicit Fixture(bool allow = true, bool leftover = false, bool orphan = false)
+        : sessions([&] { HostConfig config; config.keep_virtual_displays = allow; return config; }(),
+                   temp.root, std::unique_ptr<Device>(device)) {
+        auto codec = viewer.client_hello.add_codecs();
+        codec->set_codec(pb::CODEC_H264);
+        codec->set_chroma(pb::CHROMA_FORMAT_420);
+        codec->set_bit_depth(8);
+        device->enabled = orphan;
+        if (leftover)
+            std::ofstream(journal) << "original";
+        sessions.console_changed(agent, ready);
+        sessions.action(1, viewer);
+    }
+    void monitor(unsigned width, bool virt) {
+        ready.Clear();
+        *ready.add_encoders() = viewer.client_hello.codecs(0);
+        auto display = ready.add_monitors();
+        display->set_device_name(virt ? "virtual" : "physical");
+        display->set_is_virtual(virt);
+        display->set_primary(true);
+        display->set_width_px(width);
+        display->set_height_px(width * 9 / 16);
+        display->set_refresh_mhz(60000);
+        sessions.console_changed(agent, ready);
+    }
+    void begin(bool keep = false) {
+        pb::ControlMessage settings;
+        settings.mutable_stream_settings();
+        auto reply = sessions.dispatch(1, settings);
+        auto &offer = reply.messages.at(0).display_offer();
+        check(offer.modes_size() == 1 && offer.modes(0) == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY, "headless offer");
+        auto message = request();
+        message.mutable_display_request()->set_keep_after_disconnect(keep);
+        check(sessions.dispatch(1, message).messages.empty(), "save requested");
+        check(agent->last().has_save_topology() && device->starts == 0, "save comes first");
+    }
+    void saved() {
+        std::ofstream(journal) << "original";
+        pb::AgentEvent done;
+        done.set_topology_saved(true);
+        sessions.topology_event(done);
+    }
+    void applied(unsigned width) {
+        monitor(width, true);
+        pb::AgentEvent result;
+        auto applied = result.mutable_topology_applied();
+        *applied->mutable_monitors() = ready.monitors();
+        auto target = applied->add_targets();
+        target->set_device_name("virtual");
+        target->set_width_px(width);
+        target->set_height_px(width * 9 / 16);
+        sessions.topology_event(result);
+    }
+    void running(bool keep = false) {
+        begin(keep);
+        saved();
+        check(agent->last().has_apply_topology() && device->starts == 1, "apply after driver");
+        applied(1920);
+        check(sessions.resume(1).reselect.has_value(), "schedule first offer");
+        auto start = sessions.reselect(1);
+        check(start.media && start.stream_id && agent->starts() == 1, "start virtual stream");
+    }
+    void restored(bool ok = true) {
+        pb::AgentEvent event;
+        event.set_topology_restored(ok);
+        sessions.topology_event(event);
+        check(exists(journal) != ok && device->stops, "restore journal lifetime");
+    }
+};
+
+void ownership() {
+    for (bool allowed : {false, true}) {
+        Fixture f(allowed);
+        f.running(true);
+        f.sessions.ending(1, false, {});
+        check(std::ranges::any_of(f.agent->sent, &pb::AgentCommand::has_restore_topology) != allowed,
+              "keep policy");
+        if (allowed)
+            check(!f.sessions.shutdown_displays() && f.agent->last().has_restore_topology(), "shutdown restore");
+        f.restored();
+        check(f.sessions.shutdown_displays(), "shutdown completion");
+    }
+    Fixture lost;
+    lost.running();
+    lost.sessions.ending(1, true, {});
+    check(lost.sessions.display_deadline() == Time{} + 60s, "resume window");
+    lost.sessions.expire_displays(Time{} + 59s);
+    check(!lost.agent->last().has_restore_topology(), "premature restore");
+    lost.sessions.expire_displays(Time{} + 60s);
+    check(lost.agent->last().has_restore_topology(), "resume timeout");
+    lost.restored(false);
+    Fixture recovered(true, true);
+    check(recovered.agent->last().has_restore_topology() && recovered.device->starts == 0, "startup restore");
+    recovered.restored();
+    Fixture replacement;
+    replacement.running();
+    replacement.sessions.ending(1, true, {});
+    replacement.sessions.action(2, replacement.viewer);
+    replacement.sessions.dispatch(2, request());
+    check(replacement.device->starts == 1 && replacement.sessions.display_deadline() == Time::max() &&
+          replacement.agent->last().has_apply_topology(), "reuse after replacement");
+}
+
+void fallback(bool shortcut) {
+    Fixture f;
+    f.running();
+    if (shortcut) {
+        pb::AgentEvent event;
+        event.set_local_restore_requested(true);
+        f.sessions.topology_event(event);
+    } else {
+        f.monitor(1600, false);
+    }
+    check(f.agent->last().has_restore_topology(), "physical fallback");
+    f.restored();
+    f.monitor(1600, false);
+    check(f.sessions.resume(1).reselect.has_value(), "select primary after restore");
+    auto reply = f.sessions.reselect(1);
+    auto &layout = reply.messages.at(0).display_status();
+    check(!reply.media && reply.stream_id && !layout.notice().empty() &&
+          layout.mode() == pb::DISPLAY_MODE_HOST_DISPLAYS && !layout.displays(0).is_virtual(), "primary notice");
+}
+
+void changes() {
+    Fixture f;
+    f.running();
+    auto before = f.agent->sent.size();
+    auto matched = request();
+    matched.mutable_display_request()->set_sizing(pb::VIRTUAL_DISPLAY_SIZING_MATCHED);
+    auto excessive = request();
+    for (int i = 0; i < arc::max_displays; ++i)
+        excessive.mutable_display_request()->add_virtual_displays();
+    for (auto bad : {matched, excessive, request(0)}) {
+        auto refused = f.sessions.dispatch(1, bad);
+        check(refused.messages.at(0).error().displays_size() == bad.display_request().virtual_displays_size() &&
+              refused.messages.at(1).display_status().displays(0).width_px() == 1920 &&
+              !refused.media && !refused.stream_id && f.agent->sent.size() == before,
+              "invalid request changed layout or lost display numbers");
+    }
+    f.sessions.dispatch(1, request(1280, true));
+    check(f.agent->last().has_resize_virtual_displays(), "live resize");
+    f.sessions.dispatch(1, request(1600, true));
+    check(f.agent->sent.size() == before + 1, "overlapping resize");
+    f.applied(1280);
+    check(f.agent->last().resize_virtual_displays().virtual_displays(0).width_px() == 1600, "queued resize");
+    f.applied(1600);
+    auto report = f.sessions.resume(1);
+    check(!report.media && !report.reselect && !report.stream_id && f.agent->starts() == 1 &&
+          report.messages.at(0).display_status().displays(0).width_px() == 1600, "replace only the mode");
+    auto unchanged = f.sessions.dispatch(1, request(1600, true));
+    check(unchanged.messages.at(0).display_status().displays(0).width_px() == 1600,
+          "no-op fit must still return status");
+    f.sessions.dispatch(1, request(1280, true));
+    f.applied(1600);
+    check(!f.sessions.resume(1).messages.at(0).display_status().displays(0).resolution_set_by_app(),
+          "refused resize keeps the applied mode");
+    f.monitor(1024, true);
+    before = f.agent->sent.size();
+    auto ignored = f.sessions.dispatch(1, request(1280, true));
+    check(ignored.messages.at(0).display_status().displays(0).resolution_set_by_app() &&
+          f.agent->sent.size() == before, "respect app resolution");
+    f.monitor(1600, true);
+    f.sessions.dispatch(1, request(1280, true));
+    check(f.agent->sent.size() == before + 1, "resume sizing after app exits");
+}
+
+void interruptions() {
+    for (bool applying : {false, true}) {
+        Fixture f;
+        f.begin();
+        if (applying)
+            f.saved();
+        f.sessions.console_changed({}, {});
+        check(f.sessions.resume(1).messages.at(0).has_error(), "agent loss");
+        f.agent = std::make_shared<Commands>();
+        f.sessions.console_changed(f.agent, {});
+        auto error = f.sessions.resume(1);
+        check(error.messages.at(0).has_error(), "interrupted transaction must report an error");
+        if (applying) {
+            check(f.agent->last().has_restore_topology(), "new agent must restore");
+            f.sessions.console_changed({}, {});
+            f.agent = std::make_shared<Commands>();
+            f.sessions.console_changed(f.agent, {});
+            check(f.agent->last().has_restore_topology(), "restore must be reissued");
+            f.restored();
+        }
+        f.monitor(1920, false);
+        check(f.sessions.resume(1).reselect.has_value() && f.sessions.reselect(1).stream_id, "restart on primary");
+        check(f.device->starts == int(applying), "no replay across launches");
+    }
+    for (bool present : {true, false}) {
+        for (bool resizing : {true, false}) {
+            Fixture f;
+            f.running();
+            if (resizing)
+                f.sessions.dispatch(1, request(1280, true));
+            f.sessions.console_changed({}, {});
+            check(!f.device->stops && exists(f.journal), "driver belongs to service");
+            f.agent = std::make_shared<Commands>();
+            f.monitor(1600, present);
+            check(f.agent->sent.front().has_local_restore_shortcut(), "shortcut on every launch");
+            if (present) {
+                auto reply = f.sessions.resume(1);
+                check(reply.stream_id && !reply.media && f.agent->starts() == 1 && f.device->starts == 1 &&
+                      reply.messages.at(0).display_status().displays(0).width_px() == 1600,
+                      "reuse active virtual outputs");
+            } else {
+                check(f.agent->last().has_restore_topology(), "lost outputs must restore");
+                f.restored();
+                f.monitor(1600, false);
+                auto reply = f.sessions.reselect(1);
+                check(reply.stream_id && !reply.messages.at(0).display_status().notice().empty(),
+                      "lost outputs resume primary");
+            }
+        }
+    }
+    Fixture missing;
+    missing.running();
+    missing.sessions.console_changed({}, {});
+    check(missing.sessions.shutdown_displays() && missing.device->stops && exists(missing.journal),
+          "shutdown after console loss");
+    Fixture failed;
+    failed.device->fail = true;
+    failed.begin();
+    failed.saved();
+    check(failed.agent->last().has_restore_topology(), "driver failed after save");
+    failed.restored(false);
+    Fixture stop;
+    stop.begin();
+    check(!stop.sessions.shutdown_displays(), "wait for save in flight");
+    stop.saved();
+    check(stop.device->starts == 0 && stop.agent->last().has_restore_topology(), "cancel on shutdown");
+    stop.restored();
+    check(stop.sessions.shutdown_displays(), "stop after restore");
+}
+void lifecycle() {
+    Fixture orphan(true, false, true);
+    check(orphan.device->stops == 1 && orphan.device->disabled(), "orphan driver on startup");
+    Fixture kept;
+    kept.running(true);
+    kept.sessions.ending(1, false, {});
+    pb::AgentEvent shortcut;
+    shortcut.set_local_restore_requested(true);
+    kept.sessions.topology_event(shortcut);
+    check(kept.agent->last().has_restore_topology(), "shortcut without a viewer");
+    kept.restored();
+
+    Fixture left;
+    left.begin();
+    left.saved();
+    left.sessions.ending(1, false, {});
+    check(!left.device->stops && exists(left.journal), "apply still in flight");
+    left.applied(1920);
+    check(left.agent->last().has_restore_topology() && !left.agent->starts(), "restore after pending change");
+    left.restored();
+
+    Fixture group;
+    group.running();
+    group.sessions.action(2, group.viewer);
+    group.sessions.ending(1, false, {});
+    check(!group.device->stops && !std::ranges::any_of(group.agent->sent, &pb::AgentCommand::has_restore_topology),
+          "keep the shared desktop until the last viewer leaves");
+    group.sessions.ending(2, false, {});
+    check(group.agent->last().has_restore_topology(), "last viewer restores");
+
+    Fixture refused;
+    refused.running();
+    pb::ControlMessage host;
+    host.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+    refused.sessions.dispatch(1, host);
+    check(refused.agent->last().has_restore_topology(), "restore before host selection");
+    refused.restored(false);
+    check(refused.sessions.dispatch(1, host).messages.empty(), "request waits during restore");
+    refused.monitor(1920, false);
+    check(!exists(refused.journal) && refused.sessions.resume(1).reselect.has_value() &&
+          refused.sessions.reselect(1).stream_id, "physical monitor confirms fallback");
+
+    Fixture pending(true, true);
+    pending.restored(false);
+    pending.sessions.console_changed(pending.agent, {});
+    check(exists(pending.journal), "cannot confirm physical fallback");
+    pending.sessions.dispatch(1, request());
+    check(pending.agent->last().has_apply_topology() && pending.device->starts == 1 &&
+          !std::ranges::any_of(pending.agent->sent, &pb::AgentCommand::has_save_topology),
+          "reuse unconfirmed journal");
+
+    Fixture queued;
+    queued.begin();
+    queued.sessions.dispatch(1, request(1280, true));
+    queued.saved();
+    queued.applied(1920);
+    queued.sessions.reselect(1);
+    check(queued.agent->last().has_resize_virtual_displays(), "fit during initial apply");
+    queued.applied(1280);
+    check(queued.agent->starts() == 1, "fit keeps original stream");
+
+    Fixture absent;
+    absent.begin();
+    absent.saved();
+    pb::AgentEvent done;
+    done.mutable_topology_applied()->add_targets()->set_device_name("virtual");
+    absent.sessions.topology_event(done);
+    check(absent.sessions.resume(1).messages.at(0).has_error() && absent.agent->last().has_restore_topology(),
+          "headless activation without encoder");
+}
+int main() try {
+    ownership();
+    fallback(true);
+    fallback(false);
+    changes();
+    interruptions();
+    lifecycle();
+} catch (const std::exception &error) {
+    std::cerr << error.what() << std::endl;
+    return 1;
+}

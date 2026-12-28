@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "worker.hpp"
+#include "config.hpp"
+#include "virtual_driver.hpp"
 #include <set>
 
 namespace arc::host {
@@ -28,6 +30,38 @@ class Sessions final : public ServiceEvents {
         uint32_t round_trip_us = 0;
         float loss_fraction = 0;
     };
+    enum class Phase { Idle, Saving, Applying, Running, Resizing, Restoring, Refreshing };
+    struct Desktop {
+        std::unique_ptr<VirtualDevice> device;
+        std::filesystem::path journal;
+        std::vector<uint32_t> shortcut;
+        Phase phase = Phase::Idle;
+        bool keep_allowed = false, keep = false, stopping = false, cancel = false;
+        bool attached = false, recovering = false, confirm_physical = false;
+        std::optional<pb::DisplayRequest> waiting;
+        Time expires = Time::max();
+        std::optional<ConnectionId> owner;
+        std::optional<display::VirtualCatalog> catalog;
+        display::VirtualLayout layout;
+        std::optional<display::VirtualLayout> queued;
+        std::optional<pb::VirtualDisplaySpec> resizing;
+        pb::DisplayRequest request;
+        std::optional<pb::DisplayRequest> selection;
+        std::string notice, error;
+        bool busy() const { return phase != Phase::Idle && phase != Phase::Running; }
+    } desktop;
+    void topology_attached();
+    void topology_lost();
+    void topology_updated();
+    void apply_layout(bool reuse);
+    void restore_layout(std::string notice = {});
+    void restored(bool success);
+    bool stop_adapter() noexcept;
+    void forget_journal();
+    void stop_capture();
+    void fit(display::VirtualLayout);
+    void update_modes();
+    ServiceResponse select(ConnectionId, const pb::DisplayRequest &);
     std::map<ConnectionId, Viewer> viewers;
     std::optional<ConnectionId> streaming;
     uint64_t next_stream = 1;
@@ -39,7 +73,7 @@ class Sessions final : public ServiceEvents {
     ServiceResponse offer();
     pb::DisplayStatus status(Viewer &) const;
     void release_held();
-    enum class SelectionOrigin { Client, Recovery, Reselect };
+    enum class SelectionOrigin { Client, Recovery, Reselect, Layout };
     ServiceResponse start(ConnectionId id, pb::DisplayRequest request, SelectionOrigin = SelectionOrigin::Client);
     void feedback(Viewer &, const ipc::VideoFeedback &);
     void pause(const Screen &);
@@ -48,6 +82,15 @@ class Sessions final : public ServiceEvents {
     void rates(const Viewer &);
 
   public:
+    Sessions() = default;
+    Sessions(const HostConfig &, std::filesystem::path data, std::unique_ptr<VirtualDevice>);
+    ~Sessions() override;
+    std::wstring adapter() const;
+    void topology_event(const pb::AgentEvent &) override;
+    void ending(ConnectionId, bool lost, Time now) override;
+    Time display_deadline() const override { return desktop.expires; }
+    void expire_displays(Time) override;
+    bool shutdown_displays() override;
     AgentMedia media;
     void console_changed(std::shared_ptr<AgentCommands>, const pb::AgentReady &) override;
     void sound_rate(unsigned) override;

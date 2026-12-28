@@ -7,7 +7,8 @@
 #include "encoders.hpp"
 #include "hints.hpp"
 #include "priority.hpp"
-#include "topology.hpp"
+#include "configuration.hpp"
+#include "restore_keys.hpp"
 #include "wasapi.hpp"
 #include <atomic>
 #include <iostream>
@@ -59,7 +60,8 @@ class Console {
     StreamSink sink;
     std::map<uint32_t, std::unique_ptr<DisplayStream>> streams;
 
-    std::mutex layout_mutex;
+    RestoreKeys shortcut;
+    std::mutex snapshots, layout_mutex;
     std::map<uint8_t, std::string> input_targets;
 
     static Area bounds(const pb::HostMonitor &monitor) {
@@ -67,6 +69,10 @@ class Console {
                 monitor.y() + int(monitor.height_px())};
     }
     void monitors_changed() {
+        std::lock_guard sequence(snapshots);
+        publish_inventory();
+    }
+    void publish_inventory() {
         pb::AgentEvent event;
         // An initially headless agent has no adapter to probe until a
         // monitor arrives. Refresh capabilities with the monitor list.
@@ -93,12 +99,21 @@ class Console {
         HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
                                       GetModuleHandleW(nullptr), nullptr);
         ipc::win::check(window != nullptr, "create display notification window");
+        if (!instance.empty()) {
+            RAWINPUTDEVICE keyboard{1, 6, RIDEV_INPUTSINK, window};
+            ipc::win::check(RegisterRawInputDevices(&keyboard, 1, sizeof keyboard), "watch local restore shortcut");
+        }
         auto retry = Clock::time_point::min();
         while (!stop.stop_requested()) {
             MSG message;
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 if (message.message == WM_DISPLAYCHANGE)
                     changed = true;
+                if (message.message == WM_INPUT && shortcut.pressed(reinterpret_cast<HRAWINPUT>(message.lParam))) {
+                    pb::AgentEvent event;
+                    event.set_local_restore_requested(true);
+                    events.publish(std::move(event));
+                }
                 DispatchMessageW(&message);
             }
             // Windows can announce the mode before DXGI exposes its output.
@@ -170,11 +185,83 @@ class Console {
         }
         input.set_displays(std::move(areas));
     }
+    static std::filesystem::path restore_file(const std::string &name) {
+        std::u8string text(name.begin(), name.end());
+        return std::filesystem::path(text);
+    }
+    void topology(const pb::AgentCommand &command) {
+        pb::AgentEvent event;
+        std::lock_guard sequence(snapshots);
+        try {
+            display::WindowsDisplays os(instance);
+            if (command.has_restore_topology()) {
+                display::restore(os, restore_file(command.restore_topology()));
+                event.set_topology_restored(true);
+            } else if (command.has_save_topology()) {
+                display::save(os, restore_file(command.save_topology()));
+                event.set_topology_saved(true);
+            } else {
+                const bool apply = command.has_apply_topology();
+                const auto &specs = apply ? command.apply_topology().virtual_displays()
+                                          : command.resize_virtual_displays().virtual_displays();
+                if (instance.empty() || specs.empty() || specs.size() > max_displays)
+                    throw std::invalid_argument("invalid virtual desktop");
+                if (apply) {
+                    const auto until = Clock::now() + 5s;
+                    while (!display::activate(os, unsigned(specs.size()))) {
+                        if (Clock::now() >= until)
+                            throw std::runtime_error("virtual displays did not appear");
+                        std::this_thread::sleep_for(100ms);
+                    }
+                }
+                try {
+                    if (!display::resize(os, specs))
+                        log::write(log::Level::Warning, "Windows declined virtual display scaling");
+                } catch (const std::exception &) {
+                    if (apply)
+                        throw;
+                    // A running resize can be refused. Report the actual mode.
+                    report(std::current_exception());
+                }
+                auto result = event.mutable_topology_applied();
+                auto screens = display::monitors(instance);
+                for (auto &monitor : screens) {
+                    if (!monitor.is_virtual())
+                        throw std::runtime_error("Windows reverted the virtual desktop");
+                    auto target = result->add_targets();
+                    target->set_display(monitor.index());
+                    target->set_device_name(monitor.device_name());
+                    target->set_is_virtual(true);
+                    target->set_width_px(monitor.width_px());
+                    target->set_height_px(monitor.height_px());
+                    *result->add_monitors() = monitor;
+                }
+                if (result->targets_size() != specs.size())
+                    throw std::runtime_error("virtual display disappeared");
+                // The first active display on a headless PC also supplies
+                // the adapter on which we can discover available encoders.
+                publish_inventory();
+            }
+        } catch (const std::exception &error) {
+            event.mutable_error()->set_code(pb::ERROR_CODE_DISPLAY_UNAVAILABLE);
+            event.mutable_error()->set_message(arc::diagnostic(error));
+        }
+        events.publish(std::move(event));
+    }
     void dispatch(const pb::AgentCommand &command) {
         using Command = pb::AgentCommand;
         if (input.dispatch(command) || audio.dispatch(command))
             return;
         switch (command.body_case()) {
+        case Command::kLocalRestoreShortcut:
+            shortcut.configure(command.local_restore_shortcut());
+            break;
+        case Command::kSaveTopology:
+        case Command::kApplyTopology:
+        case Command::kResizeVirtualDisplays:
+        case Command::kRestoreTopology:
+            topology(command);
+            break;
         case Command::kListMonitors:
             monitors_changed();
             break;
