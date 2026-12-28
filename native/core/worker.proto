@@ -40,6 +40,9 @@ message Confirm {
 message Close {
   // Explicit signaling Bye. Socket loss alone never implies a deliberate end.
   bool ended = 1;
+  // The client's protocol major version, if the host refused it. The service
+  // words the audit entry itself.
+  optional uint32 refused_major = 2;
 }
 
 // Only a service decision can retire a connection and allow a final Bye.

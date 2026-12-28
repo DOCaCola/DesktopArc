@@ -41,6 +41,9 @@ inline std::optional<desktoparc::v1::ErrorReport> check_version(unsigned major, 
     error.set_update_side(major < protocol_major ? "client" : "host");
     return error;
 }
+inline std::string refusal(const desktoparc::v1::ErrorReport &report) {
+    return report.message() + " (update the " + report.update_side() + ")";
+}
 
 inline std::string frame(const google::protobuf::MessageLite &message) {
     auto len = message.ByteSizeLong();

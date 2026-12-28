@@ -81,7 +81,7 @@ bool Worker::departing() const {
         return entry.second.departure != ipc::NO_DEPARTURE;
     });
 }
-void Worker::disconnect(ConnectionId id, Time now, bool lost) {
+void Worker::disconnect(ConnectionId id, Time now, bool lost, std::string_view refused) {
     auto entry = connections.find(id);
     bool signed_in = entry != connections.end() && entry->second.session.stage() == Stage::Active;
     if (prompt && prompt->connection == id)
@@ -92,7 +92,9 @@ void Worker::disconnect(ConnectionId id, Time now, bool lost) {
         entry->second.session.finish(now);
         connections.erase(entry);
         if (events.audit)
-            events.audit->end(id, lost ? "Connection lost" : "Client disconnected");
+            events.audit->end(id, !refused.empty() ? refused
+                                  : lost           ? "Connection lost"
+                                                   : "Client disconnected");
         events.ending(id, lost, now);
         publish_layouts();
     }
@@ -678,7 +680,13 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
     require(id && id <= last_connection);
     if (request.has_close() || (it == connections.end() && stream == direct.end()) ||
         (it != connections.end() && it->second.session.stage() == Stage::Ended)) {
-        disconnect(id, context.now, !request.close().ended());
+        std::string refused;
+        if (request.close().has_refused_major()) {
+            auto report = check_version(request.close().refused_major(), 0);
+            require(report.has_value());
+            refused = refusal(*report);
+        }
+        disconnect(id, context.now, !request.close().ended(), refused);
         reply.mutable_closed();
         return reply;
     }

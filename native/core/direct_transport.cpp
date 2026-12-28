@@ -122,9 +122,12 @@ class Router {
     Reply call(Id id, Request request, bool forward = false) {
         return submit(id, std::move(request), forward).get();
     }
-    void close(Id id, bool ended = false) {
+    void close(Id id, bool ended = false, std::optional<unsigned> refused_major = {}) {
         Request request;
-        request.mutable_close()->set_ended(ended);
+        auto close = request.mutable_close();
+        close->set_ended(ended);
+        if (refused_major)
+            close->set_refused_major(*refused_major);
         try {
             check(call(id, std::move(request)).has_closed());
         } catch (const Terminated &) {
@@ -373,11 +376,13 @@ struct TransportSocket::Stream {
         pipe.router.close(pipe.id);
         throw Terminated{};
     }
-    [[noreturn]] void refuse(const desktoparc::v1::ErrorReport &report) {
-        auto message = report.message() + " (update the " + report.update_side() + ")";
+    [[noreturn]] void refuse(unsigned major, const desktoparc::v1::ErrorReport &report) {
+        auto message = refusal(report);
         ws.write(asio::buffer(
             wire::Json{{"type", "bye"}, {"reason", report.update_side() + "_outdated"}, {"message", message}}
                 .dump()));
+        auto &pipe = ws.next_layer();
+        pipe.router.close(pipe.id, false, major);
         throw std::runtime_error(message);
     }
     void check_end(const wire::Json &signal) {
@@ -447,8 +452,9 @@ struct TransportSocket::Stream {
         auto text = receive();
         // The client sends its offer without waiting. Closing before it is
         // read would reset the connection and could lose the reason.
-        if (auto report = check_version(greeting.at("protocol_major").get<unsigned>(), 0))
-            refuse(*report);
+        auto major = greeting.at("protocol_major").get<unsigned>();
+        if (auto report = check_version(major, 0))
+            refuse(major, *report);
         auto offer = wire::parse(wire::Link::Direct, text);
         check(offer.at("type") == "offer");
         remote_sdp = offer.at("sdp").get<std::string>();

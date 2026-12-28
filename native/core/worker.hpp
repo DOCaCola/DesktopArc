@@ -234,7 +234,7 @@ class Worker {
     Worker &operator=(const Worker &) = delete;
     ConnectionId open(identity::PublicKey peer, const pb::Hello &policy, std::optional<std::string> address);
     ConnectionId attach(std::shared_ptr<DirectEndpoint>, pb::Hello, std::string address);
-    void disconnect(ConnectionId, Time, bool lost = true);
+    void disconnect(ConnectionId, Time, bool lost = true, std::string_view refused = {});
     void shutdown_clients();
     bool departing() const;
     void attach_console(std::shared_ptr<AgentCommands>, const pb::AgentReady *ready = nullptr);

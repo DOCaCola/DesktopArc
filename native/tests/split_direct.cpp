@@ -13,8 +13,10 @@
 #include <boost/beast/ssl.hpp>
 #include <boost/beast/websocket.hpp>
 #include <boost/beast/websocket/ssl.hpp>
+#include <algorithm>
 #include <csignal>
 #include <future>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -236,6 +238,28 @@ void serve(TransportSocket &socket) {
         throw std::runtime_error("unexpected signal after final exchange");
     }
 }
+// Keeps why each connection ended, as the audit log of the host gets it.
+struct Ends final : SessionAudit {
+    std::mutex mutex;
+    std::vector<std::string> reasons;
+    unsigned count(std::string_view reason) {
+        std::lock_guard lock(mutex);
+        return unsigned(std::ranges::count(reasons, reason));
+    }
+    void begin(uint64_t, const Fingerprint &, std::string) override {}
+    void connected(uint64_t, const std::string &) override {}
+    void end(uint64_t, std::string_view reason) override {
+        std::lock_guard lock(mutex);
+        reasons.emplace_back(reason);
+    }
+    void owner(uint64_t) override {}
+    void approval(uint64_t, std::string_view) override {}
+    void clipboard_request(uint64_t, bool, const pb::ClipboardMessage &) override {}
+    void secure_attention(uint64_t) override {}
+    void restore() override {}
+    void action(uint64_t, const Action &) override {}
+    void file(uint64_t, const pb::FileTransferReport &) override {}
+};
 struct Events : ServiceEvents {
     std::atomic_uint authorized = 0, released = 0, inputs = 0, changed = 0, session_seconds = 0;
     ServiceResponse dispatch(ConnectionId, pb::ControlMessage command) override {
@@ -301,7 +325,7 @@ struct FrameClient {
         return beast::buffers_to_string(data.data());
     }
 };
-Time exercise(DirectService &service, const PublicKey &host, Events &events) {
+Time exercise(DirectService &service, const PublicKey &host, Events &events, Ends &ends) {
     auto endpoint = service.endpoint();
     boost::asio::io_context io;
     auto dial = [&] {
@@ -397,6 +421,11 @@ Time exercise(DirectService &service, const PublicKey &host, Events &events) {
     };
     released(6);
     require(events.deliberate == 1);
+    // Two refused versions, two rejected offers and two ended sessions
+    auto refusal = [](unsigned major) { return arc::refusal(*arc::check_version(major, 0)); };
+    require(ends.count(refusal(arc::protocol_major - 1)) == 1 &&
+            ends.count(refusal(arc::protocol_major + 1)) == 1 && ends.count("Connection lost") == 3 &&
+            ends.count("Client disconnected") == 1);
     {
         auto lost = session('E');
         exchange(lost, 'd');
@@ -466,6 +495,8 @@ void parent_test(char *exe) {
     policy.add_sign_in_methods(pb::SIGN_IN_METHOD_ATTENDED_APPROVAL);
     policy.set_gamepad_input(true);
     Events events;
+    Ends ends;
+    events.audit = &ends;
     events.gamepad_factory = [](Motors notify) { return std::make_unique<TestPad>(std::move(notify)); };
     WorkerBridge bridge(host, store, events);
     DirectService service(bridge, host, "localhost", {boost::asio::ip::address_v4::loopback(), 0}, policy,
@@ -480,7 +511,7 @@ void parent_test(char *exe) {
     Child peer(exe, "direct", "", "");
     auto loop = std::async(std::launch::async, [&] { service.run(std::move(peer.service)); });
     try {
-        stop = exercise(service, host.public_key(), events);
+        stop = exercise(service, host.public_key(), events, ends);
     } catch (...) {
         service.stop();
         loop.get();
