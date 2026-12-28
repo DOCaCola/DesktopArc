@@ -6,6 +6,6 @@ See [design/03-virtual-display-driver.md](../design/03-virtual-display-driver.md
 
 ## Work and verification
 
-- [ ] Verify, install, upgrade and remove the driver package and its device.
+- [ ] Install, upgrade and remove the driver package and its device on a clean machine, with the trust and removal checks in [design/14-windows-installers.md](../design/14-windows-installers.md).
 - [ ] Recover the layout after disconnect, crash and reboot on real monitors.
-- [ ] Exercise physical and virtual displays together. Define ownership when another installation uses the same driver.
+- [ ] Exercise physical and virtual displays together. Check that a driver installed by other software stays in place.

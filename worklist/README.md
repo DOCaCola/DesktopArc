@@ -17,13 +17,13 @@ Buildable covers project setup and dependencies. Portable means the component ha
 | [09 Transport and channels](09-arc-transport.md) | Portable |
 | [10 Access and sessions](10-arc-session.md) | Platform checks |
 | [11 Windows process boundaries](11-arc-ipc-win.md) | Platform checks |
-| [12 Virtual displays](12-arc-display-vdd.md) | Integration |
+| [12 Virtual displays](12-arc-display-vdd.md) | Platform checks |
 | [13 Desktop capture](13-arc-capture-dxgi.md) | Platform checks |
 | [14 Windows encoders](14-arc-encode-win.md) | Platform checks |
 | [15 Windows input](15-arc-input-win.md) | Platform checks |
-| [16 Console agent](16-arc-agent.md) | Integration |
+| [16 Console agent](16-arc-agent.md) | Platform checks |
 | [17 Windows service](17-arc-host.md) | Integration |
 | [18 Mac client and probe](18-arc-client.md) | Platform checks |
-| [19 User helper](19-arc-user.md) | Integration |
-| [20 Credential provider](20-arc-credprov.md) | Integration |
+| [19 User helper](19-arc-user.md) | Platform checks |
+| [20 Credential provider](20-arc-credprov.md) | Platform checks |
 | [21 Broker and accounts](21-broker.md) | Portable |

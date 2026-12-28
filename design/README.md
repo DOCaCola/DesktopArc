@@ -1,10 +1,10 @@
 # DesktopArc design
 
-DesktopArc connects a native Mac client to a Windows host. The C++20 core provides the protocol, transport, session logic and device identity. Windows host integration is in progress. A Windows client and a Mac host are design targets.
+DesktopArc connects a native Mac client to a Windows host. The C++20 core provides the protocol, transport, session logic and device identity. The Windows host has no setup program yet. A Windows client and a Mac host are design targets.
 
 The project cannot sign its own drivers. Windows hosts therefore rely on Windows user-mode APIs, plus the signed Virtual Display Driver (VDD) from the VirtualDrivers project for virtual displays. Mac hosts create virtual displays from user space through the private CGVirtualDisplay API and need no driver for them. Virtual displays are an optional host component, and every host can stream its own monitors without them.
 
-These documents describe the architecture and product requirements. The [worklist](../worklist/README.md) distinguishes callable components from integration and hardware work.
+These documents describe the architecture and product requirements. The [worklist](../worklist/README.md) lists missing functions and open checks.
 
 ## Documents
 

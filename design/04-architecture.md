@@ -46,7 +46,7 @@ flowchart LR
 | Component | Boundary |
 |---|---|
 | Mac client | Swift 6, AppKit, SwiftUI, VideoToolbox and Metal. Xcode links the static core and imports [desktoparc.h](../native/client/desktoparc.h). |
-| Windows host | C++ service and console libraries, Windows SDK, DXGI, D3D11, Media Foundation and WASAPI. Program integration and service deployment are open. |
+| Windows host | C++ service and console libraries, Windows SDK, DXGI, D3D11, Media Foundation and WASAPI. The host runs as a service that `arc-host install` registers. A setup program is missing. |
 | Linux broker | C++ server with TLS, account management, WebSocket signaling and SQLite storage. |
 | Planned clients and hosts | The Windows UI and the Mac host are designs. The shared core owns the protocol and transport on each platform. |
 
@@ -58,7 +58,7 @@ Swift wrappers own opaque C handles and register callbacks for session events, e
 
 ### Processes
 
-This section describes the target Windows installation. The service and agent boundaries have portable fixtures. The [worklist](../worklist/README.md) tracks executable and hardware coverage.
+The [worklist](../worklist/README.md) lists missing functions and open checks.
 
 | Process | Account and session | Responsibilities |
 | --- | --- | --- |

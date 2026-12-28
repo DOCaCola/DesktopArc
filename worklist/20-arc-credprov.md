@@ -6,5 +6,4 @@ See [design/06-security.md](../design/06-security.md) and [native/credprov/provi
 
 ## Work and verification
 
-- [ ] Register and remove the provider with the installation.
-- [ ] Test sign-in and unlock, bad passwords, cancel, account formats including Microsoft accounts and provider absence at the real sign-in screen. Preserve local sign-in and verify rollback.
+- [ ] On an installed host, test sign-in and unlock, bad passwords, cancel, account formats including Microsoft accounts and provider absence at the real sign-in screen. Preserve local sign-in and verify rollback.

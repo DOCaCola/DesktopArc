@@ -39,7 +39,7 @@ Inno Setup copies files and writes registry entries itself, and has no built-in 
 
 ### Host command line
 
-The C++ host implements these operations in [installation.cpp](../native/host/installation.cpp). The first install has no `host.toml`. It must choose whether to include virtual displays. On upgrade, omitting a choice keeps the existing setting. Setup passes only choices the user changed. It rejects conflicting options and incomplete package arguments before changing the system.
+The host implements these operations in [installation.cpp](../native/host/installation.cpp). The first install has no `host.toml`. It must choose whether to include virtual displays. On upgrade, omitting a choice keeps the existing setting. Setup passes only choices the user changed. It rejects conflicting options and incomplete package arguments before changing the system.
 
 | Choice | Enable | Disable | First install default |
 | --- | --- | --- | --- |

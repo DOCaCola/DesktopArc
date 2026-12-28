@@ -66,7 +66,7 @@ The Windows service and network process clear their password fields and the cont
 
 A session that reaches a Windows host at its sign-in screen or lock screen can sign an account in there without typing the password into the remote desktop. The client sends the account and its password, and a DesktopArc credential provider on the host submits them the way a person at the console would.
 
-- The credential provider is a user-mode COM DLL, `arc_credprov.dll`, that LogonUI loads at the sign-in and lock screens. `arc-host install --console-sign-in` registers it, and installing without the option removes the registration. The host's hello offers the feature only when the provider is registered and the service has opened its listener.
+- The credential provider is a user-mode COM DLL, `arc_credprov.dll`, that LogonUI loads at the sign-in and lock screens. `arc-host install --console-sign-in` registers it. An update without the option keeps the registration, and `--no-console-sign-in` removes it. The host's hello offers the feature only when the provider is registered and the service has opened its listener.
 - The provider shows no tile of its own. It connects to the service over a pipe that admits SYSTEM only, the account of both LogonUI and the service, and names the Windows session of its LogonUI process. The service claims the first pipe instance, rejects remote pipe clients and checks the reported session against the session Windows identifies for that connection.
 - The client that owns input sends `ConsoleSignIn` with a user name and a password, over the encrypted control channel like a host account sign-in. Viewers and clients without input get refused. The Mac client asks for both in a sheet and fills in the computer's user name and its password from the Keychain when one is saved. Names follow the host's account sign-in, where `DOMAIN\name` names a domain, `name@domain` is a user principal name, a plain name is a local account, and a Microsoft account is `MicrosoftAccount\` followed by its email address.
 - The service passes the account to the provider of the console's Windows session. Without one, neither screen shows, and the client hears so. One request runs at a time across the host. A second request gets a busy response. Disconnecting after submission leaves the slot occupied until the result or the deadline. The service records the result and delivers it only if the original connection still exists.
@@ -74,7 +74,7 @@ A session that reaches a Windows host at its sign-in screen or lock screen can s
 - Windows checks the password and applies its own account lockout policy, so the host's sign-in rate limit does not count these attempts. The session already signed in with one of the three methods, and only a client that owns input could type the password into the sign-in screen anyway.
 - The audit log records each request with the device and the account name, and each result.
 - The service clears its JSON write buffer on completion or failure. It retains only requester and account metadata while waiting for the result. Neither the service nor the provider persists the password.
-- A failure inside LogonUI could keep people from signing in at the console, so the provider avoids every operation that can panic, ends its pipe thread on every wait when LogonUI releases it, and does nothing while no request waits.
+- A failure inside LogonUI could keep people from signing in at the console, so the provider passes no exception into LogonUI, ends its pipe thread on every wait when LogonUI releases it, and does nothing while no request waits.
 
 ## Session limits
 
@@ -135,9 +135,9 @@ The daemon's socket admits only processes signed by DesktopArc's Developer ID te
 
 ### Both hosts
 
-The Windows [service boundary](../native/README.md#service-boundary) ties each worker connection to its launch generation. Service code checks commands and limits which records each viewer receives. The [LocalSystem tests](../native/README.md#required-windows-localsystem-tests) check token and ACL behavior under the service accounts.
+The Windows [service boundary](../native/README.md#service-boundary) ties each worker connection to its launch generation. Service code checks commands and limits which records each viewer receives. The [LocalSystem tests](../native/README.md#required-windows-localsystem-tests) run under the service accounts. They check the worker's restricted token, the console resources it cannot open, the handles and environment it inherits, the identity of pipe peers, the access list of the host key, and the restart after a worker ends.
 
-The [native tests](../native/tests) exercise framing, signaling, transport feedback and media reassembly. Fuzz targets cover protocol and discovery inputs. These tests do not establish end-to-end process isolation.
+The [native tests](../native/tests) exercise framing, signaling, transport feedback and media reassembly. Fuzz targets cover protocol and discovery inputs.
 
 ## VDD exposure
 

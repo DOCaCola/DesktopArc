@@ -1133,10 +1133,6 @@ message TopologyApplied {
   repeated HostMonitor monitors = 1;
   // Monitors to stream, in display order.
   repeated StreamTarget targets = 2;
-  // In a report of a display change that the agent noticed, the app in the
-  // foreground while Windows says a full-screen app runs, by its file
-  // description or its file name without the extension. Empty otherwise.
-  string full_screen_app = 3;
 }
 
 message StreamStarted {
@@ -1194,8 +1190,6 @@ message AgentEvent {
     AgentError error = 13;
     // The ring had no room for a frame, so the next frame must be a keyframe.
     uint32 frame_dropped = 14;
-    // Monitors changed outside a session request, for example after a monitor was unplugged.
-    TopologyApplied monitors_changed = 15;
     // The restore file from save_topology is written.
     bool topology_saved = 16;
     // The render endpoints changed, and once after the agent starts.

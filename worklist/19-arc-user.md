@@ -6,5 +6,4 @@ See [native/user/session_windows.cpp](../native/user/session_windows.cpp) and [n
 
 ## Work and verification
 
-- [ ] Keep the helper running when another program holds the clipboard or a pasted path is too long.
 - [ ] Test on-demand Explorer paste, interruption, cache removal, Send to entries and sign-out on an installed host. Reject requests from another account.

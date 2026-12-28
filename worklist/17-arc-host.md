@@ -6,8 +6,7 @@ See [native/host/main.cpp](../native/host/main.cpp) and [native/core/direct_serv
 
 ## Work and verification
 
-- [ ] Save the state of an installation and roll it back on failure. Set the secure attention policy, register the credential provider on request, and offer the advertising option.
-- [ ] Create the device key during a new installation. Update a running service in place. Stop the service on removal and complete every removal step after an error.
-- [ ] Add commands to add and remove the virtual display driver. Set the log level through an environment variable and log unhandled failures.
+- [ ] Provide a setup program around `arc-host install`. Run the checks for a first installation, driver trust and removal in [design/14-windows-installers.md](../design/14-windows-installers.md) on a clean machine.
+- [ ] Log a failure that ends a thread of the host, the agent or the user helper, and the Windows error of a refused account sign-in.
 - [ ] Exercise supervision through crashes, sign-out, session changes and reboot, and virtual display recovery, on an installed host.
 - [ ] Provide a local session indicator, settings and organization policies.
