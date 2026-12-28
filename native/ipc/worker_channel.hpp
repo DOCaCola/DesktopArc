@@ -14,7 +14,7 @@ inline constexpr size_t media_chunk_limit = 64 * 1024;
 // Matches the encoded packet buffer in audio::Encoder.
 inline constexpr size_t microphone_packet_limit = 1500;
 inline constexpr size_t plaintext_limit = 16 * 1024;
-inline constexpr size_t worker_request_limit = 65 * 1024;
+inline constexpr size_t worker_request_limit = 256 * 1024 + 1024; // file offer and IPC header
 
 // Each side has one reader and one writer. Budgets include the four-byte
 // header. Reject the declared length before reserving any payload memory.

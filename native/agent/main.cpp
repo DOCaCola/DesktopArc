@@ -248,6 +248,7 @@ class Console {
         if (input.dispatch(command) || audio.dispatch(command))
             return;
         switch (command.body_case()) {
+        case Command::kClipboardFileList:
         case Command::kClipboardSettings:
         case Command::kClipboard:
             if (!clipboard)

@@ -120,6 +120,8 @@ message Request {
     ResumeDisplay resume_display = 30;
     bytes clipboard = 31;
     bool clipboard_consumed = 32;
+    bytes files = 33;
+    uint64 files_consumed = 34;
   }
 }
 
@@ -161,5 +163,24 @@ message Reply {
     // Empty resets the previous owner's local delivery queue.
     bytes clipboard = 31;
     bool bulk_busy = 32;
+    FilePacket files = 33;
+  }
+}
+
+// A grant changes even if the same client regains input later.
+message FilePacket {
+  uint64 grant = 1;
+  bytes payload = 2;
+}
+
+// Private service-to-user framing. File paths never pass through the service.
+message UserPacket {
+  uint64 grant = 1;
+  bool watch_copies = 2;
+  bool sync_sensitive = 6;
+  oneof body {
+    bytes command = 3;
+    bytes event = 4;
+    bool consumed = 5;
   }
 }

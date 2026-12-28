@@ -116,7 +116,7 @@ struct ClipboardWindow::Window {
                 clear();
         }
     }
-    void local() {
+    void local(const pb::ClipboardFileList *files = nullptr) {
         if (!policy.send || GetClipboardOwner() == hwnd)
             return;
         desktop();
@@ -125,7 +125,8 @@ struct ClipboardWindow::Window {
         clip::Content content;
         {
             Open open(hwnd);
-            if (GetClipboardOwner() == hwnd)
+            if (GetClipboardOwner() == hwnd || IsClipboardFormatAvailable(format(L"DesktopArc.VirtualFiles")) ||
+                (files && files->copy() != GetClipboardSequenceNumber()))
                 return;
             content.sensitive = IsClipboardFormatAvailable(exclude) || zero_marker(history) || zero_marker(cloud);
             if (!content.sensitive || policy.sensitive) {
@@ -150,6 +151,10 @@ struct ClipboardWindow::Window {
                         log::attempt([&] { content.formats[clip::png] = clip::to_png(*dib); });
                 }
             }
+        }
+        if (files) {
+            content.formats[clip::files] = files->list();
+            content.formats.try_emplace(clip::text, files->names());
         }
         actions(sync.changed(std::move(content)));
     }
@@ -176,10 +181,21 @@ struct ClipboardWindow::Window {
             else if (auto update = std::get_if<clip::PlaceDelayed>(&entry)) {
                 placed = update->sequence;
                 available.clear();
-                delayed = std::move(*update);
-                place();
+                if (std::ranges::find(update->mimes, clip::files) != update->mimes.end()) {
+                    delayed.reset();
+                    actions(sync.needed(update->sequence, clip::files));
+                } else {
+                    delayed = std::move(*update);
+                    place();
+                }
             } else if (auto data = std::get_if<clip::FormatReady>(&entry)) {
-                if (placed == data->sequence)
+                if (placed != data->sequence)
+                    continue;
+                if (data->mime == clip::files && data->data.size() <= max_channel_message) {
+                    pb::AgentEvent event;
+                    event.set_client_file_list(std::move(data->data));
+                    owner.publish(std::move(event));
+                } else
                     available[data->mime] = std::move(data->data);
             } else if (auto cancel = std::get_if<clip::TransferCancelled>(&entry)) {
                 if (placed == cancel->sequence) {
@@ -208,6 +224,10 @@ struct ClipboardWindow::Window {
             // Empty messages are local IPC barriers only. No old owner's
             // data may follow this settings acknowledgement.
             send({});
+            return;
+        }
+        if (command.has_clipboard_file_list()) {
+            local(&command.clipboard_file_list());
             return;
         }
         auto &message = command.clipboard();
@@ -335,7 +355,7 @@ void ClipboardWindow::post(const Command &command) {
     if (closed)
         throw std::runtime_error("clipboard unavailable");
     if (command.has_clipboard_settings()) {
-        std::erase_if(pending, [](const auto &entry) { return entry.has_clipboard(); });
+        std::erase_if(pending, [](const auto &entry) { return entry.has_clipboard() || entry.has_clipboard_file_list(); });
         bytes = 0;
         for (auto &entry : pending)
             bytes += entry.ByteSizeLong();

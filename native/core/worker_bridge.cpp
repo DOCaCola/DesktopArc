@@ -28,6 +28,11 @@ void WorkerBridge::media_ready(WorkerConnection connection, uint64_t request, Ti
     dispatcher->media_ready(connection.id, request);
     flush_notices(deadline);
 }
+void WorkerBridge::user_event(std::shared_ptr<UserCommands> source, ipc::UserPacket packet,
+                              Context context, Time deadline) {
+    dispatcher->user_event(std::move(source), packet, context);
+    flush_notices(deadline);
+}
 void WorkerBridge::stream_event(AgentCommands &source, const pb::AgentEvent &event, Time deadline) {
     dispatcher->stream_event(source, event, Clock::now());
     flush_notices(deadline);

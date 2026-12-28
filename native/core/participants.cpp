@@ -57,7 +57,10 @@ void Worker::changed(ConnectionId id, Stage before, bool controlled, Actions act
                 throw std::overflow_error("approval sequence exhausted");
             auto &request = std::get<Approval>(actions.front());
             request.id = {generation, ++last_prompt};
-            prompt = Prompt{id, request.id, request.deadline};
+            if (!events.attended_helper || ask(request, context.now))
+                prompt = Prompt{id, request.id, request.deadline};
+            else
+                actions = session.answer(Deny::Absent, context);
         }
     }
     bool joined = session.stage() == Stage::Active && before != Stage::Active;
@@ -112,7 +115,7 @@ bool Worker::answer(ApprovalId token, std::variant<Allow, Deny> decision, Contex
     if (!prompt || prompt->id != token)
         return false;
     auto id = prompt->connection;
-    prompt.reset();
+    close_prompt();
     auto &session = connections.at(id).session;
     if (std::holds_alternative<Allow>(decision) && !may_join(id, context))
         decision = Deny::Busy;

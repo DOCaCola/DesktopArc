@@ -18,6 +18,7 @@ struct HostChannels::Inbox {
     };
     std::deque<Control> messages;
     std::deque<std::string> clipboard;
+    std::optional<TransportSocket::Files> files;
     size_t clipboard_bytes = 0;
     size_t pending_layouts = 0;
     std::optional<TransportSocket::Departure> departure;
@@ -34,7 +35,14 @@ struct HostChannels::Inbox {
 
     void push(TransportSocket::Update event) {
         std::lock_guard lock(mutex);
-        if (auto packet = std::get_if<TransportSocket::Clipboard>(&event)) {
+        if (auto file = std::get_if<TransportSocket::Files>(&event)) {
+            if (file->bytes.empty())
+                files.reset();
+            else if (files || file->bytes.size() > max_channel_message)
+                throw std::length_error("unexpected file packet");
+            else
+                files = std::move(*file);
+        } else if (auto packet = std::get_if<TransportSocket::Clipboard>(&event)) {
             if (packet->bytes.empty()) {
                 clipboard.clear();
                 clipboard_bytes = 0;
@@ -207,6 +215,30 @@ bool HostChannels::receive_microphone(rtc::Track &track) {
     // Control and RTP can cross in flight. The service checks each packet
     // against current input ownership and the live microphone grant.
     stream.microphone(packet->payload);
+    return true;
+}
+bool HostChannels::files(rtc::DataChannel &channel) {
+    if (pending_files.empty())
+        if (auto next = channel.receive()) {
+            auto bytes = std::get_if<rtc::binary>(&*next);
+            if (!bytes || bytes->empty() || bytes->size() > max_channel_message)
+                throw std::invalid_argument("invalid file packet");
+            pending_files.assign(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+        }
+    bool work = false;
+    if (!pending_files.empty() && stream.files(pending_files)) {
+        pending_files.clear();
+        work = true;
+    }
+    std::optional<TransportSocket::Files> packet;
+    {
+        std::lock_guard lock(inbox->mutex);
+        if (!inbox->files || channel.bufferedAmount() > 128 * 1024)
+            return work;
+        packet = std::exchange(inbox->files, {});
+    }
+    channel.sendBuffer(packet->bytes);
+    stream.files_consumed(packet->grant);
     return true;
 }
 bool HostChannels::clipboard(rtc::DataChannel &channel) {

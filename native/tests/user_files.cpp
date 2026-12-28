@@ -142,6 +142,18 @@ void clipboard() {
     check(b.replies.size() == 1 && b.replies[0].request == 7 && b.replies[0].error.empty() &&
               read(cache / "document") == "paste" && a.replies.empty(),
           "paste completion");
+    UserCommand changed;
+    changed.mutable_share_files();
+    a.apply(changed);
+    b.submit(b.helper.request(10, list, 0, temp.root / "replaced"));
+    drain(b, a);
+    check(b.replies.size() == 2 && b.replies.back().request == 10 && !b.replies.back().error.empty(),
+          "a replaced clipboard still served files");
+    b.replies.pop_back();
+    auto again = a.helper.command(copy);
+    place.set_place_client_files(std::get<UserEvent>(again.at(0)).shared_files().list());
+    b.apply(place);
+    list = b.helper.clipboard()->list();
     b.submit(b.helper.request(8, list, 0, temp.root / "second"));
     a.apply(policy(false, false));
     drain(b, a);

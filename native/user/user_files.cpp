@@ -90,7 +90,7 @@ Actions UserFiles::send(const files::Paths &selection) {
 }
 Actions UserFiles::share(const ClipboardFiles &copied) {
     transfers->stop_sharing();
-    if (!policy.may_send())
+    if (!policy.may_send() || copied.paths().empty())
         return {};
     files::Paths selection;
     for (auto &path : copied.paths())

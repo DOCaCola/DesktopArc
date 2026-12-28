@@ -150,6 +150,7 @@ class Session {
     ~Session();
     Session(const Session &) = delete;
     Session &operator=(const Session &) = delete;
+    const std::string &device_name() const { return client_hello.device_name(); }
     uint32_t audio_channels() const { return client_hello.audio_channels(); }
     Stage stage() const { return state; }
     bool controls() const { return state == Stage::Active && owns_input && allowed(); }

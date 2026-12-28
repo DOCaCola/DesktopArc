@@ -163,6 +163,8 @@ void session(TransportSocket &stream, ice::Ports ports) {
         work |= forward_input();
         if (auto clipboard = data->get("clipboard"); clipboard && clipboard->isOpen())
             work |= channels.clipboard(*clipboard);
+        if (auto files = data->get("files"); files && files->isOpen())
+            work |= channels.files(*files);
         if (presence && channels.receive_presence(*presence))
             work = true;
         auto next = Clock::time_point::max();

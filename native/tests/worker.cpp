@@ -571,6 +571,87 @@ void clipboard_owner() {
     f.worker.disconnect(second, {});
     check(!console->commands.back().clipboard_settings().to_client());
 }
+struct Helper : UserCommands {
+    std::vector<ipc::UserPacket> inbox;
+    bool full = false;
+    bool enqueue(ipc::UserPacket packet) override {
+        if (full)
+            return false;
+        inbox.push_back(std::move(packet));
+        return true;
+    }
+    pb::UserCommand last() const {
+        pb::UserCommand result;
+        check(result.ParseFromString(inbox.back().command()));
+        return result;
+    }
+};
+void helper_session() {
+    Shared f;
+    f.service.attended_helper = true;
+    f.service.files.set_allowed(true);
+    f.service.files.set_may_send(true);
+    f.service.clipboard.set_to_client(true);
+    auto helper = std::make_shared<Helper>();
+    auto console = std::make_shared<Console>();
+    f.worker.attach_console(console);
+    auto event = [&](pb::UserEvent body, uint64_t grant = 0) {
+        ipc::UserPacket packet;
+        packet.set_event(body.SerializeAsString());
+        packet.set_grant(grant);
+        f.worker.user_event(helper, packet, f.service.context);
+    };
+    pb::UserEvent ready;
+    ready.mutable_ready();
+    event(ready);
+    auto first = f.connect(f.service.client), other = f.connect(Device::generate());
+    auto guest = f.connect(Device::generate());
+    pb::ControlMessage request;
+    request.mutable_sign_in()->mutable_attended()->set_control(true);
+    check(f.control(guest, request).empty());
+    auto ask = helper->last().ask_approval();
+    check(ask.control() && ask.seconds() == 60 && ask.request());
+    pb::UserEvent reply;
+    reply.mutable_approval_reply()->set_choice(pb::APPROVAL_CHOICE_ALLOW_VIEW_ONLY);
+    reply.mutable_approval_reply()->set_request(ask.request() + 1);
+    event(reply);
+    check(f.worker.take_notices().empty());
+    reply.mutable_approval_reply()->set_request(ask.request());
+    event(reply);
+    check(helper->last().close_approval() == ask.request() && !f.click(guest));
+    check(f.worker.take_notices().size() == 1);
+    f.worker.disconnect(guest, f.service.context.now);
+    f.login(first, "owner");
+    f.login(other, "owner");
+    check(helper->last().file_policy().client_name() == "Panel 1" && helper->inbox.back().watch_copies());
+    auto grant = helper->inbox.back().grant();
+    auto transfer = [&](ConnectionId peer) {
+        auto packet = f.service.next(peer);
+        packet.set_files(std::string(arc::max_channel_message, 'f'));
+        return f.service.send(f.worker, packet);
+    };
+    check(!transfer(other).accepted());
+    helper->full = true;
+    check(transfer(first).bulk_busy());
+    helper->full = false;
+    check(transfer(first).accepted() && helper->last().files().size() == arc::max_channel_message);
+    f.worker.take_notices();
+    pb::UserEvent data;
+    data.set_files("file record");
+    event(data, grant);
+    auto notices = f.worker.take_notices();
+    check(notices.size() == 1 && notices[0].header().connection() == first && notices[0].files().grant() == grant);
+    auto ack = f.service.next(first);
+    ack.set_files_consumed(grant);
+    check(f.service.send(f.worker, ack).accepted() && helper->inbox.back().consumed());
+    check(f.take(other, true));
+    check(helper->inbox.back().grant() != grant && helper->last().file_policy().client_name() == "Panel 2");
+    f.worker.take_notices();
+    event(data, grant);
+    check(f.worker.take_notices().empty() && !transfer(first).accepted());
+    f.worker.user_event(helper, {}, f.service.context);
+    check(!transfer(other).accepted());
+}
 void shared_sound() {
     Shared f;
     auto first = f.connect(f.service.client, 8);
@@ -1270,6 +1351,7 @@ int main() try {
     remove_access();
     session_limits();
     agent_commands();
+    helper_session();
     shared_sound();
     clipboard_owner();
     microphone_permissions();

@@ -60,7 +60,7 @@ ConnectionId Worker::attach(std::shared_ptr<DirectEndpoint> endpoint, pb::Hello 
     return id;
 }
 void Worker::shutdown_clients() {
-    prompt.reset();
+    close_prompt();
     for (auto it = connections.begin(); it != connections.end();) {
         auto &[id, connection] = *it++;
         if (connection.session.stage() == Stage::Active)
@@ -76,7 +76,7 @@ void Worker::disconnect(ConnectionId id, Time now, bool lost) {
     auto entry = connections.find(id);
     bool signed_in = entry != connections.end() && entry->second.session.stage() == Stage::Active;
     if (prompt && prompt->connection == id)
-        prompt.reset();
+        close_prompt();
     if (entry != connections.end()) {
         entry->second.session.finish(now);
         connections.erase(entry);
@@ -280,6 +280,7 @@ void Worker::stop_sound() noexcept {
     events.sound_rate(0);
 }
 void Worker::refresh_clipboard() {
+    refresh_files();
     ConnectionId owner = 0;
     if (console && (events.clipboard.to_client() || events.clipboard.from_client()))
         for (auto &[id, connection] : connections)
@@ -307,7 +308,9 @@ void Worker::refresh_clipboard() {
 }
 
 bool Worker::clipboard_allowed(pb::ClipboardMessage &message) const {
-    auto supported = [](const std::string &name) {
+    auto supported = [&](const std::string &name) {
+        if (name == "application/x-desktoparc-file-list")
+            return file_owner && (message.has_request() ? events.files.may_send() : events.files.allowed());
         return name == "text/plain" || name == "text/html" || name == "text/rtf" || name == "image/png";
     };
     if (message.has_cancel())
@@ -421,6 +424,15 @@ void Worker::audio_endpoints(AgentCommands &source, std::optional<AudioReport> r
 void Worker::stream_event(AgentCommands &source, const pb::AgentEvent &event, Time now) {
     if (console.get() != &source)
         return;
+    if (event.has_client_file_list()) {
+        if (file_owner && file_owner == clipboard_owner && !clipboard_barriers && events.files.allowed() &&
+            events.clipboard.from_client() && event.client_file_list().size() <= max_channel_message) {
+            pb::UserCommand command;
+            command.set_place_client_files(event.client_file_list());
+            user_command(command);
+        }
+        return;
+    }
     if (event.has_clipboard()) {
         auto &message = event.clipboard();
         if (message.body_case() == pb::ClipboardMessage::BODY_NOT_SET) {
@@ -770,6 +782,30 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         reply.set_accepted(allowed);
         break;
     }
+    case ipc::Request::kFiles: {
+        require(!request.files().empty() && request.files().size() <= max_channel_message);
+        bool current = helper && file_owner == id && connection.session.controls();
+        pb::UserCommand command;
+        command.set_files(request.files());
+        if (current && !user_command(command))
+            reply.set_bulk_busy(true);
+        else
+            reply.set_accepted(current);
+        break;
+    }
+    case ipc::Request::kFilesConsumed: {
+        bool current = helper && file_owner == id && connection.session.controls() &&
+                       request.files_consumed() == grant && awaiting_file;
+        if (current) {
+            ipc::UserPacket packet;
+            packet.set_grant(grant);
+            packet.set_consumed(true);
+            current = helper->enqueue(std::move(packet));
+            awaiting_file = !current;
+        }
+        reply.set_accepted(current);
+        break;
+    }
     case ipc::Request::kClipboard:
     case ipc::Request::kClipboardConsumed: {
         auto current = console && clipboard_owner == id && connection.session.controls();
@@ -852,7 +888,9 @@ std::optional<std::string> Worker::receive(std::string_view data, Context contex
         // Service-bound messages carry commands only. Bulk video travels in
         // the other direction and has its own credit window.
         require(running() && data.size() <= arc::ipc::worker_request_limit);
-        auto reply = dispatch(unframe<ipc::Request>(data), context);
+        auto request = unframe<ipc::Request>(data);
+        require(data.size() <= 65 * 1024 || request.has_files());
+        auto reply = dispatch(request, context);
         if (!reply)
             return {};
         return frame(*reply);
@@ -863,6 +901,7 @@ std::optional<std::string> Worker::receive(std::string_view data, Context contex
 }
 void Worker::stop() noexcept {
     stop_sound();
+    helper.reset();
     generation = 0;
     notices.clear();
     prompt.reset();

@@ -10,6 +10,7 @@
 #include "service_config.hpp"
 #include "win_pipe.hpp"
 #include "worker_process.hpp"
+#include "user_process.hpp"
 #include <atomic>
 #include <bcrypt.h>
 #include <ctime>
@@ -192,7 +193,7 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
     pump([&] {
         while (!cancel.stop_requested()) {
             auto event = unframe<pb::AgentEvent>(link.receive(pipes::Deadline::max(), interrupted.get()));
-            if (event.has_ready() || event.has_clipboard() || event.has_stream_started() || event.has_encoder_statistics() ||
+            if (event.has_ready() || event.has_client_file_list() || event.has_clipboard() || event.has_stream_started() || event.has_encoder_statistics() ||
                 event.has_topology_saved() || event.has_topology_applied() || event.has_topology_restored() ||
                 event.has_local_restore_requested() || (event.has_error() &&
                     (event.error().stream_id() || event.error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE)))
@@ -220,6 +221,12 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
     Sessions sessions = preview ? Sessions{} : Sessions(config, logs.parent_path(), VirtualDriver::find);
     sessions.log_directory = logs;
     sessions.clipboard = config.clipboard(!preview);
+    sessions.attended_helper = !preview && config.attended_approval;
+    sessions.files.set_allowed(!preview && config.receives_files());
+    sessions.files.set_may_send(!preview && config.sends_files());
+    sessions.files.set_max_bytes(config.file_transfer_max_bytes);
+    sessions.files.set_refusal(pb::FILE_REFUSAL_OFF);
+    sessions.files.set_message("File reception is disabled on this host.");
     WorkerBridge bridge(device, store, sessions);
     DirectService service(bridge, device, "desktoparc-preview", endpoint, hello, [] {
         return Context{Clock::now(), uint64_t(std::time(nullptr))};
@@ -236,6 +243,11 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
         std::stop_callback cancel(token, [&] { supervisor->stop(); });
         supervisor->run(WTSGetActiveConsoleSessionId,
                         [&](DWORD session, std::stop_token stop) {
+                            std::jthread helper;
+                            if (!preview)
+                                helper = std::jthread([&, session](std::stop_token cancel) {
+                                    supervise_user(root / "arc-user.exe", service, session, cancel);
+                                });
                             run_agent(root, logs, sessions, service, session, stop, config);
                         },
                         [](const std::exception &error) {

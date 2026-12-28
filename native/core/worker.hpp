@@ -53,7 +53,14 @@ class ConsoleEvents {
     ~ConsoleEvents() { update(std::nullopt); }
     bool dispatch(pb::AgentEvent &);
 };
+struct UserCommands {
+    virtual ~UserCommands() = default;
+    virtual bool enqueue(ipc::UserPacket) = 0;
+};
 struct ServiceEvents {
+    pb::UserFilePolicy files;
+    bool attended_helper = false;
+    virtual void file_report(ConnectionId, const pb::FileTransferReport &) {}
     GamepadFactory gamepad_factory;
     pb::ClipboardSettings clipboard;
     std::filesystem::path log_directory;
@@ -157,6 +164,14 @@ class Worker {
     std::optional<MicrophoneCable> microphone_cable;
     std::optional<Sound> capture;
     void refresh_sound();
+    std::shared_ptr<UserCommands> helper;
+    ConnectionId file_owner = 0;
+    uint64_t grant = 0;
+    bool awaiting_file = false;
+    void refresh_files();
+    bool user_command(const pb::UserCommand &, bool watch = false);
+    bool ask(const Approval &, Time);
+    void close_prompt();
     ConnectionId clipboard_owner = 0;
     unsigned clipboard_barriers = 0;
     void refresh_clipboard();
@@ -209,6 +224,7 @@ class Worker {
     void attach_console(std::shared_ptr<AgentCommands>, const pb::AgentReady *ready = nullptr);
     void audio_endpoints(AgentCommands &, std::optional<AudioReport>);
     void stream_event(AgentCommands &, const pb::AgentEvent &, Time now);
+    void user_event(std::shared_ptr<UserCommands>, const ipc::UserPacket &, Context);
     // Only the service can resolve a prompt. IDs are unique across worker restarts.
     bool answer(ApprovalId, std::variant<Allow, Deny>, Context);
     Time deadline() const;

@@ -361,6 +361,13 @@ ConsoleEvents DirectService::attach_console(std::shared_ptr<AgentCommands> comma
             });
     });
 }
+void DirectService::user_event(std::shared_ptr<UserCommands> source, ipc::UserPacket packet) {
+    auto owner = state.get();
+    asio::post(owner->loop, [owner, source = std::move(source), packet = std::move(packet)]() mutable {
+        owner->bridge.user_event(std::move(source), std::move(packet), owner->context(), pipe_deadline());
+        owner->schedule_deadline();
+    });
+}
 void DirectService::stream_event(std::shared_ptr<AgentCommands> source, pb::AgentEvent event) {
     auto owner = state.get();
     asio::post(owner->loop, [owner, source = std::move(source), event = std::move(event)] {
