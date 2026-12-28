@@ -293,8 +293,16 @@ target_link_libraries(arc-console-audio PUBLIC arc-console-endpoints arc-proto a
 if(WIN32)
   target_sources(arc-console-audio PRIVATE console/cable_windows.cpp console/sound_windows.cpp)
   target_link_libraries(arc-console-audio PRIVATE ole32 uuid ksuser)
+  add_library(arc-clipboard-windows STATIC agent/clipboard_window.cpp agent/clipboard_formats.cpp)
+  target_include_directories(arc-clipboard-windows PUBLIC agent)
+  target_link_libraries(arc-clipboard-windows PUBLIC arc-clipboard PRIVATE arc-desktop arc-log windowscodecs ole32 user32 uuid)
+  if(BUILD_TESTING)
+    add_executable(clipboard-windows-test tests/clipboard_windows.cpp)
+    target_link_libraries(clipboard-windows-test PRIVATE arc-clipboard-windows ole32)
+    add_test(NAME clipboard_windows COMMAND clipboard-windows-test)
+  endif()
   add_executable(arc-agent agent/main.cpp)
-  target_link_libraries(arc-agent PRIVATE arc-console-video arc-console-input arc-console-audio arc-topology
+  target_link_libraries(arc-agent PRIVATE arc-clipboard-windows arc-console-video arc-console-input arc-console-audio arc-topology
     arc-encoders arc-capture arc-log arc-priority ole32 user32)
   if(MINGW)
     target_link_options(arc-agent PRIVATE -municode)

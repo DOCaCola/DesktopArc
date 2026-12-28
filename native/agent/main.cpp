@@ -10,6 +10,7 @@
 #include "configuration.hpp"
 #include "restore_keys.hpp"
 #include "inventory_refresh.hpp"
+#include "clipboard_window.hpp"
 #include "wasapi.hpp"
 #include <atomic>
 #include <iostream>
@@ -56,6 +57,7 @@ class Console {
     std::wstring instance;
     display::TargetOrder targets;
     Events events;
+    std::unique_ptr<ClipboardWindow> clipboard;
     ConsoleInput input{open_input, ipc::now_micros, report};
     ConsoleAudio audio;
     std::atomic<bool> suppressed = false;
@@ -246,6 +248,12 @@ class Console {
         if (input.dispatch(command) || audio.dispatch(command))
             return;
         switch (command.body_case()) {
+        case Command::kClipboardSettings:
+        case Command::kClipboard:
+            if (!clipboard)
+                clipboard = std::make_unique<ClipboardWindow>([this](auto event) { events.publish(std::move(event)); });
+            clipboard->post(command);
+            break;
         case Command::kLocalRestoreShortcut:
             shortcut.configure(command.local_restore_shortcut());
             watch_shortcut = true;

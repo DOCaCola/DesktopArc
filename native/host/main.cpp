@@ -75,7 +75,28 @@ struct Agent {
     pipes::AgentListener listener;
     const DWORD session;
     Handle process;
-    Agent(const fs::path &path, const fs::path &logs, DWORD active, const std::wstring &adapter) : session(active) {
+    // Quote each argument for the Windows C runtime, including backslashes before a closing quote.
+    static std::wstring argument(const std::string &value) {
+        if (value.find(char(0)) != std::string::npos)
+            throw std::invalid_argument("invalid console setting");
+        auto text = fs::path(std::u8string(value.begin(), value.end())).native();
+        std::wstring result(1, L'"');
+        size_t slashes = 0;
+        for (auto c : text) {
+            if (c == wchar_t(92)) {
+                ++slashes;
+                continue;
+            }
+            result.append(c == L'"' ? 2 * slashes + 1 : slashes, wchar_t(92));
+            result.push_back(c);
+            slashes = 0;
+        }
+        result.append(2 * slashes, wchar_t(92));
+        result.push_back(L'"');
+        return result;
+    }
+    Agent(const fs::path &path, const fs::path &logs, DWORD active, const std::wstring &adapter,
+          const HostConfig &config) : session(active) {
         HANDLE raw;
         check(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &raw), "open service token");
         Handle current(raw);
@@ -87,7 +108,8 @@ struct Agent {
         args << L'"' << path.native() << L'"' << L' ' << listener.names().suffix << L' '
              << GetCurrentProcessId() << L' ' << L'"' << logs.native() << L'"';
         // OpenH264 path, virtual adapter and microphone endpoint.
-        args << LR"( "" ")" << adapter << LR"(" "")";
+        args << L' ' << argument(config.openh264_path) << L' ' << L'"' << adapter << L'"'
+             << L' ' << argument(config.microphone_endpoint_id);
         auto line = args.str();
         STARTUPINFOW startup{};
         startup.cb = sizeof startup;
@@ -136,8 +158,8 @@ void log_exit(const char *process, HANDLE handle) {
 }
 
 void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, DirectService &service,
-               DWORD session, std::stop_token cancel) {
-    Agent agent(root / "arc-agent.exe", logs, session, sessions.adapter());
+               DWORD session, std::stop_token cancel, const HostConfig &config) {
+    Agent agent(root / "arc-agent.exe", logs, session, sessions.adapter(), config);
     auto link = std::move(agent.listener).accept(agent.process.get(), Clock::now() + 10s);
     auto interrupted = own(CreateEventW(nullptr, TRUE, FALSE, nullptr), "agent reader shutdown");
     std::stop_callback interrupt(cancel, [&] { SetEvent(interrupted.get()); });
@@ -170,7 +192,7 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
     pump([&] {
         while (!cancel.stop_requested()) {
             auto event = unframe<pb::AgentEvent>(link.receive(pipes::Deadline::max(), interrupted.get()));
-            if (event.has_ready() || event.has_stream_started() || event.has_encoder_statistics() ||
+            if (event.has_ready() || event.has_clipboard() || event.has_stream_started() || event.has_encoder_statistics() ||
                 event.has_topology_saved() || event.has_topology_applied() || event.has_topology_restored() ||
                 event.has_local_restore_requested() || (event.has_error() &&
                     (event.error().stream_id() || event.error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE)))
@@ -197,6 +219,7 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
     // including the orphan recovery path.
     Sessions sessions = preview ? Sessions{} : Sessions(config, logs.parent_path(), VirtualDriver::find);
     sessions.log_directory = logs;
+    sessions.clipboard = config.clipboard(!preview);
     WorkerBridge bridge(device, store, sessions);
     DirectService service(bridge, device, "desktoparc-preview", endpoint, hello, [] {
         return Context{Clock::now(), uint64_t(std::time(nullptr))};
@@ -213,7 +236,7 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
         std::stop_callback cancel(token, [&] { supervisor->stop(); });
         supervisor->run(WTSGetActiveConsoleSessionId,
                         [&](DWORD session, std::stop_token stop) {
-                            run_agent(root, logs, sessions, service, session, stop);
+                            run_agent(root, logs, sessions, service, session, stop, config);
                         },
                         [](const std::exception &error) {
                             log::write(log::Level::Error, "restarting console agent after " + arc::diagnostic(error));
