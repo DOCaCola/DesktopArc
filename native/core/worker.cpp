@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "log.hpp"
 #include "worker.hpp"
+#include "protocol.hpp"
 #include "audio_rate.hpp"
 #include <algorithm>
 #include <limits>
@@ -27,6 +28,33 @@ void append(ipc::Controls &out, pb::ControlMessage &message, uint64_t stream) {
 Worker::Connection::Connection(identity::PublicKey client, Access &access, const pb::Hello &policy,
                                Fingerprint host, std::optional<std::string> address, std::vector<std::string> macs)
     : peer(std::move(client)), session(access, policy, std::move(macs), host, peer, std::move(address)) {
+}
+struct Worker::BrokerAttempt {
+    ConnectionId id;
+    broker::Address address;
+    std::string host_name;
+    bool answered = false;
+};
+void Worker::set_broker(std::string_view configured_url, std::string host_name) {
+    if (broker_attempt) {
+        notice(broker_attempt->id).mutable_closed();
+        broker_attempt.reset();
+    }
+    if (configured_url.empty())
+        return;
+    broker::Address address;
+    try {
+        address = broker::Address::parse(configured_url);
+    } catch (const std::invalid_argument &) {
+        log::write(log::Level::Warning, "invalid broker address");
+        return;
+    }
+    auto url = address.origin;
+    if (address.pin)
+        url += "#sha256=" + address.pin->hex();
+    auto id = allocate();
+    broker_attempt = std::make_unique<BrokerAttempt>(BrokerAttempt{id, std::move(address), std::move(host_name)});
+    notice(id).mutable_broker_open()->set_url(std::move(url));
 }
 Worker::Worker(uint64_t id, const identity::Device &key, Access &store, ServiceEvents &owner)
     : signer(key), access(store), events(owner), generation(id) {
@@ -82,6 +110,10 @@ bool Worker::departing() const {
     });
 }
 void Worker::disconnect(ConnectionId id, Time now, bool lost, std::string_view refused) {
+    if (broker_attempt && broker_attempt->id == id) {
+        broker_attempt.reset();
+        return;
+    }
     auto entry = connections.find(id);
     bool signed_in = entry != connections.end() && entry->second.session.stage() == Stage::Active;
     if (prompt && prompt->connection == id)
@@ -678,6 +710,27 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
     // A socket may have closed while its final request crossed the pipe.
     // Allocated IDs are never reused within a generation.
     require(id && id <= last_connection);
+    if (broker_attempt && broker_attempt->id == id) {
+        auto &attempt = *broker_attempt;
+        auto &challenge = request.broker_challenge();
+        if (!attempt.answered && challenge.role() == ipc::BrokerChallenge::HOST &&
+            challenge.protocol_major() == protocol_major && challenge.origin() == attempt.address.origin) {
+            // Profile validates canonical base64 and the 32-byte nonce before signing.
+            // A rejected challenge or unavailable signer ends only this dial.
+            try {
+                broker::Profile profile{signer, wire::DeviceRole::Host, attempt.host_name, "windows"};
+                auto auth = profile.authenticate(attempt.address, challenge.nonce());
+                reply.set_broker_authentication(auth.dump());
+                attempt.answered = true;
+                return reply;
+            } catch (const std::exception &error) {
+                log::write(log::Level::Warning, "broker authentication failed: " + arc::diagnostic(error));
+            }
+        }
+        broker_attempt.reset();
+        reply.mutable_closed();
+        return reply;
+    }
     if (request.has_close() || (it == connections.end() && stream == direct.end()) ||
         (it != connections.end() && it->second.session.stage() == Stage::Ended)) {
         std::string refused;
@@ -962,6 +1015,7 @@ void Worker::stop() noexcept {
     stop_sound();
     helper.reset();
     generation = 0;
+    broker_attempt.reset();
     notices.clear();
     prompt.reset();
     for (auto &[id, link] : direct)

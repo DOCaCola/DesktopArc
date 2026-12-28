@@ -106,6 +106,24 @@ message MappingNotice {
   bool endpoint_changed = 2;
 }
 
+// One service-allocated connection per broker dial. The worker receives only
+// the public target, including an optional certificate pin. The service builds
+// the authentication message from its own profile and the validated challenge.
+message BrokerOpen {
+  string url = 1;
+}
+message BrokerChallenge {
+  enum Role {
+    UNSPECIFIED = 0;
+    HOST = 1;
+    CLIENT = 2;
+  }
+  Role role = 1;
+  uint32 protocol_major = 2;
+  string origin = 3;
+  string nonce = 4;
+}
+
 message Request {
   Header header = 1;
   oneof operation {
@@ -133,6 +151,7 @@ message Request {
     bytes files = 33;
     uint64 files_consumed = 34;
     MappingNotice mapping_notice = 35;
+    BrokerChallenge broker_challenge = 36;
   }
 }
 
@@ -175,6 +194,8 @@ message Reply {
     bytes clipboard = 31;
     bool bulk_busy = 32;
     FilePacket files = 33;
+    BrokerOpen broker_open = 37;
+    bytes broker_authentication = 38;
   }
 }
 

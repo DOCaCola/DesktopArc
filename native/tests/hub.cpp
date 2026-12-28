@@ -20,7 +20,7 @@ int main() {
     Timestamp now{std::chrono::steady_clock::now(), 10};
     auto attach = [&](auto &profile, uint32_t version = arc::protocol_major) {
         auto nonce = challenge();
-        auto auth = profile.authenticate(broker, {{"type", "challenge"}, {"nonce", nonce}});
+        auto auth = profile.authenticate(broker, nonce);
         auth["protocol_major"] = version;
         return hub.authenticate(nonce, auth, now);
     };

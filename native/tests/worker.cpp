@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "worker.hpp"
+#include "protocol.hpp"
 #include "worker_channel.hpp"
 #include "test_signer.hpp"
 #include <iostream>
@@ -1501,6 +1502,88 @@ void stream_changes() {
     for (auto id : {s.lead, s.follower})
         check(s.picture(worker, id) == 2 && !s.picture(worker, id));
 }
+void broker_attempts() {
+    Service s;
+    Worker worker(7, s.key, s.access, s);
+    const auto calls = s.signer->calls.load(); // Device creation proves possession once.
+    const std::string origin = "https://broker.test:8443";
+    const std::string pin = "#sha256=" + std::string(64, 'a');
+    auto start = [&] {
+        worker.set_broker("https://Broker.test:8443/" + pin, "Fixture");
+        auto events = worker.take_notices();
+        check(events.size() == 1 && events[0].broker_open().url() == origin + pin);
+        auto &header = events[0].header();
+        check(header.generation() == 7 && !header.request() && header.connection());
+        return header.connection();
+    };
+    auto challenge = [&](ConnectionId id) {
+        auto request = s.next(id);
+        auto proof = request.mutable_broker_challenge();
+        proof->set_role(ipc::BrokerChallenge::HOST);
+        proof->set_protocol_major(arc::protocol_major);
+        proof->set_origin(origin);
+        proof->set_nonce(arc::broker::challenge());
+        return request;
+    };
+    worker.set_broker("http://broker.test", "Fixture");
+    worker.set_broker("https://[bad-address]", "Fixture");
+    check(worker.take_notices().empty());
+    for (int fault = 0; fault < 6; ++fault) {
+        auto command = challenge(start());
+        auto proof = command.mutable_broker_challenge();
+        switch (fault) {
+        case 0:
+            proof->set_role(ipc::BrokerChallenge::CLIENT);
+            break;
+        case 1:
+            proof->set_protocol_major(arc::protocol_major + 1);
+            break;
+        case 2:
+            proof->set_origin("https://broker.test");
+            break;
+        case 3:
+            proof->set_nonce("short");
+            break;
+        case 4:
+            proof->set_nonce(std::string(43, '!') + "=");
+            break;
+        case 5:
+            command.mutable_identify()->set_public_key(s.client.public_key().encode());
+            break;
+        }
+        check(s.send(worker, command).has_closed() && worker.running() && s.signer->calls == calls);
+    }
+    auto old = start();
+    worker.set_broker(origin, "Replacement");
+    auto events = worker.take_notices();
+    check(events.size() == 2 && events[0].has_closed() && events[0].header().connection() == old);
+    auto id = events[1].header().connection();
+    check(id > old && events[1].has_broker_open());
+    check(s.send(worker, challenge(old)).has_closed() && s.signer->calls == calls);
+    auto command = challenge(id);
+    auto auth = s.send(worker, command);
+    check(auth.has_broker_authentication() && s.signer->calls == calls + 1);
+    auto response = arc::wire::parse(arc::wire::Link::ToBroker, auth.broker_authentication());
+    check(response.at("type") == "authenticate" && response.at("name") == "Replacement" &&
+          response.at("platform") == "windows" && response.at("key") == s.key.public_key().encode() &&
+          response.at("protocol_major") == arc::protocol_major);
+    auto nonce = arc::broker::decode_nonce(command.broker_challenge().nonce());
+    check(s.key.public_key().verify(Proof::broker(origin, nonce), response.at("signature").get<std::string>()));
+    check(s.send(worker, challenge(id)).has_closed() && s.signer->calls == calls + 1);
+
+    id = start();
+    worker.set_broker({}, {});
+    events = worker.take_notices();
+    check(events.size() == 1 && events[0].has_closed() && events[0].header().connection() == id);
+    check(s.send(worker, challenge(id)).has_closed() && s.signer->calls == calls + 1);
+    s.signer->fail = true;
+    check(s.send(worker, challenge(start())).has_closed() && worker.running() && s.signer->calls == calls + 2);
+    s.signer->fail = false;
+    auto stale = challenge(start());
+    stale.mutable_header()->set_generation(6);
+    refused([&] { s.send(worker, stale); });
+    check(!worker.running() && s.signer->calls == calls + 2);
+}
 void faults() {
     for (int test = 0; test < 10; ++test) {
         Service s;
@@ -1576,6 +1659,7 @@ int main() try {
     departure_at_deadline();
     media_negotiation();
     stream_changes();
+    broker_attempts();
     faults();
     signer_loss();
     std::cout << "Service proof, input ownership, credits and worker restart passed\n";

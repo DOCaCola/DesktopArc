@@ -43,7 +43,11 @@ Address Address::parse(View input) {
         auto end = authority.find(']');
         if (end == View::npos || authority.find('%') != View::npos)
             throw std::invalid_argument("invalid broker IPv6 address");
-        host = boost::asio::ip::make_address_v6(std::string(authority.substr(1, end - 1))).to_string();
+        boost::system::error_code error;
+        auto address = boost::asio::ip::make_address_v6(std::string(authority.substr(1, end - 1)), error);
+        if (error)
+            throw std::invalid_argument("invalid broker IPv6 address");
+        host = address.to_string();
         canonical = "[" + host + "]";
         authority.remove_prefix(end + 1);
     } else {
@@ -106,10 +110,8 @@ Json Profile::describe() const {
             {"name", name},
             {"platform", platform}};
 }
-Json Profile::authenticate(const Address &broker, const Json &request) const {
-    if (request.at("type") != "challenge")
-        throw std::invalid_argument("expected broker challenge");
-    auto nonce = decode_nonce(request.at("nonce").get<std::string>());
+Json Profile::authenticate(const Address &broker, View encoded_nonce) const {
+    auto nonce = decode_nonce(encoded_nonce);
     auto message = describe();
     message.erase("role");
     message["type"] = "authenticate";

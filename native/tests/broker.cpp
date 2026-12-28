@@ -63,7 +63,7 @@ int main() {
           local_path("https://remote.test") == "/" && local_path("/\\remote") == "/");
     Profile profile{arc::identity::Device::generate(), arc::wire::DeviceRole::Client, "Client", "Mac"};
     auto nonce = challenge();
-    auto response = profile.authenticate(broker, {{"type", "challenge"}, {"nonce", nonce}});
+    auto response = profile.authenticate(broker, nonce);
     auto signature = response.at("signature").get<std::string>();
     check(profile.key.public_key().verify(arc::identity::Proof::broker(broker.origin, decode_nonce(nonce)),
                                           signature));

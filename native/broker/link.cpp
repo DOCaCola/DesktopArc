@@ -124,8 +124,15 @@ struct Link::Connection {
     }
 };
 Link::Link(const Address &broker, const Profile &profile, const Dial &dial)
+    : Link(broker, [&profile](const Address &address, View nonce) {
+          return profile.authenticate(address, nonce);
+      }, dial) {}
+Link::Link(const Address &broker, const Authenticate &authenticate, const Dial &dial)
     : connection(std::make_unique<Connection>(broker, dial)) {
-    send(profile.authenticate(broker, receive()));
+    auto request = receive();
+    if (request.at("type") != "challenge")
+        throw std::invalid_argument("expected broker challenge");
+    send(authenticate(broker, request.at("nonce").get_ref<const std::string &>()));
     welcome = receive();
     if (welcome.at("type") == "unknown_device")
         throw Refused(403, "unknown device");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "worker_channel.hpp"
+#include "protocol.hpp"
 #include "session.hpp"
 #include "ring.hpp"
 #include <functional>
@@ -77,9 +78,10 @@ class TransportSocket {
 class Transport {
   public:
     using Session = std::function<void(TransportSocket &)>;
+    using Broker = std::function<void(const broker::Address &, const broker::Authenticate &, std::stop_token)>;
     using Failure = std::function<void(std::exception_ptr)>;
     // Own the worker pipe reader on the calling thread. Each connection
     // runs independently. Peer errors end one session, pipe errors end all.
-    static void run(arc::ipc::WorkerChannel &, Session, Failure);
+    static void run(arc::ipc::WorkerChannel &, Session, Failure, Broker = {});
 };
 } // namespace arc::direct

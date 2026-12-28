@@ -23,6 +23,7 @@ class Link {
 
   public:
     Link(const Address &, const Profile &, const Dial & = connect_tcp);
+    Link(const Address &, const Authenticate &, const Dial & = connect_tcp);
     Link(const Link &) = delete;
     Link &operator=(const Link &) = delete;
     ~Link();

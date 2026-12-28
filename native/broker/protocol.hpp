@@ -2,6 +2,7 @@
 #pragma once
 #include "identity.hpp"
 #include "signals.hpp"
+#include <functional>
 
 namespace arc::broker {
 using wire::Json;
@@ -12,12 +13,14 @@ struct Address {
     std::optional<identity::Fingerprint> pin;
     static Address parse(View);
 };
+// Called once after the TLS and WebSocket handshakes, on the link thread.
+using Authenticate = std::function<Json(const Address &, View nonce)>;
 struct Profile {
     identity::Device key;
     wire::DeviceRole role;
     std::string name, platform;
     Json describe() const;
-    Json authenticate(const Address &, const Json &challenge) const;
+    Json authenticate(const Address &, View nonce) const;
     Json poll(const Address &, View device_code) const;
     Json enroll(const Address &, View token) const;
 };

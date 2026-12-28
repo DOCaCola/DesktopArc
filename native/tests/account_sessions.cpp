@@ -71,7 +71,9 @@ struct OtherVersion {
         stream.next_layer().handshake(boost::asio::ssl::stream_base::client);
         stream.handshake(address.authority, broker::connect_path);
         stream.text(true);
-        auto proof = profile.authenticate(address, receive());
+        auto request = receive();
+        check(request.at("type") == "challenge");
+        auto proof = profile.authenticate(address, request.at("nonce").get<std::string>());
         proof["protocol_major"] = major;
         stream.write(boost::asio::buffer(proof.dump()));
         check(receive().at("type") == "welcome");

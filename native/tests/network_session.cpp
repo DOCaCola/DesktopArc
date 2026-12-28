@@ -329,7 +329,7 @@ void exercise(arc::client::SessionConfig config, Host &host, Console &console, H
     arc_client_set_video_sink(media.id(), nullptr, nullptr);
 }
 
-void run(uint16_t gateway_port) {
+void run(uint16_t gateway_port, bool test_broker) {
     arc::ice::Options settings{arc::ice::Policy::DirectOnly, arc::ice::ephemeral, "127.0.0.1", {}};
     if (gateway_port) {
         settings.mapping_gateway = [gateway_port] {
@@ -337,16 +337,38 @@ void run(uint16_t gateway_port) {
             return arc::ice::Network{router, router};
         };
     }
+    auto host = Device::generate();
+    std::promise<void> blocked, cancelled;
+    auto ready_to_stream = blocked.get_future();
+    auto stopped = cancelled.get_future();
+    auto dial = [&, public_key = host.public_key()](const arc::broker::Address &address,
+                                                   const arc::broker::Authenticate &authenticate,
+                                                   std::stop_token stop) {
+        // A synthetic broker challenge over the real framed worker channel.
+        // Stall the broker thread until the service withdraws the connection.
+        require(address.origin == "https://broker.test" && address.pin &&
+                address.pin->hex() == std::string(64, 'b'));
+        auto nonce = arc::broker::challenge();
+        auto response = authenticate(address, nonce);
+        auto proof = arc::identity::Proof::broker(address.origin, arc::broker::decode_nonce(nonce));
+        require(response.at("name") == "Loopback host" &&
+                public_key.verify(proof, response.at("signature").get<std::string>()));
+        std::mutex mutex;
+        std::condition_variable_any wake;
+        std::unique_lock lock(mutex);
+        blocked.set_value();
+        wake.wait(lock, stop, [] { return false; });
+        cancelled.set_value();
+    };
     arc::test::LoopTransport worker([&](arc::direct::TransportSocket &stream) {
         arc::direct::session(stream, settings);
-    });
+    }, dial);
     arc::test::Temp temp;
     arc::client::SessionConfig config;
     config.host = "127.0.0.1";
     config.bind = config.host;
     config.key = temp.root / "client.key";
     config.paired = true;
-    auto host = Device::generate();
     config.pin = host.public_key().fingerprint();
     auto client = Device::load_or_create(config.key);
     Access store({});
@@ -373,7 +395,16 @@ void run(uint16_t gateway_port) {
     helper->post(ready, 0);
     auto loop = std::async(std::launch::async, [&] { service.run(worker.service); });
     try {
+        if (test_broker) {
+            service.set_broker("https://Broker.test:443/#sha256=" + std::string(64, 'b'));
+            require(ready_to_stream.wait_for(5s) == std::future_status::ready);
+        }
         exercise(config, events, *console, *helper, temp.root);
+        if (test_broker) {
+            require(stopped.wait_for(0s) == std::future_status::timeout);
+            service.set_broker({});
+            require(stopped.wait_for(5s) == std::future_status::ready);
+        }
     } catch (...) {
         service.stop();
         loop.get();
@@ -386,13 +417,14 @@ void run(uint16_t gateway_port) {
 }
 } // namespace
 int main(int argc, char **argv) try {
-    require(argc == 1 || argc == 3);
+    bool test_broker = argc == 2 && std::string_view(argv[1]) == "--broker";
+    require(argc == 1 || test_broker || argc == 3);
     std::string_view mode = argc == 3 ? argv[2] : "";
     arc::configure_sctp();
     arc::test::Temp logs;
     {
         arc::log::Writer writer(logs.root, "arc-host.log");
-        run(argc == 3 ? uint16_t(std::stoul(argv[1])) : 0);
+        run(argc == 3 ? uint16_t(std::stoul(argv[1])) : 0, test_broker);
     }
     std::string lines;
     for (const auto &file : std::filesystem::directory_iterator(logs.root))

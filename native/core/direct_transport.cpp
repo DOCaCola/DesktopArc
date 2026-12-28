@@ -157,7 +157,11 @@ class Router {
         else
             updates.erase(id);
     }
-    std::optional<Id> receive() {
+    struct Open {
+        Id id;
+        std::optional<std::string> broker_url;
+    };
+    std::optional<Open> receive() {
         auto reply = unframe<Reply>(channel.receive_next(5s));
         auto &h = reply.header();
         std::unique_lock lock(mutex);
@@ -166,11 +170,14 @@ class Router {
         if (!generation)
             generation = h.generation();
         check(generation == h.generation());
-        if (!h.request() && reply.has_direct_open()) {
+        if (!h.request() && (reply.has_direct_open() || reply.has_broker_open())) {
             check(id > latest);
             latest = id;
             live.try_emplace(id);
-            return id;
+            Open open{id, {}};
+            if (reply.has_broker_open())
+                open.broker_url = reply.broker_open().url();
+            return open;
         }
         check(id <= latest);
         if (!live.contains(id)) {
@@ -713,13 +720,34 @@ bool TransportSocket::media(const std::function<void(arc::ipc::Frame)> &consume,
     check(stream->call(std::move(receipt)).accepted());
     return true;
 }
-void Transport::run(arc::ipc::WorkerChannel &channel, Session session, Failure fail) {
+namespace {
+void broker_dial(Router &router, Id id, const std::string &url, const Transport::Broker &dial) {
+    check(bool(dial));
+    auto address = broker::Address::parse(url);
+    auto authenticate = [&router, id](const broker::Address &target, broker::View nonce) {
+        Request request;
+        auto proof = request.mutable_broker_challenge();
+        proof->set_role(rpc::BrokerChallenge::HOST);
+        proof->set_protocol_major(protocol_major);
+        proof->set_origin(target.origin);
+        proof->set_nonce(nonce.data(), nonce.size());
+        auto reply = router.call(id, std::move(request));
+        if (reply.has_closed())
+            throw Terminated{};
+        check(reply.has_broker_authentication());
+        return wire::parse(wire::Link::ToBroker, reply.broker_authentication());
+    };
+    dial(address, authenticate, router.close_token(id));
+}
+} // namespace
+
+void Transport::run(arc::ipc::WorkerChannel &channel, Session session, Failure fail, Broker dial) {
     Router router(channel);
     std::vector<std::future<void>> handlers;
     try {
         for (;;) {
-            auto id = router.receive();
-            if (!id)
+            auto open = router.receive();
+            if (!open)
                 continue;
             std::erase_if(handlers, [](auto &handler) {
                 if (handler.wait_for(0s) != std::future_status::ready)
@@ -727,7 +755,22 @@ void Transport::run(arc::ipc::WorkerChannel &channel, Session session, Failure f
                 handler.get();
                 return true;
             });
-            handlers.push_back(std::async(std::launch::async, [&, key = *id] {
+            // Broker DNS, proxy and WebSocket I/O never run on the pipe reader
+            // or on a direct session thread.
+            if (open->broker_url) {
+                handlers.push_back(std::async(std::launch::async, [&, key = open->id, url = *open->broker_url] {
+                    try {
+                        broker_dial(router, key, url, dial);
+                    } catch (const Terminated &) {
+                        return;
+                    } catch (...) {
+                        fail(std::current_exception());
+                    }
+                    router.close(key);
+                }));
+                continue;
+            }
+            handlers.push_back(std::async(std::launch::async, [&, key = open->id] {
                 try {
                     TransportSocket socket(std::make_unique<TransportSocket::Stream>(router, key));
                     // The last TLS write may cross a failed RTC send, peer

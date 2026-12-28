@@ -68,8 +68,8 @@ class LoopTransport {
   public:
     std::shared_ptr<LocalLink> service =
         std::make_shared<LocalLink>(LocalLink::Side::Service, into_host, into_worker);
-    explicit LoopTransport(arc::direct::Transport::Session session) {
-        task = std::async(std::launch::async, [this, session = std::move(session)] {
+    explicit LoopTransport(arc::direct::Transport::Session session, arc::direct::Transport::Broker dial = {}) {
+        task = std::async(std::launch::async, [this, session = std::move(session), dial = std::move(dial)] {
             try {
                 arc::direct::Transport::run(worker, session, [](std::exception_ptr failure) {
                     try {
@@ -77,7 +77,7 @@ class LoopTransport {
                     } catch (const std::exception &error) {
                         std::cerr << error.what() << std::endl;
                     }
-                });
+                }, dial);
             } catch (const LocalLink::Closed &) {
             }
         });

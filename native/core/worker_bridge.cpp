@@ -85,6 +85,10 @@ WorkerConnection WorkerBridge::open(identity::PublicKey peer, const pb::Hello &p
         throw;
     }
 }
+void WorkerBridge::set_broker(std::string_view configured_url, std::string host_name, Time deadline) {
+    dispatcher->set_broker(configured_url, std::move(host_name));
+    flush_notices(deadline);
+}
 WorkerConnection WorkerBridge::attach(std::shared_ptr<DirectEndpoint> endpoint, pb::Hello policy,
                                       std::string address, Time deadline) {
     auto id = dispatcher->attach(std::move(endpoint), std::move(policy), std::move(address));
