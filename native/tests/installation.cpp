@@ -228,7 +228,10 @@ void driver() {
             HostConfig::load(data).virtual_displays && Record::load(data).vdd_installed_by_us, "first driver");
     auto count = os.publishes;
     install(os, data, data, {});
+    os.disabled = false; // The host has activated the display for a session.
+    auto binds = os.binds;
     change_driver(os, data, later(first));
+    require(os.present && !os.disabled && os.binds == binds, "repeated add interrupted active display");
     require(os.publishes == count && !HostConfig::load(data).advertise, "preserve upgrade settings");
     std::ofstream(directory / "Driver.inf") << "second";
     os.package = "oem9.inf";

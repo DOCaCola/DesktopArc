@@ -551,10 +551,9 @@ void add_driver(Machine &os, Record &record, const Package &package) {
         std::clog << "Keeping existing third-party virtual display" << std::endl;
         return;
     }
-    if (found && record.vdd_package_hash == package.hash) {
-        os.disable_node();
+    // The settings command can run during an active virtual session.
+    if (found && record.vdd_package_hash == package.hash)
         return;
-    }
     auto old = record.vdd_published_inf;
     auto [name, added] = os.publish(package.inf);
     // SetupAPI returns the published name even if the package already exists.
