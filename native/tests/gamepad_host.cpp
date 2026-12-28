@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "gamepad_host.hpp"
+#include "log.hpp"
+#include "temp.hpp"
 #include <source_location>
 #include <system_error>
 #include <utility>
@@ -85,16 +87,29 @@ void lifecycle() {
     pads.clear();
     callbacks[2](7, 8);
     check(wakes == 3 && !pads.apply(state));
-    auto status = pads.attach(
-        3,
-        [](Motors) -> std::unique_ptr<VirtualGamepad> {
-            throw std::system_error(std::make_error_code(std::errc::no_such_device));
-        },
-        [] {});
+}
+void failed_attachment() {
+    arc::test::Temp logs;
+    HostGamepads pads;
+    pb::GamepadStatus status;
+    {
+        arc::log::Writer writer(logs.root, "arc-host.log");
+        status = pads.attach(
+            3,
+            [](Motors) -> std::unique_ptr<VirtualGamepad> {
+                throw std::system_error(std::make_error_code(std::errc::no_such_device));
+            },
+            [] {});
+    }
+    std::string text;
+    for (auto &file : std::filesystem::directory_iterator(logs.root))
+        text += arc::test::read(file.path());
+    check(text.find("WARN could not attach controller slot 3: " + status.message()) != std::string::npos);
     check(!status.attached() && !status.message().empty() && status.index() == 3);
 }
 } // namespace
 int main() {
     mapping();
     lifecycle();
+    failed_attachment();
 }

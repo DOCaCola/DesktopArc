@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Driver wire layouts follow vigem-client 0.1.4. See LICENSE-vigem-client.txt.
 #include "gamepad_host.hpp"
+#include "log.hpp"
 #include "win_pipe.hpp"
 #include <cfgmgr32.h>
 #include <atomic>
@@ -102,8 +103,8 @@ struct Target : Bus {
     ~Target() {
         Request request{sizeof(Request), serial};
         // Closing this per-target file also releases its driver session.
-        if (transfer(file.get(), done.get(), unplug, request, 1000))
-            OutputDebugStringW(L"DesktopArc: virtual controller unplug failed\n");
+        if (DWORD error = transfer(file.get(), done.get(), unplug, request, 1000))
+            log::write(log::Level::Warning, "controller unplug failed with Windows error " + std::to_string(error));
     }
 };
 class WiredPad final : public VirtualGamepad {
@@ -169,13 +170,13 @@ GamepadFactory windows_gamepads() try {
                 return std::make_unique<WiredPad>(name.c_str(), std::move(motors));
             };
         } catch (const std::system_error &error) {
-            OutputDebugStringA(error.what());
+            log::write(log::Level::Warning, "controller bus probe failed: " + arc::diagnostic(error));
         }
     }
+    log::write(log::Level::Info, "gamepad input unavailable: no compatible ViGEmBus found");
     return {};
 } catch (const std::system_error &error) {
-    // A device enumeration failure must not prevent a desktop connection.
-    OutputDebugStringA(error.what());
+    log::write(log::Level::Warning, "controller bus discovery failed: " + arc::diagnostic(error));
     return {};
 }
 } // namespace arc::host

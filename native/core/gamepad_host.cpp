@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-#include "diagnostic.hpp"
+#include "log.hpp"
 #include "gamepad_host.hpp"
 #include <mutex>
 #include <system_error>
@@ -69,6 +69,8 @@ pb::GamepadStatus HostGamepads::attach(uint32_t index, const GamepadFactory &fac
         status.set_attached(true);
     } catch (const std::system_error &error) {
         status.set_message(arc::diagnostic(error));
+        log::write(log::Level::Warning, "could not attach controller slot " + std::to_string(index) +
+                                            ": " + status.message());
     }
     return status;
 }
