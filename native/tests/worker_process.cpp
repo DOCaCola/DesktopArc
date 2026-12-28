@@ -2,6 +2,8 @@
 #include <winsock2.h>
 #include "agent.hpp"
 #include "worker_process.hpp"
+#include "log.hpp"
+#include "temp.hpp"
 #include "win_pipe.hpp"
 #include <iostream>
 #include <source_location>
@@ -36,6 +38,9 @@ std::string block(std::string payload) {
 void child(int argc, char **argv) {
     auto link = inherited_worker_channel(argc, argv);
     require(current_user(WinLocalServiceSid));
+    require(GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_PIPE);
+    std::cerr << "restricted worker ready" << std::endl;
+    require(std::cerr.good());
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
     check(QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &info, sizeof info, nullptr),
           "read job limits");
@@ -177,7 +182,17 @@ int main(int argc, char **argv) try {
         std::cerr << "Transport worker launch requires an isolated LocalSystem runner\n";
         return 77;
     }
-    parent();
+    _putenv_s("DESKTOPARC_LOG", "warn");
+    arc::test::Temp temp;
+    std::ostringstream result;
+    {
+        arc::log::Writer writer(temp.root, "arc-host.log", &result);
+        parent();
+    }
+    const auto lines = result.str();
+    const auto marker = " WARN arc-network stderr restricted worker ready\n";
+    auto first = lines.find(marker);
+    require(first != lines.npos && lines.find(marker, first + 1) != lines.npos);
     std::cout << "Worker isolation, job teardown and restart passed\n";
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

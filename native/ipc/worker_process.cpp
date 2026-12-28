@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "worker_process.hpp"
+#include "worker_errors.hpp"
 #include "win_pipe.hpp"
 #include <bcrypt.h>
 #include <userenv.h>
@@ -161,13 +162,20 @@ struct Pair {
               "make transport endpoint inheritable");
     }
 };
-Handle launch(const std::filesystem::path &program, HANDLE token, HANDLE job, HANDLE input, HANDLE output) {
-    HANDLE endpoints[]{input, output};
+Handle launch(const std::filesystem::path &program, HANDLE token, HANDLE job, HANDLE input, HANDLE output,
+              HANDLE errors) {
+    SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    auto nul = own(CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &inherit, OPEN_EXISTING, 0, nullptr), "open worker null device");
+    HANDLE endpoints[]{input, output, nul.get(), errors};
     Attributes attributes;
     attributes.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, endpoints, sizeof endpoints);
     attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job);
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof startup;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = startup.StartupInfo.hStdOutput = nul.get();
+    startup.StartupInfo.hStdError = errors;
     startup.lpAttributeList = attributes.list;
     auto directory = program.parent_path();
     auto arg = [](HANDLE h) { return std::to_wstring(reinterpret_cast<uintptr_t>(h)); };
@@ -212,11 +220,14 @@ struct ChildChannel final : WorkerChannel {
 
 struct WorkerProcess::State {
     Pipe tx, rx;
-    Handle process, job;
+    WorkerErrorPipe errors;
+    Handle process, job; // Close the job before joining the stderr reader.
     Handle cancelled = own(CreateEventW(nullptr, TRUE, FALSE, nullptr), "service stop event");
-    State(Pair commands, Pair replies, const std::filesystem::path &path, HANDLE token)
-        : tx(std::move(commands.service)), rx(std::move(replies.service)), job(create_job()) {
-        process = launch(path, token, job.get(), commands.child.get(), replies.child.get());
+    State(Pair commands, Pair replies, const std::filesystem::path &path, HANDLE token, SystemOnly &acl)
+        : tx(std::move(commands.service)), rx(std::move(replies.service)),
+          errors(pipe_name(), acl.attributes), job(create_job()) {
+        process = launch(path, token, job.get(), commands.child.get(), replies.child.get(), errors.writer());
+        errors.launched();
     }
 };
 WorkerProcess::WorkerProcess(const std::filesystem::path &program, HANDLE logon, PSID account)
@@ -226,7 +237,7 @@ WorkerProcess::WorkerProcess(const std::filesystem::path &program, HANDLE logon,
     auto token = restrict_token(logon, account);
     SystemOnly acl;
     state = std::make_unique<State>(Pair(pipe_name(), true, acl), Pair(pipe_name(), false, acl), program,
-                                    token.get());
+                                    token.get(), acl);
 }
 WorkerProcess::~WorkerProcess() = default;
 HANDLE WorkerProcess::process() const {
