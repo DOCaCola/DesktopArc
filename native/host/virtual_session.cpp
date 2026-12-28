@@ -189,11 +189,13 @@ ServiceResponse Sessions::select(ConnectionId id) {
         } else if (same && running && streaming == id) {
             take_layout(id);
             viewer.active = request;
-            auto layout = status(viewer);
-            for (auto &display : layout.displays())
-                response.input_displays.set(display.display());
+            for (auto &[slot, screen] : viewer.screens)
+                response.input_displays.set(slot);
             response.stream_id = viewer.stream;
-            *response.messages.emplace_back().mutable_display_status() = std::move(layout);
+            // While an output is missing, its return publishes the status.
+            auto layout = status(viewer);
+            if (!layout.displays().empty())
+                *response.messages.emplace_back().mutable_display_status() = std::move(layout);
             fit_pending();
         } else {
             response = start(id, request);

@@ -11,7 +11,7 @@ struct Violation : std::runtime_error {
 struct Conn {
     Time start{};
     bool av1 = false, settings = false, requested = false, notified = false, error = false, reselect = false,
-         again = false, quit = false, streamed = false;
+         again = false, quit = false, streamed = false, directed = false;
     pb::DisplayRequest request;
     uint64_t stream = 0;
     std::bitset<256> live, feed;
@@ -206,6 +206,9 @@ struct World : Fixture {
             << (c.av1 ? " av1" : "") << " start "
             << std::chrono::duration_cast<std::chrono::seconds>(c.start.time_since_epoch()).count() << "\n";
         sessions.action(id, in);
+        // A returning lead directs the displays again.
+        for (auto &[other, viewer] : conns)
+            viewer.directed &= other == lead();
     }
     void ask(ConnectionId id) {
         auto &c = conns.at(id);
@@ -238,6 +241,7 @@ struct World : Fixture {
             c.notified = false;
             c.error = false;
             c.request = m.display_request();
+            c.directed = lead() == id;
         }
         apply(id, sessions.dispatch(id, m));
     }
@@ -437,7 +441,7 @@ struct World : Fixture {
                                 (c.error ? " after an error (" + c.last_error + ")" : ""));
             if (sees && c.live.count() && paused[0])
                 throw Violation("capture stays paused");
-            if (sees && id == l && !c.notified && !c.error) {
+            if (sees && id == l && c.directed && !c.notified && !c.error) {
                 bool v = c.request.mode() == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY;
                 if (v != virt)
                     throw Violation("lead's displays differ from the request");

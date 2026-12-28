@@ -117,7 +117,7 @@ Sessions::Step Sessions::reconcile(ConnectionId id) const {
     } else if (streaming && !viewers.at(*streaming).failed) {
         return Step::Follow;
     }
-    return owner == id && viewer.offered && !viewer.pending && (viewer.failed || !viewer.stream)
+    return owner == id && viewer.offered && !viewer.pending && !watching(viewer)
         ? Step::Offer : Step::Wait;
 }
 
@@ -840,8 +840,9 @@ void Sessions::ending(ConnectionId id, bool lost, Time now) {
         }
         if (was_lead) {
             auto &lead = viewers.at(next);
-            lead.pending = lead.choice && (!watching(lead) ||
-                lead.choice->request.SerializeAsString() != lead.active.SerializeAsString());
+            // A running layout stays when its lead departs. The next choice
+            // applies only if its viewer has no picture or is about to lose it.
+            lead.pending |= lead.choice && (desktop.phase == Phase::Saving || !watching(lead));
             if (streaming == next)
                 quality(lead);
         }

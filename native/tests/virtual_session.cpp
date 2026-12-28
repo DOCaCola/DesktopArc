@@ -502,18 +502,83 @@ void shared_layout() {
     check(f.agent->starts() == 1 && !f.device->stops &&
           !std::ranges::any_of(f.agent->sent, &pb::AgentCommand::has_stop_stream),
           "keep capture and adapter on lead departure");
-    check(host.layout_updates.contains(2), "wake successor for its stored choice");
-    host.reselect(2);
-    check(f.agent->last().apply_topology().virtual_displays(0).width_px() == 1280,
-          "a follower's fit never replaces its explicit choice");
-    f.applied(1280);
-    check(host.reselect(2).stream_id, "successor streams its choice");
-    host.dispatch(2, request(1600, true));
+    check(!host.layout_updates.contains(2) && !host.resume(2).reselect, "successor keeps the running layout");
+    host.dispatch(2, request(1280, true));
     check(f.agent->last().has_resize_virtual_displays(), "successor owns virtual layout");
-    f.applied(1600);
+    f.applied(1280);
     host.release(2);
     check(f.agent->last().has_restore_topology(), "last viewer restores the desktop");
     f.restored();
+}
+
+// The followers chose something else. Neither the lead's departure nor its
+// return may change the displays that the others are using.
+void lead_returns(bool lost) {
+    Fixture f;
+    auto &host = f.sessions;
+    f.running();
+    auto second = f.viewer;
+    second.start = Time{} + 1s;
+    host.action(2, second);
+    auto joined = host.dispatch(2, request(1280));
+    check(joined.media.has_value(), "participant joined another layout");
+    auto topology = [&] {
+        return std::ranges::count_if(f.agent->sent, [](auto &command) {
+            return command.has_apply_topology() || command.has_resize_virtual_displays() ||
+                   command.has_restore_topology() || command.has_start_stream() || command.has_stop_stream();
+        });
+    };
+    auto before = topology();
+    host.ending(1, lost, Time{} + 2s);
+    check(!host.layout_updates.contains(2) && !host.resume(2).reselect, "successor needs no new selection");
+    auto returning = f.viewer;
+    returning.method = pb::SignIn::kResumeToken;
+    host.action(3, returning);
+    check(host.dispatch(3, request()).stream_id == joined.stream_id, "lead returns to its running layout");
+    check(topology() == before, "displays and capture stayed unchanged");
+    host.ending(3, false, Time{} + 3s);
+    host.dispatch(2, request(1280));
+    check(f.agent->last().apply_topology().virtual_displays(0).width_px() == 1280, "a new choice still applies");
+}
+void departure_during_save() {
+    Fixture f;
+    auto &host = f.sessions;
+    f.monitor(1920, false);
+    pb::ControlMessage physical;
+    physical.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+    auto sign_in = [&](ConnectionId id, Time start) {
+        auto viewer = f.viewer;
+        viewer.start = start;
+        host.action(id, viewer);
+    };
+    host.ending(1, true, Time{} + 1s);
+    sign_in(3, Time{} + 3s);
+    auto running = host.dispatch(3, physical);
+    sign_in(2, Time{} + 2s);
+    sign_in(4, Time{});
+    check(running.stream_id && host.dispatch(2, physical).stream_id == running.stream_id, "both share the monitor");
+    host.dispatch(4, request());
+    check(f.agent->last().has_save_topology(), "returning lead changes the displays");
+    host.ending(4, false, Time{} + 4s);
+    f.saved();
+    f.applied(1920);
+    check(host.resume(2).reselect.has_value(), "successor replaces the departed lead's layout");
+    host.reselect(2);
+    f.restored();
+    f.monitor(1920, false);
+    auto next = host.reselect(2);
+    check(next.stream_id && host.reselect(3).stream_id == next.stream_id, "both viewers have a picture again");
+}
+void repeated_while_missing() {
+    Fixture f;
+    f.running();
+    f.ready.clear_monitors();
+    f.sessions.console_changed(f.agent, f.ready);
+    auto repeated = f.sessions.dispatch(1, request());
+    check(repeated.stream_id && repeated.input_displays.test(0) && repeated.messages.empty(),
+          "the stream stays live without an empty status");
+    f.monitor(1920, true);
+    check(f.sessions.resume(1).messages.at(0).has_display_status(), "the returned output publishes the status");
 }
 
 void resume_codec(bool virt, bool dual) {
@@ -855,6 +920,10 @@ int main() try {
                          Primary::Missing, Primary::NoRequest})
         pending_primary(outcome);
     departure_during_apply();
+    departure_during_save();
+    repeated_while_missing();
+    for (bool lost : {false, true})
+        lead_returns(lost);
     waiting_rate();
     waiting_lead();
     shared_layout();
