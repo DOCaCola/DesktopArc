@@ -105,7 +105,6 @@ void Sessions::topology_lost() {
     if (desktop.phase == Phase::Running || desktop.phase == Phase::Resizing) {
         desktop.resizing.reset();
         desktop.phase = Phase::Running;
-        desktop.queued.reset();
         if (std::exchange(desktop.cancel, false))
             desktop.recovering = true;
         else
@@ -122,11 +121,10 @@ void Sessions::topology_lost() {
     desktop.recovering = true;
     desktop.expires = Time::max();
     desktop.cancel = desktop.keep = false;
-    desktop.queued.reset();
     desktop.catalog.reset();
 }
 ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &request) {
-    if (!commands)
+    if (!commands && !request.fit_running_modes())
         return resume(id);
     if (desktop.stopping || (streaming && streaming != id) || (desktop.owner && desktop.owner != id))
         return error("The desktop is in use.");
@@ -142,6 +140,7 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
     if (request.mode() == pb::DISPLAY_MODE_HOST_DISPLAYS) {
         if (request.virtual_displays_size() || request.fit_running_modes())
             return error("Invalid host display request.", pb::ERROR_CODE_INVALID_MESSAGE);
+        viewers.at(id).pending_fit.reset();
         if (restoring)
             return defer();
         if (desktop.busy())
@@ -169,24 +168,14 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
     } catch (const std::invalid_argument &reason) {
         return error(reason.what(), pb::ERROR_CODE_INVALID_MESSAGE);
     }
+    if (request.fit_running_modes()) {
+        // A fit refines the client's selection. It cannot replace a pending
+        // switch or be answered with an inventory without streamed displays.
+        viewer.pending_fit = std::move(layout);
+        return fit_pending();
+    }
     if (restoring)
         return defer();
-    if (request.fit_running_modes()) {
-        if (desktop.phase == Phase::Saving || desktop.phase == Phase::Applying ||
-            desktop.phase == Phase::Resizing || desktop.selection)
-            desktop.queued = std::move(layout);
-        else if (desktop.phase == Phase::Running && desktop.owner == id)
-            fit(std::move(layout));
-        // Even a no-op fit is acknowledged. A successful resize also
-        // publishes the resulting mode when the console confirms it.
-        pb::ControlMessage reply;
-        auto current = reply.mutable_display_status();
-        if (streaming == id)
-            *current = status(viewer);
-        else
-            *current->mutable_monitors() = inventory.monitors();
-        return {{std::move(reply)}, {}};
-    }
     if (desktop.busy())
         return error("A display change is in progress.");
     std::error_code ec;
@@ -200,7 +189,6 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
     desktop.missing = desktop.expires = Time::max();
     desktop.confirm_physical = false;
     desktop.selection.reset();
-    desktop.queued.reset();
     desktop.notice.clear();
     desktop.error.clear();
     desktop.layout = std::move(layout);
@@ -252,7 +240,8 @@ void Sessions::restore_layout(std::string notice) {
     desktop.missing = desktop.expires = Time::max();
     desktop.keep = false;
     desktop.resizing.reset();
-    desktop.queued.reset();
+    if (desktop.owner)
+        viewers.at(*desktop.owner).pending_fit.reset();
     if (desktop.phase == Phase::Restoring || desktop.phase == Phase::Refreshing)
         return;
     if (desktop.owner && !notice.empty()) {
@@ -348,8 +337,7 @@ void Sessions::topology_event(const pb::AgentEvent &event) {
         if (mode && mode->width_px() == target.width_px() && mode->height_px() == target.height_px())
             desktop.layout.displays = {*mode};
         check_outputs();
-        if (desktop.queued && desktop.missing == Time::max())
-            fit(std::move(*std::exchange(desktop.queued, {})));
+        fit_pending();
         return;
     }
     if (desktop.owner) {
@@ -370,20 +358,32 @@ void Sessions::topology_event(const pb::AgentEvent &event) {
     }
 }
 
-void Sessions::fit(display::VirtualLayout layout) {
-    if (!desktop.owner || desktop.owner != streaming || !desktop.catalog)
-        return;
-    auto mode = desktop.catalog->fit(layout, status(viewers.at(*desktop.owner)));
-    if (!mode)
-        return;
-    pb::AgentCommand command;
-    *command.mutable_resize_virtual_displays()->add_virtual_displays() = *mode;
-    if (send(std::move(command))) {
-        desktop.phase = Phase::Resizing;
-        desktop.resizing = *mode;
+ServiceResponse Sessions::fit_pending() {
+    if (!commands || desktop.phase != Phase::Running || !desktop.owner || desktop.owner != streaming ||
+        desktop.selection || desktop.waiting || desktop.missing != Time::max() || !desktop.catalog)
+        return {};
+    auto &viewer = viewers.at(*streaming);
+    if (!viewer.pending_fit || viewer.failed || viewer.interrupted)
+        return {};
+    auto current = status(viewer);
+    if (current.displays().empty() || size_t(current.displays_size()) != desktop.layout.displays.size())
+        return {};
+    auto mode = desktop.catalog->fit(*viewer.pending_fit, current);
+    viewer.pending_fit.reset();
+    if (mode) {
+        pb::AgentCommand command;
+        *command.mutable_resize_virtual_displays()->add_virtual_displays() = *mode;
+        if (send(std::move(command))) {
+            desktop.phase = Phase::Resizing;
+            desktop.resizing = *mode;
+            return {}; // Publish the confirmed mode after the topology reply.
+        }
+        return error("The console agent is unavailable.", pb::ERROR_CODE_AGENT_UNAVAILABLE);
     }
+    pb::ControlMessage reply;
+    *reply.mutable_display_status() = std::move(current);
+    return {{std::move(reply)}, {}};
 }
-
 void Sessions::update_modes() {
     if (!desktop.owner || desktop.owner != streaming || desktop.selection)
         return;
@@ -434,8 +434,7 @@ void Sessions::topology_updated() {
         forget_journal();
     if (desktop.phase == Phase::Running) {
         check_outputs();
-        if (desktop.missing == Time::max() && desktop.queued && !desktop.selection)
-            fit(std::move(*std::exchange(desktop.queued, {})));
+        fit_pending();
     }
 }
 void Sessions::expire_displays(Time now) {

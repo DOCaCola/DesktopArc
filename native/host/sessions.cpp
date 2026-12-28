@@ -153,8 +153,6 @@ ServiceResponse Sessions::reselect(ConnectionId id) {
             desktop.owner.reset();
         else if (!response.stream_id)
             restore_layout("The virtual display could not be streamed.");
-        else if (desktop.queued)
-            fit(std::move(*std::exchange(desktop.queued, {})));
         return response;
     }
     if (streaming != id || !viewer.interrupted)
@@ -404,6 +402,8 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
     response.input_displays = active;
     response.stream_id = stream_id;
     *response.messages.emplace_back().mutable_display_status() = status(viewer);
+    if (managed)
+        fit_pending();
     log::write(log::Level::Info, std::string(response.media ? "media offer for connection " : "resuming connection ") +
                std::to_string(id) + " stream " + std::to_string(stream_id));
     return response;
@@ -646,7 +646,6 @@ void Sessions::ending(ConnectionId id, bool lost, Time now) {
         desktop.owner.reset();
         desktop.selection.reset();
         desktop.waiting.reset();
-        desktop.queued.reset();
         desktop.error.clear();
         desktop.notice.clear();
     }

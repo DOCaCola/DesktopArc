@@ -352,15 +352,49 @@ void lifecycle() {
           !std::ranges::any_of(pending.agent->sent, &pb::AgentCommand::has_save_topology),
           "reuse unconfirmed journal");
 
+    Fixture switching;
+    switching.monitor(1920, false);
+    check(switching.sessions.dispatch(1, host).stream_id, "initial physical stream");
+    switching.sessions.dispatch(1, request());
+    check(switching.sessions.dispatch(1, request(1280, true)).messages.empty(), "old physical status during save");
+    switching.saved();
+    switching.applied(1920);
+    check(switching.sessions.dispatch(1, request(1600, true)).messages.empty(), "old physical status after apply");
+    switching.sessions.reselect(1);
+    check(switching.agent->last().resize_virtual_displays().virtual_displays(0).width_px() == 1600,
+          "last fit after physical stream");
+
     Fixture queued;
     queued.begin();
-    queued.sessions.dispatch(1, request(1280, true));
+    auto expect_pending = [&](unsigned width) {
+        auto fit = queued.sessions.dispatch(1, request(width, true));
+        check(fit.messages.empty() && !fit.reselect && !fit.stream_id, "premature fit reply");
+    };
+    expect_pending(1280);
     queued.saved();
+    expect_pending(1600);
     queued.applied(1920);
-    queued.sessions.reselect(1);
+    expect_pending(1280);
+    auto started = queued.sessions.reselect(1);
+    check(started.messages.at(0).display_status().displays_size() == 1, "first layout incomplete");
     check(queued.agent->last().has_resize_virtual_displays(), "fit during initial apply");
     queued.applied(1280);
     check(queued.agent->starts() == 1, "fit keeps original stream");
+    queued.monitor(1280, false);
+    auto before = queued.agent->sent.size();
+    expect_pending(1920);
+    expect_pending(1600);
+    check(queued.agent->sent.size() == before, "resize while missing");
+    queued.monitor(1280, true);
+    check(queued.agent->last().resize_virtual_displays().virtual_displays(0).width_px() == 1600,
+          "last fit survives missing output");
+    expect_pending(1920);
+    queued.applied(1600);
+    check(queued.agent->last().resize_virtual_displays().virtual_displays(0).width_px() == 1920,
+          "fit during an existing resize");
+    queued.applied(1920);
+    check(queued.sessions.resume(1).messages.at(0).display_status().displays(0).width_px() == 1920,
+          "confirmed mode after queued fits");
 
     Fixture absent;
     absent.begin();

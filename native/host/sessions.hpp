@@ -18,6 +18,7 @@ class Sessions final : public ServiceEvents {
     struct Viewer {
         pb::Hello hello;
         pb::StreamSettings settings;
+        std::optional<display::VirtualLayout> pending_fit;
         pb::DisplayRequest request;
         std::map<uint32_t, Screen> screens;
         std::map<uint32_t, pb::StreamedDisplay> negotiated;
@@ -53,7 +54,6 @@ class Sessions final : public ServiceEvents {
         std::optional<ConnectionId> owner;
         std::optional<display::VirtualCatalog> catalog;
         display::VirtualLayout layout;
-        std::optional<display::VirtualLayout> queued;
         std::optional<pb::VirtualDisplaySpec> resizing;
         pb::DisplayRequest request;
         std::optional<pb::DisplayRequest> selection;
@@ -70,7 +70,7 @@ class Sessions final : public ServiceEvents {
     bool stop_adapter() noexcept;
     void forget_journal();
     void stop_capture();
-    void fit(display::VirtualLayout);
+    ServiceResponse fit_pending();
     void update_modes();
     void check_outputs();
     ServiceResponse select(ConnectionId, const pb::DisplayRequest &);
