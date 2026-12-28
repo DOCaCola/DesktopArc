@@ -22,7 +22,7 @@ void report(std::exception_ptr error) {
     try {
         std::rethrow_exception(error);
     } catch (const std::exception &failure) {
-        log::write(log::Level::Warning, failure.what());
+        log::write(log::Level::Warning, arc::diagnostic(failure));
     }
 }
 
@@ -191,7 +191,7 @@ class Console {
                 pb::AgentEvent failure;
                 failure.mutable_error()->set_code(command.has_start_stream() ? pb::ERROR_CODE_DISPLAY_UNAVAILABLE
                                                                             : pb::ERROR_CODE_INVALID_MESSAGE);
-                failure.mutable_error()->set_message(error.what());
+                failure.mutable_error()->set_message(arc::diagnostic(error));
                 events.publish(std::move(failure));
             }
         }
@@ -219,11 +219,11 @@ int wmain(int argc, wchar_t **argv) try {
         }
         agent::Console(link, argv[4], argv[5], std::move(microphone)).run();
     } catch (const std::exception &error) {
-        log::write(log::Level::Error, error.what());
+        log::write(log::Level::Error, arc::diagnostic(error));
         return 1;
     }
     return 0;
 } catch (const std::exception &error) {
-    std::cerr << error.what() << std::endl;
+    std::cerr << arc::diagnostic(error) << std::endl;
     return 1;
 }

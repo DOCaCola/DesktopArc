@@ -34,7 +34,7 @@ class Events {
             lock.lock();
         }
     } catch (const std::exception &error) {
-        log::write(log::Level::Error, error.what());
+        log::write(log::Level::Error, arc::diagnostic(error));
         abort();
     }
 

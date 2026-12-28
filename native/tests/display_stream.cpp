@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "display_stream.hpp"
+#include "diagnostic.hpp"
 #include <algorithm>
 #include <deque>
 #include <iostream>
@@ -472,6 +473,16 @@ void stop() {
 } // namespace
 
 int main() try {
+#ifdef _WIN32
+    // A localized Windows description can contain non-ASCII characters.
+    // The error event must still parse in another process.
+    std::system_error driver(int(0xc00d6d76u), std::system_category(), "submit frame");
+    pb::AgentEvent failure, parsed;
+    failure.mutable_error()->set_message(arc::diagnostic(driver));
+    require(parsed.ParseFromString(failure.SerializeAsString()) &&
+                parsed.error().message().starts_with("submit frame"),
+            "localized D3D error survived agent IPC");
+#endif
     first_picture();
     newest_picture();
     pause_and_resume();

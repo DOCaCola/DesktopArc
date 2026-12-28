@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "display_stream.hpp"
+#include "diagnostic.hpp"
 #include <algorithm>
 #include <array>
 #include <utility>
@@ -56,7 +57,7 @@ void DisplayStream::run(const OpenScreens &open_screens) try {
             return;
     }
 } catch (const std::exception &error) {
-    fail(pb::ERROR_CODE_ENCODER_FAILED, error.what());
+    fail(pb::ERROR_CODE_ENCODER_FAILED, diagnostic(error));
 }
 // Empty when the stream ends.
 std::unique_ptr<capture::Capture> DisplayStream::open(Screens &screens) {
@@ -184,7 +185,7 @@ bool DisplayStream::stream(capture::Capture &screen, const std::vector<encode::C
             if (screen.device_lost())
                 return true;
             // The next encoder starts with the picture on the screen.
-            reason = candidate.capability.name() + ": " + error.what();
+            reason = candidate.capability.name() + ": " + diagnostic(error);
         }
     }
     fail(pb::ERROR_CODE_ENCODER_FAILED, reason);

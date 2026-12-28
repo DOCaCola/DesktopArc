@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "diagnostic.hpp"
 #include "file_store.hpp"
 #include <openssl/evp.h>
 #include <deque>
@@ -218,7 +219,7 @@ struct Transfers::State {
         try {
             return queue(std::move(selection), request.request());
         } catch (const std::length_error &error) {
-            return unavailable(error.what());
+            return unavailable(arc::diagnostic(error));
         }
     }
     void progress(Events &out) {
@@ -280,7 +281,7 @@ struct Transfers::State {
                 return refuse(FILE_REFUSAL_TOO_LARGE, "incorrect transfer size");
             incoming = std::make_unique<Incoming>(directory, offer);
         } catch (const std::invalid_argument &e) {
-            return refuse(FILE_REFUSAL_BAD_PATH, e.what());
+            return refuse(FILE_REFUSAL_BAD_PATH, arc::diagnostic(e));
         } catch (const std::system_error &e) {
             return refuse(e.code() == std::errc::no_space_on_device ? FILE_REFUSAL_NO_SPACE
                                                                     : FILE_REFUSAL_NO_DESTINATION,
@@ -314,7 +315,7 @@ struct Transfers::State {
                         incoming->finish(m.entry_done());
                 } catch (const std::exception &e) {
                     incoming.reset();
-                    return {cancellation(id, "file reception failed"), Failed{id, e.what()}};
+                    return {cancellation(id, "file reception failed"), Failed{id, arc::diagnostic(e)}};
                 }
                 Events out;
                 progress(out);
@@ -352,7 +353,7 @@ struct Transfers::State {
         try {
             outgoing.front().produce(out);
         } catch (const std::exception &e) {
-            out = end(Failed{id, e.what()});
+            out = end(Failed{id, arc::diagnostic(e)});
             out.insert(out.begin(), cancellation(id, "file read failed"));
         }
         return out;

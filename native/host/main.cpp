@@ -163,7 +163,7 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
             work();
         } catch (const std::exception &error) {
             if (!stopping.stop_requested() && !interrupted_by_shutdown.load()) {
-                log::write(log::Level::Error, error.what());
+                log::write(log::Level::Error, arc::diagnostic(error));
                 log_exit("arc-agent.exe", agent.process.get());
             }
             service.stop();
@@ -222,7 +222,7 @@ void WINAPI service_main(DWORD argc, wchar_t **argv) {
                 throw std::invalid_argument("preview needs an explicit local address");
             serve(root, logs, identity::Fingerprint::parse(std::string(pin.begin(), pin.end())), {bind, 41400});
         } catch (const std::exception &error) {
-            log::write(log::Level::Error, error.what());
+            log::write(log::Level::Error, arc::diagnostic(error));
             throw;
         }
     } catch (...) {

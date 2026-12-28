@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "diagnostic.hpp"
 #include "mdns.hpp"
 #include "adapters.hpp"
 #include <boost/asio/io_context.hpp>
@@ -145,7 +146,7 @@ std::vector<Host> query(const Network &network, std::stop_token stop) {
                 sockets.push_back(std::move(socket));
             }
         } catch (const boost::system::system_error &error) {
-            std::clog << "Cannot open discovery socket (" << error.what() << ")\n";
+            std::clog << "Cannot open discovery socket (" << arc::diagnostic(error) << ")\n";
         }
     }
     io.run_for(1s);
@@ -177,7 +178,7 @@ void wake(std::span<const std::string> adapters, std::span<const Route> broadcas
                 socket.send_to(net::buffer(packet), route.destination);
             sent = true;
         } catch (const boost::system::system_error &error) {
-            std::clog << "Cannot send wake packets on " << route.local << " (" << error.what() << ")\n";
+            std::clog << "Cannot send wake packets on " << route.local << " (" << arc::diagnostic(error) << ")\n";
         }
     }
     if (!sent)

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "diagnostic.hpp"
 #include "host_channels.hpp"
 #include "ice.hpp"
 #include "keyframe.hpp"
@@ -245,14 +246,14 @@ int main(int argc, char **argv) try {
         try {
             std::rethrow_exception(failure);
         } catch (const std::exception &error) {
-            std::cerr << error.what() << std::endl;
+            std::cerr << arc::diagnostic(error) << std::endl;
         }
     });
     return 0;
 } catch (const std::system_error &error) {
-    std::cerr << error.what() << std::endl;
+    std::cerr << arc::diagnostic(error) << std::endl;
     return error.code().value();
 } catch (const std::exception &error) {
-    std::cerr << error.what() << std::endl;
+    std::cerr << arc::diagnostic(error) << std::endl;
     return 1;
 }

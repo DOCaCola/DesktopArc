@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "diagnostic.hpp"
 #include "gamepad_host.hpp"
 #include <mutex>
 #include <system_error>
@@ -67,7 +68,7 @@ pb::GamepadStatus HostGamepads::attach(uint32_t index, const GamepadFactory &fac
         pad.device = std::move(device);
         status.set_attached(true);
     } catch (const std::system_error &error) {
-        status.set_message(error.what());
+        status.set_message(arc::diagnostic(error));
     }
     return status;
 }

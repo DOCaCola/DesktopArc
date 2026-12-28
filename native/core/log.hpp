@@ -2,6 +2,7 @@
 // The log files of the processes on a Windows host. A client can read the last
 // lines of them.
 #pragma once
+#include "diagnostic.hpp"
 #include <condition_variable>
 #include <filesystem>
 #include <mutex>
@@ -45,7 +46,7 @@ template <class Action> void attempt(Action action) {
     try {
         action();
     } catch (const std::exception &error) {
-        write(Level::Warning, error.what());
+        write(Level::Warning, arc::diagnostic(error));
     }
 }
 } // namespace arc::log

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "diagnostic.hpp"
 #include "igd.hpp"
 #include <condition_variable>
 #include <mutex>
@@ -96,7 +97,7 @@ struct Mapping::State {
                 return;
             } catch (const std::runtime_error &error) {
                 failures += protocol == Protocol::PCP ? "PCP: " : ", NAT-PMP: ";
-                failures += error.what();
+                failures += arc::diagnostic(error);
             }
         }
         try {
@@ -104,7 +105,7 @@ struct Mapping::State {
             current = igd->create();
             active = true;
         } catch (const std::exception &error) {
-            throw MappingError(failures + ", UPnP: " + error.what());
+            throw MappingError(failures + ", UPnP: " + arc::diagnostic(error));
         }
     }
 
@@ -219,7 +220,7 @@ Mapping::~Mapping() {
         try {
             remove();
         } catch (const std::exception &error) {
-            std::cerr << "Deleting port mapping failed - " << error.what() << '\n';
+            std::cerr << "Deleting port mapping failed - " << arc::diagnostic(error) << '\n';
         }
     }
 }
@@ -266,7 +267,7 @@ struct MappingWorker::State {
             }
             mapping.remove();
         } catch (const std::exception &error) {
-            publish(std::string(error.what()));
+            publish(arc::diagnostic(error));
         }
     }
     State(Gateway gateway, std::vector<Endpoint> hosts)

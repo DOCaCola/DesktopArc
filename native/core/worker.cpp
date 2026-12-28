@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "diagnostic.hpp"
 #include "worker.hpp"
 #include <algorithm>
 #include <limits>
@@ -578,7 +579,7 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
                 auto status = failed.mutable_gamepad_status();
                 status->set_index(state.index());
                 status->set_emulated(pb::GAMEPAD_KIND_XBOX);
-                status->set_message(error.what());
+                status->set_message(arc::diagnostic(error));
                 reply.mutable_control()->add_messages(failed.SerializeAsString());
                 break;
             }
