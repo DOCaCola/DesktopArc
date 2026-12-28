@@ -233,6 +233,9 @@ final class VideoView: NSView {
             name: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
             object: nil
         )
+        for name in [NSWindow.didChangeScreenNotification, NSApplication.didChangeScreenParametersNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(followScreen), name: name, object: nil)
+        }
     }
 
     @available(*, unavailable)
@@ -279,6 +282,18 @@ final class VideoView: NSView {
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         layoutVideo()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        followScreen()
+    }
+
+    /// The window may be on another screen, or its screen may have another refresh rate.
+    @objc private func followScreen() {
+        if let screen = window?.screen {
+            presenter.refreshInterval = screen.minimumRefreshInterval
+        }
     }
 
     private func layoutVideo() {

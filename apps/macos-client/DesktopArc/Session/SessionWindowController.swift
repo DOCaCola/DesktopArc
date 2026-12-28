@@ -1420,7 +1420,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             String(format: "%.1f fps received, %u encoded", statistics.receivedFps, statistics.encodedFrames),
         ]
         let decoder = decoders.decoders[Int(statistics.display)]
-        let presentation = decoder.presenter.takePresentation(refreshInterval: 1 / Double(menuState.screenRate))
+        let presentation = decoder.presenter.takePresentation()
         lines.append("\(presentation.shown) shown, \(presentation.replaced) replaced before drawn, \(presentation.notShown) not shown")
         if let gaps = presentation.gaps {
             lines.append(

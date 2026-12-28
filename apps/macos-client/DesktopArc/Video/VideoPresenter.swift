@@ -24,18 +24,20 @@ struct VideoPlacement: Equatable {
 ///
 /// The decoder hands over frames from its own thread and returns at once,
 /// so neither the decoder nor the session that feeds it ever waits for the
-/// screen. The frame waits in a single slot, and a serial queue draws the
-/// frame in the slot as soon as the layer has a free drawable. A frame that
-/// a newer one replaces in the slot is never drawn. The layer has two
-/// drawables, one on the screen and one on its way there, so frames that
-/// the screen has no time for give way to newer ones instead of queueing
-/// in Core Animation and delaying every later frame. With three drawables
-/// a stream of 120 frames per second reached a 120 Hz screen about 10 ms
-/// later. Drawing at a display link's refresh callbacks added another
-/// 10 ms, and drawing only after Core Animation reported the previous
-/// frame on the screen showed about 40 of the 120 frames. With vertical
-/// sync off the frame reaches the screen without waiting for the next
-/// refresh, which may tear.
+/// screen. The frame waits in a single slot. A serial queue waits for a free
+/// drawable and then draws the frame that is in the slot by that time. A
+/// frame that a newer one replaces in the slot is never drawn.
+///
+/// The layer has two drawables, one on the screen and one on its way there,
+/// so frames that the screen has no time for give way to newer ones instead
+/// of queueing in Core Animation and delaying every later frame. In a
+/// window, three drawables brought a stream of 120 frames per second to a
+/// 120 Hz screen about 10 ms later. In full screen, macOS can keep each
+/// drawable for several refreshes, and two then show only a part of the
+/// frames. The layer gets the third drawable while that lasts. Drawing only
+/// after Core Animation reported the previous frame on the screen showed
+/// about 40 of 120 frames. With vertical sync off the frame reaches the
+/// screen without waiting for the next refresh, which may tear.
 ///
 /// The reports of frames on the screen only feed the statistics, because
 /// they sometimes never come for a visible window.
@@ -91,6 +93,52 @@ final class VideoPresenter: Sendable {
     private struct PendingFrame: @unchecked Sendable {
         let pixelBuffer: CVPixelBuffer
         let new: NewFrame?
+    }
+
+    /// The properties of the layer that a frame needs. They apply to the
+    /// drawables that the layer gives out afterwards.
+    private struct LayerFormat: Equatable {
+        let size: CGSize
+        let pixelFormat: MTLPixelFormat
+        let range: DynamicRange
+
+        init(of pixelBuffer: CVPixelBuffer, size: CGSize) {
+            self.size = size
+            pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_ARGB2101010LEPacked
+                ? .bgr10a2Unorm
+                : .bgra8Unorm
+            range = DynamicRange(of: pixelBuffer)
+        }
+    }
+
+    /// How many drawables the layer needs, from the times it gave them out.
+    private struct DrawableDemand {
+        private(set) var count = 2
+        private var longCycles = 0
+        private var lastReceived: CFTimeInterval = 0
+        private var size = CGSize.zero
+
+        /// Starts again with two drawables for another size, because the
+        /// window may have entered or left full screen, and after a pause,
+        /// when no earlier frame holds up the next one.
+        mutating func startsDrawing(size: CGSize, at time: CFTimeInterval) {
+            if size != self.size || time - lastReceived > VideoPresenter.motion {
+                self = DrawableDemand()
+                self.size = size
+            }
+        }
+
+        /// The drawing queue asked for a drawable at `requested` and got it at `received`.
+        mutating func gotDrawable(requested: CFTimeInterval, received: CFTimeInterval, refreshInterval: CFTimeInterval) {
+            let isLong = received - lastReceived > VideoPresenter.longCycle * refreshInterval
+                && received - requested > VideoPresenter.drawableWait * refreshInterval
+            // The first drawable after a start ends no cycle.
+            longCycles = isLong && lastReceived > 0 ? longCycles + 1 : 0
+            lastReceived = received
+            if longCycles == VideoPresenter.longCycles {
+                count = 3
+            }
+        }
     }
 
     /// A frame taken from the slot to be drawn.
@@ -154,6 +202,15 @@ final class VideoPresenter: Sendable {
     /// A frame stays on the screen this long or longer although the host had
     /// new content, the freeze threshold of common remote desktop benchmarks.
     private static let freeze: CFTimeInterval = 0.18
+    /// While frames wait, two drawables become free one refresh apart. More
+    /// than this many refreshes show that macOS keeps them longer.
+    private static let longCycle = 1.5
+    /// The drawing queue waited for a drawable when it took longer than this
+    /// many refreshes to get one. Otherwise it waited for a frame.
+    private static let drawableWait = 0.5
+    /// The layer gets a third drawable after this many long cycles in a row,
+    /// so a few late refreshes change nothing.
+    private static let longCycles = 8
     /// Drawing a frame into a drawable takes less than this, so the drawing
     /// queue starts this long before a frame's deadline.
     private static let drawingTime: CFTimeInterval = 0.002
@@ -229,6 +286,8 @@ final class VideoPresenter: Sendable {
         /// Nil without vertical sync, when new frames go to the screen as
         /// soon as they arrive.
         var playout: Playout? = Playout()
+        /// The shortest time between two refreshes of the screen.
+        var refreshInterval: CFTimeInterval = 1 / 60
 
         /// Marks frames as being drawn and tells whether the caller starts
         /// the queue. A queue that already draws takes the pending frame up.
@@ -248,6 +307,8 @@ final class VideoPresenter: Sendable {
     nonisolated(unsafe) private let textureCache: CVMetalTextureCache
     private let colorState = Mutex(ColorState())
     private let slot = Mutex(Slot())
+    /// Only the drawing queue uses this.
+    nonisolated(unsafe) private var demand = DrawableDemand()
     private let drawingQueue = DispatchQueue(label: "org.desktoparc.client.video-presenter", qos: .userInteractive)
 
     init() {
@@ -271,7 +332,7 @@ final class VideoPresenter: Sendable {
         layer.contentsGravity = .resize
         layer.magnificationFilter = .linear
         layer.minificationFilter = .linear
-        layer.maximumDrawableCount = 2
+        layer.maximumDrawableCount = demand.count
     }
 
     var waitsForVerticalSync: Bool {
@@ -280,6 +341,12 @@ final class VideoPresenter: Sendable {
             layer.displaySyncEnabled = newValue
             slot.withLock { $0.playout = newValue ? Playout() : nil }
         }
+    }
+
+    /// The shortest time between two refreshes of the screen that shows the layer.
+    var refreshInterval: CFTimeInterval {
+        get { slot.withLock(\.refreshInterval) }
+        set { slot.withLock { $0.refreshInterval = newValue } }
     }
 
     /// On, Core Animation converts the frames from Rec. 709 to the color
@@ -359,18 +426,21 @@ final class VideoPresenter: Sendable {
         }
         guard starts else { return }
         drawingQueue.async { [self] in
-            while let taken = take() {
-                draw(taken)
+            while let format = nextFormat() {
+                // The layer gets a drawable back that shows no frame once
+                // the pool releases it.
+                autoreleasepool {
+                    draw(in: format)
+                }
             }
         }
     }
 
-    /// How new frames reached the screen since the last call. A screen
-    /// refresh takes `refreshInterval`.
-    func takePresentation(refreshInterval: CFTimeInterval) -> Presentation {
-        let delivery = slot.withLock { slot in
+    /// How new frames reached the screen since the last call.
+    func takePresentation() -> Presentation {
+        let (delivery, refreshInterval) = slot.withLock { slot in
             defer { slot.delivery = Delivery() }
-            return slot.delivery
+            return (slot.delivery, slot.refreshInterval)
         }
         let gaps = delivery.gaps.sorted()
         return Presentation(
@@ -401,14 +471,24 @@ final class VideoPresenter: Sendable {
         }
     }
 
-    /// Takes the pending frame to draw it. Without one, the queue stops
-    /// drawing.
-    private func take() -> TakenFrame? {
+    /// The format for the pending frame, which stays in the slot. Without a
+    /// frame, the queue stops drawing.
+    private func nextFormat() -> LayerFormat? {
         slot.withLock { slot in
-            guard let frame = slot.pending.take() else {
+            guard let frame = slot.pending else {
                 slot.drawing = false
                 return nil
             }
+            return LayerFormat(of: frame.pixelBuffer, size: slot.placement.pixelSize)
+        }
+    }
+
+    /// Takes the pending frame to draw it. Returns nil and leaves the frame
+    /// in the slot when it needs another format than `format`.
+    private func take(in format: LayerFormat) -> TakenFrame? {
+        slot.withLock { slot in
+            guard LayerFormat(of: slot.pending!.pixelBuffer, size: slot.placement.pixelSize) == format else { return nil }
+            let frame = slot.pending.take()!
             let firstArrival = frame.new == nil ? nil : slot.firstArrival.take()
             return TakenFrame(frame: frame, firstArrival: firstArrival, placement: slot.placement)
         }
@@ -445,40 +525,58 @@ final class VideoPresenter: Sendable {
         }
     }
 
-    /// Runs on the drawing queue. Waits until shortly before the frame's
-    /// deadline, if it has one, and then for a free drawable, which Core
-    /// Animation returns once the screen shows the next one, or after a
-    /// second without one.
-    private func draw(_ taken: TakenFrame) {
-        let placement = taken.placement
-        // A view without area has no drawable.
-        guard placement.pixelSize.width > 0, placement.pixelSize.height > 0 else {
-            drawingFinished(taken, presented: nil)
-            return
+    /// Prepares the layer for the next drawable.
+    private func apply(_ format: LayerFormat) {
+        if layer.maximumDrawableCount != demand.count {
+            layer.maximumDrawableCount = demand.count
         }
-        let pixelBuffer = taken.frame.pixelBuffer
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        if layer.drawableSize != placement.pixelSize {
-            layer.drawableSize = placement.pixelSize
+        if layer.drawableSize != format.size {
+            layer.drawableSize = format.size
         }
-        let pixelFormat: MTLPixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_ARGB2101010LEPacked
-            ? .bgr10a2Unorm
-            : .bgra8Unorm
-        if layer.pixelFormat != pixelFormat {
-            layer.pixelFormat = pixelFormat
+        if layer.pixelFormat != format.pixelFormat {
+            layer.pixelFormat = format.pixelFormat
         }
-        let range = DynamicRange(of: pixelBuffer)
         colorState.withLock { state in
-            if state.range != range {
-                state.range = range
+            if state.range != format.range {
+                state.range = format.range
                 applyColorSpace(state)
             }
         }
+    }
+
+    /// Runs on the drawing queue. Waits for a free drawable, which Core
+    /// Animation returns once the screen shows the next one, or after a
+    /// second without one. Then takes the newest frame, so no frame gets old
+    /// during that wait, and draws it shortly before its deadline, if it has
+    /// one.
+    private func draw(in format: LayerFormat) {
+        // A view without area has no drawable.
+        guard format.size.width > 0, format.size.height > 0 else {
+            if let taken = take(in: format) {
+                drawingFinished(taken, presented: nil)
+            }
+            return
+        }
+        let requested = CACurrentMediaTime()
+        demand.startsDrawing(size: format.size, at: requested)
+        apply(format)
+        let drawable = layer.nextDrawable()
+        demand.gotDrawable(requested: requested, received: CACurrentMediaTime(), refreshInterval: refreshInterval)
+        // A frame that arrived with another format needs another drawable.
+        guard let taken = take(in: format) else { return }
+        let placement = taken.placement
+        let pixelBuffer = taken.frame.pixelBuffer
         var cvTexture: CVMetalTexture?
         CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, textureCache, pixelBuffer, nil, pixelFormat, width, height, 0, &cvTexture
+            kCFAllocatorDefault, textureCache, pixelBuffer, nil, format.pixelFormat,
+            CVPixelBufferGetWidth(pixelBuffer), CVPixelBufferGetHeight(pixelBuffer), 0, &cvTexture
         )
+        guard let drawable, let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture),
+              let commandBuffer = queue.makeCommandBuffer()
+        else {
+            drawingFinished(taken, presented: nil)
+            return
+        }
         let deadline = taken.frame.new?.deadline
         if let deadline {
             let wait = deadline - Self.drawingTime - CACurrentMediaTime()
@@ -486,19 +584,12 @@ final class VideoPresenter: Sendable {
                 Thread.sleep(forTimeInterval: wait)
             }
         }
-        guard let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture),
-              let drawable = layer.nextDrawable(),
-              let commandBuffer = queue.makeCommandBuffer()
-        else {
-            drawingFinished(taken, presented: nil)
-            return
-        }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
         let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass)!
-        encoder.setRenderPipelineState(pipelines[pixelFormat]!)
+        encoder.setRenderPipelineState(pipelines[format.pixelFormat]!)
         var source = SIMD4<Float>(
             Float(placement.source.minX), Float(placement.source.minY),
             Float(placement.source.width), Float(placement.source.height)
