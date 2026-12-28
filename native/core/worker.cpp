@@ -107,9 +107,10 @@ void Worker::select_displays(ConnectionId id, std::span<const uint8_t> permitted
     for (auto display : permitted)
         connection.displays.set(display);
 }
-bool Worker::reserve_media(ConnectionId id, size_t bytes) {
+bool Worker::reserve_media(ConnectionId id, size_t bytes, bool audio_only) {
     auto &connection = connections.at(id);
-    if (connection.session.stage() != Stage::Active || connection.pending != Connection::Pending::None ||
+    if (connection.session.stage() != Stage::Active ||
+        (connection.pending != Connection::Pending::None && !(audio_only && connection.audio_confirmed)) ||
         bytes > media_window - connection.outstanding)
         return false;
     connection.outstanding += bytes;
@@ -121,22 +122,29 @@ void Worker::media_ready(ConnectionId id, uint64_t request) {
         return;
     auto &connection = entry->second;
     connection.waiting_for_media = 0;
-    if (connection.session.stage() == Stage::Active && connection.pending == Connection::Pending::None)
+    if (connection.session.stage() == Stage::Active &&
+        (connection.pending == Connection::Pending::None || connection.audio_confirmed))
         notice(id).mutable_media_ready();
 }
-void Worker::read_media(ConnectionId id, Connection &connection, ipc::Reply &reply) {
+void Worker::read_media(ConnectionId id, Connection &connection, ipc::Reply &reply, bool audio_only) {
     auto &chunk = *reply.mutable_media();
     using arc::ipc::Kind;
-    require(connection.session.stage() == Stage::Active && connection.pending == Connection::Pending::None &&
-            connection.feed.has_value());
+    require(connection.session.stage() == Stage::Active && connection.feed.has_value());
     auto &feed = *connection.feed;
+    if (audio_only) {
+        if (!connection.audio_confirmed || !feed.take_audio || !connection.sound)
+            return;
+        require(!connection.sending || connection.sending->kind != Kind::Video);
+    } else {
+        require(connection.pending == Connection::Pending::None);
+    }
     while (!connection.sending) {
         require(!connection.outstanding);
         connection.waiting_for_media = 0;
         MediaWake wake;
         if (media_wake)
             wake = [notify = media_wake, id, request = last_request] { notify(id, request); };
-        auto result = feed.take(std::move(wake));
+        auto result = (audio_only ? feed.take_audio : feed.take)(std::move(wake));
         if (auto end = std::get_if<MediaEnd>(&result)) {
             reply.set_media_failure(*end == MediaEnd::Overrun ? ipc::MEDIA_OVERRUN : ipc::AGENT_STOPPED);
             return;
@@ -151,7 +159,8 @@ void Worker::read_media(ConnectionId id, Connection &connection, ipc::Reply &rep
             require(feed.video.test(frame->display));
         else if (!connection.accepts(*frame))
             continue;
-        require(reserve_media(id, frame->data.size()));
+        require(!audio_only || frame->kind != Kind::Video);
+        require(reserve_media(id, frame->data.size(), audio_only));
         chunk.set_kind(static_cast<uint32_t>(frame->kind));
         chunk.set_display(frame->display);
         chunk.set_codec(frame->codec);
@@ -599,6 +608,7 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
                 connection.peer.verify(dtls(identity::Role::Client, connection.peer_fingerprint),
                                        proof.peer_signature()));
         connection.pending = Connection::Pending::None;
+        connection.audio_confirmed = connection.feed && connection.feed->audio;
         if (stream != direct.end())
             stream->second.endpoint->confirmed();
         reply.set_accepted(true);
@@ -713,7 +723,7 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         break;
     }
     case ipc::Request::kReadMedia:
-        read_media(id, connection, reply);
+        read_media(id, connection, reply, request.read_media().audio_only());
         break;
     case ipc::Request::kMediaConsumed: {
         auto consumed = request.media_consumed();

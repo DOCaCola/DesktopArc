@@ -103,6 +103,7 @@ void session(TransportSocket &stream, ice::Ports ports) {
                 auto layout = channels.take_layout();
                 if (!layout)
                     throw std::invalid_argument("missing video layout");
+                const bool continuing = bool(video);
                 if (!video)
                     video = std::make_unique<Video>(connection);
                 video->update(connection, *layout, notify);
@@ -114,13 +115,29 @@ void session(TransportSocket &stream, ice::Ports ports) {
                     sound->onAvailable(notify);
                 }
                 connection.setLocalDescription(rtc::Description::Type::Offer);
-                rtc::Description answer(stream.negotiate(std::string(connection.localDescription().value())),
-                                        rtc::Description::Type::Answer);
+                bool audio_ready = continuing;
+                auto progress = [&] {
+                    forward_input();
+                    if (!continuing)
+                        return;
+                    channels.receive_microphone(*sound);
+                    channels.resume_audio();
+                    audio_ready |= channels.take_media_ready();
+                    if (audio_ready)
+                        audio_ready = stream.media([&](auto frame) { channels.send_audio(frame); }, forward_input, true);
+                    while (channels.flush(*control, presence.get())) {}
+                };
+                auto remote = stream.negotiate(std::string(connection.localDescription().value()), progress);
+                rtc::Description answer(remote, rtc::Description::Type::Answer);
                 connection.setRemoteDescription(answer);
                 channels.negotiate_audio(sound, answer);
                 until = Clock::now() + 10s;
-                while (!video->open())
-                    wait();
+                while (!video->open()) {
+                    progress();
+                    if (channels.closed() || Clock::now() >= until)
+                        throw std::runtime_error("video track did not open");
+                    wake->wait(std::min(until, Clock::now() + 1ms));
+                }
                 read_media = true;
             }
         }

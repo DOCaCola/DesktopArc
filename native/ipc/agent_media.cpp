@@ -18,16 +18,19 @@ struct AgentMedia::Reader {
     std::optional<MediaEnd> end;
 
     Reader(std::bitset<256> displays, bool sound) : video(displays), audio(sound) {}
-    MediaRead take(MediaWake notify) {
+    MediaRead take(MediaWake notify, bool sound_only = false) {
         std::lock_guard lock(mutex);
         if (end)
             return *end;
-        if (queue.empty()) {
+        auto next = queue.begin();
+        if (sound_only)
+            next = std::find_if(next, queue.end(), [](const auto &frame) { return frame->kind != Kind::Video; });
+        if (next == queue.end()) {
             wake = std::move(notify);
             return FrameRef{};
         }
-        auto item = std::move(queue.front());
-        queue.pop_front();
+        auto item = std::move(*next);
+        queue.erase(next);
         bytes -= item->data.size();
         return item;
     }
@@ -85,11 +88,13 @@ MediaFeed AgentMedia::attach(std::bitset<256> video, bool audio) {
     std::erase_if(readers, [](auto &entry) { return entry.expired(); });
     readers.push_back(reader);
     MediaFeed feed{video, audio, [reader](MediaWake notify) { return reader->take(std::move(notify)); }};
-    if (audio)
+    if (audio) {
+        feed.take_audio = [reader](MediaWake notify) { return reader->take(std::move(notify), true); };
         feed.listen = [reader](bool enabled) {
             if (auto notify = reader->listen(enabled))
                 notify();
         };
+    }
     return feed;
 }
 void AgentMedia::publish(arc::ipc::Frame record) {

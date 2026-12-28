@@ -131,6 +131,7 @@ class Worker {
         std::function<void(const ipc::VideoFeedback &)> feedback;
         std::optional<Sound> sound;
         bool compatible_audio = false;
+        bool audio_confirmed = false;
         void subscribe();
         bool accepts(const arc::ipc::Frame &);
         uint64_t waiting_for_media = 0;
@@ -177,7 +178,7 @@ class Worker {
     std::map<ConnectionId, Direct> direct;
     ConnectionId allocate();
     std::optional<ipc::Reply> dispatch(const ipc::Request &, Context);
-    void read_media(ConnectionId, Connection &, ipc::Reply &);
+    void read_media(ConnectionId, Connection &, ipc::Reply &, bool audio_only);
     void microphone(ConnectionId, bool on, ipc::Controls &);
     void apply(ConnectionId, ServiceResponse, ipc::Controls &);
     void controls(ConnectionId, Actions, ipc::Controls &);
@@ -207,7 +208,7 @@ class Worker {
     Time feedback(Time now, const std::function<void(ConnectionId, const pb::GamepadMessage &)> &);
     uint64_t permit_answer(ConnectionId);
     void select_displays(ConnectionId, std::span<const uint8_t>);
-    bool reserve_media(ConnectionId, size_t);
+    bool reserve_media(ConnectionId, size_t, bool audio_only = false);
     std::optional<std::string> receive(std::string_view framed, Context);
     void stop() noexcept;
     bool running() const { return generation != 0; }

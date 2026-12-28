@@ -22,6 +22,8 @@ struct MediaFeed {
     std::function<MediaRead(MediaWake)> take;
     // The service can mute and restore a permitted audio subscription.
     std::function<void(bool)> listen{};
+    // Drain an existing sound track while new video awaits confirmation.
+    std::function<MediaRead(MediaWake)> take_audio{};
 };
 
 // Feeds live with the session across console launches. Replacing a feed releases its

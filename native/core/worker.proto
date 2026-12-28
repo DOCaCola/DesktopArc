@@ -52,7 +52,7 @@ enum Departure {
 // requests one bounded plaintext operation at a time in each direction.
 message DirectOpen {}
 message DirectRead {}
-message ReadMedia {}
+message ReadMedia { bool audio_only = 1; }
 message ResumeDisplay {}
 message MediaReady {}
 enum MediaFailure {

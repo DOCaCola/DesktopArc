@@ -36,6 +36,8 @@ void producer(std::string suffix, DWORD pid, unsigned attempt) {
         auto up = arc::Input::decode({reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
         require(up.kind == arc::Input::KeyUp && up.code == 4);
     }
+    if (attempt == 4)
+        require(receive().has_start_audio());
     auto command = receive();
     const auto &start = command.start_stream();
     const auto selected = attempt == 4 ? pb::CODEC_AV1 : pb::CODEC_H264;
@@ -50,6 +52,36 @@ void producer(std::string suffix, DWORD pid, unsigned attempt) {
         require(receive().set_bitrate().bitrate_kbps() == 3200);
         auto down = receive();
         require(down.input().records().size() == arc::Input::wire_size);
+    }
+    if (attempt == 4) {
+        pb::AudioFormat layout;
+        layout.set_channels(2);
+        auto bytes = layout.SerializeAsString();
+        require(link.push({pipe::Kind::AudioFormat, 0, false, 0, 0, 0, 0, {bytes.begin(), bytes.end()}})
+                == pipe::WriteResult::Written);
+        std::optional<Clock::time_point> prior;
+        Clock::duration longest{};
+        unsigned motions = 0;
+        for (;;) {
+            auto item = receive();
+            auto now = Clock::now();
+            if (prior)
+                longest = std::max(longest, now - *prior);
+            prior = now;
+            const auto &data = item.input().records();
+            auto event = arc::Input::decode({reinterpret_cast<const uint8_t *>(data.data()), data.size()});
+            if (event.kind == arc::Input::KeyUp)
+                break;
+            require(event.kind == arc::Input::PointerMove);
+            if (++motions <= 4)
+                require(link.push({pipe::Kind::Audio, 0, false, 0, motions, 0, 0, {0xf8, 0xff, 0xfe}})
+                        == pipe::WriteResult::Written);
+        }
+        ipc::Controls timing;
+        timing.add_messages("input_events=" + std::to_string(motions + 1) + " longest_gap_us=" +
+                            std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(longest).count()));
+        link.send(arc::frame(timing), deadline());
+        require(motions >= 5 && longest < 200ms);
     }
     // Exit while the track is still owned by the signed-in client.
     require(receive().shutdown());
@@ -93,6 +125,7 @@ void client(TransportSocket &socket) {
     pb::ControlMessage greeting, login, settings, request;
     auto hello = greeting.mutable_hello();
     hello->set_protocol_major(arc::protocol_major);
+    hello->set_audio_channels(2);
     *hello->add_codecs() = codec(pb::CODEC_H264);
     *hello->add_codecs() = codec(pb::CODEC_AV1);
     require(socket.control(greeting).size() == 2);
@@ -114,10 +147,23 @@ void client(TransportSocket &socket) {
                 std::lock_guard lock(updates->mutex);
                 *request.mutable_display_request() = updates->reselect;
             }
+            settings.mutable_stream_settings()->set_audio_enabled(true);
+            socket.control(settings);
             auto reply = socket.resume_display();
             const auto &track = reply.at(0).display_status().displays(0);
             require(track.codec() == pb::CODEC_AV1 && track.mid() != "screen");
-            require(socket.offer_pending() && socket.negotiate(sdp('B')) == sdp('A'));
+            unsigned sounds = 0;
+            auto pump = [&] {
+                require(socket.input(arc::Input{arc::Input::PointerMove, 0, 0, 0, 400, 600}.encode()));
+                socket.media([&](pipe::Frame frame) {
+                    require(frame.kind != pipe::Kind::Video);
+                    sounds += frame.kind == pipe::Kind::Audio;
+                }, {}, true);
+            };
+            require(socket.input(arc::Input{arc::Input::PointerMove, 0, 0, 0, 100, 200}.encode()));
+            require(socket.offer_pending() && socket.negotiate(sdp('B'), pump) == sdp('A'));
+            require(socket.input(arc::Input{arc::Input::KeyUp, 0, 4}.encode()));
+            require(sounds == 4);
         } else if (attempt > 1) {
             updates->wait(updates->layouts, attempt - 1);
         }
@@ -188,7 +234,13 @@ void exercise(DirectService &service, const PublicKey &host, Sessions &sessions)
             });
             if (attempt == 1 || attempt == 4) {
                 require(peer.verify(Kind::Offer, link.receive()) == sdp('B'));
+                if (attempt == 4)
+                    std::this_thread::sleep_for(300ms);
                 link.send(sign(device, Role::Client, Kind::Answer, sdp('A')));
+            }
+            if (attempt == 4) {
+                auto timing = arc::unframe<ipc::Controls>(agent_link.receive(deadline()));
+                std::cout << "delayed_answer_ms=300 " << timing.messages(0) << std::endl;
             }
             require(link.receive() == "picture");
             pb::AgentCommand shutdown;

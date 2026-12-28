@@ -86,7 +86,7 @@ class Router {
         while (!live.empty())
             closed(live.begin()->first);
     }
-    Reply call(Id id, Request request, bool forward = false) {
+    Reply call(Id id, Request request, bool forward = false, const std::function<void()> &progress = {}) {
         std::future<Reply> result;
         {
             std::lock_guard serialize(writer);
@@ -113,6 +113,11 @@ class Router {
                 throw;
             }
         }
+        // The pipe reader resolves requests independently. Pump only while
+        // signaling waits, never while holding the router or writer lock.
+        if (progress)
+            while (result.wait_for(1ms) != std::future_status::ready)
+                progress();
         return result.get();
     }
     void close(Id id) {
@@ -240,9 +245,12 @@ struct Plaintext {
     Id id;
     std::string data;
     size_t cursor = 0;
+    std::function<void()> progress{};
     executor_type get_executor() noexcept { return io.get_executor(); }
     Reply call(Request request, bool forward = false) {
-        auto reply = router.call(id, std::move(request), forward);
+        const bool reading = request.has_direct_read();
+        auto reply = reading ? router.call(id, std::move(request), forward, progress)
+                             : router.call(id, std::move(request), forward);
         if (reply.has_departure())
             throw departure(reply.departure());
         return reply;
@@ -319,6 +327,8 @@ struct TransportSocket::Stream {
     Reply call(Request request, bool forward = false) try {
         return ws.next_layer().call(std::move(request), forward);
     } catch (const Departure &end) {
+        if (ws.next_layer().progress)
+            throw; // Unwind the active WebSocket read before sending Bye.
         finish(end);
     }
     Stream(Router &router, Id id) : ws(Plaintext{io, router, id, {}}) {
@@ -376,13 +386,16 @@ bool TransportSocket::offer_pending() const {
 std::vector<desktoparc::v1::ControlMessage> TransportSocket::resume_display(bool forward) {
     return control(nullptr, forward);
 }
-std::string TransportSocket::negotiate(std::string_view sdp) {
+std::string TransportSocket::negotiate(std::string_view sdp, const std::function<void()> &progress) {
     check(offer_pending() && sdp.size() <= max_frame &&
           identity::dtls_fingerprint(sdp) == stream->local_fingerprint);
     auto permit = std::move(stream->pending.value());
     stream->pending.reset();
     send(wire::Json{{"type", "offer"}, {"sdp", sdp}, {"signature", permit.signature()}}.dump());
+    auto &pump = stream->ws.next_layer().progress;
+    pump = progress;
     auto answer = wire::parse(wire::Link::Direct, receive());
+    pump = {};
     check(answer.at("type") == "answer");
     auto remote = answer.at("sdp").get<std::string>();
     auto fingerprint = identity::dtls_fingerprint(remote);
@@ -501,14 +514,14 @@ std::optional<desktoparc::v1::ControlMessage> TransportSocket::gamepad(std::stri
     return result;
 }
 bool TransportSocket::media(const std::function<void(arc::ipc::Frame)> &consume,
-                            const std::function<void()> &between_chunks) {
+                            const std::function<void()> &between_chunks, bool audio_only) {
     using namespace arc::ipc;
     check(stream->media_ready && !offer_pending());
     Frame record{};
     size_t total = 0;
     do {
         Request request;
-        request.mutable_read_media();
+        request.mutable_read_media()->set_audio_only(audio_only);
         auto reply = stream->call(std::move(request));
         if (reply.has_media_failure()) {
             check(!total);

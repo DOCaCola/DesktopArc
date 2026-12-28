@@ -26,7 +26,9 @@ class TransportSocket {
     // The service authorizes a track change in its control response.
     bool offer_pending() const;
     std::vector<desktoparc::v1::ControlMessage> resume_display(bool forward = false);
-    std::string negotiate(std::string_view local_sdp);
+    // Service input and established audio on the session thread while waiting
+    // for the remote answer. The callback must not perform signaling.
+    std::string negotiate(std::string_view local_sdp, const std::function<void()> &progress = {});
     std::string receive();
     void send(std::string_view message);
     std::vector<desktoparc::v1::ControlMessage> control(const desktoparc::v1::ControlMessage &);
@@ -59,7 +61,7 @@ class TransportSocket {
     // Between 64 KiB reads the session can forward input without waiting
     // for the remainder of a large keyframe.
     bool media(const std::function<void(arc::ipc::Frame)> &consume,
-               const std::function<void()> &between_chunks = {});
+               const std::function<void()> &between_chunks = {}, bool audio_only = false);
 };
 
 class Transport {
