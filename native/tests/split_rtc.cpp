@@ -48,6 +48,16 @@ void peer_session(arc::direct::TransportSocket &stream) {
         require(wake->wait(until));
     connection.onSctpWritable(notify);
     auto &writer = channels.attach(connection, std::move(*opened));
+    // Simulate early SCTP wakes inside successive no-video intervals.
+    // The last idle wait must stop at the share deadline, even when
+    // less than the normal 50 ms poll interval remains.
+    auto tick = arc::Clock::now();
+    for (unsigned i = 0; i < 10; ++i) {
+        auto due = channels.no_video(tick);
+        require(due == tick + 100ms);
+        require(channels.no_video(tick + 87ms) == due);
+        tick = due;
+    }
     auto channel = data->get("control");
     std::shared_ptr<rtc::Track> sound;
     auto send_sound = [&](const arc::ipc::Frame &frame) {

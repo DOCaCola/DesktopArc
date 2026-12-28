@@ -168,9 +168,9 @@ void session(TransportSocket &stream, const ice::Options &settings) {
             if (auto resume = video->capture.resume_at())
                 next = std::min(next, *resume);
             next = std::min(next, Clock::now() + 10ms);
+        } else {
+            next = channels.no_video(Clock::now());
         }
-        if (!video)
-            channels.no_video(Clock::now());
         work |= channels.flush();
         if (!work && Clock::now() < next)
             wake->wait(std::min(next, Clock::now() + 50ms));

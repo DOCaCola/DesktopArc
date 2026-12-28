@@ -71,6 +71,6 @@ class HostChannels {
     // may be more immediately writable data.
     bool flush();
     ChannelWriter &attach(rtc::PeerConnection &, arc::Channels);
-    void no_video(Clock::time_point now);
+    [[nodiscard]] Clock::time_point no_video(Clock::time_point now);
 };
 } // namespace arc::direct

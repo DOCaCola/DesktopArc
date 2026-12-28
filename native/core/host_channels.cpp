@@ -358,11 +358,12 @@ ChannelWriter &HostChannels::attach(rtc::PeerConnection &connection, arc::Channe
     writer = std::make_unique<ChannelWriter>(connection, std::move(streams));
     return *writer;
 }
-void HostChannels::no_video(Clock::time_point now) {
+Clock::time_point HostChannels::no_video(Clock::time_point now) {
     if (now >= next_share) {
         writer->share_path({}, now);
         next_share = now + std::chrono::milliseconds(100);
     }
+    return next_share;
 }
 void HostChannels::reset_transfers() {
     if (std::exchange(inbox->reset_files, false)) {
