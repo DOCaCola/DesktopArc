@@ -3,6 +3,7 @@
 #include <ntsecapi.h>
 #include <nlohmann/json.hpp>
 #include <array>
+#include <cwctype>
 #include <utility>
 
 namespace arc::provider {
@@ -122,6 +123,8 @@ std::string describe(Result result) {
     auto code = HRESULT_FACILITY(result.code) == FACILITY_WIN32 ? HRESULT_CODE(result.code) : DWORD(result.code);
     auto size = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0,
                                buffer, DWORD(std::size(buffer)), nullptr);
+    while (size && std::iswspace(buffer[size - 1]))
+        --size;
     char utf8[3072];
     auto count = WideCharToMultiByte(CP_UTF8, 0, buffer, size, utf8, sizeof(utf8), nullptr, nullptr);
     if (count)
@@ -130,10 +133,18 @@ std::string describe(Result result) {
 }
 } // namespace
 
-Offer::Offer(std::unique_ptr<Account> value) : account(std::move(value)), answered(signal()) {}
+Offer::Offer(std::unique_ptr<Account> value)
+    : account(std::move(value)), deadline(steady_clock::now() + 50s), answered(signal()) {}
+// The worker may still be waiting for the STA to dispatch CredentialsChanged.
+// Both enumeration and a previously issued credential must enforce expiry.
+bool Offer::available() noexcept {
+    if (stage == Stage::Offered && steady_clock::now() >= deadline)
+        finish({Reason::Timeout, E_ABORT});
+    return stage == Stage::Offered;
+}
 bool Offer::waiting() noexcept {
     std::lock_guard guard(lock);
-    return stage == Stage::Offered;
+    return available();
 }
 void Offer::finish(Result value) noexcept {
     result = value;
@@ -143,7 +154,7 @@ void Offer::finish(Result value) noexcept {
 }
 CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE Offer::serialize(bool unlock, Serialization &out) noexcept {
     std::lock_guard guard(lock);
-    if (stage != Stage::Offered)
+    if (!available())
         return CPGSR_NO_CREDENTIAL_NOT_FINISHED;
     auto hr = pack(*account, unlock, out);
     account.reset();
@@ -277,10 +288,19 @@ void Connection::serve(ICredentialProviderEvents *events, DWORD session) {
         auto result = submit(events, std::move(account));
         // A reported result must survive UnAdvise. This final write has
         // its own deadline even when the host has stopped reading.
-        send(pipe, {{"type", "result"}, {"signed_in", SUCCEEDED(result.code)},
-                    {"message", describe(result)}}, nullptr);
-        if (!stopping() && result.reason != Reason::Notification)
-            events->CredentialsChanged(0);
+        auto refresh = [&] {
+            if (!stopping() && result.reason != Reason::Notification)
+                events->CredentialsChanged(0);
+        };
+        try {
+            send(pipe, {{"type", "result"}, {"signed_in", SUCCEEDED(result.code)},
+                        {"message", describe(result)}}, nullptr);
+        } catch (...) {
+            // The tile belongs to LogonUI even when the host has left.
+            refresh();
+            throw;
+        }
+        refresh();
     }
 }
 Result Connection::submit(ICredentialProviderEvents *events, std::unique_ptr<Account> account) {
@@ -291,14 +311,13 @@ Result Connection::submit(ICredentialProviderEvents *events, std::unique_ptr<Acc
             return {};
         active = offer;
     }
-    auto deadline = steady_clock::now() + 50s;
     if (!stopping()) {
         auto hr = events->CredentialsChanged(0);
         if (FAILED(hr))
             offer->rejected(hr);
     }
     HANDLE signals[]{offer->answered.get(), stopped.get()};
-    auto status = WaitForMultipleObjects(2, signals, FALSE, remaining(deadline));
+    auto status = WaitForMultipleObjects(2, signals, FALSE, remaining(offer->deadline));
     auto result = offer->withdraw(status == WAIT_TIMEOUT);
     {
         std::lock_guard guard(lock);

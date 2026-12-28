@@ -36,5 +36,5 @@ if(BUILD_TESTING)
   set_tests_properties(credential_provider PROPERTIES TIMEOUT 25)
   add_test(NAME credential_provider_timeout COMMAND credential-provider-test
            "$<TARGET_FILE:arc_credprov>" "$<TARGET_FILE:arc_credprov_fixture>" --timeout)
-  set_tests_properties(credential_provider_timeout PROPERTIES TIMEOUT 65)
+  set_tests_properties(credential_provider_timeout PROPERTIES TIMEOUT 125)
 endif()

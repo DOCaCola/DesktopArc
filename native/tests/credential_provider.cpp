@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 #include <nlohmann/json.hpp>
 #include <atomic>
+#include <cctype>
 #include <iostream>
 #include <source_location>
 #include <string_view>
@@ -114,7 +115,9 @@ struct Host {
     void result(bool signed_in, DWORD timeout = 3000) {
         auto json = read(timeout);
         require(json.at("type") == "result" && json.at("signed_in") == signed_in);
-        require(json.at("message").get_ref<const std::string &>().empty() == signed_in);
+        auto &message = json.at("message").get_ref<const std::string &>();
+        require(message.empty() == signed_in);
+        require(message.empty() || !std::isspace(static_cast<unsigned char>(message.back())));
         require(json.dump().find("fixture-only") == std::string::npos);
     }
 };
@@ -300,7 +303,25 @@ void accounts(const wchar_t *path) {
     host.ended();
 }
 
+void queued() {
+    // Observe the marshalled call without dispatching it.
+    require(MsgWaitForMultipleObjectsEx(0, nullptr, 3000, QS_POSTMESSAGE | QS_SENDMESSAGE,
+                                        MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0);
+}
 void teardown(const wchar_t *path) {
+    {
+        Fixture test(path);
+        test.host.submit();
+        test.events->next();
+        auto credential = take(test.provider.Get());
+        packed(credential, false, L"", L"example@test.invalid");
+        test.host.pipe.close();
+        success(credential->ReportResult(NTSTATUS(0xc000006d), 0, nullptr, nullptr));
+        test.events->next();
+        count(test.provider.Get(), false);
+        test.stop();
+        test.host.ended();
+    }
     {
         Fixture test(path);
         test.host.submit();
@@ -324,8 +345,7 @@ void teardown(const wchar_t *path) {
         Fixture test(path);
         test.host.submit();
         // Wait for the COM call without dispatching it until after stop.
-        require(MsgWaitForMultipleObjectsEx(0, nullptr, 3000, QS_POSTMESSAGE | QS_SENDMESSAGE,
-                                            MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0);
+        queued();
         count(test.provider.Get(), true);
         test.stop();
         test.host.ended();
@@ -403,6 +423,20 @@ void timeout(const wchar_t *path) {
     require(Clock::now() - start >= 49s);
     empty(stale);
     test.events->next();
+
+    // Leave the worker blocked in its first COM notification. Neither
+    // an already issued credential nor a fresh enumeration may outlive it.
+    test.host.submit();
+    queued();
+    auto held = take(test.provider.Get());
+    Sleep(50100);
+    empty(held);
+    count(test.provider.Get(), false);
+    test.events->next();
+    count(test.provider.Get(), false);
+    test.host.result(false);
+    test.events->next();
+    count(test.provider.Get(), false);
     test.stop();
     test.host.ended();
 }

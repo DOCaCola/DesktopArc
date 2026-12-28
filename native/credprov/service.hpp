@@ -41,7 +41,9 @@ class Offer {
     std::unique_ptr<Account> account;
     Result result;
     void finish(Result) noexcept;
+    bool available() noexcept;
   public:
+    const ipc::win::Deadline deadline;
     ipc::win::Handle answered;
     explicit Offer(std::unique_ptr<Account>);
     bool waiting() noexcept;
