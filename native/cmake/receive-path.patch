@@ -221,7 +221,7 @@
  	unsigned int maxStream() const;
  
  	// Stats
-@@ -82,9 +87,12 @@
+@@ -84,9 +89,12 @@
  	void connect();
  	void shutdown();
  	void incoming(message_ptr message) override;
@@ -234,7 +234,7 @@
  	void doFlush();
  	void enqueueRecv();
  	void enqueueFlush();
-@@ -110,9 +118,14 @@
+@@ -112,9 +120,13 @@
  	Processor mProcessor;
  	std::atomic<int> mPendingRecvCount = 0;
  	std::atomic<int> mPendingFlushCount = 0;
@@ -242,16 +242,23 @@
  	std::mutex mRecvMutex;
 +	std::mutex mInputMutex;
 +	std::queue<message_ptr> mAcknowledgments;  // received, not processed yet
-+	std::atomic<std::thread::id> mInputThread; // while it passes a packet to usrsctp
  	std::recursive_mutex mSendMutex; // buffered amount callback is synchronous
  	std::list<message_ptr> mSendQueue;    // highest priority first
 +	std::atomic<bool> mSendWaiting = false; // the queue is not empty
  	std::map<uint16_t, uint16_t> mPriorities;
  	size_t mSendLimit; // buffer space for messages below normal priority
  	std::atomic<bool> mSendStopped = false;
+@@ -142,6 +154,7 @@
+ 
+ 	class InstancesSet;
+ 	static InstancesSet* Instances;
++	static thread_local SctpTransport *Input; // passes a packet to usrsctp on this thread
+ };
+ 
+ } // namespace rtc::impl
 --- a/src/impl/sctptransport.cpp
 +++ b/src/impl/sctptransport.cpp
-@@ -60,8 +60,22 @@
+@@ -60,9 +60,23 @@
  static const size_t SEND_BUFFER_RESERVE = 64 * 1024;
  static const uint16_t NORMAL_PRIORITY = 256;
  
@@ -260,7 +267,7 @@
 +
  static LogCounter COUNTER_UNKNOWN_PPID(plog::warning,
                                         "Number of SCTP packets received with an unknown PPID");
-+
+ 
 +// Is a selective acknowledgment the only chunk of the packet?
 +static bool is_acknowledgment(const message_ptr &packet) {
 +	const size_t headerSize = 12; // followed by chunk type, flags and length
@@ -271,10 +278,19 @@
 +	return (at(0) == SCTP_SELECTIVE_ACK || at(0) == SCTP_NR_SELECTIVE_ACK) &&
 +	       headerSize + (at(2) << 8 | at(3)) == packet->size();
 +}
- 
++
  class SctpTransport::InstancesSet {
  public:
-@@ -408,8 +422,11 @@
+ 	void insert(SctpTransport *instance) {
+@@ -87,6 +101,7 @@
+ };
+ 
+ SctpTransport::InstancesSet* SctpTransport::Instances = nullptr;
++thread_local SctpTransport *SctpTransport::Input = nullptr;
+ 
+ void SctpTransport::Init() {
+ 	usrsctp_init(0, SctpTransport::WriteCallback, SctpTransport::DebugCallback);
+@@ -408,8 +423,11 @@
  
  	const uint16_t streamId = to_uint16(message->stream);
  	const ptrdiff_t size = ptrdiff_t(message_size_func(message));
@@ -287,7 +303,7 @@
  	updateBufferedAmount(streamId, size);
  	return false;
  }
-@@ -449,6 +466,7 @@
+@@ -449,6 +467,7 @@
  	if (!mSendStopped) {
  		auto reset = make_message(0, Message::Reset, to_uint16(stream));
  		mSendQueue.insert(queuePlace(reset), reset);
@@ -295,7 +311,7 @@
  	}
  
  	// This method must not call the buffered callback synchronously
-@@ -499,7 +517,35 @@
+@@ -499,7 +518,35 @@
  
  	PLOG_VERBOSE << "Incoming size=" << message->size();
  
@@ -325,13 +341,13 @@
 +}
 +
 +void SctpTransport::input(const message_ptr &message) {
-+	mInputThread = std::this_thread::get_id();
++	Input = this;
  	usrsctp_conninput(this, message->data(), message->size(), 0);
-+	mInputThread = std::thread::id();
++	Input = nullptr;
  }
  
  bool SctpTransport::outgoing(message_ptr message) {
-@@ -509,11 +555,21 @@
+@@ -509,11 +556,21 @@
  	return Transport::outgoing(std::move(message));
  }
  
@@ -342,48 +358,62 @@
 +}
 +
  void SctpTransport::doRecv() {
-+	--mPendingRecvCount;
+-	std::lock_guard lock(mRecvMutex);
+ 	--mPendingRecvCount;
 +	receive();
 +}
 +
 +void SctpTransport::receive() {
- 	std::lock_guard lock(mRecvMutex);
--	--mPendingRecvCount;
++	std::lock_guard lock(mRecvMutex);
  	try {
 -		while (state() != State::Disconnected && state() != State::Failed) {
 +		while (mRecvHolds == 0 && state() != State::Disconnected && state() != State::Failed) {
  			const size_t bufferSize = 65536;
  			byte buffer[bufferSize];
  			socklen_t fromlen = 0;
-@@ -632,6 +688,8 @@
+@@ -637,6 +694,8 @@
+ 		mSendQueue.pop_front();
  		updateBufferedAmount(to_uint16(message->stream), -ptrdiff_t(message_size_func(message)));
  	}
- 
-+	mSendWaiting = false;
 +
++	mSendWaiting = false;
+ 
  	if (mSendStopped && !std::exchange(mSendShutdown, true)) {
  		PLOG_DEBUG << "SCTP shutdown";
- 		if (usrsctp_shutdown(mSock, SHUT_WR)) {
-@@ -810,10 +868,15 @@
+@@ -816,10 +875,15 @@
  
  		int events = usrsctp_get_events(mSock);
  
 -		if (events & SCTP_EVENT_READ)
 -			enqueueRecv();
--
--		if (events & SCTP_EVENT_WRITE)
 +		if (events & SCTP_EVENT_READ) {
 +			// The thread that brought the packet can read at once. A timer must not.
-+			if (mInputThread.load() == std::this_thread::get_id())
++			if (Input == this)
 +				receive();
 +			else
 +				enqueueRecv();
 +		}
-+
+ 
+-		if (events & SCTP_EVENT_WRITE)
 +		if ((events & SCTP_EVENT_WRITE) && (mSendWaiting || mWakeBelow))
  			enqueueFlush();
  
  	} catch (const std::exception &e) {
+@@ -1071,8 +1135,13 @@
+ void SctpTransport::UpcallCallback(struct socket *, void *arg, int /* flags */) {
+ 	auto *transport = static_cast<SctpTransport *>(arg);
+ 
+-	if (auto locked = Instances->lock(transport))
++	// The lower layer keeps the transport until input() returns. Reading there can send, which
++	// locks the set again. Holding it as well would deadlock once another transport waits to
++	// be inserted or erased.
++	if (transport == Input)
+ 		transport->handleUpcall();
++	else if (auto locked = Instances->lock(transport))
++		transport->handleUpcall();
+ }
+ 
+ int SctpTransport::WriteCallback(void *ptr, void *data, size_t len, uint8_t tos, uint8_t set_df) {
 --- a/src/impl/transport.hpp
 +++ b/src/impl/transport.hpp
 @@ -35,6 +35,7 @@
