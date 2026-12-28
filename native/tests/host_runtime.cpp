@@ -61,6 +61,17 @@ broker_account = "fixture"
     next = original;
     next.macs.clear();
     check(next != original, "Wake-on-LAN change retained stale registration");
+    PendingRemovals removing;
+    std::promise<void> slow, fast;
+    removing.add(2, slow.get_future());
+    removing.add(4, fast.get_future());
+    fast.set_value();
+    auto deadline = std::chrono::steady_clock::now();
+    check(!removing.drain(deadline) && removing.contains(2) && !removing.contains(4),
+          "unfinished goodbye must block only its own interface");
+    check(!removing.drain(deadline) && removing.contains(2), "timeout lost a pending goodbye");
+    slow.set_value();
+    check(removing.drain(deadline) && !removing.contains(2), "completed goodbye blocked registration");
     auto rules = host_rules(data, HostConfig::load(data));
     check(rules.size() == 2 && rules[0].udp && rules[0].public_profile && rules[0].ports == L"42401-42499" &&
           rules[0].application == data / "arc-network.exe" && !rules[1].udp && !rules[1].public_profile &&

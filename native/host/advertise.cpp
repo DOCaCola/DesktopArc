@@ -169,6 +169,7 @@ void run(std::stop_token cancel, discovery::Service service) {
         Registration::Reference registration;
     };
     std::map<uint32_t, Record> active;
+    PendingRemovals removing;
     std::mutex mutex;
     std::condition_variable_any wait;
     while (!cancel.stop_requested()) {
@@ -180,11 +181,15 @@ void run(std::stop_token cancel, discovery::Service service) {
                 log::write(log::Level::Warning, "LAN registration failed");
             else if (wanted.contains(index) && record.advertisement == wanted.at(index))
                 return false;
+            removing.add(index, record.registration->done.get_future());
             record.registration->remove();
             return true;
         });
+        // Share one deadline across interfaces. A slow goodbye remains
+        // pending across refreshes, even if its interface comes back.
+        removing.drain(std::chrono::steady_clock::now() + 2s);
         for (auto &[index, addresses] : wanted) {
-            if (active.contains(index))
+            if (active.contains(index) || removing.contains(index))
                 continue;
             log::attempt([&] {
                 auto registration = std::make_shared<Registration>(index, service, addresses);
@@ -196,13 +201,24 @@ void run(std::stop_token cancel, discovery::Service service) {
         wait.wait_for(lock, cancel, 5s, [] { return false; });
     }
     const auto deadline = std::chrono::steady_clock::now() + 2s;
-    for (auto &[index, record] : active)
+    for (auto &[index, record] : active) {
+        removing.add(index, record.registration->done.get_future());
         record.registration->remove();
-    for (auto &[index, record] : active)
-        if (record.registration->done.get_future().wait_until(deadline) == std::future_status::timeout)
-            log::write(log::Level::Warning, "LAN removal timed out");
+    }
+    if (!removing.drain(deadline))
+        log::write(log::Level::Warning, "LAN removal timed out");
 }
 } // namespace
+
+void PendingRemovals::add(uint32_t index, std::future<void> completed) {
+    pending.emplace(index, std::move(completed));
+}
+bool PendingRemovals::drain(std::chrono::steady_clock::time_point deadline) {
+    std::erase_if(pending, [&](auto &item) {
+        return item.second.wait_until(deadline) == std::future_status::ready;
+    });
+    return pending.empty();
+}
 
 std::set<uint32_t> eligible(std::span<const Interface> interfaces) {
     std::set<uint32_t> result, blocked;
