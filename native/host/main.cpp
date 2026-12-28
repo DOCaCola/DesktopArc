@@ -14,6 +14,7 @@
 #ifndef ARC_PREVIEW
 #include "installation.hpp"
 #include "advertise.hpp"
+#include "auth.hpp"
 #include <iostream>
 #endif
 #include <atomic>
@@ -394,14 +395,12 @@ void production() {
     log::Writer output(logs, "arc-host.log");
     log::write(log::Level::Info, "DesktopArc host " + std::string(version));
     try {
-        InstalledHost host(data, [](auto, auto) -> Failure {
-            return {pb::SIGN_IN_FAILURE_METHOD_DISABLED, "Windows account sign-in is unavailable"};
-        });
+        InstalledHost host(data, windows_account);
         auto &config = host.config;
         if (config.connection_mode == ConnectionMode::RelayOnly)
             throw std::runtime_error("direct listening prohibited by relay-only host policy");
         auto hello = greeting();
-        configure_greeting(hello, config, computer_name(), false);
+        configure_greeting(hello, config, computer_name());
         const DirectService::Endpoint endpoint{boost::asio::ip::address_v6::any(), config.signaling_port};
         const WorkerSettings settings{config.ice_port_first, config.ice_port_last};
         host.audit.lifecycle(true);

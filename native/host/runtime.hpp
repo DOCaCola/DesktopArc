@@ -29,5 +29,5 @@ struct InstalledHost {
     InstalledHost(const std::filesystem::path &, Verify, Open = identity::HostIdentity::open);
 };
 Context session_context(const HostConfig &, Time now, Time local, uint64_t unix_seconds);
-void configure_greeting(pb::Hello &, const HostConfig &, std::string computer, bool accounts);
+void configure_greeting(pb::Hello &, const HostConfig &, std::string computer);
 } // namespace arc::host

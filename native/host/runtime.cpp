@@ -81,13 +81,11 @@ Context session_context(const HostConfig &config, Time now, Time local, uint64_t
                     now - local < std::chrono::seconds(config.local_use_refusal_seconds);
     return result;
 }
-void configure_greeting(pb::Hello &hello, const HostConfig &config, std::string computer, bool accounts) {
+void configure_greeting(pb::Hello &hello, const HostConfig &config, std::string computer) {
     hello.set_device_name(config.display_name.empty() ? std::move(computer) : config.display_name);
     hello.set_host_chooses_codec(!config.clients_choose_codec);
     hello.set_pen_input(true);
     hello.set_touch_input(true);
-    auto active = config;
-    active.sign_in_host_account &= accounts;
-    active.sign_in_methods(hello);
+    config.sign_in_methods(hello);
 }
 } // namespace arc::host

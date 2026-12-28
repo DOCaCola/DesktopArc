@@ -2,6 +2,8 @@
 #include "runtime.hpp"
 #include "installation.hpp"
 #include "advertise.hpp"
+#include "auth.hpp"
+#include <windows.h>
 #include "temp.hpp"
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -14,6 +16,17 @@ void check(bool valid, const char *why) {
         throw std::runtime_error(why);
 }
 void startup() {
+    check(split_account("  local ")->domain == "." && !split_account("user@example.test")->domain,
+          "local or principal account");
+    auto domain = split_account(std::string("office") + char(92) + "user");
+    check(domain && domain->domain == "office" && domain->user == "user", "domain account");
+    check(!split_account("  ") && !split_account(std::string("name") + char(0) + "other"), "ambiguous account");
+    check(windows_failure(ERROR_ACCOUNT_DISABLED).message == windows_failure(ERROR_LOGON_FAILURE).message &&
+          windows_failure(ERROR_ACCOUNT_LOCKED_OUT).code == pb::SIGN_IN_FAILURE_WRONG_CREDENTIALS &&
+          windows_failure(ERROR_PASSWORD_EXPIRED).code == pb::SIGN_IN_FAILURE_PASSWORD_CHANGE_REQUIRED &&
+          windows_failure(ERROR_INTERNAL_ERROR).code == pb::SIGN_IN_FAILURE_HOST_ERROR, "Windows rejection mapping");
+    check(std::get<Failure>(windows_account("fixture", "")).code == pb::SIGN_IN_FAILURE_EMPTY_PASSWORD,
+          "empty password");
     arc::test::Temp temp;
     auto data = temp.root;
     auto config = data / "host.toml", devices = data / "paired-devices.json", journal = data / "display-restore.json";
@@ -65,9 +78,10 @@ broker_account = "fixture"
         check(!host.config.advertise && host.config.signaling_port == 42400 &&
               host.config.broker_account == "fixture", "settings lost");
         pb::Hello hello;
-        configure_greeting(hello, host.config, "Windows", false);
-        check(hello.device_name() == "Lab" && hello.sign_in_methods_size() == 2 &&
-              hello.sign_in_methods(0) == pb::SIGN_IN_METHOD_PAIRED_DEVICE, "unsupported method");
+        configure_greeting(hello, host.config, "Windows");
+        check(hello.device_name() == "Lab" && hello.sign_in_methods_size() == 3 &&
+              hello.sign_in_methods(0) == pb::SIGN_IN_METHOD_HOST_ACCOUNT &&
+              hello.sign_in_methods(1) == pb::SIGN_IN_METHOD_PAIRED_DEVICE, "configured methods");
         auto now = arc::Clock::now();
         auto context = session_context(host.config, now, now - 19s, 123);
         check(context.in_use && !context.session_joining && context.session_seconds == 180 &&
