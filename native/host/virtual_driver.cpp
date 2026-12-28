@@ -145,9 +145,17 @@ void VirtualDriver::create_node() {
     check(SetupDiCallClassInstaller(DIF_REGISTERDEVICE, entry.devices, &entry.info), "register virtual display");
 }
 void VirtualDriver::update(const fs::path &inf) {
+    // llvm-mingw has no ARM64 import library for newdev. Only the installer
+    // needs it, and only while binding a new or upgraded device.
+    std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> library(
+        LoadLibraryExW(L"newdev.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), FreeLibrary);
+    check(bool(library), "load Windows driver installer");
+    auto update = reinterpret_cast<decltype(&UpdateDriverForPlugAndPlayDevicesW)>(
+        GetProcAddress(library.get(), "UpdateDriverForPlugAndPlayDevicesW"));
+    check(update != nullptr, "locate Windows driver update function");
     BOOL reboot = FALSE;
-    check(UpdateDriverForPlugAndPlayDevicesW(nullptr, hardware, inf.c_str(), INSTALLFLAG_FORCE | INSTALLFLAG_NONINTERACTIVE,
-                                             &reboot), "bind virtual display driver");
+    check(update(nullptr, hardware, inf.c_str(), INSTALLFLAG_FORCE | INSTALLFLAG_NONINTERACTIVE, &reboot),
+          "bind virtual display driver");
     if (reboot)
         throw std::runtime_error("virtual display driver requires a restart");
 }
