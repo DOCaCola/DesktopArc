@@ -32,10 +32,8 @@ std::array<uint8_t, 102> magic_packet(Mac address) {
 std::string Service::hostname() const {
     std::string label;
     for (char c : computer) {
-        if ((uint8_t(c) & 0xc0) == 0x80)
-            continue;
         c = lower(c);
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || uint8_t(c) >= 0x80)
             label += c;
         else if (!label.empty())
             label += '-';
@@ -44,7 +42,7 @@ std::string Service::hostname() const {
         label.pop_back();
     if (label.empty())
         label = "desktoparc-host";
-    return label + "-desktoparc.local.";
+    return label + ".local.";
 }
 Text Service::text() const {
     std::string macs;

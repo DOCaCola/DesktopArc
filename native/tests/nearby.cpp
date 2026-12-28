@@ -73,7 +73,7 @@ Datagram questions(const Datagram &owner, std::initializer_list<uint8_t> types) 
     packet[5] = uint8_t(types.size());
     for (auto type : types) {
         append(packet, owner);
-        append(packet, {0, type, 0, 1});
+        append(packet, {0, type, 0x80, 1});
     }
     return packet;
 }
@@ -128,6 +128,24 @@ void datagrams() {
     responder.send_to(net::buffer(details(true)), peer);
     auto hosts = client.get();
     require(hosts.size() == 1 && hosts.front().addresses.size() == 3, "UDP answer");
+
+    // Windows DNS-SD can return the service in one answer without its addresses.
+    auto second = std::async(std::launch::async, [&] { return query(network, {}); });
+    require(read() == questions(service, {12}), "second PTR question");
+    peer = from;
+    auto bundled = details(false);
+    bundled[7] = 3;
+    bundled[11] = 0;
+    record(bundled, service, 12, instance);
+    responder.send_to(net::buffer(bundled), peer);
+    require(read() == questions(host, {1, 28}) && peer == from, "missing address follow-up");
+    Datagram address{0, 0, 132, 0, 0, 0, 0, 1, 0, 0, 0, 0};
+    record(address, target, 1, {192, 0, 2, 2});
+    responder.send_to(net::buffer(address), peer);
+    hosts = second.get();
+    require(hosts.size() == 1 && hosts.front().addresses == std::vector<std::string>{"192.0.2.2"},
+            "separate address response");
+
     std::stop_source stop;
     auto pending = std::async(std::launch::async, [&] { return query(network, stop.get_token()); });
     require(read() == questions(service, {12}), "cancellable query");

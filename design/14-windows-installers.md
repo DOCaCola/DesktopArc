@@ -33,7 +33,7 @@ Inno Setup copies files and writes registry entries itself, and has no built-in 
 | --- | --- |
 | Service | Registers arc-host as an automatic service under LocalSystem with recovery actions, and starts it at the end |
 | VDD | Verifies the package hash, adds it with `pnputil /add-driver`, creates the `Root\MttVDD` device node through SetupAPI, leaves the device disabled, and records whether VDD was present before ([03](03-virtual-display-driver.md)) |
-| Firewall | Adds the inbound rules for UDP 40401 to 40499, TCP 40400, and UDP 5353 for local network advertising ([05](05-connectivity-and-protocol.md), [15](15-local-discovery.md)) |
+| Firewall | Adds inbound rules for arc-network on UDP 40401 to 40499 and arc-host on TCP 40400. Removes the old application rule for UDP 5353 ([05](05-connectivity-and-protocol.md), [15](15-local-discovery.md)) |
 | SAS policy | Enables software SAS generation for services ([06](06-security.md)) |
 
 - The same Rust code serves the host settings, which add or remove VDD later, so Setup and the settings cannot drift apart.

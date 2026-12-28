@@ -124,7 +124,8 @@ class Questions {
             question.push_back(uint8_t(label.size()));
             question.insert(question.end(), label.begin(), label.end());
         }
-        question.insert(question.end(), {0, 0, uint8_t(type), 0, 1});
+        // Windows DNS-SD needs explicit QU even from an ephemeral source port.
+        question.insert(question.end(), {0, 0, uint8_t(type), 0x80, 1});
         if (packets.empty() || packets.back().size() + question.size() > 1400) {
             packets.emplace_back(12, 0);
             count = 0;

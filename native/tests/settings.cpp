@@ -48,7 +48,10 @@ void discovery() {
     for (size_t i = 0; i < packet.size(); i++)
         require(packet[i] == (i < 6 ? 255 : address[i % 6]), "wake packet");
     Service service{"Desk", " Office PC ", 77, "host", OS::Windows, {"00:1a:2b:3c:4d:ef"}};
-    require(service.hostname() == "office-pc-desktoparc.local.", "DNS label");
+    require(service.hostname() == "office-pc.local.", "DNS label");
+    auto international = service;
+    international.computer = "Büro_PC";
+    require(international.hostname() == "büro_pc.local.", "preserve DNS host label");
     std::array<Host, 1> hosts{Host{service.instance, service.hostname(), service.port}};
     auto &host = hosts.front();
     host.read(service.text());
