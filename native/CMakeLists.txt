@@ -251,7 +251,7 @@ if(WIN32)
   target_sources(arc-console-input PRIVATE console/injector_windows.cpp)
   # Pens and touch screens need Windows 10 1809.
   target_compile_definitions(arc-console-input PRIVATE NTDDI_VERSION=NTDDI_WIN10_RS5)
-  target_link_libraries(arc-console-input PRIVATE arc-desktop)
+  target_link_libraries(arc-console-input PRIVATE arc-desktop arc-log)
   add_library(arc-priority STATIC console/priority_windows.cpp)
   target_include_directories(arc-priority PUBLIC console PRIVATE core)
   target_link_libraries(arc-priority PUBLIC d3d11 dxgi gdi32 ntdll winmm)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "console_input.hpp"
+#include "input_target.hpp"
 #include "input.hpp"
 #include <future>
 #include <iostream>
@@ -82,6 +83,19 @@ struct Fixture {
     }
     Events events() { return log->take(&Log::events); }
 };
+void destinations() {
+    check(input_target(KeyEvent{a, true}) == Target::Foreground);
+    check(input_target(ButtonEvent{1, true}) == Target::Pointer);
+    check(input_target(KeyEvent{a, false}) == Target::None);
+    check(input_target(ButtonEvent{1, false}) == Target::None);
+    check(input_target(MotionEvent{4, 5}) == Target::None);
+    check(input_target(Position{4, 5}) == Target::None);
+    Responsiveness state;
+    check(!state.changed(0));
+    check(state.changed(100) && !state.changed(100));
+    check(state.changed(200) && !state.changed(200));
+    check(state.changed(0) && !state.changed(0));
+}
 void keyboard() {
     Fixture test;
     test.send(test.client.key(usage_control, true));
@@ -296,6 +310,7 @@ void thread() {
 }
 } // namespace
 int main() try {
+    destinations();
     keyboard();
     text();
     mouse();

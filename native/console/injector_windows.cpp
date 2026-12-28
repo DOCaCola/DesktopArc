@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "console_input.hpp"
+#include "applications.hpp"
+#include "input_target.hpp"
+#include "log.hpp"
 #include "desktop.hpp"
 #include "local_input.hpp"
 #include <array>
@@ -120,8 +123,46 @@ bool toggled(int key) {
     return GetKeyState(key) & 1;
 }
 
+// Windows can cover a hung window with a stand-in owned by the desktop
+// window manager. Resolve the original app when user32 exports the lookup.
+HWND app_window(HWND window) {
+    using Original = HWND(WINAPI *)(HWND);
+    static const auto original = reinterpret_cast<Original>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "HungWindowFromGhostWindow"));
+    if (original)
+        if (auto hung = original(window))
+            return hung;
+    return window;
+}
+
 class WindowsInput final : public InputDesktop {
     PointerDevice pen{PT_PEN, 1}, screen{PT_TOUCH, Input::max_contacts};
+    Responsiveness responsiveness;
+
+    void check_target(Target target) {
+        HWND window;
+        if (target == Target::Pointer) {
+            POINT point;
+            if (!GetCursorPos(&point))
+                return;
+            window = WindowFromPoint(point);
+        } else {
+            window = GetForegroundWindow();
+        }
+        if (!window)
+            return;
+        window = app_window(window);
+        auto id = apps::process(window);
+        if (!id)
+            return;
+        const auto hung = IsHungAppWindow(window) ? id : 0;
+        if (!responsiveness.changed(hung))
+            return;
+        if (hung)
+            log::write(log::Level::Warning, "Input goes to an unresponsive app, " + apps::name(hung));
+        else
+            log::write(log::Level::Info, "Input goes to a responding app again");
+    }
 
   public:
     void send(std::span<const InputEvent> events) override {
@@ -133,6 +174,10 @@ class WindowsInput final : public InputDesktop {
             waiting = waiting.subspan(SendInput(UINT(waiting.size()), waiting.data(), sizeof(INPUT)));
             return waiting.empty();
         });
+        // A click can include a move. Resolve its destination after SendInput.
+        for (const auto &event : events)
+            if (auto target = input_target(event); target != Target::None)
+                log::attempt([&] { check_target(target); });
     }
     void move_pen(const PenSample &sample) override {
         POINTER_TYPE_INFO input{};
