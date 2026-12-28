@@ -80,11 +80,11 @@ const std::wstring &VirtualDriver::instance_id() const {
     return device->instance;
 }
 bool VirtualDriver::disabled() const {
-    ULONG status, problem;
+    ULONG status = 0, problem = 0;
     auto result = CM_Get_DevNode_Status(&status, &problem, device->info.DevInst, 0);
     if (result != CR_SUCCESS)
         fail("read virtual adapter state", CM_MapCrToWin32Err(result, ERROR_GEN_FAILURE));
-    return problem == CM_PROB_DISABLED;
+    return (status & DN_HAS_PROBLEM) && problem == CM_PROB_DISABLED;
 }
 void VirtualDriver::write_settings(const std::filesystem::path &directory, const display::VirtualCatalog &catalog) {
     auto contents = catalog.settings_xml();
