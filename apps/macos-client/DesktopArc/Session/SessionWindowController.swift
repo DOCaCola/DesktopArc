@@ -115,8 +115,27 @@ final class SessionMenuState {
     }
 }
 
-/// A message over the video that leaves all mouse events to the video.
-final class OverlayView: NSVisualEffectView {
+/// A message over the video that leaves all mouse events to the video. It has
+/// a color of its own, because a material shows the windows and the wallpaper
+/// behind the session window.
+final class OverlayView: NSView {
+    init(cornerRadius: CGFloat) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer!.cornerRadius = cornerRadius
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer!.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
@@ -272,7 +291,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Offered when the host did not answer and reported adapter addresses before.
     private let wakeButton = NSButton(title: "Wake and Connect", target: nil, action: nil)
     private let statisticsLabel = NSTextField(labelWithString: "")
-    private let statisticsOverlay = OverlayView()
+    private let statisticsOverlay = OverlayView(cornerRadius: 8)
     /// Messages, the session end warning and short notes at the top of the window, oldest first.
     private let banners = BannerStackView()
     /// Shows a clipboard transfer while it runs and for a moment after it finished.
@@ -453,10 +472,6 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         statisticsLabel.maximumNumberOfLines = 0
         statisticsLabel.stringValue = "Waiting for statistics…"
         statisticsLabel.translatesAutoresizingMaskIntoConstraints = false
-        statisticsOverlay.material = .hudWindow
-        statisticsOverlay.state = .active
-        statisticsOverlay.wantsLayer = true
-        statisticsOverlay.layer?.cornerRadius = 8
         statisticsOverlay.translatesAutoresizingMaskIntoConstraints = false
         statisticsOverlay.addSubview(statisticsLabel)
         // Statistics show while video runs.
@@ -1235,6 +1250,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         computer.sound = settings
         session?.setAudioSettings(settings: settings.audioSettings)
         updateSessionAudio()
+        window?.toolbar?.validateVisibleItems()
         if microphoneChanged {
             applyMicrophone()
         }
@@ -2669,11 +2685,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     /// Adds a banner with the view below the banners the window shows.
     private func addBanner(containing content: NSView) -> OverlayView {
         content.translatesAutoresizingMaskIntoConstraints = false
-        let banner = OverlayView()
-        banner.material = .hudWindow
-        banner.state = .active
-        banner.wantsLayer = true
-        banner.layer?.cornerRadius = 12
+        let banner = OverlayView(cornerRadius: 12)
         banner.addSubview(content)
         NSLayoutConstraint.activate([
             content.leadingAnchor.constraint(equalTo: banner.leadingAnchor, constant: 20),
@@ -2756,7 +2768,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         [.people, .display, .scaling, .sendKeys, .sendFiles, .observe, .mute, .fullScreen, .space, .flexibleSpace]
     }
 
-    /// Enables the toolbar items that need a session, and presses the buttons of the settings that are on.
+    /// Enables the toolbar items that need a session, and shows the settings of their buttons.
     @objc func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
         switch item.itemIdentifier {
         case .sendFiles:
@@ -2765,8 +2777,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             (item.view as! NSButton).state = menuState.isObserving ? .on : .off
             return session != nil
         case .mute:
-            (item.view as! NSButton).state = menuState.sound.isMuted ? .on : .off
-            return session != nil
+            showSound(menuState.sound, in: item)
+            return session != nil && menuState.sound.playsOnMac
         case .fullScreen:
             return session != nil
         default:
@@ -2818,21 +2830,29 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             item.action = #selector(sendFilesFromToolbar)
             return item
         case .observe:
-            return makeToggleItem(
+            // The button stays pressed while the session only observes.
+            let item = makeButtonItem(
                 itemIdentifier,
+                type: .pushOnPushOff,
                 label: "Observe Only",
-                toolTip: "Show the remote computer without sending keys, clicks, or the clipboard",
                 symbol: "eye",
                 action: #selector(toggleObservingFromToolbar)
             )
+            item.toolTip = "Show the remote computer without sending keys, clicks, or the clipboard"
+            return item
         case .mute:
-            return makeToggleItem(
+            let item = makeButtonItem(
                 itemIdentifier,
-                label: "Mute",
-                toolTip: "Mute the sound of the remote computer",
-                symbol: "speaker.slash",
+                type: .momentaryPushIn,
+                label: "Sound",
+                symbol: "speaker.wave.2",
                 action: #selector(toggleMuteFromToolbar)
             )
+            // The symbol for no sound is narrower. The other toolbar items keep their places.
+            let button = item.view as! NSButton
+            button.widthAnchor.constraint(equalToConstant: button.intrinsicContentSize.width).isActive = true
+            showSound(menuState.sound, in: item)
+            return item
         case .fullScreen:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = "Full Screen"
@@ -2845,12 +2865,26 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
-    /// A button that stays pressed while its setting is on. It keeps its symbol and
-    /// label in both states, so the other toolbar items keep their places.
-    private func makeToggleItem(
+    /// Shows whether this Mac plays the host's sound, and says what a click does.
+    private func showSound(_ sound: SoundSettings, in item: NSToolbarItem) {
+        let isAudible = sound.playsOnMac && !sound.isMuted
+        (item.view as! NSButton).image = NSImage(
+            systemSymbolName: isAudible ? "speaker.wave.2" : "speaker.slash",
+            accessibilityDescription: isAudible ? "Sound On" : "Sound Off"
+        )
+        item.toolTip = if !sound.playsOnMac {
+            "The sound of the remote computer does not play on this Mac"
+        } else if sound.isMuted {
+            "Turn on the sound of the remote computer"
+        } else {
+            "Mute the sound of the remote computer"
+        }
+    }
+
+    private func makeButtonItem(
         _ identifier: NSToolbarItem.Identifier,
+        type: NSButton.ButtonType,
         label: String,
-        toolTip: String,
         symbol: String,
         action: Selector
     ) -> NSToolbarItem {
@@ -2859,11 +2893,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             target: self,
             action: action
         )
-        button.setButtonType(.pushOnPushOff)
+        button.setButtonType(type)
         button.bezelStyle = .toolbar
         let item = ButtonToolbarItem(itemIdentifier: identifier)
         item.label = label
-        item.toolTip = toolTip
         item.view = button
         return item
     }

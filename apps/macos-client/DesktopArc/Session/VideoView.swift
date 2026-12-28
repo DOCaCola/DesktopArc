@@ -204,7 +204,7 @@ final class VideoView: NSView {
     /// input method commits it.
     private var markedText = ""
     private let markedTextLabel = NSTextField(labelWithString: "")
-    private let markedTextOverlay = OverlayView()
+    private let markedTextOverlay = OverlayView(cornerRadius: 8)
     /// Keys that went to the input method, whose key-up events stay on the Mac.
     private var inputMethodKeys: Set<UInt16> = []
     /// Follows the keyboard layout from key to key, dead keys included, to
@@ -662,10 +662,6 @@ final class VideoView: NSView {
     private func configureMarkedTextOverlay() {
         markedTextLabel.font = .systemFont(ofSize: 18)
         markedTextLabel.translatesAutoresizingMaskIntoConstraints = false
-        markedTextOverlay.material = .hudWindow
-        markedTextOverlay.state = .active
-        markedTextOverlay.wantsLayer = true
-        markedTextOverlay.layer?.cornerRadius = 8
         markedTextOverlay.translatesAutoresizingMaskIntoConstraints = false
         markedTextOverlay.isHidden = true
         markedTextOverlay.addSubview(markedTextLabel)
