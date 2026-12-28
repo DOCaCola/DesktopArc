@@ -159,6 +159,7 @@ void configure_greeting(pb::Hello &hello, const HostConfig &config, std::string 
     hello.set_host_chooses_codec(!config.clients_choose_codec);
     hello.set_pen_input(true);
     hello.set_touch_input(true);
+    hello.set_gamepad_input(true);
     config.sign_in_methods(hello);
 }
 } // namespace arc::host

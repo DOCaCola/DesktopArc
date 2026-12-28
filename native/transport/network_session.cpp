@@ -35,12 +35,13 @@ void session(TransportSocket &stream, const ice::Options &settings) {
     connection.onSctpWritable(notify);
     auto &writer = channels.attach(connection, std::move(*opened));
     auto control = data->get("control");
+    auto gamepad = data->get("gamepad");
 
     std::unique_ptr<Video> video;
     pb::StreamSettings preferences;
     std::shared_ptr<rtc::Track> sound;
     auto forward_input = [&] {
-        bool received = false;
+        bool received = channels.receive_gamepad(*gamepad);
         for (auto label : {"input", "pointer", "pen"}) {
             if (auto input = data->get(label)) {
                 if (auto packet = input->receive()) {

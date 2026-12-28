@@ -3,6 +3,7 @@
 #include "channels.hpp"
 #include "audio.hpp"
 #include "rtp.hpp"
+#include <bitset>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -63,11 +64,25 @@ struct HostChannels::Inbox {
     std::deque<pb::DisplayStatus> layouts;
     size_t layout_bytes = 0;
     bool showing = false;
-    struct Point {
+    struct Sample {
         Clock::time_point at;
         std::string bytes;
     };
-    std::map<uint32_t, Point> pointers;
+    std::map<uint32_t, Sample> pointers;
+    std::array<std::optional<Sample>, max_gamepads> motors;
+    std::bitset<max_gamepads> reset_motors;
+
+    void discard_motors(uint32_t slot) {
+        motors.at(slot).reset();
+        reset_motors.set(slot);
+    }
+    void push(std::string bytes) {
+        pb::GamepadMessage message;
+        if (!message.ParseFromString(bytes) || !message.has_feedback() || message.feedback().index() >= max_gamepads)
+            throw std::invalid_argument("invalid controller feedback");
+        std::lock_guard lock(mutex);
+        motors[message.feedback().index()] = Sample{Clock::now(), std::move(bytes)};
+    }
 
     static bool terminal(const TransportSocket::Files &file) {
         if (!file.grant)
@@ -131,6 +146,12 @@ struct HostChannels::Inbox {
                 layouts.emplace_back();
                 showing = false;
             }
+            if (message->has_input_ownership() && !message->input_ownership().owns_input()) {
+                motors = {};
+                reset_motors.set();
+            }
+            if (message->has_gamepad_status())
+                discard_motors(message->gamepad_status().index());
             if (message->has_participants()) {
                 reset_presence = true;
                 auto &members = message->participants().participants();
@@ -152,14 +173,16 @@ struct HostChannels::Inbox {
 HostChannels::HostChannels(TransportSocket &socket, std::shared_ptr<SessionWake> wake)
     : inbox(std::make_shared<Inbox>()), stream(socket), closing(socket.closed()),
       notify_close(closing, [wake] { wake->notify(); }) {
-    stream.on_session_update([queue = inbox, wake = std::move(wake)](auto event) {
+    auto publish = [queue = inbox, wake = std::move(wake)](auto event) {
         try {
             queue->push(std::move(event));
             wake->notify();
         } catch (...) {
             wake->fail(std::current_exception());
         }
-    });
+    };
+    stream.on_session_update(publish);
+    stream.on_gamepad_feedback(publish);
 }
 
 std::optional<pb::DisplayStatus> HostChannels::take_layout() {
@@ -190,6 +213,10 @@ void HostChannels::forward(const pb::ControlMessage &message) {
                                 std::chrono::microseconds(probe.host_send_us()))), probe.client_receive_us());
     }
     stream.forward_control(message);
+    if (message.has_gamepad_removed() && message.gamepad_removed().index() < max_gamepads) {
+        std::lock_guard lock(inbox->mutex);
+        inbox->discard_motors(message.gamepad_removed().index());
+    }
 }
 void HostChannels::send(pb::ControlMessage message) {
     inbox->push(std::move(message));
@@ -353,6 +380,15 @@ bool HostChannels::clipboard(rtc::DataChannel &channel) {
         stream.clipboard_consumed();
     return true;
 }
+bool HostChannels::receive_gamepad(rtc::DataChannel &channel) {
+    auto packet = channel.receive();
+    if (!packet)
+        return false;
+    auto &bytes = std::get<rtc::binary>(*packet);
+    if (auto failure = stream.gamepad({reinterpret_cast<const char *>(bytes.data()), bytes.size()}))
+        send(std::move(*failure));
+    return true;
+}
 bool HostChannels::receive_presence(rtc::DataChannel &channel) {
     auto packet = channel.receive();
     if (!packet)
@@ -408,6 +444,18 @@ bool HostChannels::flush() {
         inbox->pending -= message.bytes.size();
         inbox->messages.pop_front();
     }
+    // Only the session thread touches SCTP. A late stop on one controller
+    // must not replace another slot's rumble, even during backpressure.
+    for (uint32_t slot = 0; slot < max_gamepads; ++slot) {
+        if (inbox->reset_motors.test(slot))
+            writer->discard_gamepad(slot);
+        auto &sample = inbox->motors[slot];
+        if (sample) {
+            writer->submit_gamepad(slot, sample->bytes, sample->at);
+            sample.reset();
+        }
+    }
+    inbox->reset_motors.reset();
     if (std::exchange(inbox->reset_presence, false))
         writer->discard_presence();
     if (writer->presence_open()) {

@@ -145,7 +145,7 @@ class WiredPad final : public VirtualGamepad {
 };
 } // namespace
 
-GamepadFactory windows_gamepads() {
+GamepadFactory windows_gamepads() try {
     GUID bus{0x96e42b22, 0xf5e9, 0x42f8, {0xb0, 0x43, 0xed, 0x0f, 0x93, 0x2f, 0x01, 0x4f}};
     constexpr ULONG present = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
     std::vector<wchar_t> paths;
@@ -172,6 +172,10 @@ GamepadFactory windows_gamepads() {
             OutputDebugStringA(error.what());
         }
     }
+    return {};
+} catch (const std::system_error &error) {
+    // A device enumeration failure must not prevent a desktop connection.
+    OutputDebugStringA(error.what());
     return {};
 }
 } // namespace arc::host

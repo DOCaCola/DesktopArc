@@ -111,6 +111,7 @@ broker_account = "fixture"
               host.config.broker_account == "fixture", "settings lost");
         pb::Hello hello;
         configure_greeting(hello, host.config, "Windows");
+        check(hello.gamepad_input(), "controller support disabled in host policy");
         check(hello.device_name() == "Lab" && hello.sign_in_methods_size() == 3 &&
               hello.sign_in_methods(0) == pb::SIGN_IN_METHOD_HOST_ACCOUNT &&
               hello.sign_in_methods(1) == pb::SIGN_IN_METHOD_PAIRED_DEVICE, "configured methods");

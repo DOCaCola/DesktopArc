@@ -10,13 +10,62 @@
 #include "sharing.hpp"
 #include "stream_session.hpp"
 #include "user_files.hpp"
+#include <system_error>
 #include <thread>
 
 namespace {
 using namespace worker_test;
 
+struct Controller : VirtualGamepad {
+    std::atomic_uint &active;
+    Motors notify;
+    Controller(std::atomic_uint &count, Motors motors) : active(count), notify(std::move(motors)) { ++active; }
+    ~Controller() override { --active; }
+    void submit(const XboxReport &report) override {
+        if (report.buttons == 0x2000)
+            throw std::system_error(std::make_error_code(std::errc::no_such_device));
+        if (report.buttons == 0x1000 && report.right_x == -1200)
+            notify(50, 200);
+    }
+};
+
+struct ControllerEvents : arc::client::SessionEvents {
+    std::atomic_uint attached = 0, rumbling = 0;
+    std::atomic_bool failed = false;
+    void gamepad_status(const pb::GamepadStatus &status) override {
+        require(status.index() == 1 && status.emulated() == pb::GAMEPAD_KIND_XBOX);
+        if (status.attached())
+            ++attached;
+        else
+            failed = !status.message().empty();
+    }
+    void gamepad_feedback(const pb::GamepadFeedback &feedback) override {
+        require(feedback.index() == 1);
+        if (feedback.low_frequency() || feedback.high_frequency()) {
+            require(feedback.low_frequency() == 50 * 257 && feedback.high_frequency() == 200 * 257);
+            ++rumbling;
+        }
+    }
+    void display_offer(const arc::client::SessionAccess &, const pb::Hello &host,
+                       const pb::DisplayOffer &, bool) override { require(host.gamepad_input()); }
+    void host_update(const arc::client::HostUpdate &) override {}
+    void streaming(const pb::DisplayStatus &) override {}
+    void audio_endpoints(const pb::AudioEndpoints &) override {}
+    void input_ownership(bool) override {}
+    void lock_keys(const pb::LockKeys &) override {}
+    void capture_hint(const pb::CaptureHint &) override {}
+    void microphone_sending(bool) override {}
+    void microphone_unavailable(const std::string &) override { require(false); }
+    void reconnecting(uint32_t, const std::string &reason) override { throw std::runtime_error(reason); }
+};
+
 struct Host : Events {
-    std::atomic_uint keys = 0, requests = 0, reports = 0;
+    std::atomic_uint keys = 0, requests = 0, reports = 0, controllers = 0;
+    Host() {
+        gamepad_factory = [this](Motors notify) {
+            return std::make_unique<Controller>(controllers, std::move(notify));
+        };
+    }
     // Reports already received when the renewed selection arrived.
     std::atomic_uint retired = 0;
     pb::ControlMessage layout;
@@ -136,6 +185,8 @@ struct Helper : UserCommands, std::enable_shared_from_this<Helper> {
 void exercise(arc::client::SessionConfig config, Host &host, Console &console, Helper &helper,
               const std::filesystem::path &root) {
     using namespace arc::client;
+    ControllerEvents motors;
+    config.events = &motors;
     DirectInput input{arc::keys::Platform::Mac};
     Media media(2);
     Sharing sharing;
@@ -241,6 +292,31 @@ void exercise(arc::client::SessionConfig config, Host &host, Console &console, H
             wait([&] { return capture.matches == stream + 1; }, "first picture of the stream lost");
             wait([&] { return input.pointer({0, 14, 14}); }, "pointer after the first picture refused");
         }
+        // Use the real unordered channel and control path with an in-memory bus.
+        pb::GamepadArrived pad;
+        pad.set_index(1);
+        require(input.connect(pad));
+        wait([&] { return motors.attached == 1; }, "controller arrival missing");
+        pb::GamepadState state;
+        state.set_index(1);
+        state.set_buttons(1);
+        state.set_right_x(-1200);
+        require(input.update(state));
+        wait([&] { return motors.rumbling >= 2; }, "controller rumble or repeat missing");
+        require(input.disconnect(1));
+        wait([&] { return host.controllers == 0; }, "controller not removed");
+        require(input.connect(pad));
+        wait([&] { return motors.attached == 2; }, "controller reconnection missing");
+        input.observe(true);
+        wait([&] { return host.controllers == 0; }, "view-only mode kept the controller");
+        input.observe(false);
+        // The client suppresses duplicate attachment status after a handoff.
+        wait([&] { return host.controllers == 1; }, "ownership did not restore the controller");
+        state.set_buttons(2);
+        require(input.update(state));
+        wait([&] { return motors.failed && host.controllers == 0; }, "controller failure not reported");
+        require(input.disconnect(1) && input.connect(pad));
+        wait([&] { return motors.attached == 3; }, "controller missing before session teardown");
         stop.request_stop();
         client.get();
     } catch (...) {
@@ -272,6 +348,7 @@ void run() {
     policy.set_instance_id(123);
     policy.set_pen_input(true);
     policy.set_touch_input(true);
+    policy.set_gamepad_input(true);
     policy.add_sign_in_methods(pb::SIGN_IN_METHOD_PAIRED_DEVICE);
     Host events;
     events.clipboard.set_from_client(true);
@@ -297,14 +374,14 @@ void run() {
     service.stop();
     loop.get();
     worker.join();
-    require(events.successful == 1 && events.released == 1);
+    require(events.successful == 1 && events.released == 1 && events.controllers == 0);
 }
 } // namespace
 int main() try {
     arc::configure_sctp();
     run();
     rtc::Cleanup().get();
-    std::cout << "Native client and network session exchanged picture, key, text and file" << std::endl;
+    std::cout << "Native client and network session exchanged picture, key, controller input, rumble, text and file" << std::endl;
     return 0;
 } catch (const std::exception &error) {
     std::cerr << error.what() << std::endl;

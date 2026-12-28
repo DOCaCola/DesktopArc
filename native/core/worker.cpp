@@ -41,11 +41,11 @@ bool Worker::enable_gamepads(const pb::Hello &policy) {
     if (!gamepads) {
         gamepads = events.gamepad_factory;
 #ifdef _WIN32
-        if (!*gamepads)
+        if (!gamepads)
             gamepads = windows_gamepads();
 #endif
     }
-    return bool(*gamepads);
+    return bool(gamepads);
 }
 ConnectionId Worker::open(identity::PublicKey peer, const pb::Hello &policy,
                           std::optional<std::string> address) {
@@ -636,7 +636,7 @@ void Worker::controls(ConnectionId id, Actions actions, ipc::Controls &reply) {
                 auto &pads = connections.at(id).pads;
                 pb::ControlMessage status;
                 *status.mutable_gamepad_status() =
-                    pads.attach(command.gamepad_arrived().index(), *gamepads, motor_wake);
+                    pads.attach(command.gamepad_arrived().index(), gamepads, motor_wake);
                 reply.add_messages(status.SerializeAsString());
                 continue;
             }

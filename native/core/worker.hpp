@@ -196,7 +196,7 @@ class Worker {
     void publish_audio(AudioReport);
     std::function<void()> motor_wake;
     std::function<void(ConnectionId, uint64_t)> media_wake;
-    std::optional<GamepadFactory> gamepads;
+    GamepadFactory gamepads;
     bool enable_gamepads(const pb::Hello &policy);
     uint64_t generation, last_request = 0;
     ConnectionId last_connection = 0;
