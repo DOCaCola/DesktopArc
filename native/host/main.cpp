@@ -17,6 +17,7 @@
 #ifndef ARC_PREVIEW
 #include "advertise.hpp"
 #include "setup.hpp"
+#include "../identity/windows_store.hpp"
 #include <shellapi.h>
 #include "admin.hpp"
 #include "auth.hpp"
@@ -437,7 +438,7 @@ std::string computer_name() {
     auto name = fs::path(buffer).u8string();
     return {name.begin(), name.end()};
 }
-void production() {
+void production(bool first_install = false) {
     require_system();
     auto root = program_directory(), data = host_directory();
     check_directory(data);
@@ -446,7 +447,17 @@ void production() {
     log::Writer output(logs, "arc-host.log");
     log::write(log::Level::Info, "DesktopArc host " + std::string(version));
     try {
-        InstalledHost host(data, windows_account);
+        InstalledHost host(data, windows_account, [first_install](const fs::path &directory) {
+            std::string reason;
+            auto key = first_install ? identity::windows::first_start(directory, reason)
+                                     : identity::HostIdentity::open(directory);
+            std::string store = key.store == identity::HostStore::Tpm ? "TPM" : "DPAPI";
+            if (key.store == identity::HostStore::Dpapi && reason.empty())
+                reason = "existing sealed identity";
+            log::write(log::Level::Info, "Host identity " + store + " fingerprint " +
+                       key.device.public_key().fingerprint().hex() + (reason.empty() ? "" : " (" + reason + ")"));
+            return key;
+        });
         auto &config = host.config;
         auto hello = greeting();
         configure_greeting(hello, config, computer_name());
@@ -471,13 +482,13 @@ void production() {
         throw;
     }
 }
-void WINAPI service_main(DWORD, wchar_t **) {
+void WINAPI service_main(DWORD count, wchar_t **arguments) {
     registration = RegisterServiceCtrlHandlerExW(service_name, control, nullptr);
     if (!registration)
         return;
     status(SERVICE_START_PENDING);
     try {
-        production();
+        production(count == 2 && std::wstring_view(arguments[1]) == first_install_argument);
         status(SERVICE_STOPPED);
     } catch (const std::exception &) {
         status(SERVICE_STOPPED, ERROR_EXCEPTION_IN_SERVICE);
@@ -501,14 +512,6 @@ int command(std::string_view verb) {
         auto data = host_directory();
         check_directory(data);
         install_account(data);
-    } else if (verb == "provision-tpm" || verb == "provision-dpapi") {
-        require_system();
-        auto data = host_directory();
-        check_directory(data);
-        if (fs::exists(data / L"paired-devices.json") || fs::exists(data / L"audit.log"))
-            throw std::runtime_error("refusing to provision a key over an existing host");
-        identity::HostIdentity::provision(data, verb == "provision-tpm" ? identity::HostStore::Tpm :
-                                                                         identity::HostStore::Dpapi);
     } else if (verb == "restore-displays") {
         auto driver = VirtualDriver::find();
         if (driver && !driver->disabled())
@@ -518,7 +521,7 @@ int command(std::string_view verb) {
     } else {
         std::cerr << "arc-host run | console | prepare-worker | stop | install [options] | uninstall | "
                      "vdd add --package DIR --sha256 HASH | vdd remove | restore-displays | "
-                     "enroll <url> [--token T] | leave | status | provision-tpm | provision-dpapi | --version" << std::endl;
+                     "enroll <url> [--token T] | leave | status | --version" << std::endl;
         return 2;
     }
     return 0;

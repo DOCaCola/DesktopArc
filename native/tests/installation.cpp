@@ -94,7 +94,9 @@ struct Fake : Machine {
         created = !service;
         service = true;
     }
-    void start() override {
+    bool first_install = false;
+    void start(bool first) override {
+        first_install = first;
         ++starts;
         if (std::exchange(fail_start, false))
             throw std::runtime_error("fixture start");
@@ -151,6 +153,15 @@ void provider() {
     arc::test::Temp temp;
     const auto &data = temp.root;
     Fake os;
+    SERVICE_STATUS status{};
+    status.dwCurrentState = SERVICE_STOPPED;
+    status.dwWin32ExitCode = 1066;
+    status.dwServiceSpecificExitCode = 82;
+    auto stopped = rejected([&] { wait_for_running([&] { return status; }, data); });
+    require(stopped.find("1066") != stopped.npos && stopped.find("82") != stopped.npos &&
+            stopped.find("arc-host.log.") != stopped.npos, "startup failure not reported");
+    status.dwCurrentState = SERVICE_RUNNING;
+    wait_for_running([&] { return status; }, data);
     programs(data);
     auto hive = os.registry();
     auto enable = parse({L"--console-sign-in", L"--no-vdd"});
@@ -262,6 +273,7 @@ void test() {
     rejected([] { parse({L"--unknown"}); });
     os.fail_start = true;
     rejected([&] { install(os, data, data, parse({L"--no-vdd"})); });
+    require(os.first_install, "missing first-install argument");
     require(!os.service && os.rules.empty() && !fs::exists(data / account_record) &&
             !fs::exists(data / "host.toml"), "first install rollback");
     std::ofstream(data / "install-state.json") << R"json({"sas_changed":true,"sas_previous":2,
@@ -276,6 +288,7 @@ void test() {
     Record{}.save(data);
     std::ofstream(data / "host.toml") << "# custom\nadvertise = false\nother = 17\n";
     install(os, data, data, {});
+    require(!os.first_install, "upgrade requested provisioning");
     require(!HostConfig::load(data).advertise && os.running && os.rules.size() == 2, "upgrade");
     os.fail_start = true;
     auto starts = os.starts;

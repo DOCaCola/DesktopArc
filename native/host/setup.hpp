@@ -2,6 +2,7 @@
 #pragma once
 #include "installation.hpp"
 #include <optional>
+#include <functional>
 #include <span>
 #include <windows.h>
 
@@ -40,7 +41,7 @@ struct Machine {
     virtual void account(const fs::path &data, bool install) = 0;
     virtual void firewall(const wchar_t *name, const Rule *rule) = 0;
     virtual void configure(const fs::path &root, bool &created) = 0;
-    virtual void start() = 0;
+    virtual void start(bool first_install) = 0;
     virtual void remove_service() = 0;
     virtual bool driver_present() = 0;
     virtual Published publish(const fs::path &inf) = 0;
@@ -50,6 +51,7 @@ struct Machine {
     virtual void remove_node() = 0;
     virtual void remove_package(const std::string &name) = 0;
 };
+void wait_for_running(const std::function<SERVICE_STATUS()> &query, const fs::path &data);
 void install(Machine &, const fs::path &root, const fs::path &data, const Options &);
 void uninstall(Machine &, const fs::path &data);
 void change_driver(Machine &, const fs::path &data, const Options &);

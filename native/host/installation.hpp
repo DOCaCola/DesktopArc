@@ -7,6 +7,7 @@
 namespace arc::host {
 namespace fs = std::filesystem;
 inline wchar_t service_name[] = L"DesktopArcHost";
+inline constexpr wchar_t first_install_argument[] = L"--first-install";
 inline constexpr wchar_t account_name[] = L"DesktopArcNetwork";
 fs::path host_directory();
 void require_system();

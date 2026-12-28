@@ -110,6 +110,19 @@ void test(Fixture &fixture, bool hardware) {
     auto path = directory / "host-key.dpapi";
     reject([&] { store.open(); });
     require(!fs::exists(path));
+    std::string reason;
+    for (auto file : {"paired-devices.json", "audit.log"}) {
+        std::ofstream(directory / file) << "fixture";
+        reject([&] { store.first_start(reason); });
+        require(!fs::exists(path));
+        fs::remove(directory / file);
+    }
+    windows::Store unavailable(directory, L"DesktopArc nonexistent test provider", fixture.name);
+    auto fallback = unavailable.first_start(reason).device.public_key().fingerprint();
+    require(!reason.empty());
+    prove(unavailable.open(), HostStore::Dpapi, fallback);
+    prove(store.first_start(reason), HostStore::Dpapi, fallback);
+    fs::remove(path);
     // Seal a known scalar independently using the original file contract.
     std::array<unsigned char, 32> scalar;
     scalar.fill(0x35);
@@ -130,6 +143,7 @@ void test(Fixture &fixture, bool hardware) {
     };
     permissions(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     reject([&] { store.open(); });
+    reject([&] { store.first_start(reason); });
     permissions(L"D:P(A;;GA;;;SY)");
     prove(store.open(), HostStore::Dpapi, known);
     reject([&] { store.provision(HostStore::Tpm); });
@@ -141,11 +155,13 @@ void test(Fixture &fixture, bool hardware) {
     auto saved = directory / "sealed";
     fs::rename(path, saved);
     auto cng_pin = [&] {
-        auto identity = store.provision(HostStore::Tpm);
+        auto identity = store.first_start(reason);
+        require(identity.store == HostStore::Tpm && reason.empty());
         fixture.created_key = true;
         return identity.device.public_key().fingerprint();
     }();
     fixture.check_key_permissions();
+    prove(store.first_start(reason), HostStore::Tpm, cng_pin);
     prove(store.open(), HostStore::Tpm, cng_pin);
     require(cng_pin != sealed_pin);
     reject([&] { store.provision(HostStore::Dpapi); });
@@ -154,6 +170,7 @@ void test(Fixture &fixture, bool hardware) {
     std::ofstream(path, std::ios::binary | std::ios::trunc) << "corrupt";
     reject([&] { store.open(); });
     reject([&] { store.provision(HostStore::Dpapi); });
+    reject([&] { store.first_start(reason); });
     require(fs::file_size(path) == 7);
     fs::remove(path);
     prove(store.open(), HostStore::Tpm, cng_pin);

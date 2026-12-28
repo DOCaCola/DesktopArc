@@ -280,12 +280,18 @@ struct Windows final : Machine {
         check(ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &recovery), "set host failure recovery");
         configure_failure_flag(service, ChangeServiceConfig2W);
     }
-    void start() override {
+    void start(bool first_install) override {
         Sc manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
         check(manager.value != nullptr, "open service control manager");
-        Sc service{OpenServiceW(manager, service_name, SERVICE_START)};
+        Sc service{OpenServiceW(manager, service_name, SERVICE_START | SERVICE_QUERY_STATUS)};
         check(service.value != nullptr, "open host service");
-        check(StartServiceW(service, 0, nullptr), "start host service");
+        const wchar_t *argument = first_install_argument;
+        check(StartServiceW(service, first_install ? 1 : 0, first_install ? &argument : nullptr), "start host service");
+        wait_for_running([&] {
+            SERVICE_STATUS status{};
+            check(QueryServiceStatus(service, &status), "query starting service");
+            return status;
+        }, host_directory());
     }
     void remove_service() override {
         Sc manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
@@ -321,6 +327,30 @@ std::string rule_name(std::wstring_view name) {
     return {name.begin(), name.end()};
 }
 } // namespace
+
+void wait_for_running(const std::function<SERVICE_STATUS()> &query, const fs::path &data) {
+    using namespace std::chrono;
+    auto deadline = steady_clock::now() + seconds(30);
+    for (;;) {
+        auto status = query();
+        if (status.dwCurrentState == SERVICE_RUNNING)
+            return;
+        if (status.dwCurrentState == SERVICE_STOPPED || steady_clock::now() >= deadline) {
+            SYSTEMTIME now{};
+            GetSystemTime(&now);
+            wchar_t name[64];
+            std::swprintf(name, std::size(name), L"arc-host.log.%04u-%02u-%02u",
+                          unsigned(now.wYear), unsigned(now.wMonth), unsigned(now.wDay));
+            auto path = (data / "logs" / name).u8string();
+            std::string cause = status.dwCurrentState == SERVICE_STOPPED ? "host stopped during start" :
+                                                                         "host start exceeded 30 seconds";
+            throw std::runtime_error(cause + ", Windows exit " + std::to_string(status.dwWin32ExitCode) +
+                ", service exit " + std::to_string(status.dwServiceSpecificExitCode) +
+                ", see " + std::string(path.begin(), path.end()));
+        }
+        std::this_thread::sleep_for(milliseconds(200));
+    }
+}
 
 Record Record::load(const fs::path &data) {
     Record record;
@@ -641,7 +671,7 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
     auto record = before;
     bool created = false, account = false, edited = false;
     std::optional<std::string> original;
-    bool new_provider = false;
+    bool new_provider = false, starting = false;
     record.credential_provider_registered = had_provider;
     std::vector<const wchar_t *> added;
     const bool running = os.stop();
@@ -686,9 +716,12 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
             edited = true;
         }
         record.save(data);
-        os.start();
+        starting = true;
+        os.start(!upgrade);
     } catch (const std::exception &error) {
         Failures errors{std::string("install failed: ") + error.what()};
+        if (starting)
+            errors.attempt("stop incomplete start", [&] { os.stop(); });
         if (created) {
             record.service_installed = true;
             errors.attempt("remove new service", [&] {
@@ -718,7 +751,7 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
             });
         errors.attempt("save rollback state", [&] { record.save(data); });
         if (running)
-            errors.attempt("restart previous service", [&] { os.start(); });
+            errors.attempt("restart previous service", [&] { os.start(false); });
         errors.finish();
     }
 }

@@ -120,9 +120,14 @@ Store::Store(const std::filesystem::path &directory, std::wstring provider, std:
     : file(directory / L"host-key.dpapi"), provider(std::move(provider)), name(std::move(name)) {
 }
 
-std::optional<Device> Store::platform(bool create) const {
+std::optional<Device> Store::platform(bool create, std::string *unavailable) const {
     auto signer = std::make_shared<MachineSigner>();
-    check(NCryptOpenStorageProvider(&signer->provider.value, provider.c_str(), 0), "open host key provider");
+    auto opened = NCryptOpenStorageProvider(&signer->provider.value, provider.c_str(), 0);
+    if (opened != ERROR_SUCCESS && unavailable) {
+        *unavailable = "platform provider unavailable (" + std::to_string(opened) + ")";
+        return {};
+    }
+    check(opened, "open host key provider");
     if (create) {
         check(NCryptCreatePersistedKey(signer->provider.value, &signer->handle.value,
                                        BCRYPT_ECDSA_P256_ALGORITHM, name.c_str(), 0, NCRYPT_MACHINE_KEY_FLAG),
@@ -236,9 +241,38 @@ HostIdentity Store::open() const {
         return {std::move(*key), HostStore::Tpm};
     throw std::runtime_error("host identity has not been provisioned");
 }
+HostIdentity Store::first_start(std::string &reason) const {
+    auto data = file.parent_path();
+    auto lock = exclusive(data / L"host-key.lock", FILE_FLAG_DELETE_ON_CLOSE);
+    if (auto key = unseal()) {
+        reason = "existing sealed identity";
+        return {std::move(*key), HostStore::Dpapi};
+    }
+    reason.clear();
+    if (auto key = platform(false, &reason))
+        return {std::move(*key), HostStore::Tpm};
+    if (std::filesystem::exists(data / L"paired-devices.json") || std::filesystem::exists(data / L"audit.log"))
+        throw std::runtime_error("refusing to provision a new identity for a previously used host");
+    if (reason.empty()) {
+        try {
+            return {std::move(platform(true).value()), HostStore::Tpm};
+        } catch (const std::system_error &failure) {
+            // A concurrent creation or partially finalized key must never be
+            // shadowed by a second identity. Read errors propagate unchanged.
+            if (auto existing = platform(false))
+                return {std::move(*existing), HostStore::Tpm};
+            reason = failure.what();
+        }
+    }
+    return {seal(), HostStore::Dpapi};
+}
+HostIdentity first_start(const std::filesystem::path &data, std::string &reason) {
+    return Store(data, MS_PLATFORM_CRYPTO_PROVIDER, key_name).first_start(reason);
+}
 HostIdentity Store::provision(HostStore kind) const {
     auto lock = exclusive(file.parent_path() / L"host-key.lock", FILE_FLAG_DELETE_ON_CLOSE);
-    if (unseal() || platform(false))
+    std::string unavailable;
+    if (unseal() || platform(false, kind == HostStore::Dpapi ? &unavailable : nullptr))
         throw std::runtime_error("host identity already exists");
     if (kind == HostStore::Tpm)
         return {std::move(platform(true).value()), kind};
