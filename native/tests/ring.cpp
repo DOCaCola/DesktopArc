@@ -27,7 +27,8 @@ Frame frame(unsigned n, size_t size) {
             n,
             n + 1,
             n + 2,
-            std::vector<uint8_t>(size, uint8_t(n))};
+            std::vector<uint8_t>(size, uint8_t(n)),
+            n + 3};
 }
 struct Mapping {
     alignas(Header) std::array<uint8_t, sizeof(Header) + 1024> bytes{};
@@ -37,8 +38,8 @@ struct Mapping {
 void capacity() {
     using enum WriteResult;
     Mapping m;
-    require(m.tx.push(frame(0, 600)) == TooLarge && m.tx.push(frame(1, 472)) == Written &&
-                m.rx.pop() == frame(1, 472),
+    require(m.tx.push(frame(0, 600)) == TooLarge && m.tx.push(frame(1, 464)) == Written &&
+                m.rx.pop() == frame(1, 464),
             "half capacity");
     Mapping q;
     for (unsigned i = 0; i < 5; i++)
@@ -54,9 +55,9 @@ void capacity() {
         auto item = frame(i, (i * 31) % 400);
         auto before = q.header().write.load();
         require(q.tx.push(item) == Written, "push");
-        auto skip = q.header().write.load() - before - ((40 + item.data.size() + 7) & ~size_t(7));
-        small |= skip && skip < 40;
-        marker |= skip >= 40;
+        auto skip = q.header().write.load() - before - ((48 + item.data.size() + 7) & ~size_t(7));
+        small |= skip && skip < 48;
+        marker |= skip >= 48;
         require(q.rx.pop() == item && !q.rx.pop(), "wrap");
     }
     require(small && marker, "both skips");
@@ -83,9 +84,9 @@ void malformed() {
     Mapping wire;
     wire.tx.push(frame(0, 1));
     auto p = wire.bytes.data() + 192;
-    require(wire.bytes[0] == 0x31 && wire.bytes[1] == 0x52 && wire.bytes[2] == 0x41 &&
-                wire.bytes[3] == 0x44 && wire.bytes[64] == 48 && wire.bytes[128] == 0 && p[0] == 48 &&
-                p[4] == 1 && p[8] == 1 && p[10] == 1 && p[11] == 1 && p[24] == 1 && p[32] == 2,
+    require(wire.bytes[0] == 0x32 && wire.bytes[1] == 0x52 && wire.bytes[2] == 0x41 &&
+                wire.bytes[3] == 0x44 && wire.bytes[64] == 56 && wire.bytes[128] == 0 && p[0] == 56 &&
+                p[4] == 1 && p[8] == 1 && p[10] == 1 && p[11] == 1 && p[24] == 1 && p[32] == 2 && p[40] == 3,
             "wire layout");
 }
 void concurrent() {

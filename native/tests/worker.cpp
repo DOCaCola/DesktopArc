@@ -1331,6 +1331,7 @@ void media_negotiation() {
             auto frame = std::make_shared<arc::ipc::Frame>();
             frame->kind = test == 8 ? arc::ipc::Kind::Audio : arc::ipc::Kind::Video;
             frame->display = test == 7 ? 1 : 0;
+            frame->stream_id = s.stream_id;
             frame->data.resize(test == 9 ? Worker::media_window + 1 : arc::ipc::media_chunk_limit + 5);
             s.sample = frame;
             command = s.next(id);
@@ -1372,6 +1373,133 @@ void signer_loss() {
         return;
     }
     throw std::runtime_error("renegotiation accepted with unavailable signer");
+}
+// One capture serves both viewers. The first can move it to another monitor
+// on the negotiated track. The second follows when its session asks again.
+struct SharedCapture : Service {
+    using Record = arc::ipc::Frame;
+    struct alignas(arc::ipc::Header) Mapping {
+        std::array<uint8_t, sizeof(arc::ipc::Header) + 512 * 1024> bytes{};
+    };
+    std::unique_ptr<Mapping> mapping = std::make_unique<Mapping>();
+    arc::ipc::Ring agent = arc::ipc::Ring::initialize(mapping->bytes),
+                   ring = arc::ipc::Ring::attach(mapping->bytes);
+    AgentMedia source;
+    ConnectionId lead = 0, follower = 0;
+    void capture(uint64_t stream, size_t bytes = 1) {
+        Record record{arc::ipc::Kind::Video, 0, true, 1, stream, stream, stream,
+                      std::vector<uint8_t>(bytes, uint8_t(stream)), stream};
+        check(agent.push(record) == arc::ipc::WriteResult::Written);
+    }
+    void deliver() {
+        while (auto record = ring.pop())
+            source.publish(std::move(*record));
+    }
+    ServiceResponse layout() const {
+        pb::ControlMessage status;
+        status.mutable_display_status()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+        return {{std::move(status)}, {}, 1, {}, stream_id};
+    }
+    ServiceResponse dispatch(ConnectionId id, pb::ControlMessage command) override {
+        check(command.has_display_request());
+        const bool change = id == lead;
+        if (!lead)
+            lead = id;
+        else if (!change)
+            follower = id;
+        if (id == lead)
+            ++stream_id;
+        auto response = layout();
+        if (change)
+            layout_updates.insert(follower);
+        else
+            response.media = source.attach(1, false);
+        return response;
+    }
+    ServiceResponse reselect(ConnectionId) override { return layout(); }
+    ipc::Controls select(Worker &worker, ConnectionId id) {
+        auto command = next(id);
+        pb::ControlMessage message;
+        message.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+        command.set_control(message.SerializeAsString());
+        return send(worker, command).control();
+    }
+    void join(Worker &worker, const Device &device, std::string name) {
+        auto id = worker.open(device.public_key(), policy, {});
+        auto first = proof(id, worker.permit_answer(id), device);
+        check(send(worker, first).has_answer_signature());
+        login(worker, id, std::move(name));
+        auto reply = select(worker, id);
+        auto command = next(id);
+        auto confirm = command.mutable_confirm();
+        confirm->set_negotiation(reply.offer().negotiation());
+        confirm->set_peer_fingerprint(first.answer().peer_fingerprint());
+        confirm->set_peer_signature(first.answer().peer_signature());
+        check(send(worker, command).accepted());
+    }
+    void follow(Worker &worker) {
+        auto command = next(follower);
+        command.mutable_resume_display();
+        check(send(worker, command).control().messages_size() == 1);
+    }
+    auto chunk(Worker &worker, ConnectionId id) {
+        auto command = next(id);
+        command.mutable_read_media();
+        return send(worker, command).media();
+    }
+    void consumed(Worker &worker, ConnectionId id, uint32_t bytes) {
+        auto command = next(id);
+        command.set_media_consumed(bytes);
+        check(send(worker, command).accepted());
+    }
+    // The stream of the next small picture. Zero when none is ready.
+    uint64_t picture(Worker &worker, ConnectionId id) {
+        auto media = chunk(worker, id);
+        if (media.total())
+            consumed(worker, id, media.total());
+        return media.capture_us();
+    }
+};
+void stream_changes() {
+    for (bool late : {false, true}) {
+        SharedCapture s;
+        Worker worker(7, s.key, s.access, s);
+        s.join(worker, s.client, "owner");
+        s.join(worker, Device::generate(), "viewer");
+        // The agent writes this record before it handles the next start. The
+        // service can read it before or after the viewers have moved.
+        s.capture(1);
+        if (!late)
+            s.deliver();
+        check(!s.select(worker, s.lead).has_offer());
+        s.follow(worker);
+        s.deliver();
+        check(!s.picture(worker, s.lead));
+        check(!s.picture(worker, s.follower));
+        s.capture(2);
+        s.deliver();
+        for (auto id : {s.lead, s.follower})
+            check(s.picture(worker, id) == 2 && !s.picture(worker, id));
+    }
+    // A record already on its way to a follower stays complete.
+    SharedCapture s;
+    Worker worker(7, s.key, s.access, s);
+    s.join(worker, s.client, "owner");
+    s.join(worker, Device::generate(), "viewer");
+    const auto size = arc::ipc::media_chunk_limit + 5;
+    s.capture(1, size);
+    s.capture(1);
+    s.deliver();
+    check(s.chunk(worker, s.follower).payload().size() == arc::ipc::media_chunk_limit);
+    s.select(worker, s.lead);
+    auto rest = s.chunk(worker, s.follower);
+    check(rest.offset() == arc::ipc::media_chunk_limit && rest.payload().size() == 5);
+    s.consumed(worker, s.follower, uint32_t(size));
+    s.follow(worker);
+    s.capture(2);
+    s.deliver();
+    for (auto id : {s.lead, s.follower})
+        check(s.picture(worker, id) == 2 && !s.picture(worker, id));
 }
 void faults() {
     for (int test = 0; test < 10; ++test) {
@@ -1447,6 +1575,7 @@ int main() try {
     direct_contract();
     departure_at_deadline();
     media_negotiation();
+    stream_changes();
     faults();
     signer_loss();
     std::cout << "Service proof, input ownership, credits and worker restart passed\n";

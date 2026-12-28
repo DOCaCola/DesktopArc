@@ -185,7 +185,9 @@ void Worker::read_media(ConnectionId id, Connection &connection, ipc::Reply &rep
         require(!frame->data.empty());
         if (frame->kind == Kind::Video) {
             require(feed.video.test(frame->display));
-            if (!connection.live_video.test(frame->display))
+            // Records of an earlier stream can still wait in this queue or
+            // in the ring after the viewer has moved to another one.
+            if (frame->stream_id != connection.stream_id || !connection.live_video.test(frame->display))
                 continue;
         } else if (!connection.accepts(*frame))
             continue;

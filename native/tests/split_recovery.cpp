@@ -46,7 +46,7 @@ void producer(std::string suffix, DWORD pid, unsigned attempt) {
         require(start.encoder().bitrate_kbps() == (attempt == 4 ? 3072 : 3200) && start.encoder().frame_rate_limit() == 47);
         require(receive().has_pause_capture());
     }
-    require(link.push({pipe::Kind::Video, 0, true, uint8_t(selected), attempt, attempt, attempt, attempt == 4 ? av1 : picture})
+    require(link.push({pipe::Kind::Video, 0, true, uint8_t(selected), attempt, attempt, attempt, attempt == 4 ? av1 : picture, attempt})
             == pipe::WriteResult::Written);
     if (attempt == 1) {
         require(receive().set_bitrate().bitrate_kbps() == 3200);

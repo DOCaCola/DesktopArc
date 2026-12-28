@@ -23,7 +23,7 @@ struct Events : ServiceEvents {
     }
     static arc::ipc::Frame picture(uint64_t time) {
         auto data = arc::test::read("frame.h264");
-        return {arc::ipc::Kind::Video, 0, true, 1, time, time + 50, time + 800, {data.begin(), data.end()}};
+        return {arc::ipc::Kind::Video, 0, true, 1, time, time + 50, time + 800, {data.begin(), data.end()}, 1};
     }
     ServiceResponse dispatch(ConnectionId id, pb::ControlMessage command) override {
         pb::ControlMessage reply;

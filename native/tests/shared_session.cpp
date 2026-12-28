@@ -15,9 +15,12 @@ using namespace worker_test;
 
 struct Console : AgentCommands {
     std::atomic_uint starts = 0, stops = 0, refresh = 0, releases = 0;
+    std::atomic_uint64_t stream = 0;
     bool enqueue(pb::AgentCommand command) noexcept override {
-        if (command.has_start_stream())
+        if (command.has_start_stream()) {
+            stream = command.start_stream().stream_id();
             ++starts;
+        }
         if (command.has_stop_stream())
             ++stops;
         if (command.has_request_keyframe())
@@ -110,7 +113,7 @@ void run() {
         auto &data = lead.capture.expected;
         auto frame = [&] {
             events.media.publish({arc::ipc::Kind::Video, 0, true, 1, 100000, 100050, 100800,
-                                  {data.begin(), data.end()}});
+                                  {data.begin(), data.end()}, console->stream});
         };
         lead.wait([&] { return console->starts > 0; }, "capture never started");
         frame();

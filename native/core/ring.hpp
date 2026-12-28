@@ -9,7 +9,7 @@
 
 namespace arc::ipc {
 using Bytes = std::span<uint8_t>;
-inline constexpr size_t default_capacity = 16 * 1024 * 1024, record_size = 40;
+inline constexpr size_t default_capacity = 16 * 1024 * 1024, record_size = 48;
 struct alignas(64) Header {
     std::atomic_uint32_t magic{}, capacity{};
     alignas(64) std::atomic_uint64_t write{};
@@ -26,6 +26,8 @@ struct Frame {
     uint8_t codec;
     uint64_t capture_us, encode_start_us, encode_end_us;
     std::vector<uint8_t> data;
+    // The StartStream command that produced this picture. Zero for sound.
+    uint64_t stream_id = 0;
     bool operator==(const Frame &) const = default;
 };
 enum class WriteResult { Written, Full, TooLarge };

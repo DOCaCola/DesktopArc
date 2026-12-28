@@ -78,7 +78,8 @@ struct Trials {
                         rng(),
                         rng(),
                         rng(),
-                        std::vector<uint8_t>(number(980))};
+                        std::vector<uint8_t>(number(970)),
+                        rng()};
         for (auto &b : sent.data)
             b = uint8_t(rng());
         check(writer.push(sent) == ipc::WriteResult::Written);

@@ -404,6 +404,8 @@ The [agent link](ipc/agent.cpp) uses a SYSTEM-only pair of local byte pipes, an 
 
 Run `AgentLink::forward_media` on a dedicated reader thread with the accepted agent's process handle. Stop and join it before closing either the process handle or the link. Create a fresh [AgentMedia](ipc/agent_media.hpp) per agent generation. On an authorized display change call `attach` with that viewer's display mask and audio permission. The service rechecks these permissions on transfer. Subscribers share immutable encoded data. Each queue is limited to 4 MiB of payload and 512 records, in addition to the worker's in-flight record. Exceeding either limit ends that feed. Audio subscribers receive the most recent layout before new audio packets.
 
+Each picture in the ring carries the number of the start command that produced it. The service starts delivery only when that number matches the current stream of the viewer. It skips pictures that still wait in the ring or in a queue when the viewer moves to another stream. It completes a picture whose first part has already gone to the network process. The [worker test](tests/worker.cpp) covers this for the lead and a follower.
+
 After track negotiation drain `TransportSocket::media` until it returns false. That empty read subscribes to the next arrival. Resume when `HostChannels::take_media_ready()` returns true. The pipe reader only signals the session. Replacing a subscription or ending a worker generation invalidates its outstanding notifications. The [four-reader test](tests/agent_media.cpp) checks concurrent publication, layout ordering, overload and subscriber lifetime.
 
 The standalone target needs a C++20 compiler and the Windows SDK. Configure the architecture for the runner.

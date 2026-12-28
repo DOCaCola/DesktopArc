@@ -262,7 +262,7 @@ void first_picture() {
             "the start of the stream");
     computer.finish();
     const auto video = computer.next_video();
-    require(video == ipc::Frame{ipc::Kind::Video, 3, true, uint8_t(pb::CODEC_HEVC), job.captured, 1000, 5000, {1, 2, 3}},
+    require(video == ipc::Frame{ipc::Kind::Video, 3, true, uint8_t(pb::CODEC_HEVC), job.captured, 1000, 5000, {1, 2, 3}, 42},
             "the video of the first picture");
     const auto statistics = computer.next_event(pb::AgentEvent::kEncoderStatistics).encoder_statistics();
     require(statistics.stream_id() == 42 && statistics.display() == 3 && statistics.frames() == 1 && statistics.encode_p50_us() == 4000 &&

@@ -206,7 +206,8 @@ void DisplayStream::deliver(const encode::Encoded &video) {
                            .capture_us = video.captured,
                            .encode_start_us = video.started,
                            .encode_end_us = video.finished,
-                           .data = {video.data.begin(), video.data.end()}};
+                           .data = {video.data.begin(), video.data.end()},
+                           .stream_id = stream_id};
     const bool written = sink.video(frame) == ipc::WriteResult::Written;
     {
         std::lock_guard lock(mutex);

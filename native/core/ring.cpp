@@ -9,7 +9,7 @@
 namespace arc::ipc {
 namespace {
 static_assert(std::endian::native == std::endian::little);
-constexpr uint32_t magic = 0x44415231;
+constexpr uint32_t magic = 0x44415232;
 size_t rounded(size_t n) {
     return (record_size + n + 7) & ~size_t(7);
 }
@@ -80,6 +80,7 @@ WriteResult Ring::push(const Frame &frame) {
     put(dst + 16, frame.capture_us);
     put(dst + 24, frame.encode_start_us);
     put(dst + 32, frame.encode_end_us);
+    put(dst + 40, frame.stream_id);
     if (!frame.data.empty())
         std::memcpy(dst + record_size, frame.data.data(), frame.data.size());
     header.write.store(write + total, std::memory_order_release);
@@ -119,7 +120,8 @@ std::optional<Frame> Ring::pop() {
                     get<uint64_t>(local.data() + 16),
                     get<uint64_t>(local.data() + 24),
                     get<uint64_t>(local.data() + 32),
-                    std::vector<uint8_t>(src + record_size, src + record_size + length)};
+                    std::vector<uint8_t>(src + record_size, src + record_size + length),
+                    get<uint64_t>(local.data() + 40)};
         header.read.store(read + total, std::memory_order_release);
         return frame;
     }
