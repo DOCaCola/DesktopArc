@@ -36,6 +36,20 @@ struct Worker::BrokerAttempt {
     bool answered = false;
 };
 void Worker::set_broker(std::string_view configured_url, std::string host_name, std::string proxy_url) {
+    // A settings change withdraws all sessions admitted under that account,
+    // including sessions whose signaling link has since disconnected.
+    bool retired = false;
+    for (auto it = connections.begin(); it != connections.end();) {
+        auto &[id, connection] = *it++;
+        if (connection.brokered) {
+            if (prompt && prompt->connection == id)
+                close_prompt();
+            retire(id, ipc::ACCESS_REMOVED);
+            retired = true;
+        }
+    }
+    if (retired)
+        participants();
     if (broker_attempt) {
         notice(broker_attempt->id).mutable_closed();
         broker_attempt.reset();
@@ -78,7 +92,9 @@ bool Worker::enable_gamepads(const pb::Hello &policy) {
     return bool(gamepads);
 }
 ConnectionId Worker::open(identity::PublicKey peer, const pb::Hello &policy,
-                          std::optional<std::string> address) {
+                          std::optional<std::string> address, std::optional<ConnectionId> broker_link) {
+    if (broker_link)
+        require(broker_attempt && broker_attempt->answered && broker_attempt->id == *broker_link);
     auto id = allocate();
     auto greeting = policy;
     greeting.set_gamepad_input(enable_gamepads(policy));
@@ -86,6 +102,7 @@ ConnectionId Worker::open(identity::PublicKey peer, const pb::Hello &policy,
         events.audit->begin(id, peer.fingerprint(), address.value_or("local"));
     connections.try_emplace(id, std::move(peer), access, greeting, signer.public_key().fingerprint(),
                             std::move(address), events.wake_addresses ? events.wake_addresses() : std::vector<std::string>{});
+    connections.at(id).brokered = broker_link.has_value();
     return id;
 }
 ConnectionId Worker::allocate() {

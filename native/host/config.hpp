@@ -31,6 +31,8 @@ struct HostConfig {
 
     bool operator==(const HostConfig &) const = default;
     static HostConfig load(const std::filesystem::path &directory);
+    static HostConfig update_broker(const std::filesystem::path &directory, std::string url,
+                                    std::string device_id, std::string account);
     void save(const std::filesystem::path &directory) const;
     void sign_in_methods(desktoparc::v1::Hello &) const;
     desktoparc::v1::ClipboardSettings clipboard(bool sharing) const;

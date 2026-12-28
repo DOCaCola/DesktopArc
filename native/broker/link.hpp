@@ -39,6 +39,7 @@ class Link {
     void wake();
     [[nodiscard]] CloseResult close();
 };
+Json post(const Address &, const char *path, const Json &, const Dial &);
 Json authorize(const Address &, const Profile &, const Dial & = connect_tcp);
 Json poll(const Address &, const Profile &, View code, const Dial & = connect_tcp);
 Json enroll(const Address &, const Profile &, View token);

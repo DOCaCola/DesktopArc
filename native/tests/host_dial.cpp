@@ -2,6 +2,10 @@
 #include "windows_lookup.hpp"
 #include "turn.hpp"
 #include "installation.hpp"
+#include "admin.hpp"
+#include "enrollment.hpp"
+#include "rtc_loop.hpp"
+#include "temp.hpp"
 #include "agent_fixture.hpp"
 #include "windows_policy.hpp"
 #include <boost/asio/read.hpp>
@@ -34,10 +38,11 @@ struct Listener {
     Tcp::acceptor server{io, {net::ip::address_v4::loopback(), 0}};
     std::string url = "http://127.0.0.1:" + std::to_string(server.local_endpoint().port());
     Tcp::socket accept() {
+        io.restart();
         Tcp::socket socket(io);
         std::optional<boost::system::error_code> status;
         server.async_accept(socket, [&](auto error) { status = error; });
-        io.run_for(6s);
+        io.run_for(9s);
         check(status && !*status);
         const DWORD timeout = 6000;
         for (auto option : {SO_SNDTIMEO, SO_RCVTIMEO})
@@ -84,7 +89,7 @@ void selection() {
     });
     auto socket = pac.accept();
     check(header(socket) == "GET /fixture.pac");
-    std::string body = R"(function FindProxyForURL(url,host){return "PROXY 127.0.0.1:8123";})";
+    std::string body = R"(function FindProxyForURL(url,host){return "SOCKS 127.0.0.1:1080; PROXY 127.0.0.1:8123; DIRECT";})";
     write(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nConnection: close\r\nContent-Length: " +
                   std::to_string(body.size()) + "\r\n\r\n" + body);
     check(request.get() == "http://127.0.0.1:8123" && defaults == 1);
@@ -296,6 +301,182 @@ void certificates() {
         }
     }
 }
+namespace admin = arc::host::admin;
+using arc::host::HostConfig;
+using arc::test::LocalLink;
+
+// Exercise the same framed enrollment worker in-process on an ordinary
+// account. The service test runs the real restricted executable instead.
+struct EnrollmentLoop {
+    LocalLink::Queue commands, replies;
+    LocalLink service{LocalLink::Side::Service, replies, commands};
+    LocalLink worker{LocalLink::Side::Transport, commands, replies};
+    std::jthread run{[this] {
+        try {
+            auto setup = arc::unframe<desktoparc::worker::v1::NetworkSettings>(worker.receive(Clock::now() + 5s));
+            serve_enrollment(worker, setup.enrollment());
+        } catch (const LocalLink::Closed &) {}
+    }};
+    ~EnrollmentLoop() { service.interrupt(); }
+};
+std::shared_ptr<arc::ipc::WorkerChannel> local_worker() {
+    auto link = std::make_shared<EnrollmentLoop>();
+    return {link, &link->service};
+}
+
+struct Registration {
+    arc::test::Temp temp;
+    Listener proxy;
+    Server server;
+    arc::identity::Device identity = arc::identity::Device::generate();
+    const std::string origin = "https://media.example.test";
+    const std::string url = origin + "#sha256=" + server.pin();
+    const std::filesystem::path file = temp.root / "host.toml";
+    std::atomic_int changes{0};
+    const std::wstring name = std::wstring(admin::pipe_name) + L"-test-" + std::to_wstring(GetCurrentProcessId());
+    admin::Account account;
+    std::optional<admin::Server> pipe;
+    explicit Registration(admin::Launch launch, bool system)
+        : account(temp.root, identity, "Host fixture", launch, [this](const HostConfig &current) {
+              check(current == HostConfig::load(temp.root));
+              ++changes;
+          }) {
+        std::ofstream(file) << "proxy_url = '" << proxy.url << "'\n# unmanaged\nfuture_option = 0xff\n";
+        if (system)
+            pipe.emplace(account, name);
+    }
+    Json call(std::string type, const admin::Reply &show = {}, bool token = false) {
+        Json command{{"type", type}};
+        if (type == "enroll") {
+            command["broker"] = url;
+            if (token)
+                command["token"] = "fixture-token";
+        }
+        if (!pipe)
+            return account.handle(command, {}, show);
+        check(WaitNamedPipeW(name.c_str(), 2000) != FALSE);
+        return admin::request(name, GetCurrentProcessId(), command, show);
+    }
+    void respond(View path, const Json &reply, bool oversized = false) {
+        auto socket = proxy.accept();
+        check(header(socket) == "CONNECT media.example.test:443");
+        write(socket, "HTTP/1.1 200 OK\r\n\r\n");
+        ssl::stream<Tcp::socket> stream(std::move(socket), server.context);
+        stream.handshake(ssl::stream_base::server);
+        beast::flat_buffer data;
+        beast::http::request<beast::http::string_body> post;
+        beast::http::read(stream, data, post);
+        check(post.method() == beast::http::verb::post && post.target() == path);
+        auto body = Json::parse(post.body());
+        if (path != token_path)
+            check(body.at("key") == identity.public_key().encode() && body.at("role") == "host" &&
+                  body.at("platform") == "windows" && body.at("name") == "Host fixture");
+        if (path != authorize_path) {
+            std::string proof = path == token_path ? "fixture-device" : "fixture-token";
+            check(body.at(path == token_path ? "device_code" : "token") == proof);
+            check(identity.public_key().verify(arc::identity::Proof::enrollment(origin, proof),
+                                               body.at("signature").get<std::string>()));
+        }
+        if (reply.is_null()) {
+            // Complete CONNECT, TLS and request upload, then withhold the
+            // response until the service terminates the dedicated job.
+            const DWORD timeout = 36000;
+            check(!setsockopt(stream.next_layer().native_handle(), SOL_SOCKET, SO_RCVTIMEO,
+                              reinterpret_cast<const char *>(&timeout), sizeof timeout));
+            std::array<char, 1> byte;
+            boost::system::error_code error;
+            stream.next_layer().read_some(net::buffer(byte), error);
+            check(error == net::error::eof || error == net::error::connection_reset);
+            return;
+        }
+        auto bytes = reply.dump();
+        if (path == enroll_path)
+            bytes.resize(body_limit + (oversized ? 1 : 0), ' ');
+        std::string status = reply.contains("error") ? "400 Bad Request" : "200 OK";
+        auto response = "HTTP/1.1 " + status + "\r\nContent-Length: " +
+                        std::to_string(bytes.size()) +
+                        "\r\nConnection: close\r\n\r\n" + bytes;
+        boost::system::error_code error;
+        net::write(stream, net::buffer(response), error);
+        if (!oversized)
+            check(!error);
+    }
+    Json grant{{"device_id", "fixture-id"}, {"account", {{"display_name", "Local"}, {"email", "a@example.test"}}}};
+    Json code{{"device_code", "fixture-device"}, {"user_code", "ABCD"}, {"expires_in", 40}, {"interval", 0},
+              {"verification_uri", origin + "/device"}, {"verification_uri_complete", origin + "/device?code=ABCD"}};
+};
+
+void registrations(Registration &r) {
+    check(r.call("status").at("broker") == "");
+    auto initial = arc::test::read(r.file);
+    for (bool oversized : {true, false}) {
+        auto serve = std::async(std::launch::async, [&] { r.respond(enroll_path, r.grant, oversized); });
+        auto reply = r.call("enroll", {}, true);
+        serve.get();
+        if (oversized)
+            check(reply.at("type") == "failed" && !r.changes && arc::test::read(r.file) == initial);
+        else
+            check(reply.at("type") == "enrolled" && r.changes == 1 && r.call("status").at("broker") == r.url);
+    }
+    check(r.call("leave").at("type") == "left" && r.changes == 2);
+    auto serving = std::async(std::launch::async, [&] {
+        r.respond(authorize_path, r.code);
+        auto start = Clock::now();
+        r.respond(token_path, {{"error", "authorization_pending"}});
+        check(Clock::now() - start >= 950ms);
+        start = Clock::now();
+        r.respond(token_path, {{"error", "slow_down"}});
+        check(Clock::now() - start >= 950ms);
+        start = Clock::now();
+        r.respond(token_path, r.grant);
+        check(Clock::now() - start >= 5950ms);
+    });
+    bool shown = false;
+    auto reply = r.call("enroll", [&](const Json &code) {
+        shown = true;
+        check(code.at("user_code") == "ABCD" && !code.contains("device_code") &&
+              r.call("status").at("pending") && r.call("status").at("broker") == "");
+        std::ofstream(r.file, std::ios::app) << "advertise = false # during approval\n";
+    });
+    serving.get();
+    check(shown && reply.at("type") == "enrolled" && r.changes == 3);
+    auto saved = arc::test::read(r.file);
+    check(saved.find(initial) != saved.npos && saved.find("advertise = false # during approval") != saved.npos &&
+          saved.find("fixture-device") == saved.npos && saved.find("fixture-token") == saved.npos);
+    auto status = r.call("status");
+    check(status.at("email") == "a@example.test" && status.at("device_id") == "fixture-id" &&
+          !status.at("pending") && status.at("broker") == r.url);
+    r.code["interval"] = 25;
+    auto code = std::async(std::launch::async, [&] { r.respond(authorize_path, r.code); });
+    auto cancelled = r.call("enroll", [&](const Json &) { check(r.call("leave").at("type") == "left"); });
+    code.get();
+    check(cancelled.at("type") == "failed" && r.changes == 4 && r.call("status").at("broker") == "");
+    if (r.pipe) {
+        auto serve = std::async(std::launch::async, [&] { r.respond(authorize_path, r.code); });
+        struct Drop {};
+        try {
+            r.call("enroll", [](const Json &) { throw Drop{}; });
+            check(false);
+        } catch (const Drop &) {}
+        serve.get();
+        auto end = Clock::now() + 2s;
+        while (r.call("status").at("pending")) {
+            check(Clock::now() < end);
+            std::this_thread::sleep_for(10ms);
+        }
+        check(r.changes == 4);
+
+        auto stall = std::async(std::launch::async, [&] { r.respond(enroll_path, nullptr); });
+        auto start = Clock::now();
+        auto failed = r.call("enroll", {}, true);
+        stall.get();
+        auto elapsed = Clock::now() - start;
+        check(failed.at("type") == "failed" && elapsed >= 29900ms && elapsed < 35s && r.changes == 4);
+        std::cout << "Stalled HTTPS request terminated in "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms" << std::endl;
+    }
+}
+
 void run(std::ostream &out) {
     selection();
     out << "WinHTTP local PAC, explicit and machine precedence passed\n";
@@ -313,6 +494,8 @@ HCERTCHAINENGINE server_chain_engine() { return engine; }
 int main(int argc, char **argv) try {
     if (argc == 1) {
         run(std::cout);
+        Registration local(local_worker, false);
+        registrations(local);
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--service") {
@@ -321,7 +504,14 @@ int main(int argc, char **argv) try {
         wchar_t path[32768];
         auto size = GetModuleFileNameW(nullptr, path, DWORD(std::size(path)));
         check(size && size < std::size(path));
+        auto executable = std::filesystem::path(path).parent_path() / "arc-network.exe";
+        Registration registration([&] { return arc::host::network(executable); }, true);
+        registrations(registration);
+        std::cout << "SYSTEM admin pipe, token and device enrollment via DesktopArcNetwork passed" << std::endl;
         auto worker = arc::host::network(path);
+        desktoparc::worker::v1::NetworkSettings test;
+        test.mutable_enrollment()->set_url(std::string(registration.name.begin(), registration.name.end()));
+        worker->send(arc::frame(test), Clock::now() + 5s);
         auto result = worker->receive(Clock::now() + 40s);
         std::cout << result.substr(4);
         check(WaitForSingleObject(worker->process(), 3000) == WAIT_OBJECT_0);
@@ -337,6 +527,12 @@ int main(int argc, char **argv) try {
         DWORD size = std::size(name);
         check(GetUserNameW(name, &size) && std::wstring_view(name) == arc::host::account_name);
         out << "DesktopArcNetwork restricted worker\n";
+        auto test = arc::unframe<desktoparc::worker::v1::NetworkSettings>(channel->receive(Clock::now() + 5s));
+        auto pipe = test.enrollment().url();
+        auto denied = CreateFileW(std::wstring(pipe.begin(), pipe.end()).c_str(), GENERIC_READ | GENERIC_WRITE,
+                                  0, nullptr, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        check(denied == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+        out << "Restricted worker denied admin pipe access" << std::endl;
         run(out);
     } catch (const std::exception &error) {
         out << error.what() << '\n';

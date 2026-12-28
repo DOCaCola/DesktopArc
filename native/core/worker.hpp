@@ -131,6 +131,7 @@ class Worker {
         bool operator==(const Sound &) const = default;
     };
     struct Connection {
+        bool brokered = false;
         identity::PublicKey peer;
         Session session;
         HostGamepads pads;
@@ -234,7 +235,8 @@ class Worker {
     ~Worker();
     Worker(const Worker &) = delete;
     Worker &operator=(const Worker &) = delete;
-    ConnectionId open(identity::PublicKey peer, const pb::Hello &policy, std::optional<std::string> address);
+    ConnectionId open(identity::PublicKey peer, const pb::Hello &policy, std::optional<std::string> address,
+                      std::optional<ConnectionId> broker_link = {});
     void set_broker(std::string_view configured_url, std::string host_name, std::string proxy_url = {});
     ConnectionId attach(std::shared_ptr<DirectEndpoint>, pb::Hello, std::string address);
     void disconnect(ConnectionId, Time, bool lost = true, std::string_view refused = {});

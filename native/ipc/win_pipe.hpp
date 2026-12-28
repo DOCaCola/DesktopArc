@@ -103,7 +103,7 @@ class Pipe {
         if (actual != server_session)
             fail("wrong IPC server session", ERROR_ACCESS_DENIED);
     }
-    void accept(HANDLE process, DWORD pid, Deadline deadline) {
+    void accept(HANDLE process, Deadline deadline) {
         OVERLAPPED operation{};
         operation.hEvent = event.get();
         if (!ConnectNamedPipe(file.get(), &operation)) {
@@ -113,6 +113,9 @@ class Pipe {
             else if (error != ERROR_PIPE_CONNECTED)
                 fail("connect IPC pipe", error);
         }
+    }
+    void accept(HANDLE process, DWORD pid, Deadline deadline) {
+        accept(process, deadline);
         ULONG actual;
         check(GetNamedPipeClientProcessId(file.get(), &actual), "identify IPC pipe client");
         if (actual != pid)
@@ -121,28 +124,30 @@ class Pipe {
     explicit Pipe(Handle endpoint) : file(std::move(endpoint)) {}
     Handle release() { return std::move(file); }
     void close() { file.reset(); }
-    template <class T> void transfer(std::span<T> bytes, Deadline deadline, HANDLE cancelled = nullptr) {
-        while (!bytes.empty()) {
-            if (steady_clock::now() >= deadline)
-                fail("IPC pipe deadline", ERROR_TIMEOUT);
-            OVERLAPPED operation{};
-            operation.hEvent = event.get();
-            DWORD count = 0;
-            BOOL ok;
-            if constexpr (std::is_const_v<T>)
-                ok = WriteFile(file.get(), bytes.data(), DWORD(bytes.size()), &count, &operation);
-            else
-                ok = ReadFile(file.get(), bytes.data(), DWORD(bytes.size()), &count, &operation);
-            if (!ok) {
-                auto error = GetLastError();
-                if (error != ERROR_IO_PENDING)
-                    fail("IPC pipe transfer", error);
-                count = finish(operation, deadline, cancelled);
-            }
-            if (!count)
-                fail("IPC pipe closed", ERROR_BROKEN_PIPE);
-            bytes = bytes.subspan(count);
+    template <class T> DWORD transfer_some(std::span<T> bytes, Deadline deadline, HANDLE cancelled = nullptr) {
+        if (steady_clock::now() >= deadline)
+            fail("IPC pipe deadline", ERROR_TIMEOUT);
+        OVERLAPPED operation{};
+        operation.hEvent = event.get();
+        DWORD count = 0;
+        BOOL ok;
+        if constexpr (std::is_const_v<T>)
+            ok = WriteFile(file.get(), bytes.data(), DWORD(bytes.size()), &count, &operation);
+        else
+            ok = ReadFile(file.get(), bytes.data(), DWORD(bytes.size()), &count, &operation);
+        if (!ok) {
+            auto error = GetLastError();
+            if (error != ERROR_IO_PENDING)
+                fail("IPC pipe transfer", error);
+            count = finish(operation, deadline, cancelled);
         }
+        if (!count)
+            fail("IPC pipe closed", ERROR_BROKEN_PIPE);
+        return count;
+    }
+    template <class T> void transfer(std::span<T> bytes, Deadline deadline, HANDLE cancelled = nullptr) {
+        while (!bytes.empty())
+            bytes = bytes.subspan(transfer_some(bytes, deadline, cancelled));
     }
 };
 

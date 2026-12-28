@@ -3,6 +3,7 @@
 #include "state_file.hpp"
 #include <toml++/toml.hpp>
 #include <array>
+#include <algorithm>
 #include <limits>
 #include <sstream>
 #include <utility>
@@ -98,24 +99,73 @@ toml::array encode(const std::vector<uint32_t> &keys) {
 template <class T, class Names> auto encode(T value, const Names &names) {
     return std::string(names.at(size_t(value)));
 }
-} // namespace
-
-HostConfig HostConfig::load(const std::filesystem::path &directory) {
+HostConfig parse_config(const toml::table &table) {
     HostConfig config;
-    auto contents = state::read(directory / L"host.toml");
-    if (contents) {
-        auto table = toml::parse(*contents);
-        fields(config, [&](std::string_view key, auto &value, const auto &...names) {
-            if (auto node = table.get(key))
-                decode(*node, key, value, names...);
-        });
-    }
+    fields(config, [&](std::string_view key, auto &value, const auto &...names) {
+        if (auto node = table.get(key))
+            decode(*node, key, value, names...);
+    });
     if (config.ice_port_first > config.ice_port_last)
         invalid("ice_port_last (below ice_port_first)");
     if (config.ice_port_first == 0 && config.ice_port_last != 0)
         invalid("ice_port_first (zero requires ice_port_last = 0)");
     return config;
 }
+// toml++ source columns count UTF-8 code points. Preserve comments, unknown
+// fields and the original spelling of every unrelated setting.
+size_t offset(const std::string &text, toml::source_position position) {
+    size_t i = text.starts_with("\xef\xbb\xbf") ? 3 : 0;
+    for (unsigned line = 1; line < position.line; ++line)
+        i = text.find('\n', i) + 1;
+    for (unsigned column = 1; column < position.column; ++column) {
+        do {
+            ++i;
+        } while (i < text.size() && (text[i] & 0xc0) == 0x80);
+    }
+    return i;
+}
+} // namespace
+
+HostConfig HostConfig::load(const std::filesystem::path &directory) {
+    return parse_config(toml::parse(state::read(directory / L"host.toml").value_or("")));
+}
+
+HostConfig HostConfig::update_broker(const std::filesystem::path &directory, std::string url,
+                                     std::string device_id, std::string account) {
+    auto path = directory / L"host.toml";
+    auto text = state::read(path).value_or("");
+    auto table = toml::parse(text);
+    auto config = parse_config(table);
+    struct Edit {
+        size_t begin, end;
+        std::string value;
+    };
+    std::vector<Edit> edits;
+    std::string insert;
+    auto change = [&](const char *key, std::string &field, std::string value) {
+        field = std::move(value);
+        std::ostringstream encoded;
+        encoded << toml::value(field);
+        if (auto node = table.get(key)) {
+            auto source = node->source();
+            edits.push_back({offset(text, source.begin), offset(text, source.end), encoded.str()});
+        } else {
+            insert += std::string(key) + " = " + encoded.str() + (text.find("\r\n") != text.npos ? "\r\n" : "\n");
+        }
+    };
+    change("broker_url", config.broker_url, std::move(url));
+    change("broker_device_id", config.broker_device_id, std::move(device_id));
+    change("broker_account", config.broker_account, std::move(account));
+    std::ranges::sort(edits, std::greater{}, &Edit::begin);
+    for (const auto &edit : edits)
+        text.replace(edit.begin, edit.end - edit.begin, edit.value);
+    text.insert(text.starts_with("\xef\xbb\xbf") ? 3 : 0, insert);
+    if (parse_config(toml::parse(text)) != config)
+        throw std::runtime_error("cannot preserve host settings");
+    state::publish(path, text);
+    return config;
+}
+
 void HostConfig::save(const std::filesystem::path &directory) const {
     toml::table table;
     fields(*this, [&](std::string_view key, const auto &value, const auto &...names) {

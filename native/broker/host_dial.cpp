@@ -51,6 +51,12 @@ Tcp::socket HostDial::connect(boost::asio::io_context &io, const Address &addres
     return socket;
 }
 
+Json HostDial::post(const char *path, const Json &body) {
+    return broker::post(address, path, body, [this](auto &io, const auto &target) {
+        return connect(io, target);
+    });
+}
+
 std::unique_ptr<Link> HostDial::open(const Authenticate &authenticate) {
     return std::make_unique<Link>(address, authenticate, [this](auto &io, const auto &target) {
         return connect(io, target);

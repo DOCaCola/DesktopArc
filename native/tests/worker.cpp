@@ -1584,6 +1584,46 @@ void broker_attempts() {
     refused([&] { s.send(worker, stale); });
     check(!worker.running() && s.signer->calls == calls + 2);
 }
+void broker_reconfiguration() {
+    Shared f;
+    auto &s = f.service;
+    auto &worker = f.worker;
+    const std::string url = "https://broker.test";
+    worker.set_broker(url, "Fixture");
+    auto link = worker.take_notices().at(0).header().connection();
+    auto open = [&] { return worker.open(s.client.public_key(), s.policy, {}, link); };
+    refused(open);
+    auto request = s.next(link);
+    auto challenge = request.mutable_broker_challenge();
+    challenge->set_role(ipc::BrokerChallenge::HOST);
+    challenge->set_protocol_major(arc::protocol_major);
+    challenge->set_origin(url);
+    challenge->set_nonce(arc::broker::challenge());
+    check(s.send(worker, request).has_broker_authentication());
+    auto brokered = open();
+    s.verify(worker, brokered);
+    pb::ControlMessage hello, resume;
+    hello.mutable_hello()->set_protocol_major(arc::protocol_major);
+    check(f.control(brokered, hello).size() == 2);
+    auto login = f.login(brokered, "owner");
+    resume.mutable_sign_in()->set_resume_token(login.at(0).sign_in_result().resume_token());
+    auto pending = open();
+    auto direct = f.connect(s.client);
+    worker.take_notices();
+    worker.disconnect(link, arc::Clock::now());
+    check(s.released.empty() && worker.take_notices().empty());
+    refused(open);
+    worker.set_broker(url, "New enrollment");
+    auto events = worker.take_notices();
+    std::set<ConnectionId> closed;
+    for (auto &event : events)
+        if (event.has_closed())
+            closed.insert(event.header().connection());
+    check(closed == std::set<ConnectionId>{brokered, pending} && events.back().has_broker_open());
+    check(s.send(worker, s.next(brokered)).has_closed());
+    check(f.control(direct, resume).at(0).sign_in_result().failure() == pb::SIGN_IN_FAILURE_RESUME_EXPIRED);
+    check(f.login(direct, "owner").at(0).sign_in_result().success());
+}
 void faults() {
     for (int test = 0; test < 10; ++test) {
         Service s;
@@ -1660,6 +1700,7 @@ int main() try {
     media_negotiation();
     stream_changes();
     broker_attempts();
+    broker_reconfiguration();
     faults();
     signer_loss();
     std::cout << "Service proof, input ownership, credits and worker restart passed\n";

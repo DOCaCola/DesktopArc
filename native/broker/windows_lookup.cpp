@@ -128,15 +128,20 @@ Proxy win::automatic(const Address &address, std::stop_token stop, const wchar_t
     if (auto code = WinHttpGetProxyResult(handle, &result))
         fail("get WinHTTP proxy", code);
     std::unique_ptr<WINHTTP_PROXY_RESULT, decltype(&WinHttpFreeProxyResult)> cleanup(&result, WinHttpFreeProxyResult);
-    if (!result.cEntries || !result.pEntries[0].fProxy || result.pEntries[0].fBypass)
+    if (!result.cEntries)
         return {};
-    auto &entry = result.pEntries[0];
-    if (entry.ProxyScheme != INTERNET_SCHEME_HTTP || !entry.pwszProxy)
-        throw std::invalid_argument("expected HTTP proxy from WinHTTP");
-    auto host = utf8(entry.pwszProxy);
-    if (host.find(':') != host.npos && !host.starts_with('['))
-        host = "[" + host + "]";
-    return "http://" + host + ":" + std::to_string(entry.ProxyPort);
+    for (DWORD i = 0; i < result.cEntries; ++i) {
+        const auto &entry = result.pEntries[i];
+        if (!entry.fProxy || entry.fBypass)
+            return {};
+        if (entry.ProxyScheme != INTERNET_SCHEME_HTTP || !entry.pwszProxy)
+            continue;
+        auto host = utf8(entry.pwszProxy);
+        if (host.find(':') != host.npos && !host.starts_with('['))
+            host = "[" + host + "]";
+        return "http://" + host + ":" + std::to_string(entry.ProxyPort);
+    }
+    throw std::invalid_argument("expected HTTP proxy from WinHTTP");
 }
 Proxy detect_proxy(const Address &address, std::stop_token stop) {
     return win::automatic(address, stop, nullptr);

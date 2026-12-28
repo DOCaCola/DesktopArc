@@ -15,6 +15,49 @@ message Header {
 message NetworkSettings {
   uint32 ice_port_first = 1;
   uint32 ice_port_last = 2;
+  // A separate short-lived worker, with no media or session authority.
+  BrokerOpen enrollment = 3;
+}
+
+message EnrollmentPost {
+  enum Operation {
+    UNSPECIFIED = 0;
+    AUTHORIZE = 1;
+    POLL = 2;
+    ENROLL = 3;
+  }
+  Operation operation = 1;
+  bytes body = 2;
+}
+
+message ApprovalCode {
+  string device_code = 1;
+  string user_code = 2;
+  string verification_uri = 3;
+  string verification_uri_complete = 4;
+  uint32 expires_in = 5;
+  uint32 interval = 6;
+}
+
+message Enrollment {
+  string device_id = 1;
+  string email = 2;
+  string display_name = 3;
+}
+
+message EnrollmentResult {
+  enum Error {
+    FAILED = 0;
+    PENDING = 1;
+    SLOW_DOWN = 2;
+    DENIED = 3;
+    EXPIRED = 4;
+  }
+  oneof result {
+    ApprovalCode code = 1;
+    Enrollment enrolled = 2;
+    Error error = 3;
+  }
 }
 
 message Answer {

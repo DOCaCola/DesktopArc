@@ -15,6 +15,7 @@
 #include "installation.hpp"
 #ifndef ARC_PREVIEW
 #include "advertise.hpp"
+#include "admin.hpp"
 #include "auth.hpp"
 #include <sas.h>
 #include <iostream>
@@ -263,6 +264,18 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
     }, {});
     auto worker = launch(root / "arc-network.exe");
 #ifndef ARC_PREVIEW
+    auto data = logs.parent_path();
+    auto configure = [&](const HostConfig &current) {
+        service.set_broker(current.broker_url, current.proxy_url);
+    };
+    admin::Account account(data, device, hello.device_name(), [&] { return launch(root / "arc-network.exe"); },
+                           configure);
+    std::optional<admin::Server> admin_pipe;
+    try {
+        admin_pipe.emplace(account);
+    } catch (const std::system_error &error) {
+        log::write(log::Level::Warning, "admin pipe unavailable: " + arc::diagnostic(error));
+    }
     std::jthread advertising;
     if (config.advertise)
         advertising = advertise({hello.device_name(), computer_name(), service.endpoint().port(),
@@ -477,7 +490,7 @@ int command(std::string_view verb) {
         std::cout << version << std::endl;
     } else {
         std::cerr << "arc-host run | console | prepare-worker | install | uninstall | restore-displays | "
-                     "provision-tpm | provision-dpapi | --version" << std::endl;
+                     "enroll <url> [--token T] | leave | status | provision-tpm | provision-dpapi | --version" << std::endl;
         return 2;
     }
     return 0;
@@ -488,7 +501,10 @@ int command(std::string_view verb) {
 int main(int argc, char **argv) {
 #ifndef ARC_PREVIEW
     try {
-        return arc::host::command(argc == 2 ? argv[1] : "");
+        std::string_view verb = argc >= 2 ? argv[1] : "";
+        if (verb == "enroll" || verb == "status" || verb == "leave")
+            return arc::host::admin::command(argc, argv);
+        return arc::host::command(argc == 2 ? verb : "");
     } catch (const std::exception &error) {
         std::cerr << arc::diagnostic(error) << std::endl;
         return 1;

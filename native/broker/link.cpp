@@ -92,6 +92,7 @@ struct Transport {
         return stream;
     }
 };
+} // namespace
 Json post(const Address &broker, const char *path, const Json &data, const Dial &dial) {
     Transport transport;
     auto stream = transport.connect(broker, dial);
@@ -116,7 +117,6 @@ Json post(const Address &broker, const char *path, const Json &data, const Dial 
         throw Refused(response.result_int(), "broker HTTP failure");
     return Json::parse(response.body());
 }
-} // namespace
 Json authorize(const Address &broker, const Profile &profile, const Dial &dial) {
     return post(broker, authorize_path, profile.describe(), dial);
 }

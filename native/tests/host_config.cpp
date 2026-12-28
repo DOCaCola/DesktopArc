@@ -61,6 +61,28 @@ future_option = 1
     auto clipboard = config.clipboard(true);
     check(!clipboard.to_client() && clipboard.from_client() && clipboard.sync_sensitive() &&
               clipboard.max_format_bytes() == 4096 && !config.clipboard(false).from_client(), "clipboard policy");
+    {
+        arc::test::Temp account;
+        auto settings = account.root / "host.toml";
+        std::string original = "# Büro 東京\r\nbroker_account = 'Üser'  # keep\r\n"
+                               "broker_url = '''https://old.test''' # here\r\n"
+                               "[future]\r\nunknown = 0xff\r\n";
+        std::ofstream(settings, std::ios::binary) << original;
+        auto updated = HostConfig::update_broker(account.root, "https://new.test", "abc", "O'Neil@example.test");
+        auto text = arc::test::read(settings);
+        check(updated == HostConfig::load(account.root) && updated.broker_account == "O'Neil@example.test" &&
+              updated.broker_device_id == "abc" && updated.broker_url == "https://new.test" &&
+              text.find("# Büro 東京\r\n") != text.npos && text.find("  # keep\r\n") != text.npos &&
+              text.ends_with(" # here\r\n[future]\r\nunknown = 0xff\r\n"), "edit only broker values");
+        std::filesystem::create_directory(account.root / "host.toml.tmp");
+        bool blocked = false;
+        try {
+            HostConfig::update_broker(account.root, {}, {}, {});
+        } catch (const std::system_error &) {
+            blocked = true;
+        }
+        check(blocked && arc::test::read(settings) == text, "failed broker publication preserves settings");
+    }
     config.file_transfer = FileTransfer::HostToClient;
     config.connection_mode = ConnectionMode::RelayOnly;
     config.save(temp.root);

@@ -21,6 +21,7 @@ class HostDial {
     HostDial(const Address &target, const std::string &configured, std::stop_token token)
         : address(target), stop(token), proxy(select_proxy(target, configured, token)) {}
     const Proxy &selected_proxy() const { return proxy; }
+    Json post(const char *path, const Json &body);
     std::unique_ptr<Link> open(const Authenticate &);
 };
 } // namespace arc::broker
