@@ -248,10 +248,21 @@ final class StreamSession: GameControllerSession, @unchecked Sendable {
         arc_stream_stop(handle)
     }
 
+    /// Connections that still run, including those whose window has closed.
+    private static let connections = DispatchGroup()
+
+    /// Waits until every stopped session has told its host that it ends.
+    /// Finishing a connection never needs the main thread.
+    @discardableResult
+    static func waitForConnections(timeout: DispatchTimeInterval) -> Bool {
+        connections.wait(timeout: .now() + timeout) == .success
+    }
+
     func run(_ destination: Destination) async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
-                DispatchQueue(label: "DesktopArc.Stream", qos: .userInitiated).async { [self] in
+                let queue = DispatchQueue(label: "DesktopArc.Stream", qos: .userInitiated)
+                queue.async(group: Self.connections) { [self] in
                     defer { withExtendedLifetime(self) {} }
                     let error: UnsafePointer<CChar>?
                     switch destination {

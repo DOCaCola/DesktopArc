@@ -125,6 +125,16 @@ final class SessionWindows: NSObject {
         }
     }
 
+    /// Closes every session window before the app quits. A host that is not
+    /// told keeps the session and its virtual displays for a reconnect.
+    func endSessions() {
+        for case let session as SessionWindowController in controllers {
+            session.close()
+        }
+        // The client gives its farewell one second and then closes the connection.
+        StreamSession.waitForConnections(timeout: .milliseconds(1500))
+    }
+
     private func updateLiveSessions() {
         liveSessions = controllers.compactMap { controller in
             guard let session = controller as? SessionWindowController, let activity = session.activity else { return nil }

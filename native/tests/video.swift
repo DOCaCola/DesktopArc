@@ -156,7 +156,12 @@ private final class Decoders: Sendable {
             try await stream.run(destination)
             await answers.value
         } else {
-            try await stream.run(destination)
+            async let finished: Void = stream.run(destination)
+            while events.snapshot().isEmpty { try await Task.sleep(for: .milliseconds(1)) }
+            // The app blocks its main thread like this when it quits.
+            let ended = await MainActor.run { StreamSession.waitForConnections(timeout: .seconds(20)) }
+            precondition(ended)
+            try await finished
         }
         var sequence = [String]()
         for state in events.snapshot() {

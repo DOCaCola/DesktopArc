@@ -93,6 +93,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         account.start()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        windows.endSessions()
+    }
+
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
         for computer in computers.recentComputers.prefix(Self.dockMenuLimit) {
