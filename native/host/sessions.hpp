@@ -109,7 +109,7 @@ class Sessions final : public ServiceEvents {
     void feedback(Viewer &, const ipc::VideoFeedback &);
     void pause(const Screen &);
     unsigned sound_kbps = 0;
-    uint32_t share(unsigned count) const;
+    uint32_t share(unsigned count, std::optional<ConnectionId> starting = {}) const;
     void rates(const Viewer &);
 
   public:

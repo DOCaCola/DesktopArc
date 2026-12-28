@@ -713,6 +713,15 @@ void restore_while_choosing(bool shortcut, bool early_request) {
         participant.start = Time{} + id * 1s;
         host.action(id, participant);
     }
+    pb::ControlMessage settings;
+    auto video = settings.mutable_stream_settings();
+    video->set_frame_rate_limit(30);
+    video->set_bandwidth_mode(pb::BANDWIDTH_MODE_FIXED);
+    video->set_bandwidth_kbps(8000);
+    host.dispatch(2, settings);
+    video->set_frame_rate_limit(55);
+    video->set_bandwidth_kbps(1300);
+    host.dispatch(3, settings);
     auto joined = host.dispatch(3, request());
     check(joined.media.has_value(), "later viewer joined");
     host.release(1);
@@ -741,6 +750,11 @@ void restore_while_choosing(bool shortcut, bool early_request) {
     check(restored.stream_id && !restored.media && f.agent->starts() == 2 &&
           restored.messages.at(0).display_status().mode() == pb::DISPLAY_MODE_HOST_DISPLAYS,
           "current viewer resumes on the physical monitor");
+    auto start = std::ranges::find_if(f.agent->sent.rbegin(), f.agent->sent.rend(),
+                                      &pb::AgentCommand::has_start_stream);
+    auto &encoder = start->start_stream().encoder();
+    check(encoder.frame_rate_limit() == 30, "recovery uses the lead's frame rate");
+    check(encoder.bitrate_kbps() == 1300, "include the recovering viewer's bandwidth");
     check(!host.resume(3).reselect, "consume the pending selection once");
     if (early_request)
         check(host.layout_updates.contains(2), "wake the waiting lead after restore");

@@ -500,9 +500,10 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
     encoder->set_codec(codec.codec());
     encoder->set_chroma(codec.chroma());
     encoder->set_bit_depth(codec.bit_depth());
-    encoder->set_quality(viewer.settings.quality());
-    encoder->set_bitrate_kbps(share(unsigned(active.count())));
-    encoder->set_frame_rate_limit(viewer.settings.frame_rate_limit());
+    const auto &settings = viewers.at(signed_in.front()).settings;
+    encoder->set_quality(settings.quality());
+    encoder->set_bitrate_kbps(share(unsigned(active.count()), id));
+    encoder->set_frame_rate_limit(settings.frame_rate_limit());
     std::map<uint32_t, Screen> screens;
     for (auto [number, monitor] : selected) {
         if (!active.test(number))
@@ -571,10 +572,11 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
                std::to_string(id) + " stream " + std::to_string(stream_id));
     return response;
 }
-uint32_t Sessions::share(unsigned count) const {
+uint32_t Sessions::share(unsigned count, std::optional<ConnectionId> starting) const {
     uint32_t limit = UINT32_MAX;
     for (auto &[id, viewer] : viewers) {
-        if (id != signed_in.front() && !watching(viewer))
+        // A recovering viewer is not watching again until start succeeds.
+        if (id != signed_in.front() && id != starting && !watching(viewer))
             continue;
         auto target = session_target(viewer.settings, viewer.rate, viewer.reserve);
         limit = std::min(limit, display_target(target, viewer.settings.audio_enabled() ? sound_kbps : 0, count));
