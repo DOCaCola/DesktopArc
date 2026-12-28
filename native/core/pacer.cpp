@@ -44,6 +44,11 @@ void Pacer::add(uint32_t primary, uint32_t repair, unsigned repair_pt) {
     source.repair_pt = repair_pt;
 }
 size_t Pacer::retire(uint32_t primary, Time now) {
+    auto dropped = suspend(primary, now);
+    sources.erase(primary);
+    return dropped;
+}
+size_t Pacer::suspend(uint32_t primary, Time now) {
     // The pending datagram still owns the queue front until commit. Cancel
     // its socket retry first so discard_waiting also drops that front.
     if (pending && pending->info.primary == primary) {
@@ -51,9 +56,21 @@ size_t Pacer::retire(uint32_t primary, Time now) {
         release = now;
     }
     auto dropped = discard_waiting(primary);
-    sources.erase(primary);
-    if (last_primary == primary)
+    auto &source = sources.at(primary);
+    source.replacing = true;
+    source.last_copy.reset();
+    if (last_primary == primary) {
+        // Keep probing through the most recently sent visible source.
+        // The outstanding connection feedback and stall deadline stay intact.
         last_primary.reset();
+        std::optional<uint64_t> newest;
+        for (auto &[id, other] : sources) {
+            if (other.last_copy > newest) {
+                last_primary = id;
+                newest = other.last_copy;
+            }
+        }
+    }
     media_waiting = waiting_packets > 0;
     return dropped;
 }
@@ -275,6 +292,7 @@ void Pacer::commit(uint32_t id, bool original, size_t payload, Time now, Credit 
     auto &source = sources.at(id);
     const auto copy = feedback_log.sent(now, payload);
     last_primary = id;
+    source.last_copy = copy;
     if (original) {
         release_front(source, copy);
         totals.original += payload;

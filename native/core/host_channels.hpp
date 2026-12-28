@@ -38,7 +38,7 @@ class HostChannels {
     // Consume the wake once, then drain TransportSocket::media until empty.
     bool take_media_ready();
     std::optional<desktoparc::v1::DisplayRequest> take_reselection();
-    // Read after forwarding a display request, before creating the offer.
+    // Drain in service order. A layout can change without another offer.
     std::optional<desktoparc::v1::DisplayStatus> take_layout();
     void forward(const desktoparc::v1::ControlMessage &);
     // Apply after each accepted answer. Drain on the session thread.

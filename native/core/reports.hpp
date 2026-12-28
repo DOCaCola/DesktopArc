@@ -40,6 +40,12 @@ class Reports {
     // is full. Stamp reports on admission and include time spent waiting.
     bool handle_feedback(Bytes packet, Time arrival);
     void request_report() { sender_due = true; }
+    void suspend() {
+        pending.clear();
+        reply.clear();
+        sender_due = empty_due = false;
+        rtt.reset();
+    }
     // Call while a picture waits for its turn and nothing else is left to send.
     // A radio that hears nothing for some time may sleep, and then holds the
     // picture until its next beacon. After 20 ms of silence the next flush sends

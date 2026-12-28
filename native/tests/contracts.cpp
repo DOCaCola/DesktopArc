@@ -324,6 +324,26 @@ struct Replacement {
         pacer.feedback_log.update(arrivals.report(11), now);
     }
 };
+void hidden_source_test() {
+    Replacement run;
+    auto &pacer = run.pacer;
+    run.keyframe(11, 3, {100});
+    run.send(11, 3, 100);
+    run.keyframe(21, 7, {200, 300});
+    run.send(21, 7, 200);
+    run.request(21, 7);
+    require(pacer.suspend(21, run.now) == 300 && pacer.empty() && pacer.queued_bytes() == 0,
+            "refund originals and cancel repairs");
+    run.request(21, 7);
+    require(pacer.empty(), "ignore a delayed NACK of the hidden source");
+    run.now += 2s;
+    require(pacer.stalled(run.now), "outstanding transport feedback survives suspension");
+    pacer.probe(run.now);
+    auto probe = pacer.take(run.now);
+    require(probe && probe->first == 11 && get32(probe->second, 8) == 12, "probe the surviving screen");
+    run.keyframe(21, 9, {60});
+    run.send(21, 8, 60);
+}
 void replacement_test() {
     Replacement run;
     auto &pacer = run.pacer;
@@ -1250,6 +1270,7 @@ int main(int argc, char **argv) try {
     pacing_test();
     reserve_test();
     replacement_test();
+    hidden_source_test();
     display_order_test();
     stall_test();
     late_wake_test();

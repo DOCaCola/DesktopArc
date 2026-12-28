@@ -43,6 +43,7 @@ class Pacer {
         uint32_t repair_ssrc;
         unsigned repair_pt;
         History history;
+        std::optional<uint64_t> last_copy;
         // Assigned at release, so waiting packets can be dropped without a gap.
         std::optional<uint16_t> sequence;
         std::deque<binary> waiting;
@@ -90,6 +91,8 @@ class Pacer {
     explicit Pacer(Time start = Clock::now()) : release(start), last(start), feedback_log(start) {}
     Feedback feedback_log;
     void add(uint32_t primary, uint32_t repair, unsigned repair_pt);
+    // Hide an idle track until its next keyframe. Preserve RTP numbering.
+    size_t suspend(uint32_t primary, Time now);
     // Retire one track without resetting the connection's send clock or
     // transport feedback. Return the unsent original payload for a refund.
     size_t retire(uint32_t primary, Time now);

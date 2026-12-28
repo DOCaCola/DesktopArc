@@ -257,6 +257,60 @@ void multiple_displays() {
     check(first == std::atomic_load(&peers->at(0)) && first->isOpen(), "reuse unaffected screen");
     deliver(second, 1028, 1002, 1);
     deliver(second, 1028, 1003, 5);
+
+    // Answer a sender report slowly on the second screen. Then only the
+    // first screen responds. The high sample must expire after one pass.
+    std::chrono::milliseconds measured{};
+    auto collect = [&] {
+        video.feedback([&](uint8_t, bool, unsigned, bool, auto rtt, auto...) { measured = rtt; });
+        video.send(true);
+    };
+    auto answer = [&](auto &track, unsigned source, unsigned receiver, auto delay) {
+        binary report;
+        until([&] {
+            collect();
+            while (auto message = track->receive()) {
+                auto &bytes = std::get<binary>(*message);
+                if (bytes.size() >= 28 && bytes[1] == byte{200})
+                    report = bytes;
+            }
+            return !report.empty();
+        }, "sender report for latency sample");
+        Reports responses(receiver);
+        responses.arrival(1, 9000, Clock::now());
+        auto reply = responses.process(report, Clock::now(), source);
+        std::this_thread::sleep_for(delay);
+        rtc::PendingRtp packet(std::move(reply));
+        check(track->trySendRtp(packet) == rtc::RtpWrite::Accepted, "send latency sample");
+    };
+    answer(second, 1028, 1002, 80ms);
+    until([&] { collect(); return measured >= 80ms; }, "slow screen measured");
+    while (first->receive()) {}
+    answer(first, 1024, 1000, 0ms);
+    until([&] { collect(); return measured > 0ms && measured < 80ms; }, "old RTT expires without a new sample");
+    const auto fresh = measured;
+    auto one = layout;
+    one.mutable_displays()->RemoveLast();
+    auto large = std::vector<uint8_t>(64000, 0x41);
+    std::copy(std::begin(sample), std::end(sample), large.begin());
+    video.enqueue(3, large, 2000000, true);
+    check(video.capture.poll(Clock::now()), "queued frame consumed capture budget");
+    check(video.show(one) && !video.capture.poll(Clock::now()), "hide display and refund waiting picture");
+    video.enqueue(3, sample, 2100000, true); // late frame after the selection changed
+    std::set<unsigned> active;
+    until([&] {
+        video.feedback([&](uint8_t number, bool, unsigned, bool, auto rtt, auto...) {
+            active.insert(number);
+            measured = rtt;
+        });
+        video.send(true);
+        return !active.empty();
+    }, "surviving screen feedback");
+    check(active == std::set<unsigned>{1} && measured == fresh && video.estimate().next_sequence() == 1008,
+          "only shown tracks report and send, retain shared RTT without new samples");
+    check(video.show(layout) && second->isOpen() && std::atomic_load(&peers->at(1)) == second,
+          "reuse the existing track without an offer");
+    deliver(second, 1028, 1008, 1);
 }
 } // namespace
 

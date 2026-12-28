@@ -15,7 +15,7 @@ struct ScreenVideo {
     rtp::KeyframeRequests keyframes{primary};
     std::shared_ptr<rtc::Track> track;
     std::unique_ptr<rtp::VideoSource> source;
-    bool refresh = false;
+    bool visible = true, refresh = false;
 
     ScreenVideo(rtc::PeerConnection &connection, const pb::StreamedDisplay &display, uint32_t ssrc,
                 rtp::Pacer &pacer) : primary(ssrc) {
@@ -86,8 +86,10 @@ class Video {
         std::erase_if(screens, [&](auto &entry) {
             auto &screen = entry.second;
             for (const auto &display : layout.displays())
-                if (display.display() == entry.first && display.mid() == screen.track->mid())
+                if (display.display() == entry.first && display.mid() == screen.track->mid()) {
+                    screen.visible = true;
                     return false;
+                }
             auto now = Clock::now();
             capture.refund(pacer.retire(screen.primary, now), now);
             by_source.erase(screen.primary);
@@ -120,13 +122,41 @@ class Video {
         inbox = std::make_shared<rtp::FeedbackInbox>(std::move(routes), std::move(notify));
         connection.setMediaHandler(inbox);
     }
+    // Every status describes the whole selection, even without an SDP offer.
+    // Return false for a layout that needs newly negotiated tracks.
+    bool show(const pb::DisplayStatus &layout) {
+        std::bitset<max_displays> shown;
+        for (const auto &display : layout.displays()) {
+            auto found = screens.find(display.display());
+            if (found == screens.end() || display.mid() != found->second.track->mid())
+                return false;
+            shown.set(display.display());
+        }
+        const auto now = Clock::now();
+        for (auto &[number, screen] : screens) {
+            if (screen.visible == shown.test(number))
+                continue;
+            screen.visible = shown.test(number);
+            rate = 0;
+            if (screen.visible)
+                continue;
+            capture.refund(pacer.suspend(screen.primary, now), now);
+            screen.refresh = false;
+            screen.reports.suspend();
+            capture.set_blocked(blocked || pacer.waiting_for_socket(), now);
+        }
+        return true;
+    }
     bool open() const {
         return std::ranges::all_of(screens, [](const auto &entry) { return entry.second.track->isOpen(); });
     }
     void enqueue(uint32_t number, std::span<const uint8_t> bytes, uint64_t capture_us, bool keyframe) {
+        auto &screen = screens.at(number);
+        if (!screen.visible)
+            return;
         auto data = std::as_bytes(bytes);
         capture.spend(data.size(), Clock::now());
-        auto dropped = screens.at(number).source->enqueue(
+        auto dropped = screen.source->enqueue(
             {data.begin(), data.end()}, uint32_t(capture_us * 9 / 100), keyframe);
         capture.refund(dropped, Clock::now());
     }
@@ -146,6 +176,8 @@ class Video {
                 refresh(pacer.nack(item.packet, item.arrival, rtt.value_or(100ms)));
             } else {
                 for (auto &[number, screen] : screens) {
+                    if (!screen.visible)
+                        continue;
                     if (kind == 0x81ce || kind == 0x84ce) {
                         if (screen.keyframes.accept(item.packet))
                             refresh(pacer.keyframe_requested(screen.primary));
@@ -160,8 +192,10 @@ class Video {
         if (reporting) {
             std::optional<std::chrono::milliseconds> measured;
             for (auto &[number, screen] : screens) {
+                if (!screen.visible)
+                    continue;
                 screen.reports.request_report();
-                if (auto sample = screen.reports.rtt)
+                if (auto sample = std::exchange(screen.reports.rtt, {}))
                     measured = std::max(measured.value_or(0ms), *sample);
             }
             if (measured) {
@@ -176,7 +210,7 @@ class Video {
         bool hold = capture.poll(now) || pacer.stalled(now);
         const bool changed = reporting || paused != hold || std::abs(double(kbps) - rate) > rate * 0.05;
         for (auto &[number, screen] : screens) {
-            if (changed || screen.refresh)
+            if (screen.visible && (changed || screen.refresh))
                 report(uint8_t(number), std::exchange(screen.refresh, false), kbps, hold, rtt.value_or(0ms),
                        float(estimate.loss.value_or(0)), estimate.reserve());
         }
@@ -194,6 +228,8 @@ class Video {
         const bool retry = blocked;
         blocked = false;
         for (auto &[number, screen] : screens) {
+            if (!screen.visible)
+                continue;
             if (quiet)
                 sign = std::min(sign, screen.reports.keep_awake(now, pacer.quiet_since()));
             if (!screen.reports.flush(*screen.track, now)) {

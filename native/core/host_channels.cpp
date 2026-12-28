@@ -22,7 +22,8 @@ struct HostChannels::Inbox {
     size_t pending = 0;
     bool media_ready = false;
     std::optional<pb::DisplayRequest> reselect;
-    std::optional<pb::DisplayStatus> layout;
+    std::deque<pb::DisplayStatus> layouts;
+    size_t layout_bytes = 0;
     struct Point {
         Clock::time_point at;
         std::string bytes;
@@ -42,8 +43,14 @@ struct HostChannels::Inbox {
             if (bytes.empty() || bytes.size() > max_channel_message ||
                 pending + bytes.size() > ChannelWriter::capacity)
                 throw std::length_error("host control queue full");
-            if (message->has_display_status())
-                layout = message->display_status();
+            if (message->has_display_status()) {
+                // A shrink followed immediately by a reactivation must still
+                // cancel pictures queued under the previous selection.
+                layout_bytes += message->display_status().ByteSizeLong();
+                if (layout_bytes > ChannelWriter::capacity)
+                    throw std::length_error("host display queue full");
+                layouts.push_back(message->display_status());
+            }
             if (message->has_participants()) {
                 auto &members = message->participants().participants();
                 std::erase_if(pointers, [&](auto &entry) {
@@ -76,7 +83,12 @@ HostChannels::HostChannels(TransportSocket &socket, std::shared_ptr<SessionWake>
 
 std::optional<pb::DisplayStatus> HostChannels::take_layout() {
     std::lock_guard lock(inbox->mutex);
-    return std::exchange(inbox->layout, {});
+    if (inbox->layouts.empty())
+        return {};
+    auto layout = std::move(inbox->layouts.front());
+    inbox->layouts.pop_front();
+    inbox->layout_bytes -= layout.ByteSizeLong();
+    return layout;
 }
 std::optional<pb::DisplayRequest> HostChannels::take_reselection() {
     std::lock_guard lock(inbox->mutex);

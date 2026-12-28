@@ -76,6 +76,13 @@ void session(TransportSocket &stream, ice::Ports ports) {
         }
         return received;
     };
+    auto apply_layouts = [&]() -> std::optional<pb::DisplayStatus> {
+        while (auto layout = channels.take_layout()) {
+            if (!video || !video->show(*layout))
+                return layout;
+        }
+        return {};
+    };
     bool read_media = false;
     while (!channels.closed() && !control->isClosed()) {
         if (connection.state() == rtc::PeerConnection::State::Failed)
@@ -106,7 +113,7 @@ void session(TransportSocket &stream, ice::Ports ports) {
             while (channels.flush(*control, presence.get())) {}
             work = true;
             if (stream.offer_pending()) {
-                auto layout = channels.take_layout();
+                auto layout = apply_layouts();
                 if (!layout)
                     throw std::invalid_argument("missing video layout");
                 const bool continuing = bool(video);
@@ -149,6 +156,9 @@ void session(TransportSocket &stream, ice::Ports ports) {
                 read_media = true;
             }
         }
+        // Includes asynchronous removal and requests that reuse existing MIDs.
+        if (apply_layouts())
+            throw std::invalid_argument("unnegotiated display track");
         work |= forward_input();
         if (presence && channels.receive_presence(*presence))
             work = true;
