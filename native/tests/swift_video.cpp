@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "swift_video.h"
 #include "session_fixture.hpp"
-#include "nearby_bridge.hpp"
+#include "nearby.hpp"
 #include "media.hpp"
 #include "temp.hpp"
 #include <iostream>
@@ -33,23 +33,22 @@ bool exercise_video(const char *directory, ArcVideoCallback callback, void *cont
 
 ArcNearby *nearby_fixture(bool changed) {
     using namespace arc::discovery;
-    return new ArcNearby(
-        [changed](std::stop_token) {
-            Host desk{"Desk 10",
-                      "desk.local",
-                      40400,
-                      {"192.0.2.2", "2001:db8::1"},
-                      {"00:1a:2b:3c:4d:ef"},
-                      "device",
-                      OS::Windows,
-                      arc::protocol_major + 1};
-            if (changed) {
-                desk.instance = "DESK 10";
-                desk.port = 40401;
-                return std::vector<Host>{desk};
-            }
-            Host second{"Desk 2", "second.local", 40400, {}, {}, {}, {}, {}};
-            return std::vector<Host>{desk, second};
-        },
-        std::chrono::seconds(5));
+    return new ArcNearby([changed](std::stop_token, const Report &report) {
+        Host desk{"Desk 10",
+                  "desk.local",
+                  40400,
+                  {"192.0.2.2", "2001:db8::1"},
+                  {"00:1a:2b:3c:4d:ef"},
+                  "device",
+                  OS::Windows,
+                  arc::protocol_major + 1};
+        if (changed) {
+            desk.instance = "DESK 10";
+            desk.port = 40401;
+            report({Change::Kind::Found, desk});
+            return;
+        }
+        report({Change::Kind::Found, desk});
+        report({Change::Kind::Found, Host{"Desk 2", "second.local", 40400, {}, {}, {}, {}, {}}});
+    });
 }

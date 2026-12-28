@@ -1,26 +1,26 @@
 # 15 Local discovery
 
-DesktopArc hosts announce themselves on the local network with multicast DNS (mDNS) and DNS service discovery (DNS-SD), the open protocols that Apple ships as Bonjour. Clients on the same network show these hosts in a list of nearby computers, and the user connects without typing an address. Both clients also connect to any host by IP address or host name. Advertising is on by default on every host and can be turned off in the host settings. Windows hosts register with the DNS Client service and Mac hosts with mDNSResponder. Both clients use the same one-shot queries.
+DesktopArc hosts announce themselves on the local network with multicast DNS (mDNS) and DNS service discovery (DNS-SD), the open protocols that Apple ships as Bonjour. Clients on the same network show these hosts in a list of nearby computers, and the user connects without typing an address. Both clients also connect to any host by IP address or host name. Advertising is on by default on every host and can be turned off in the host settings. Windows hosts register with the DNS Client service and Mac hosts with mDNSResponder. Clients search through the same system services.
 
 ## Protocols
 
 mDNS carries DNS queries and answers as multicast UDP on port 5353, sent to 224.0.0.251 for IPv4 and ff02::fb for IPv6, and resolves names in the `.local` domain without a DNS server. DNS-SD describes each service with three records. A PTR record lists the instances of a service type, an SRV record gives an instance's host name and port, and a TXT record holds key-value pairs. Windows 10 discovers devices over mDNS since version 1703 and resolves `.local` host names since version 1903, both through its DNS Client service. ([RFC 6762](https://www.rfc-editor.org/rfc/rfc6762), [RFC 6763](https://www.rfc-editor.org/rfc/rfc6763), [Multicast DNS](https://en.wikipedia.org/wiki/Multicast_DNS))
 
-A query sent from a port other than 5353 marks a simple one-shot querier. Responders answer such a query by unicast to its source address and port, with TTLs of at most 10 seconds. Both clients also request unicast replies explicitly with the QU bit. ([RFC 6762 section 6.7](https://www.rfc-editor.org/rfc/rfc6762#section-6.7))
+Clients ask the operating system to browse for the service type. The system sends the queries for all programs, keeps the answers for as long as their records are valid and reports each host that appears, changes or leaves. ([RFC 6762 section 5.2](https://www.rfc-editor.org/rfc/rfc6762#section-5.2))
 
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant N as Local network
+    participant S as mDNS service of the client's system
     participant H as Host
-    H->>N: Probe and announce the _desktoparc._tcp instance
-    C->>N: PTR query for _desktoparc._tcp.local (QU)
-    H->>C: PTR, SRV, TXT and any available addresses
-    opt No addresses in the answer
-        C->>N: A and AAAA queries for the SRV target (QU)
-        H->>C: Address records
-    end
+    H->>S: Probe and announce the _desktoparc._tcp instance
+    C->>S: Browse for _desktoparc._tcp
+    S->>H: PTR, SRV, TXT, A and AAAA queries
+    H->>S: Records
+    S->>C: Host with its port, attributes and addresses
     C->>H: TLS WebSocket to the SRV port, host key checked
+    H->>S: Goodbye when advertising stops
+    S->>C: Host removed
 ```
 
 ## Service record
@@ -45,7 +45,7 @@ The record holds no secrets, user names, or account details. Every device on the
 ## Hosts
 
 - The setting Advertise on the local network is on by default. The tray app on Windows hosts and the DesktopArc app on Mac hosts show it, the Windows host setup turns it off with `/NOADVERTISE` ([14](14-windows-installers.md)), and organization policies control it from Phase 5.
-- The host advertises while its direct-mode listener runs, because the SRV record points at the listener's port. Turning the setting off or stopping the service sends goodbye packets with a TTL of 0, which other mDNS browsers on the network act on at once. DesktopArc clients drop the host after three missed answers.
+- The host advertises while its direct-mode listener runs, because the SRV record points at the listener's port. Turning the setting off or stopping the service sends goodbye packets with a TTL of 0, which remove the host from the lists of clients at once. A host that loses power or its network leaves the lists when its address records expire, usually within two minutes.
 - Windows hosts advertise on interfaces whose network Windows classes as Private or Domain, the profiles that the firewall rule for TCP 40400 covers ([05](05-connectivity-and-protocol.md)). The host reads each network's category through `INetworkListManager` and follows changes, so a laptop host that joins a network in the Public profile stays silent there (open question 22 in the [README](README.md)).
 - Mac hosts advertise on every active interface through mDNSResponder.
 - When two computers on a network claim the same instance name, mDNS probing detects the conflict, and the later host advertises under the name with a number appended, such as `Studio PC (2)`. The host settings show the name in use.
@@ -78,7 +78,7 @@ Brokered sessions from Phase 2 on find LAN paths through ICE host candidates, wh
 
 ## Implementation
 
-DesktopArc builds the service records and shares one DNS-SD query implementation between clients. Each host registers its service with the operating system. DesktopArc runs no additional mDNS responder.
+DesktopArc builds the service records and leaves the mDNS packets to the operating system. Hosts register their service with it, and clients browse through it.
 
 ### Windows hosts
 
@@ -90,22 +90,21 @@ The system also resolves the computer name independently of DesktopArc. Scoping 
 
 ### Mac hosts
 
-Every Mac already runs mDNSResponder, the mDNS service of macOS, which owns UDP 5353 and answers for all apps. arc-hostd registers the DesktopArc service with it through `DNSServiceRegister` from the `dns_sd` C API in libSystem. The Mac then runs one responder, and mDNSResponder handles probing, name conflicts, interface changes, sleep and wake, and replies to one-shot queries. The registration ends when arc-hostd exits, and `DNSServiceRefDeallocate` ends it when the user turns advertising off. ([DNSServiceRegister](https://developer.apple.com/documentation/dnssd/1804733-dnsserviceregister), [DNSServiceRefDeallocate](https://developer.apple.com/documentation/dnssd/dnsservicerefdeallocate(_:)))
+Every Mac already runs mDNSResponder, the mDNS service of macOS, which owns UDP 5353 and answers for all apps. arc-hostd registers the DesktopArc service with it through `DNSServiceRegister` from the `dns_sd` C API in libSystem. The Mac then runs one responder, and mDNSResponder handles probing, name conflicts, interface changes, sleep and wake, and replies to queries. The registration ends when arc-hostd exits, and `DNSServiceRefDeallocate` ends it when the user turns advertising off. ([DNSServiceRegister](https://developer.apple.com/documentation/dnssd/1804733-dnsserviceregister), [DNSServiceRefDeallocate](https://developer.apple.com/documentation/dnssd/dnsservicerefdeallocate(_:)))
 
-### Queries
+### Clients
 
-Both clients send each question from an ephemeral UDP port with class IN and the unicast-response bit set (`0x8001`). The source port already identifies a one-shot query. Setting QU explicitly makes these queries work with Windows DNS-SD responders that ignore plain IN questions from that port. See [RFC 6762 section 5.4](https://www.rfc-editor.org/rfc/rfc6762#section-5.4) and [section 6.7](https://www.rfc-editor.org/rfc/rfc6762#section-6.7).
+The [Mac client](../native/client/nearby_system.cpp) browses with `DNSServiceBrowse` while the computer list is visible. For each instance it keeps a query for the SRV and TXT records and one for the addresses of the SRV target open, so changes arrive without another search. A host enters the list once it has a port, its attributes and an address. The Windows client uses [DnsServiceBrowse](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsservicebrowse) in the same way.
 
-- Send PTR for `_desktoparc._tcp.local.` on each interface. Collect answers for one second.
-- Ask for missing SRV and TXT records. When the initial response contains PTR, SRV and TXT without an address, ask for A and AAAA for the SRV target on the same socket. Collect follow-up answers for another half second.
-- Repeat while Nearby is visible. Remove an entry after three missed rounds. A one-shot browser can miss multicast goodbyes.
-- A client needs no inbound multicast listener. If [Windows Firewall policy](https://learn.microsoft.com/en-us/windows/win32/api/netfw/nf-netfw-inetfwpolicy2-put_unicastresponsestomulticastbroadcastdisabled) blocks the unicast replies, users can still connect by saved or manual address.
+Clients send no mDNS queries from their own sockets. Every program that listens on port 5353 receives a multicast query, and to a network filter each new source port is a new connection for every one of them. A search that opens sockets every few seconds can make such a filter delay all traffic of the computer, including a running session.
+
+If the system blocks the search, users can still connect by saved or manual address.
 
 ### Local Network privacy on Macs
 
 macOS 15 added Local Network privacy. An app needs the user's permission before it uses Bonjour or sends to an address on the local network, multicast included. macOS exempts launch daemons and processes running as root, and listening for incoming TCP connections needs no permission.
 
-- The Mac client asks for Local Network access when it first sends a query, and it needs the same access for direct-mode connections to LAN hosts. Its Info.plist carries `NSLocalNetworkUsageDescription`, the text macOS shows in the prompt.
+- The Mac client asks for Local Network access when it first browses, and it needs the same access for direct-mode connections to LAN hosts. Its Info.plist lists the service type under `NSBonjourServices` and carries `NSLocalNetworkUsageDescription`, the text macOS shows in the prompt.
 - arc-hostd runs as a root launch daemon, so its registration with mDNSResponder needs no prompt. The host agents leave networking to the daemon ([08](08-macos-host.md)).
 - macOS tracks the permission by code signature, so the Developer ID signature keeps it across updates. From macOS 27.2 on, users add and remove apps in the Local Network list.
 
@@ -117,15 +116,15 @@ macOS 15 added Local Network privacy. An app needs the user's permission before 
 | --- | --- | --- |
 | Windows host | The system DNS Client handles UDP 5353. The host installer removes the old application rule for that port. | Windows |
 | Mac host | No rule. mDNSResponder handles port 5353 for the system | |
-| Windows and Mac clients | No rule. Answers arrive as unicast responses to the client's own queries | |
+| Windows and Mac clients | No rule. The mDNS service of the system receives the answers | |
 
 ## Security and privacy
 
 - mDNS has no authentication, and anyone on the network can advertise a computer under any name and `id`. Clients take only the address from a discovered entry, and the host key decides trust, as it does for an address the user types. A forged entry with a saved computer's `id` fails the key check in the TLS handshake and brings up the key change warning ([06](06-security.md)).
 - Everyone on the network sees the computer's name, its operating system, its port, and that it runs a DesktopArc host. Windows hosts stay silent on networks in the Public profile, and the setting turns advertising off everywhere.
-- The operating system handles inbound mDNS queries. Treat all records received by the client as untrusted input and test malformed names, compression loops and truncated packets.
+- The operating system parses the mDNS packets. Clients treat the contents of the SRV and TXT records as untrusted input. Test malformed names and truncated records.
 - The host setup's privacy page lists local network advertising next to the broker, the relays, and update checks, with its own checkbox ([14](14-windows-installers.md)).
 
 ## Validation
 
-Test each client against both host platforms. Include Windows without third-party responders, multiple interfaces, name conflicts, network profile changes, address follow-ups, macOS Local Network permission, a blocked multicast path, and removal on shutdown. Confirm separately that saved and manual connections work with advertising disabled.
+Test each client against both host platforms. Include Windows without third-party responders, multiple interfaces, name conflicts, network profile changes, address changes, macOS Local Network permission, a blocked multicast path, and removal on shutdown. Confirm separately that saved and manual connections work with advertising disabled.

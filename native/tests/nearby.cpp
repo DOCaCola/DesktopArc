@@ -1,226 +1,222 @@
 // SPDX-License-Identifier: MPL-2.0
-#include "mdns.hpp"
-#include "nearby_bridge.hpp"
+#include "nearby.hpp"
 #include <boost/asio/io_context.hpp>
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
-#include <future>
 #include <iostream>
+#ifdef __APPLE__
+#include <cstdlib>
+#include <dns_sd.h>
+#include <future>
+#include <unistd.h>
+#endif
 
 namespace {
 using namespace arc::discovery;
-using namespace std::chrono_literals;
-namespace net = boost::asio;
+using Bytes = std::vector<uint8_t>;
 void require(bool ok, const char *what) {
     if (!ok)
         throw std::runtime_error(what);
 }
-void append(Datagram &packet, const Datagram &bytes) {
-    packet.insert(packet.end(), bytes.begin(), bytes.end());
-}
-void label(Datagram &bytes, std::string_view value) {
-    bytes.push_back(uint8_t(value.size()));
-    bytes.insert(bytes.end(), value.begin(), value.end());
-}
-Datagram name(std::initializer_list<std::string_view> labels) {
-    Datagram result;
-    for (auto part : labels)
-        label(result, part);
-    result.push_back(0);
+Bytes strings(std::initializer_list<std::string_view> values) {
+    Bytes result;
+    for (auto value : values) {
+        result.push_back(uint8_t(value.size()));
+        result.insert(result.end(), value.begin(), value.end());
+    }
     return result;
 }
-const auto service = name({"_desktoparc", "_tcp", "local"});
-const auto instance = name({"Dev. 2", "_desktoparc", "_tcp", "local"});
-const auto target = name({"DEV", "LOCAL"});
-const auto host = name({"dev", "local"});
-void record(Datagram &packet, const Datagram &owner, uint8_t type, const Datagram &body, uint8_t ttl = 120) {
-    append(packet, owner);
-    append(packet, {0, type, 128, 1, 0, 0, 0, ttl, uint8_t(body.size() >> 8), uint8_t(body.size())});
-    append(packet, body);
-}
-Datagram listing(uint8_t ttl = 120) {
-    Datagram packet{0, 0, 132, 0, 0, 0, 0, 1, 0, 0, 0, 0};
-    Datagram value;
-    label(value, "Dev. 2");
-    append(value, {192, 12});
-    record(packet, service, 12, value, ttl);
-    return packet;
-}
-Datagram details(bool addresses) {
-    Datagram packet{0, 0, 132, 0, 0, 0, 0, 1, 0, 0, 0, 1};
-    Datagram value{0, 0, 0, 0, 157, 208};
-    append(value, target);
-    record(packet, instance, 33, value);
-    Datagram fields;
-    for (auto text : {"v=2", "id=ABC", "os=win", "mac=00:01:02:03:04:05,06:07:08:09:0a:0b"})
-        label(fields, text);
-    record(packet, {192, 12}, 16, fields);
-    if (addresses) {
-        packet[11] += 5;
-        record(packet, target, 1, {10, 0, 0, 1});
-        record(packet, host, 1, {192, 0, 2, 2});
-        record(packet, host, 1, {192, 0, 2, 2});
-        for (auto text : {"fe80::a", "2001:db8::1"}) {
-            auto bytes = ip::make_address_v6(text).to_bytes();
-            record(packet, host, 28, Datagram(bytes.begin(), bytes.end()));
-        }
-    }
-    return packet;
-}
-Datagram questions(const Datagram &owner, std::initializer_list<uint8_t> types) {
-    Datagram packet(12);
-    packet[5] = uint8_t(types.size());
-    for (auto type : types) {
-        append(packet, owner);
-        append(packet, {0, type, 0x80, 1});
-    }
-    return packet;
+Bytes service(uint16_t port, std::initializer_list<std::string_view> name) {
+    Bytes result{0, 0, 0, 0, uint8_t(port >> 8), uint8_t(port)};
+    auto target = strings(name);
+    result.insert(result.end(), target.begin(), target.end());
+    return result;
 }
 
-void parse() {
-    Answers answers;
-    require(Answers::question() == questions(service, {12}), "PTR question");
-    require(!answers.add(Answers::question()) && answers.add(listing(0)) && answers.missing().empty(),
-            "ignore queries and goodbyes");
-    require(answers.add(listing()), "compressed PTR");
-    auto missing = std::vector<Datagram>{questions(instance, {33, 16})};
-    require(answers.missing() == missing && answers.hosts({}).empty(), "service questions");
-    auto reply = details(true);
-    for (size_t i = 0; i < reply.size(); ++i)
-        require(!answers.add(std::span(reply).first(i)), "truncated answer");
-    auto loop = listing();
-    loop.back() = uint8_t(loop.size() - 2);
-    require(!answers.add(loop) && answers.missing() == missing, "partial answer changed state");
-    require(answers.add(details(false)), "SRV and TXT");
-    require(answers.missing() == std::vector<Datagram>{questions(host, {1, 28})}, "address questions");
-    auto resolved = answers.hosts({}).at(0);
-    require(resolved.hostname == "dev.local" && resolved.port == 40400 && resolved.instance == "Dev. 2" &&
-                resolved.version == 2 && resolved.key == "ABC" && resolved.os == OS::Windows &&
-                resolved.adapters.size() == 2 && resolved.addresses.empty(),
-            "service record");
-    require(answers.add(reply) && answers.missing().empty(), "additional records");
-    std::array subnets{Subnet{ip::make_address("192.0.2.1"), ip::make_address("255.255.255.0")},
-                       Subnet{ip::make_address("2001:db8::2"), ip::make_address("ffff:ffff:ffff:ffff::")}};
-    require(answers.hosts(subnets).at(0).addresses ==
-                std::vector<std::string>{"192.0.2.2", "2001:db8::1", "10.0.0.1"},
-            "subnet preference");
+void records() {
+    auto valid = service(40400, {"DEV", "Local", ""});
+    require(location(valid) == Location{"dev.local", 40400}, "service record");
+    for (size_t i = 0; i < valid.size(); ++i)
+        require(!location(std::span(valid).first(i)), "truncated service record");
+    valid.push_back(0);
+    require(!location(valid), "bytes after the target");
+    for (auto &record : {service(0, {"dev", "local", ""}), service(1, {"local", ""}), service(1, {""}),
+                         service(1, {"dev", "example", ""}), service(1, {"a.b", "local", ""}),
+                         service(1, {std::string_view("a\0b", 3), "local", ""})})
+        require(!location(record), "invalid service record");
+
+    auto fields = strings({"v=2", "ID=ABC", "id=second", "flag", "mac=a=b", ""});
+    require(attributes(fields) == Text{{"v", "2"}, {"id", "ABC"}, {"mac", "a=b"}}, "text record");
+    require(attributes({}) == Text{}, "empty text record");
+    fields.push_back(1);
+    require(!attributes(fields) && !attributes(strings({std::string_view("v=\0", 3)})),
+            "invalid text record");
 }
 
-void datagrams() {
-    net::io_context io;
+void directory() {
+    using Kind = Change::Kind;
+    auto address = [](const char *text) { return ip::make_address(text); };
+    const std::array networks{Subnet{address("192.0.2.1"), address("255.255.255.0")},
+                              Subnet{address("2001:db8::2"), address("ffff:ffff:ffff:ffff::")}};
+    const Text text{{"v", "2"}, {"id", "ABC"}, {"os", "win"}, {"mac", "00:01:02:03:04:05,06:07:08:09:0a:0b"}};
+    const Location place{"dev.local", 40400};
+    Directory list;
+    std::vector<Advertisement> found{{"Dev. 2", {}, {}, {}}};
+    auto update = [&] { return list.update(found, networks); };
+    require(update().empty(), "name without records");
+    found[0].location = place;
+    found[0].text = text;
+    require(update().empty(), "service without an address");
+    found[0].addresses = {address("10.0.0.1"), address("2001:db8::1"), address("fe80::a")};
+    auto changes = update();
+    require(changes.size() == 1 && changes[0].kind == Kind::Found, "new computer");
+    auto &host = changes[0].host;
+    require(host.instance == "Dev. 2" && host.hostname == "dev.local" && host.port == 40400 &&
+                host.version == 2 && host.key == "ABC" && host.os == OS::Windows &&
+                host.adapters.size() == 2 &&
+                host.addresses == std::vector<std::string>{"2001:db8::1", "10.0.0.1"},
+            "computer details");
+    require(update().empty(), "unchanged computer");
+
+    // The same computer on a second network interface.
+    found.push_back({"DEV. 2", place, text, {address("192.0.2.2"), address("10.0.0.1")}});
+    changes = update();
+    require(changes.size() == 1 && changes[0].kind == Kind::Updated &&
+                changes[0].host.addresses == std::vector<std::string>{"192.0.2.2", "2001:db8::1", "10.0.0.1"},
+            "second interface");
+    found.erase(found.begin());
+    changes = update();
+    require(changes.size() == 1 && changes[0].kind == Kind::Updated && changes[0].host.addresses.size() == 2,
+            "first interface gone");
+    found[0].addresses.clear();
+    changes = update();
+    require(changes.size() == 1 && changes[0].kind == Kind::Lost && changes[0].host.instance == "DEV. 2" &&
+                update().empty(),
+            "computer gone");
+}
+
+void wake_datagrams() {
+    boost::asio::io_context io;
     auto local = ip::address_v4::loopback();
-    ip::udp::socket responder(io, Endpoint(local, 0));
-    Network network;
-    network.queries.push_back({local, responder.local_endpoint()});
-    auto client = std::async(std::launch::async, [&] { return query(network, {}); });
-    Endpoint from;
-    auto read = [&] {
-        Datagram buffer(packet_limit);
-        auto count = responder.receive_from(net::buffer(buffer), from);
-        buffer.resize(count);
-        return buffer;
-    };
-    require(read() == questions(service, {12}), "initial query");
-    auto peer = from;
-    responder.send_to(net::buffer(listing()), peer);
-    require(read() == questions(instance, {33, 16}) && peer == from, "follow-up socket");
-    responder.send_to(net::buffer(details(true)), peer);
-    auto hosts = client.get();
-    require(hosts.size() == 1 && hosts.front().addresses.size() == 3, "UDP answer");
-
-    // Windows DNS-SD can return the service in one answer without its addresses.
-    auto second = std::async(std::launch::async, [&] { return query(network, {}); });
-    require(read() == questions(service, {12}), "second PTR question");
-    peer = from;
-    auto bundled = details(false);
-    bundled[7] = 3;
-    bundled[11] = 0;
-    record(bundled, service, 12, instance);
-    responder.send_to(net::buffer(bundled), peer);
-    require(read() == questions(host, {1, 28}) && peer == from, "missing address follow-up");
-    Datagram address{0, 0, 132, 0, 0, 0, 0, 1, 0, 0, 0, 0};
-    record(address, target, 1, {192, 0, 2, 2});
-    responder.send_to(net::buffer(address), peer);
-    hosts = second.get();
-    require(hosts.size() == 1 && hosts.front().addresses == std::vector<std::string>{"192.0.2.2"},
-            "separate address response");
-
-    std::stop_source stop;
-    auto pending = std::async(std::launch::async, [&] { return query(network, stop.get_token()); });
-    require(read() == questions(service, {12}), "cancellable query");
-    stop.request_stop();
-    require(pending.wait_for(500ms) == std::future_status::ready && pending.get().empty(), "cancel receive");
-
-    network.broadcasts.push_back({local, responder.local_endpoint()});
-    auto macs = hosts.front().adapters;
+    ip::udp::socket receiver(io, {local, 0});
+    const std::array broadcasts{Broadcast{local, receiver.local_endpoint()}};
+    const std::array<std::string, 2> adapters{"00:01:02:03:04:05", "06:07:08:09:0a:0b"};
     try {
-        wake(std::array{macs.front(), std::string("invalid")}, network.broadcasts);
+        wake(std::array{adapters[0], std::string("invalid")}, broadcasts);
         throw std::runtime_error("invalid MAC accepted");
     } catch (const std::invalid_argument &) {
     }
-    require(!responder.available(), "sent partial list before checking last MAC");
-    wake(macs, network.broadcasts);
-    for (auto &mac : macs) {
-        auto expected = magic_packet(parse_mac(mac));
-        require(read() == Datagram(expected.begin(), expected.end()), "wake datagram");
+    require(!receiver.available(), "sent partial list before checking last MAC");
+    wake(adapters, broadcasts);
+    for (auto &adapter : adapters) {
+        std::array<uint8_t, 103> buffer;
+        auto size = receiver.receive(boost::asio::buffer(buffer));
+        require(std::ranges::equal(std::span(buffer).first(size), magic_packet(parse_mac(adapter))),
+                "wake datagram");
     }
 }
+
+#ifdef __APPLE__
 void events() {
-    struct State {
-        unsigned round = 0;
-        std::vector<ArcNearbyChange> events;
-        ArcNearby *job = nullptr;
-    } state;
-    ArcNearby job(
-        [&](std::stop_token) {
-            ++state.round;
-            Answers data;
-            if (state.round <= 2) {
-                data.add(listing());
-                data.add(details(state.round == 2));
-            }
-            return data.hosts({});
-        },
-        1ms);
-    state.job = &job;
-    arc_nearby_run(&job, &state, [](void *raw, ArcNearbyChange kind, const ArcNearbyHost *host) {
-        auto &s = *static_cast<State *>(raw);
-        s.events.push_back(kind);
-        if (kind == ARC_NEARBY_LOST) {
-            if (host->address_count != 3 || host->adapter_count != 2 || std::string_view(host->id) != "ABC")
-                std::abort();
-            arc_nearby_stop(s.job);
-        }
+    const Host host{"Desk", "desk.local", 40400, {"192.0.2.2", "10.0.0.1"}, {"00:01:02:03:04:05"},
+                    "ABC",  OS::Windows,  2};
+    ArcNearby job([&](std::stop_token stop, const Report &report) {
+        for (auto kind : {Change::Kind::Found, Change::Kind::Updated, Change::Kind::Lost})
+            report({kind, host});
+        if (!stop.stop_requested())
+            std::abort();
+        report({Change::Kind::Found, host});
     });
-    require(state.round == 5 &&
-                state.events == std::vector{ARC_NEARBY_FOUND, ARC_NEARBY_UPDATED, ARC_NEARBY_LOST},
+    struct State {
+        ArcNearby *job;
+        std::vector<ArcNearbyChange> events;
+    } state{&job, {}};
+    arc_nearby_run(&job, &state, [](void *raw, ArcNearbyChange kind, const ArcNearbyHost *host) {
+        auto &state = *static_cast<State *>(raw);
+        state.events.push_back(kind);
+        if (host->address_count != 2 || std::string_view(host->addresses[1]) != "10.0.0.1" ||
+            host->adapter_count != 1 || std::string_view(host->id) != "ABC" || host->port != 40400 ||
+            host->platform != ARC_NEARBY_WINDOWS || !host->has_version || host->version != 2)
+            std::abort();
+        if (kind == ARC_NEARBY_LOST)
+            arc_nearby_stop(state.job);
+    });
+    require(state.events == std::vector{ARC_NEARBY_FOUND, ARC_NEARBY_UPDATED, ARC_NEARBY_LOST},
             "event sequence");
     auto idle = arc_nearby_create();
     arc_nearby_stop(idle);
     arc_nearby_run(idle, nullptr, [](void *, ArcNearbyChange, const ArcNearbyHost *) { std::abort(); });
     arc_nearby_destroy(idle);
 }
+
+// Registers a computer that only programs on this one can find.
+class Registration {
+    static constexpr auto only_here = kDNSServiceInterfaceIndexLocalOnly;
+    DNSServiceRef service, connection;
+
+  public:
+    Registration(const std::string &name, const std::string &target, uint16_t port, const Bytes &text) {
+        const std::array<uint8_t, 4> address{192, 0, 2, 2};
+        DNSRecordRef record;
+        require(!DNSServiceCreateConnection(&connection) &&
+                    !DNSServiceRegisterRecord(
+                        connection, &record, kDNSServiceFlagsUnique, only_here, target.c_str(),
+                        kDNSServiceType_A, kDNSServiceClass_IN, uint16_t(address.size()), address.data(), 0,
+                        [](DNSServiceRef, DNSRecordRef, DNSServiceFlags, DNSServiceErrorType, void *) {},
+                        nullptr),
+                "register address");
+        require(!DNSServiceRegister(&service, 0, only_here, name.c_str(), "_desktoparc._tcp", "local.",
+                                    target.c_str(), htons(port), uint16_t(text.size()), text.data(), nullptr,
+                                    nullptr),
+                "register service");
+    }
+    ~Registration() {
+        DNSServiceRefDeallocate(service);
+        DNSServiceRefDeallocate(connection);
+    }
+};
+
+void system_service() {
+    using namespace std::chrono_literals;
+    const auto process = std::to_string(getpid());
+    const auto name = "Arc test " + process, target = "arc-test-" + process + ".local";
+    std::optional<Registration> registration;
+    registration.emplace(name, target, 40400, strings({"id=first"}));
+    std::vector<Change> changes;
+    std::stop_source stop;
+    auto search = std::async(std::launch::async, [&] {
+        browse(stop.get_token(), [&](const Change &change) {
+            if (change.host.instance != name)
+                return;
+            changes.push_back(change);
+            if (change.kind == Change::Kind::Lost)
+                registration.emplace(name, target, 40401, strings({"id=second"}));
+            else if (changes.size() == 1)
+                registration.reset();
+            else
+                stop.request_stop();
+        });
+    });
+    auto finished = search.wait_for(10s) == std::future_status::ready;
+    stop.request_stop();
+    search.get();
+    require(finished && changes.size() == 3, "system search");
+    using Kind = Change::Kind;
+    const Host first{name, target, 40400, {"192.0.2.2"}, {}, "first", {}, {}},
+        second{name, target, 40401, {"192.0.2.2"}, {}, "second", {}, {}};
+    require(changes[0].kind == Kind::Found && changes[0].host == first, "registered computer");
+    require(changes[1].kind == Kind::Lost && changes[1].host.instance == name, "withdrawn computer");
+    require(changes[2].kind == Kind::Found && changes[2].host == second, "computer registered again");
+}
+#endif
 } // namespace
 
-int main(int argc, char **argv) try {
-    if (argc == 3 && std::string_view(argv[1]) == "--corpus") {
-        auto write = [&](const char *name, const Datagram &bytes) {
-            std::ofstream out(std::filesystem::path(argv[2]) / name, std::ios::binary);
-            out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
-            out.close();
-            require(bool(out), "write discovery corpus");
-        };
-        write("listing", listing());
-        write("goodbye", listing(0));
-        write("details", details(false));
-        write("addresses", details(true));
-        return 0;
-    }
-    require(argc == 1, "usage: nearby-test [--corpus DIRECTORY]");
-    parse();
-    datagrams();
+int main() try {
+    records();
+    directory();
+    wake_datagrams();
+#ifdef __APPLE__
     events();
+    system_service();
+#endif
     return 0;
 } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

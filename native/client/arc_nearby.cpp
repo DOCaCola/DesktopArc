@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-#include "nearby_bridge.hpp"
-#include "mdns.hpp"
-#include <condition_variable>
+#include "nearby.hpp"
 #include <cstdio>
-#include <mutex>
 
 namespace {
 using namespace arc::discovery;
@@ -40,8 +37,7 @@ uint32_t arc_protocol_major() {
 }
 
 ArcNearby *arc_nearby_create() try {
-    return new ArcNearby([](std::stop_token stop) { return query(local_network(), stop); },
-                         std::chrono::seconds(5));
+    return new ArcNearby(browse);
 } catch (const std::exception &error) {
     std::fprintf(stderr, "Cannot start local discovery (%s)\n", error.what());
     return nullptr;
@@ -49,24 +45,10 @@ ArcNearby *arc_nearby_create() try {
 
 void arc_nearby_run(ArcNearby *handle, void *context, ArcNearbyEvent event) try {
     auto stop = handle->stop.get_token();
-    Browser browser;
-    std::mutex mutex;
-    std::condition_variable_any wake;
-    while (!stop.stop_requested()) {
-        auto next = arc::Clock::now() + handle->interval;
-        try {
-            auto hosts = handle->query(stop);
-            for (auto &change : browser.update(hosts)) {
-                if (stop.stop_requested())
-                    return;
-                deliver(change, context, event);
-            }
-        } catch (const std::system_error &error) {
-            std::fprintf(stderr, "Local discovery round failed (%s)\n", error.what());
-        }
-        std::unique_lock lock(mutex);
-        wake.wait_until(lock, stop, next, [] { return false; });
-    }
+    handle->browse(stop, [&](const Change &change) {
+        if (!stop.stop_requested())
+            deliver(change, context, event);
+    });
 } catch (const std::exception &error) {
     std::fprintf(stderr, "Local discovery stopped (%s)\n", error.what());
 }

@@ -52,19 +52,11 @@ void discovery() {
     auto international = service;
     international.computer = "Büro_PC";
     require(international.hostname() == "büro_pc.local.", "preserve DNS host label");
-    std::array<Host, 1> hosts{Host{service.instance, service.hostname(), service.port}};
-    auto &host = hosts.front();
+    Host host{service.instance, service.hostname(), service.port};
     host.read(service.text());
     require(host.version == 1 && host.os == OS::Windows && host.key == "host" &&
                 host.adapters == service.adapters,
             "TXT");
-    Browser b;
-    using K = Change::Kind;
-    require(b.update(hosts).at(0).kind == K::Found && b.update(hosts).empty(), "found");
-    host.port++;
-    require(b.update(hosts).at(0).kind == K::Updated && b.update({}).empty() && b.update({}).empty() &&
-                b.update({}).at(0).kind == K::Lost,
-            "expire");
 }
 void settings() {
     using namespace arc::display;

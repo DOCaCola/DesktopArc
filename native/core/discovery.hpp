@@ -29,20 +29,4 @@ struct Host {
     bool operator==(const Host &) const = default;
     void read(const Text &txt);
 };
-struct Change {
-    enum class Kind { Found, Updated, Lost };
-    Kind kind;
-    Host host;
-};
-class Browser {
-    struct Entry {
-        Host host;
-        unsigned missed;
-    };
-    std::map<std::string, Entry> hosts;
-
-  public:
-    // Complete one discovery round after the initial and follow-up queries.
-    std::vector<Change> update(std::span<const Host> found);
-};
 } // namespace arc::discovery

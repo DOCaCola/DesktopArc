@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "discovery.hpp"
+#include <algorithm>
 #include <charconv>
-#include <set>
 namespace arc::discovery {
 namespace {
 char lower(char c) {
@@ -87,29 +87,5 @@ void Host::read(const Text &txt) {
             s.remove_prefix(n + 1);
         }
     }
-}
-std::vector<Change> Browser::update(std::span<const Host> found) {
-    std::set<std::string> seen;
-    std::vector<Change> changes;
-    for (auto &host : found) {
-        auto name = host.instance;
-        std::ranges::transform(name, name.begin(), lower);
-        seen.insert(name);
-        auto [it, inserted] = hosts.try_emplace(name, Entry{host, 0});
-        it->second.missed = 0;
-        if (inserted)
-            changes.push_back({Change::Kind::Found, host});
-        else if (it->second.host != host) {
-            changes.push_back({Change::Kind::Updated, host});
-            it->second.host = host;
-        }
-    }
-    std::erase_if(hosts, [&](auto &item) {
-        if (seen.contains(item.first) || ++item.second.missed < 3)
-            return false;
-        changes.push_back({Change::Kind::Lost, item.second.host});
-        return true;
-    });
-    return changes;
 }
 } // namespace arc::discovery

@@ -418,9 +418,9 @@ Repeat with `-A ARM64` in a separate build directory on ARM64. The [two-process 
 
 ## Local discovery
 
-The [one-shot browser](core/browse.cpp) refreshes network interfaces every five seconds. It sends a PTR question for `_desktoparc._tcp.local` from an ephemeral port per IPv4 address and IPv6 interface. After one second the [answer reader](core/mdns.cpp) asks for missing service, text or address records and collects replies for another 500 ms. A host needs a matching service pointer and a local target. Subnet matches come first. The list excludes IPv6 link-local addresses without an interface scope. Discovery records are hints. Signaling still requires host identity verification.
+The [Mac search](client/nearby_system.cpp) browses for `_desktoparc._tcp` through the system's DNS-SD service. For each instance it keeps queries for the SRV and TXT records and for the addresses of the SRV target open, and it starts again five seconds after an error. The [directory](client/nearby.cpp) reads the record contents and merges the results of several network interfaces into one computer. A computer needs a port, a text record, a local target and an address. Subnet matches come first. The list excludes IPv6 link-local addresses without an interface scope. Discovery records are hints. Signaling still requires host identity verification.
 
-The [Swift browser](client/NearbyBrowser.swift) copies the borrowed C event before returning and cancels pending network waits on stop. Three missed rounds remove a host. The [loopback test](tests/nearby.cpp) exercises follow-up requests, cancellation, address selection, the event sequence, and the complete UDP payload for two wake addresses. Actual wake requests validate all saved addresses before sending a packet for each to port 9 on every local broadcast interface. The Apple fixture uses the app’s list model with a scripted source. Physical LAN discovery, host advertisements and hardware wake still need validation.
+The [Swift browser](client/NearbyBrowser.swift) copies the borrowed C event before returning and ends the search on stop. The [nearby test](tests/nearby.cpp) covers invalid records, address selection, changes of a computer, the event sequence and the complete UDP payload for two wake addresses. On a Mac it also registers a computer with the system for local programs alone and checks that the search finds it, loses it and finds it again with new details. Actual wake requests validate all saved addresses before sending a packet for each to port 9 on every local broadcast interface. The Apple fixture uses the app’s list model with a scripted source. Physical LAN discovery, host advertisements and hardware wake still need validation.
 
 ## Scheduling measurements
 
@@ -455,15 +455,14 @@ Repeat on ARM64 with `-A ARM64` and a separate build directory. Use an isolated 
 [Generated-input tests](tests/protocol_properties.cpp) exercise binary framing, input reports, ring records, video payloads, RTP and TWCC, direct signaling and broker messages. Run `properties-test SEED ITERATIONS` to replay a series. CTest uses seed 71527 and 2,000 iterations. A separate [libFuzzer target](tests/transport_fuzz.cpp) checks TWCC encode/decode, RTX sequence and payload restoration, duplicate requests and fragmented video against generated reference data. Each input exercises the shared receiver across four frame boundaries, with a mix of original and retransmitted packets, out-of-order delivery and a receiver poll after each packet. In a separate build directory, use Clang with the libFuzzer runtime and add `-DARC_FUZZ=ON` to the CMake configuration. Run the following in that build directory.
 
 ```sh
-cmake --build . --target transport-fuzz signals-fuzz discovery-fuzz nearby-test
+cmake --build . --target transport-fuzz signals-fuzz discovery-fuzz
 mkdir -p corpus signals-corpus discovery-corpus
 ./transport-fuzz -runs=100000 -seed=71527 -max_len=4096 corpus
 ./signals-fuzz -runs=100000 -seed=71527 -max_len=4096 signals-corpus
-./nearby-test --corpus discovery-corpus
-./discovery-fuzz -runs=100000 -seed=71527 -max_len=9000 discovery-corpus
+./discovery-fuzz -runs=100000 -seed=71527 -max_len=1024 discovery-corpus
 ```
 
-All three targets use address and undefined behavior sanitizers without network input. [Discovery](tests/discovery_fuzz.cpp) checks record parsing and the size of follow-up queries. The [signaling target](tests/signals_fuzz.cpp) checks direct JSON round trips, broker forwarding, required fields and worker IPC framing, including separation of request and reply tags. It generates protocol objects locally and never uses an identity key.
+All three targets use address and undefined behavior sanitizers without network input. [Discovery](tests/discovery_fuzz.cpp) checks the parsing of SRV and TXT record contents. The [signaling target](tests/signals_fuzz.cpp) checks direct JSON round trips, broker forwarding, required fields and worker IPC framing, including separation of request and reply tags. It generates protocol objects locally and never uses an identity key.
 
 ## Session fixtures
 
