@@ -704,6 +704,40 @@ void waiting_lead() {
     f.restored();
 }
 
+struct Choosing : Fixture {
+    ServiceResponse joined;
+    Choosing() {
+        running();
+        for (unsigned id = 2; id <= 3; ++id) {
+            auto participant = viewer;
+            participant.start = Time{} + id * 1s;
+            sessions.action(id, participant);
+        }
+        joined = sessions.dispatch(3, request());
+        check(joined.media.has_value(), "later viewer joined");
+        sessions.release(1);
+    }
+    void lose_display() {
+        pb::AgentError error;
+        error.set_code(pb::ERROR_CODE_DISPLAY_UNAVAILABLE);
+        error.set_display(0);
+        error.set_stream_id(joined.stream_id);
+        sessions.stream_failed(3, error);
+        check(agent->last().has_restore_topology(), "restore after virtual display loss");
+    }
+};
+
+void waiting_rate() {
+    Choosing f;
+    ipc::VideoFeedback feedback;
+    feedback.set_bitrate_kbps(40000);
+    f.joined.feedback(feedback);
+    auto rate = std::ranges::find_if(f.agent->sent.rbegin(), f.agent->sent.rend(),
+                                     &pb::AgentCommand::has_set_bitrate);
+    check(rate != f.agent->sent.rend() && rate->set_bitrate().bitrate_kbps() == 40000,
+          "a lead without video must not cap the watching viewer");
+}
+
 void restore_while_choosing(bool shortcut, bool early_request) {
     Fixture f;
     f.running();
@@ -853,6 +887,7 @@ int main() try {
         for (bool early : {false, true})
             restore_while_choosing(shortcut, early);
     resume_during_restore();
+    waiting_rate();
     waiting_lead();
     shared_layout();
     for (bool virt : {false, true})

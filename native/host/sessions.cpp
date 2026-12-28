@@ -576,7 +576,7 @@ uint32_t Sessions::share(unsigned count, std::optional<ConnectionId> starting) c
     uint32_t limit = UINT32_MAX;
     for (auto &[id, viewer] : viewers) {
         // A recovering viewer is not watching again until start succeeds.
-        if (id != signed_in.front() && id != starting && !watching(viewer))
+        if (id != starting && !watching(viewer))
             continue;
         auto target = session_target(viewer.settings, viewer.rate, viewer.reserve);
         limit = std::min(limit, display_target(target, viewer.settings.audio_enabled() ? sound_kbps : 0, count));
