@@ -42,11 +42,10 @@ local_use_refusal_seconds = 20
 broker_account = "fixture"
 )";
     std::ofstream(journal) << "layout fixture";
-    std::vector<Interface> profiles{{0, true, {}}, {1, false, {}}, {2, true, "00:11:22:33:44:55"},
-                                    {3, true, {}}, {3, false, {}}, {4, true, {}}};
+    std::vector<Interface> profiles{{0, true}, {1, false}, {2, true}, {3, true}, {3, false}, {4, true}};
     auto eligible_networks = eligible(profiles);
     check(eligible_networks.size() == 2 && eligible_networks.contains(4) &&
-          eligible_networks.at(2).at(0) == profiles[2].mac, "LAN scopes include an untrusted interface");
+          eligible_networks.contains(2), "LAN scopes include an untrusted interface");
     profiles[2].trusted = false;
     check(!eligible(profiles).contains(2), "LAN profile change retained registration");
     check(instance_label("Example.office") == L"Example-office" &&
@@ -59,8 +58,8 @@ broker_account = "fixture"
     relay.connection_mode = ConnectionMode::RelayOnly;
     relay.ice_port_first = relay.ice_port_last = 0;
     rules = host_rules(data, relay);
-    check(rules.size() == 2 && !rules[0].udp && rules[0].ports == std::to_wstring(relay.signaling_port) &&
-          !rules[0].public_profile && rules[1].ports == L"5353" && !rules[1].public_profile,
+    check(rules.size() == 1 && !rules[0].udp && rules[0].ports == std::to_wstring(relay.signaling_port) &&
+          !rules[0].public_profile,
           "broker relay policy must preserve direct signaling without opening ephemeral ports");
     auto device = arc::identity::Device::generate();
     auto client = arc::identity::Device::generate();

@@ -3,6 +3,7 @@
 #include "service_config.hpp"
 #include "win_pipe.hpp"
 #include <aclapi.h>
+#include <lm.h>
 #include <shlobj.h>
 #include <netfw.h>
 #include <wrl/client.h>
@@ -66,6 +67,33 @@ void firewall(const std::vector<Rule> &wanted) {
         require(rules->Add(entry.Get()));
     }
 }
+// Existing installations can retain the installing administrator as owner.
+// Check direct membership by SID, independently of the localized group name.
+// This does not allow individual accounts in the directory's protected DACL.
+bool administrator_owner(PSID owner) {
+    alignas(SID) BYTE admins[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof admins;
+    check(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &size), "identify administrators group");
+    wchar_t group[256], domain[256];
+    DWORD length = std::size(group), scope = std::size(domain);
+    SID_NAME_USE kind;
+    check(LookupAccountSidW(nullptr, admins, group, &length, domain, &scope, &kind), "locate administrators group");
+    DWORD_PTR resume = 0;
+    bool found = false;
+    for (;;) {
+        LPBYTE buffer = nullptr;
+        DWORD read, total;
+        auto result = NetLocalGroupGetMembers(nullptr, group, 0, &buffer, MAX_PREFERRED_LENGTH, &read, &total, &resume);
+        std::unique_ptr<void, decltype(&NetApiBufferFree)> release(buffer, NetApiBufferFree);
+        if (result != NERR_Success && result != ERROR_MORE_DATA)
+            fail("check host directory owner", result);
+        auto members = reinterpret_cast<LOCALGROUP_MEMBERS_INFO_0 *>(buffer);
+        for (DWORD i = 0; i < read; ++i)
+            found |= EqualSid(owner, members[i].lgrmi0_sid) != FALSE;
+        if (result == NERR_Success)
+            return found;
+    }
+}
 void prepare_directory(const fs::path &data) {
     PSECURITY_DESCRIPTOR raw;
     check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -96,8 +124,8 @@ std::vector<Rule> host_rules(const fs::path &root, const HostConfig &config) {
     }
     if (config.signaling_port)
         rules.push_back({tcp, program, std::to_wstring(config.signaling_port), false, false});
-    if (config.advertise)
-        rules.push_back({mdns, program, L"5353", true, false});
+    // Windows DNS Client owns the multicast sockets. The old application
+    // rule remains in the removal list for upgrades and uninstall.
     return rules;
 }
 fs::path host_directory() {
@@ -137,7 +165,7 @@ void check_directory(const fs::path &data) {
     auto trusted = [](PSID sid) {
         return IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid);
     };
-    if (!trusted(owner) || !GetSecurityDescriptorControl(raw, &control, &revision) ||
+    if ((!trusted(owner) && !administrator_owner(owner)) || !GetSecurityDescriptorControl(raw, &control, &revision) ||
         !(control & SE_DACL_PROTECTED) || !acl || acl->AceCount == 0)
         throw std::runtime_error("host directory requires protected permissions");
     for (DWORD i = 0; i < acl->AceCount; ++i) {
