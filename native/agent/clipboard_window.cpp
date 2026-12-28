@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "clipboard_window.hpp"
+#include "applications.hpp"
 #include "clipboard_formats.hpp"
 #include "clipboard_content.hpp"
 #include "desktop.hpp"
@@ -233,6 +234,11 @@ struct ClipboardWindow::Window {
         auto sequence = contents.owned->sequence;
         auto &mime = format->second;
         if (wait && contents.receiving(sequence) && !contents.owned->formats.contains(mime)) {
+            log::attempt([&] {
+                auto window = GetOpenClipboardWindow();
+                auto app = window ? apps::name(apps::process(window)) : "an app without a clipboard window";
+                log::write(log::Level::Info, "Delayed clipboard data requested by " + app + " for " + mime);
+            });
             actions(sync.needed(sequence, mime));
             const auto deadline = Clock::now() + 10s;
             while (!secure && contents.receiving(sequence) && !contents.owned->formats.contains(mime) &&

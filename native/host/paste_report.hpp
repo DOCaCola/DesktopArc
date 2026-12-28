@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "worker.pb.h"
+#include <cstdio>
 #include <optional>
 #include <string>
 
@@ -26,9 +27,12 @@ class PasteReport {
         switch (failure.reason()) {
         case Failure::INVALID_OFFER: reason = "invalid clipboard file list"; break;
         case Failure::NO_DESCRIPTORS: reason = "no usable clipboard file descriptors"; break;
-        case Failure::CLIPBOARD_BUSY:
-            reason = "OleSetClipboard failed, HRESULT " + std::to_string(failure.hresult());
+        case Failure::CLIPBOARD_BUSY: {
+            char code[11];
+            std::snprintf(code, sizeof code, "0x%08X", unsigned(failure.hresult()));
+            reason = std::string("OleSetClipboard failed, HRESULT ") + code;
             break;
+        }
         case Failure::PREPARATION_FAILED: reason = "could not prepare virtual files"; break;
         default: return {};
         }

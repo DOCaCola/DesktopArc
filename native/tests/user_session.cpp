@@ -91,7 +91,10 @@ void session() {
         auto stale = reply;
         stale.set_grant(18);
         require(!reports.take(stale), "accepted stale grant");
-        require(reports.take(reply).has_value() && !reports.take(reply), "duplicate paste diagnostic");
+        auto diagnostic = reports.take(reply);
+        require(diagnostic && !reports.take(reply), "duplicate paste diagnostic");
+        if (reason == Packet::PasteFailure::CLIPBOARD_BUSY)
+            require(diagnostic->ends_with("HRESULT 0x800401D0"), "clipboard HRESULT format");
         reports.offer(outgoing);
         require(!reports.take(reply), "accepted obsolete offer");
     };
