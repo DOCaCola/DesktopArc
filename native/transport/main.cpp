@@ -192,9 +192,6 @@ void session(TransportSocket &stream, ice::Ports ports) {
         if (!work && Clock::now() < next)
             wake->wait(std::min(next, Clock::now() + 50ms));
     }
-    // SCTP teardown can cross the client's last TLS write.
-    if (!channels.closed())
-        stream.check_signaling(150ms);
 }
 } // namespace arc::direct
 

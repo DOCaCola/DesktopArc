@@ -59,6 +59,19 @@ ConnectionId Worker::attach(std::shared_ptr<DirectEndpoint> endpoint, pb::Hello 
     direct.emplace(id, Direct{std::move(endpoint), std::move(policy), std::move(address)});
     return id;
 }
+void Worker::shutdown_clients() {
+    prompt.reset();
+    for (auto it = connections.begin(); it != connections.end();) {
+        auto &[id, connection] = *it++;
+        if (connection.session.stage() == Stage::Active)
+            retire(id, ipc::HOST_SHUTDOWN);
+    }
+}
+bool Worker::departing() const {
+    return std::ranges::any_of(direct, [](const auto &entry) {
+        return entry.second.departure != ipc::NO_DEPARTURE;
+    });
+}
 void Worker::disconnect(ConnectionId id, Time now, bool lost) {
     auto entry = connections.find(id);
     bool signed_in = entry != connections.end() && entry->second.session.stage() == Stage::Active;

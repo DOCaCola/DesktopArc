@@ -41,6 +41,8 @@ TransportSocket::Departure departure(rpc::Departure reason) {
         return signal("replaced", "Replaced by another connection from this device");
     case rpc::IDLE_TIMEOUT:
         return signal("idle_timeout", "The session was idle for too long");
+    case rpc::HOST_SHUTDOWN:
+        return signal("shutdown", "The host is shutting down");
     case rpc::ACCESS_REMOVED:
         return signal("access_removed", "This device removed its access");
     case rpc::TIME_LIMIT:
@@ -115,7 +117,7 @@ class Router {
         }
         return result;
     }
-    static Reply wait(std::future<Reply> result, const std::function<void()> &progress) {
+    static Reply wait(std::future<Reply> &result, const std::function<void()> &progress) {
         // The pipe reader resolves requests independently. Pump only while
         // signaling waits, never while holding the router or writer lock.
         if (progress)
@@ -123,8 +125,8 @@ class Router {
                 progress();
         return result.get();
     }
-    Reply call(Id id, Request request, bool forward = false, const std::function<void()> &progress = {}) {
-        return wait(submit(id, std::move(request), forward), progress);
+    Reply call(Id id, Request request, bool forward = false) {
+        return submit(id, std::move(request), forward).get();
     }
     void close(Id id, bool ended = false) {
         Request request;
@@ -266,9 +268,11 @@ struct Plaintext {
     executor_type get_executor() noexcept { return io.get_executor(); }
     Reply call(Request request, bool forward = false) {
         const bool reading = request.has_direct_read();
-        auto reply = reading && pending.valid() ? Router::wait(std::move(pending), progress)
-                     : reading ? router.call(id, std::move(request), forward, progress)
-                               : router.call(id, std::move(request), forward);
+        // A failed media pump must not discard an outstanding read. The
+        // final Bye check will consume that same reply on the session thread.
+        if (reading && !pending.valid())
+            pending = router.submit(id, std::move(request));
+        auto reply = reading ? Router::wait(pending, progress) : router.call(id, std::move(request), forward);
         if (reply.has_departure())
             throw departure(reply.departure());
         return reply;
@@ -420,6 +424,10 @@ std::string TransportSocket::negotiate(std::string_view sdp, const std::function
     send(wire::Json{{"type", "offer"}, {"sdp", sdp}, {"signature", permit.signature()}}.dump());
     auto &pump = stream->ws.next_layer().progress;
     pump = progress;
+    struct Clear {
+        std::function<void()> &pump;
+        ~Clear() { pump = {}; }
+    } clear{pump};
     auto answer = wire::parse(wire::Link::Direct, receive());
     pump = {};
     stream->check_end(answer);
@@ -616,7 +624,21 @@ void Transport::run(arc::ipc::WorkerChannel &channel, Session session, Failure f
             handlers.push_back(std::async(std::launch::async, [&, key = *id] {
                 try {
                     TransportSocket socket(std::make_unique<TransportSocket::Stream>(router, key));
-                    session(socket);
+                    // The last TLS write may cross a failed RTC send, peer
+                    // state transition or normal channel close. Keep the
+                    // signaling reader alive through all three exits.
+                    std::exception_ptr failure;
+                    try {
+                        session(socket);
+                    } catch (const Terminated &) {
+                        return;
+                    } catch (...) {
+                        failure = std::current_exception();
+                    }
+                    if (socket.stream->answered)
+                        socket.check_signaling(150ms);
+                    if (failure)
+                        std::rethrow_exception(failure);
                 } catch (const Terminated &) {
                     return;
                 } catch (...) {

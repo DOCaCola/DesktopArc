@@ -199,6 +199,8 @@ class Worker {
     ConnectionId open(identity::PublicKey peer, const pb::Hello &policy, std::optional<std::string> address);
     ConnectionId attach(std::shared_ptr<DirectEndpoint>, pb::Hello, std::string address);
     void disconnect(ConnectionId, Time, bool lost = true);
+    void shutdown_clients();
+    bool departing() const;
     void attach_console(std::shared_ptr<AgentCommands>, const pb::AgentReady *ready = nullptr);
     void audio_endpoints(AgentCommands &, std::optional<AudioReport>);
     void stream_event(AgentCommands &, const pb::AgentEvent &, Time now);

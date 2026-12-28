@@ -49,6 +49,7 @@ enum Departure {
   IDLE_TIMEOUT = 2;
   TIME_LIMIT = 3;
   ACCESS_REMOVED = 4;
+  HOST_SHUTDOWN = 5;
 }
 
 // Only the service can announce a live TLS connection. The transport

@@ -35,13 +35,20 @@ struct DirectService::State {
     Tcp::acceptor listener{loop};
     asio::steady_timer retry{loop}, motors{loop}, timer{loop};
     asio::steady_timer shutdown_timer{loop};
-    bool stopping = false;
+    bool stopping = false, timer_armed = false;
     void stop() {
-        if (bridge.shutdown_displays())
+        if (!stopping) {
+            stopping = true;
+            Error ignored;
+            listener.close(ignored);
+            retry.cancel();
+            bridge.shutdown_clients(pipe_deadline());
+        }
+        if (bridge.shutdown_displays() && !bridge.departing())
             return loop.stop();
-        if (stopping)
+        if (timer_armed)
             return;
-        stopping = true;
+        timer_armed = true;
         shutdown_timer.expires_after(limits.display_restore);
         shutdown_timer.async_wait([this](Error error) {
             if (!error)
@@ -99,6 +106,8 @@ struct DirectService::State {
                 auto command = channel->receive_next(5s);
                 asio::post(loop, [this, command = std::move(command)] {
                     bridge.handle(command, context(), pipe_deadline());
+                    if (stopping)
+                        stop();
                     schedule_deadline();
                     next();
                 });
@@ -202,6 +211,8 @@ struct DirectService::State::Client final : DirectEndpoint, std::enable_shared_f
         if (connection) {
             owner.bridge.disconnected(*connection, pipe_deadline());
             owner.schedule_deadline();
+            if (owner.stopping)
+                owner.stop();
         } else
             cancel();
     }
@@ -249,7 +260,11 @@ struct DirectService::State::Client final : DirectEndpoint, std::enable_shared_f
     }
 };
 void DirectService::State::accept() {
+    if (stopping)
+        return;
     listener.async_accept([this](Error error, Tcp::socket tcp) {
+        if (stopping)
+            return;
         if (error) {
             if (error == asio::error::operation_aborted)
                 return;
@@ -331,6 +346,7 @@ ConsoleEvents DirectService::attach_console(std::shared_ptr<AgentCommands> comma
             *owner->policy.mutable_codecs() = ready->encoders();
         }
         owner->bridge.attach_console(commands, pipe_deadline(), ready ? &*ready : nullptr);
+        owner->schedule_deadline();
     });
     return ConsoleEvents([weak = std::weak_ptr<State>(state), commands](std::optional<AudioReport> report) {
         if (auto service = weak.lock())

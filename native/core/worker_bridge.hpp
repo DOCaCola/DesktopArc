@@ -32,6 +32,11 @@ class WorkerBridge {
     void stream_event(AgentCommands &, const pb::AgentEvent &, Time deadline);
     void audio_endpoints(AgentCommands &, std::optional<AudioReport>, Time deadline);
     Time feedback(Time now, Time deadline);
+    void shutdown_clients(Time deadline) {
+        dispatcher->shutdown_clients();
+        flush_notices(deadline);
+    }
+    bool departing() const { return dispatcher->departing(); }
     bool shutdown_displays() { return events.shutdown_displays(); }
     void stop() noexcept;
     bool running() const { return bool(dispatcher); }

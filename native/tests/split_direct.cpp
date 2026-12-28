@@ -197,7 +197,9 @@ void serve(TransportSocket &socket) {
         require(socket.control(pad).at(0).error().code() == pb::ERROR_CODE_NOT_PERMITTED);
     }
     socket.send(payload);
-    if (member || first) {
+    if (first)
+        throw std::runtime_error("simulated closing data channel send failure");
+    if (member) {
         socket.check_signaling(2s);
         throw std::runtime_error("missing explicit end");
     } else {
@@ -247,7 +249,8 @@ struct Events : ServiceEvents {
     }
     void release(ConnectionId) noexcept override { ++released; }
 };
-void exercise(DirectService::Endpoint endpoint, const PublicKey &host, Events &events) {
+Time exercise(DirectService &service, const PublicKey &host, Events &events) {
+    auto endpoint = service.endpoint();
     boost::asio::io_context io;
     auto dial = [&] {
         Tcp::socket socket(io);
@@ -342,6 +345,14 @@ void exercise(DirectService::Endpoint endpoint, const PublicKey &host, Events &e
     auto bye = arc::wire::parse(arc::wire::Link::Direct, last.receive());
     require(bye.at("type") == "bye" && bye.at("reason") == "time_limit");
     require(events.authorized == 4 && events.changed == 4 && !events.inputs);
+    events.session_seconds = 0;
+    auto active = session('E');
+    exchange(active, 's');
+    auto stop = arc::Clock::now();
+    service.stop();
+    auto shutdown = arc::wire::parse(arc::wire::Link::Direct, active.receive());
+    require(shutdown.at("type") == "bye" && shutdown.at("reason") == "shutdown");
+    return stop;
 }
 void parent_test(char *exe) {
     auto signer = std::make_shared<arc::test::TestKey>();
@@ -365,26 +376,24 @@ void parent_test(char *exe) {
                           },
                           {8, 16, 2s, 100ms});
     events.approve = [&](ApprovalId id) { service.answer(id, Allow{"Guest", true}); };
-    auto endpoint = service.endpoint();
+    Time stop;
     Child peer(exe, "direct", "", "");
     auto loop = std::async(std::launch::async, [&] { service.run(std::move(peer.service)); });
     try {
-        exercise(endpoint, host.public_key(), events);
+        stop = exercise(service, host.public_key(), events);
     } catch (...) {
         service.stop();
         loop.get();
         throw;
     }
     require(DirectService::Limits{}.display_restore == 10s);
-    const auto stop = arc::Clock::now();
-    service.stop();
     loop.get();
     const auto elapsed = arc::Clock::now() - stop;
     require(elapsed >= 95ms && elapsed < 2s);
 #ifndef _WIN32
     peer.join();
 #endif
-    require(events.released == 6 && events.deliberate == 2 && !bridge.running());
+    require(events.released == 7 && events.deliberate == 3 && !bridge.running());
 }
 } // namespace
 int main(int argc, char **argv) try {
