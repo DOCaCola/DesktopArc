@@ -98,7 +98,7 @@ ServiceResponse Sessions::resume(ConnectionId id) {
     if (!commands)
         return offline();
     auto &viewer = viewers.at(id);
-    if (signed_in.front() != id && viewer.wanted)
+    if (follower(id) && viewer.wanted)
         return follow(id, false);
     if (desktop.owner == id && !desktop.error.empty()) {
         auto response = unavailable(std::exchange(desktop.error, {}));
@@ -110,14 +110,17 @@ ServiceResponse Sessions::resume(ConnectionId id) {
     }
     if (desktop.busy() || desktop.stopping || desktop.missing != Time::max())
         return {};
+    if (desktop.selection || desktop.waiting) {
+        // Completing this selection wakes queued viewers via update_followers.
+        if (desktop.owner != id)
+            return {};
+        ServiceResponse response;
+        response.reselect = desktop.waiting ? desktop.waiting : desktop.selection;
+        return response;
+    }
     if (viewer.wanted && signed_in.front() == id && streaming && *streaming != id) {
         ServiceResponse response;
         response.reselect = viewer.wanted;
-        return response;
-    }
-    if (desktop.owner == id && (desktop.selection || desktop.waiting)) {
-        ServiceResponse response;
-        response.reselect = desktop.waiting ? desktop.waiting : desktop.selection;
         return response;
     }
     if (streaming == id) {
@@ -146,15 +149,13 @@ ServiceResponse Sessions::reselect(ConnectionId id) {
     if (desktop.busy() || desktop.stopping || desktop.missing != Time::max())
         return {};
     layout_updates.erase(id);
-    if (signed_in.front() != id)
+    if (follower(id))
         return follow(id, true);
     if (desktop.owner == id && desktop.waiting) {
-        pb::ControlMessage message;
-        *message.mutable_display_request() = std::move(*desktop.waiting);
-        desktop.waiting.reset();
+        auto request = std::exchange(desktop.waiting, {});
         // This selection was accepted before any fit queued during restore.
         auto fit = std::exchange(viewer.pending_fit, {});
-        auto result = dispatch(id, std::move(message));
+        auto result = display_request(id, *request, SelectionOrigin::Layout);
         if (desktop.holds_layout())
             viewer.pending_fit = std::move(fit);
         return result;
@@ -400,7 +401,7 @@ ServiceResponse Sessions::start(ConnectionId id, pb::DisplayRequest request, Sel
         }
         return unchanged(std::move(result));
     };
-    if (streaming && !existing && signed_in.front() != id)
+    if (streaming && !existing && signed_in.front() != id && origin != SelectionOrigin::Layout)
         return refused("Only the lead can change the running displays.");
     const bool managed = request.mode() == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY &&
                          desktop.phase == Phase::Running &&
@@ -643,6 +644,26 @@ void Sessions::quality(const Viewer &viewer) {
     send(std::move(quality));
     send(std::move(limit));
 }
+ServiceResponse Sessions::display_request(ConnectionId id, const pb::DisplayRequest &request, SelectionOrigin origin) {
+    auto &viewer = viewers.at(id);
+    auto response = select(id, request, origin);
+    // Preflight can fail before start() chooses any monitors. Scope
+    // these refusals to the requested slots just like encoder failures.
+    if (response.messages.size() == 1 && response.messages.front().has_error()) {
+        auto reason = response.messages.front().mutable_error();
+        if (reason->code() != pb::ERROR_CODE_AGENT_UNAVAILABLE && reason->displays().empty()) {
+            const int count = std::max({1, request.host_monitor_indexes_size(), request.virtual_displays_size()});
+            for (int i = 0; i < count; ++i)
+                reason->add_displays(i);
+            if (streaming == id && !viewer.failed) {
+                auto current = status(viewer);
+                if (!current.displays().empty())
+                    *response.messages.emplace_back().mutable_display_status() = std::move(current);
+            }
+        }
+    }
+    return response;
+}
 ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) {
     auto &viewer = viewers.at(id);
     if (message.has_secure_attention()) {
@@ -663,24 +684,7 @@ ServiceResponse Sessions::dispatch(ConnectionId id, pb::ControlMessage message) 
                 quality(viewer);
         }
     } else if (message.has_display_request()) {
-        auto &request = message.display_request();
-        auto response = select(id, request);
-        // Preflight can fail before start() chooses any monitors. Scope
-        // these refusals to the requested slots just like encoder failures.
-        if (response.messages.size() == 1 && response.messages.front().has_error()) {
-            auto reason = response.messages.front().mutable_error();
-            if (reason->code() != pb::ERROR_CODE_AGENT_UNAVAILABLE && reason->displays().empty()) {
-                const int count = std::max({1, request.host_monitor_indexes_size(), request.virtual_displays_size()});
-                for (int i = 0; i < count; ++i)
-                    reason->add_displays(i);
-                if (streaming == id && !viewer.failed) {
-                    auto current = status(viewer);
-                    if (!current.displays().empty())
-                        *response.messages.emplace_back().mutable_display_status() = std::move(current);
-                }
-            }
-        }
-        return response;
+        return display_request(id, message.display_request(), SelectionOrigin::Client);
     } else if (message.has_video_pause() && viewer.stream) {
         if (auto it = viewer.screens.find(message.video_pause().display()); it != viewer.screens.end()) {
             it->second.paused = message.video_pause().paused();

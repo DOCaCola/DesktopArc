@@ -123,20 +123,20 @@ void Sessions::topology_lost() {
     desktop.cancel = desktop.keep = false;
     desktop.catalog.reset();
 }
-ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &request) {
+ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &request, SelectionOrigin origin) {
     if (!commands && !request.fit_running_modes())
         return resume(id);
     if (desktop.stopping)
         return error("The host is stopping.");
     if (request.host_monitor_indexes_size() > max_displays || request.virtual_displays_size() > max_displays)
         return error("Too many displays requested.", pb::ERROR_CODE_INVALID_MESSAGE);
-    if (signed_in.front() != id) {
+    if (origin == SelectionOrigin::Client && signed_in.front() != id) {
         if (streaming == id)
             return resume(id);
         viewers.at(id).wanted = request;
         return follow(id, true);
     }
-    const bool returning = streaming && *streaming != id;
+    const bool returning = origin == SelectionOrigin::Client && streaming && *streaming != id;
     if (returning && (desktop.busy() || desktop.selection || desktop.waiting || desktop.missing != Time::max())) {
         viewers.at(id).wanted = request;
         return {};
@@ -175,7 +175,7 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
             }
             desktop.selection.reset();
             desktop.owner.reset();
-            return start(id, request);
+            return start(id, request, origin);
         }
         desktop.owner = id;
         desktop.selection = request;

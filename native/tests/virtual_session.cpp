@@ -704,6 +704,77 @@ void waiting_lead() {
     f.restored();
 }
 
+void restore_while_choosing(bool shortcut, bool early_request) {
+    Fixture f;
+    f.running();
+    auto &host = f.sessions;
+    for (unsigned id = 2; id <= 3; ++id) {
+        auto participant = f.viewer;
+        participant.start = Time{} + id * 1s;
+        host.action(id, participant);
+    }
+    auto joined = host.dispatch(3, request());
+    check(joined.media.has_value(), "later viewer joined");
+    host.release(1);
+    if (shortcut) {
+        pb::AgentEvent event;
+        event.set_local_restore_requested(true);
+        host.topology_event(event);
+    } else {
+        pb::AgentError error;
+        error.set_code(pb::ERROR_CODE_DISPLAY_UNAVAILABLE);
+        error.set_display(0);
+        error.set_stream_id(joined.stream_id);
+        host.stream_failed(3, error);
+    }
+    check(f.agent->last().has_restore_topology(), "restore after virtual display loss");
+    f.restored();
+    f.monitor(1920, false);
+    pb::ControlMessage physical;
+    physical.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+    if (early_request) {
+        check(!host.dispatch(2, physical).stream_id, "wait for the pending primary selection");
+        check(!host.resume(2).reselect, "do not retry until the stream is ready");
+    }
+    check(host.resume(3).reselect.has_value(), "current viewer must complete the restoration");
+    auto restored = host.reselect(3);
+    check(restored.stream_id && !restored.media && f.agent->starts() == 2 &&
+          restored.messages.at(0).display_status().mode() == pb::DISPLAY_MODE_HOST_DISPLAYS,
+          "current viewer resumes on the physical monitor");
+    check(!host.resume(3).reselect, "consume the pending selection once");
+    if (early_request)
+        check(host.layout_updates.contains(2), "wake the waiting lead after restore");
+    auto lead = early_request ? host.reselect(2) : host.dispatch(2, physical);
+    check(lead.media && lead.stream_id == restored.stream_id && f.agent->starts() == 2,
+          "earlier sign-in reclaims the physical stream");
+    host.dispatch(2, request());
+    check(f.agent->last().has_save_topology(), "earlier sign-in can select a new layout");
+}
+
+void resume_during_restore() {
+    Fixture f;
+    auto &host = f.sessions;
+    auto temporary = f.viewer;
+    temporary.start = Time{} + 1s;
+    host.action(1, temporary);
+    f.running();
+    pb::ControlMessage physical;
+    physical.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+    host.dispatch(1, physical);
+    check(f.agent->last().has_restore_topology(), "restore in progress");
+    host.dispatch(1, physical);
+    auto returning = f.viewer;
+    returning.method = pb::SignIn::kResumeToken;
+    host.action(2, returning);
+    check(!host.dispatch(2, physical).stream_id, "lead returns during restoration");
+    f.restored();
+    f.monitor(1920, false);
+    check(host.resume(1).reselect && !host.resume(2).reselect, "only the accepted request is ready");
+    auto restored = host.reselect(1);
+    check(restored.stream_id && host.layout_updates.contains(2), "finish deferred selection after lead change");
+    check(host.reselect(2).stream_id == restored.stream_id, "returning lead takes restored stream");
+}
+
 void resume_lead(bool virt, bool within_window) {
     Fixture f;
     auto &host = f.sessions;
@@ -764,6 +835,10 @@ int main() try {
     for (bool virt : {false, true})
         for (bool dual : {false, true})
             resume_codec(virt, dual);
+    for (bool shortcut : {false, true})
+        for (bool early : {false, true})
+            restore_while_choosing(shortcut, early);
+    resume_during_restore();
     waiting_lead();
     shared_layout();
     for (bool virt : {false, true})

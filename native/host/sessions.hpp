@@ -77,10 +77,17 @@ class Sessions final : public ServiceEvents {
     ServiceResponse fit_pending();
     void update_modes();
     void check_outputs();
-    ServiceResponse select(ConnectionId, const pb::DisplayRequest &);
+    enum class SelectionOrigin { Client, Recovery, Reselect, Layout, Reclaim };
+    ServiceResponse display_request(ConnectionId, const pb::DisplayRequest &, SelectionOrigin);
+    ServiceResponse select(ConnectionId, const pb::DisplayRequest &, SelectionOrigin = SelectionOrigin::Client);
     std::map<ConnectionId, Viewer> viewers;
+    // The earliest sign-in chooses new layouts. A later viewer may
+    // still carry the stream or need to finish an accepted layout.
     std::vector<ConnectionId> signed_in;
     std::optional<ConnectionId> streaming;
+    bool follower(ConnectionId id) const {
+        return signed_in.front() != id && streaming != id && desktop.owner != id;
+    }
     struct Sample { Time at; uint64_t bytes; };
     std::map<uint32_t, Sample> samples;
     ServiceResponse follow(ConnectionId, bool negotiate);
@@ -98,7 +105,6 @@ class Sessions final : public ServiceEvents {
     ServiceResponse offer();
     pb::DisplayStatus status(Viewer &) const;
     void release_held();
-    enum class SelectionOrigin { Client, Recovery, Reselect, Layout, Reclaim };
     ServiceResponse start(ConnectionId id, pb::DisplayRequest request, SelectionOrigin = SelectionOrigin::Client);
     void feedback(Viewer &, const ipc::VideoFeedback &);
     void pause(const Screen &);
