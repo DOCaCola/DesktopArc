@@ -22,9 +22,9 @@ void create(const fs::path &path, const wchar_t *permissions) {
     SECURITY_ATTRIBUTES security{sizeof security, raw, FALSE};
     check(CreateDirectoryW(path.c_str(), &security), "create test directory");
 }
-void refuse(const fs::path &path) {
+template <class Action> void refuse(const fs::path &path, Action action) {
     try {
-        VirtualDriver::prepare_settings(path);
+        action(path);
     } catch (const std::system_error &) {
         throw;
     } catch (const std::runtime_error &) {
@@ -33,14 +33,19 @@ void refuse(const fs::path &path) {
     throw std::runtime_error("unprotected settings directory accepted: " + path.filename().string());
 }
 
+void refuse(const fs::path &path) {
+    refuse(path, VirtualDriver::prepare_settings);
+}
+
 // The installed driver reads the directory as LocalService. Only SYSTEM can
 // create one that Administrators own and then act as that account.
 void permissions() {
     arc::test::Temp temp;
     auto made = temp.root / "made";
     const arc::display::VirtualCatalog catalog{1, {{1920, 1080, 60}}};
-    VirtualDriver::prepare_settings(made);
+    require(VirtualDriver::install_settings(made).empty(), "new installation created a backup");
     VirtualDriver::write_settings(made, catalog);
+    require(VirtualDriver::install_settings(made).empty(), "upgrade moved a protected directory");
     VirtualDriver::prepare_settings(made);
 
     create(temp.root / "readable", L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)");
@@ -48,9 +53,27 @@ void permissions() {
     // The rights a directory inherits when it is created in C:\ by default
     create(temp.root / "inherited",
            L"O:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;;0x1301bf;;;AU)(A;OICIIO;SDGXGWGR;;;AU)");
-    refuse(temp.root / "inherited");
-    fs::create_directory_symlink(made, temp.root / "link");
-    refuse(temp.root / "link");
+    auto inherited = temp.root / "inherited";
+    refuse(inherited);
+    state::publish(inherited / "vdd_settings.xml", "untrusted");
+    auto previous = VirtualDriver::install_settings(inherited);
+    require(previous.parent_path() == temp.root && previous.filename().native().starts_with(L"inherited.previous-"),
+            "old directory not preserved alongside the new one");
+    require(state::read(previous / "vdd_settings.xml") == "untrusted" && fs::is_empty(inherited),
+            "old settings lost or imported");
+    VirtualDriver::prepare_settings(inherited);
+    VirtualDriver::write_settings(inherited, catalog);
+    require(VirtualDriver::install_settings(inherited).empty(), "repeated installation moved settings");
+
+    auto link = temp.root / "link";
+    fs::create_directory_symlink(made, link);
+    refuse(link);
+    refuse(link, VirtualDriver::install_settings);
+    require(fs::is_symlink(link), "installer moved a link");
+    auto file = temp.root / "file";
+    state::publish(file, "keep");
+    refuse(file, VirtualDriver::install_settings);
+    require(state::read(file) == "keep", "installer replaced a file");
     // LocalService may add entries here, as every signed-in user may in C:\ by default.
     create(temp.root / "open", L"D:P(A;OICI;FA;;;SY)(A;;FA;;;LS)");
 
@@ -64,6 +87,8 @@ void permissions() {
     check(ImpersonateLoggedOnUser(token.get()), "act as the driver account");
     try {
         settings = state::read(made / "vdd_settings.xml");
+        require(state::read(inherited / "vdd_settings.xml") == catalog.settings_xml(),
+                "driver account cannot read migrated directory");
         if (!CreateDirectoryW((made / "added").c_str(), nullptr))
             denied = GetLastError();
         create(owned, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");

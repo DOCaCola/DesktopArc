@@ -23,6 +23,10 @@ class VirtualDriver final : public VirtualDevice {
     static std::unique_ptr<VirtualDriver> find();
     const std::wstring &instance_id() const override;
     bool disabled() const override;
+    static constexpr wchar_t settings_directory[] = LR"(C:\VirtualDisplayDriver)";
+    // Installation only, with the host stopped. Returns the old directory's
+    // new path if it had to be moved aside.
+    static std::filesystem::path install_settings(const std::filesystem::path &directory);
     // Creates the directory for SYSTEM and Administrators with read access for
     // the driver. Refuses an existing one that anyone else owns or can change.
     static void prepare_settings(const std::filesystem::path &directory);

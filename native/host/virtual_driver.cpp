@@ -4,10 +4,12 @@
 #include "win_pipe.hpp"
 #include <aclapi.h>
 #include <cfgmgr32.h>
+#include <cstring>
 #include <devguid.h>
 #include <setupapi.h>
 
 namespace arc::host {
+namespace fs = std::filesystem;
 using ipc::win::check;
 using ipc::win::fail;
 namespace {
@@ -39,7 +41,7 @@ bool protected_directory(HANDLE folder) {
     BY_HANDLE_FILE_INFORMATION info;
     check(GetFileInformationByHandle(folder, &info), "check virtual display settings directory");
     if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-        return false;
+        throw std::runtime_error("expected a regular directory for virtual display settings");
     PSECURITY_DESCRIPTOR raw;
     PACL acl;
     PSID owner;
@@ -64,6 +66,25 @@ bool protected_directory(HANDLE folder) {
             return false;
     }
     return true;
+}
+
+ipc::win::Handle open_settings(const fs::path &directory, DWORD access) {
+    return ipc::win::own(CreateFileW(directory.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES | access,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr),
+                         "open virtual display settings directory");
+}
+bool ensure_settings(const fs::path &directory) {
+    // The driver runs in a host process of the LocalService account.
+    PSECURITY_DESCRIPTOR raw;
+    check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+              L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;LS)", SDDL_REVISION_1, &raw, nullptr),
+          "create virtual display settings permissions");
+    std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
+    SECURITY_ATTRIBUTES security{sizeof security, raw, FALSE};
+    if (!CreateDirectoryW(directory.c_str(), &security) && GetLastError() != ERROR_ALREADY_EXISTS)
+        fail("create virtual display settings directory");
+    return protected_directory(open_settings(directory, 0).get());
 }
 } // namespace
 
@@ -120,31 +141,45 @@ bool VirtualDriver::disabled() const {
         fail("read virtual adapter state", CM_MapCrToWin32Err(result, ERROR_GEN_FAILURE));
     return (status & DN_HAS_PROBLEM) && problem == CM_PROB_DISABLED;
 }
-void VirtualDriver::prepare_settings(const std::filesystem::path &directory) {
-    // The driver runs in a host process of the LocalService account.
-    PSECURITY_DESCRIPTOR raw;
-    check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-              L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;LS)", SDDL_REVISION_1, &raw, nullptr),
-          "create virtual display settings permissions");
-    std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
-    SECURITY_ATTRIBUTES security{sizeof security, raw, FALSE};
-    if (!CreateDirectoryW(directory.c_str(), &security) && GetLastError() != ERROR_ALREADY_EXISTS)
-        fail("create virtual display settings directory");
-    auto folder = ipc::win::own(CreateFileW(directory.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr), "open virtual display settings directory");
-    if (!protected_directory(folder.get()))
-        throw std::runtime_error("the virtual display settings directory can be changed by accounts other than "
-                                 "SYSTEM and Administrators. Rename or remove it, and the host creates a new one");
+fs::path VirtualDriver::install_settings(const fs::path &directory) {
+    if (ensure_settings(directory))
+        return {};
+
+    // Recheck the directory on the handle we rename. Never follow links,
+    // copy untrusted files into the new directory or replace a prior backup.
+    auto folder = open_settings(directory, DELETE);
+    if (protected_directory(folder.get()))
+        return {};
+    FILETIME now;
+    GetSystemTimePreciseAsFileTime(&now);
+    auto stamp = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    auto backup = directory;
+    backup += L".previous-" + std::to_wstring(stamp);
+    auto bytes = DWORD(backup.native().size() * sizeof(wchar_t));
+    auto length = DWORD(sizeof(FILE_RENAME_INFO) + bytes);
+    auto buffer = std::make_unique<std::byte[]>(length);
+    auto &rename = *reinterpret_cast<FILE_RENAME_INFO *>(buffer.get());
+    rename.ReplaceIfExists = FALSE;
+    rename.RootDirectory = nullptr;
+    rename.FileNameLength = bytes;
+    std::memcpy(rename.FileName, backup.c_str(), bytes);
+    check(SetFileInformationByHandle(folder.get(), FileRenameInfo, &rename, length),
+          "move old virtual display settings directory aside");
+    folder.reset();
+    prepare_settings(directory);
+    return backup;
+}
+void VirtualDriver::prepare_settings(const fs::path &directory) {
+    if (!ensure_settings(directory))
+        throw std::runtime_error("unprotected virtual display settings directory. Stop the host and run install");
 }
 void VirtualDriver::write_settings(const std::filesystem::path &directory, const display::VirtualCatalog &catalog) {
     state::publish(directory / L"vdd_settings.xml", catalog.settings_xml());
 }
 void VirtualDriver::start(const display::VirtualCatalog &catalog) {
     // The driver reads this fixed directory when the adapter starts.
-    const std::filesystem::path directory = LR"(C:\VirtualDisplayDriver)";
-    prepare_settings(directory);
-    write_settings(directory, catalog);
+    prepare_settings(settings_directory);
+    write_settings(settings_directory, catalog);
     stop();
     device->state(DICS_ENABLE);
 }

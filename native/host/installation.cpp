@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "installation.hpp"
 #include "service_config.hpp"
+#include "virtual_driver.hpp"
 #include "win_pipe.hpp"
 #include <aclapi.h>
 #include <lm.h>
@@ -8,6 +9,7 @@
 #include <netfw.h>
 #include <wrl/client.h>
 #include <array>
+#include <iostream>
 
 namespace arc::host {
 using namespace arc::ipc::win;
@@ -190,6 +192,9 @@ void install_host(const fs::path &root) {
         fail("open host service");
     auto data = host_directory();
     prepare_directory(data);
+    auto previous = VirtualDriver::install_settings(VirtualDriver::settings_directory);
+    if (!previous.empty())
+        std::wcout << L"Previous virtual display settings preserved in " << previous << std::endl;
     auto config = HostConfig::load(data);
     if (!fs::exists(data / L"host.toml"))
         config.save(data);
