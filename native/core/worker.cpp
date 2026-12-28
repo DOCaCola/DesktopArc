@@ -302,6 +302,27 @@ void Worker::audio_endpoints(AgentCommands &source, std::optional<AudioReport> r
         publish_audio(AudioReport(pb::AudioEndpoints{}));
     }
 }
+void Worker::stream_failed(AgentCommands &source, const pb::AgentError &error) {
+    const auto display = error.display();
+    if (console.get() != &source || display >= max_displays)
+        return;
+    pb::ControlMessage message;
+    auto *reason = message.mutable_error();
+    reason->set_code(error.code());
+    reason->set_message(error.message());
+    if (message.ByteSizeLong() > max_channel_message)
+        reason->set_message("the console could not start the display stream");
+    for (auto &[id, connection] : connections) {
+        if (connection.session.stage() != Stage::Active || !connection.feed ||
+            !connection.feed->video.test(display))
+            continue;
+        // Leave the media read and its credit intact. A frame can be in
+        // flight, and the same feed also carries sound and other displays.
+        connection.displays.reset(display);
+        events.stream_failed(id, display);
+        notice(id).mutable_control()->add_messages(message.SerializeAsString());
+    }
+}
 void Worker::publish_audio(AudioReport report) {
     if (endpoint_message == report.message)
         return;
@@ -384,6 +405,11 @@ void Worker::controls(ConnectionId id, Actions actions, ipc::Controls &reply) {
             auto result = events.dispatch(id, std::move(request->message));
             for (auto &message : result.messages)
                 reply.add_messages(message.SerializeAsString());
+            if (!result.media && result.input_displays.any()) {
+                // Restart a failed display on the same negotiated track.
+                require(connection.feed && (result.input_displays & ~connection.feed->video).none());
+                connection.displays = result.input_displays;
+            }
             if (result.media) {
                 require(connection.session.stage() == Stage::Active && connection.verified() &&
                         !connection.outstanding);

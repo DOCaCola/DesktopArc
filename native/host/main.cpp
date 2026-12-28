@@ -174,6 +174,9 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
         supervise([&] {
             while (!token.stop_requested()) {
                 auto event = unframe<pb::AgentEvent>(link.receive(pipes::Deadline::max(), interrupted.get()));
+                if (event.has_error() && (event.error().code() == pb::ERROR_CODE_ENCODER_FAILED ||
+                                          event.error().code() == pb::ERROR_CODE_DISPLAY_UNAVAILABLE))
+                    service.stream_failed(commands, event.error());
                 if (!console.dispatch(event))
                     sessions.event(event);
             }

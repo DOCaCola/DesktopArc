@@ -1006,6 +1006,26 @@ void media_negotiation() {
             auto events = worker.take_notices();
             check(events.size() == 1 && events[0].has_media_ready() &&
                   events[0].header().connection() == id && !events[0].header().request());
+            auto console = std::make_shared<Console>();
+            worker.attach_console(console);
+            worker.take_notices();
+            pb::AgentError failure;
+            failure.set_code(pb::ERROR_CODE_ENCODER_FAILED);
+            failure.set_message("encoder rejected a picture");
+            Console old;
+            worker.stream_failed(old, failure);
+            failure.set_display(1);
+            worker.stream_failed(*console, failure);
+            check(worker.take_notices().empty());
+            failure.set_display(0);
+            worker.stream_failed(*console, failure);
+            auto errors = worker.take_notices();
+            pb::ControlMessage reason;
+            check(errors.size() == 1 && errors.front().header().connection() == id &&
+                  errors.front().control().messages_size() == 1 &&
+                  reason.ParseFromString(errors.front().control().messages(0)) &&
+                  reason.error().code() == failure.code() && reason.error().message() == failure.message());
+            check(worker.running() && read().has_media());
             s.media_end = MediaEnd::Overrun;
             check(read().media_failure() == ipc::MEDIA_OVERRUN && worker.running());
             s.media_end.reset();

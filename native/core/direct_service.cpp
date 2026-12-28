@@ -296,6 +296,12 @@ ConsoleEvents DirectService::attach_console(std::shared_ptr<AgentCommands> comma
             });
     });
 }
+void DirectService::stream_failed(std::shared_ptr<AgentCommands> source, pb::AgentError error) {
+    auto owner = state.get();
+    asio::post(owner->loop, [owner, source = std::move(source), error = std::move(error)] {
+        owner->bridge.stream_failed(*source, error, pipe_deadline());
+    });
+}
 void DirectService::stop() {
     state->loop.stop();
 }

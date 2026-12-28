@@ -29,6 +29,7 @@ class WorkerBridge {
     void on_media(std::function<void(WorkerConnection, uint64_t)>);
     void media_ready(WorkerConnection, uint64_t request, Time deadline);
     void attach_console(std::shared_ptr<AgentCommands>, Time deadline);
+    void stream_failed(AgentCommands &, const pb::AgentError &, Time deadline);
     void audio_endpoints(AgentCommands &, std::optional<AudioReport>, Time deadline);
     Time feedback(Time now, Time deadline);
     void stop() noexcept;

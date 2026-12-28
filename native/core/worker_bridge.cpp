@@ -28,6 +28,10 @@ void WorkerBridge::media_ready(WorkerConnection connection, uint64_t request, Ti
     dispatcher->media_ready(connection.id, request);
     flush_notices(deadline);
 }
+void WorkerBridge::stream_failed(AgentCommands &source, const pb::AgentError &error, Time deadline) {
+    dispatcher->stream_failed(source, error);
+    flush_notices(deadline);
+}
 void WorkerBridge::attach_console(std::shared_ptr<AgentCommands> agent, Time deadline) {
     dispatcher->attach_console(std::move(agent));
     flush_notices(deadline);

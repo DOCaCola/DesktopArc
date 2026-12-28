@@ -11,6 +11,8 @@ class Sessions final : public ServiceEvents {
         pb::Hello hello;
         pb::StreamSettings settings;
         bool offered = false;
+        bool failed = false;
+        pb::Codec codec = pb::CODEC_UNSPECIFIED;
         bool paused = false;
         bool network_paused = false;
         uint32_t rate = 4500;
@@ -33,6 +35,7 @@ class Sessions final : public ServiceEvents {
     ServiceResponse dispatch(ConnectionId, pb::ControlMessage) override;
     void action(ConnectionId, Action) override;
     void input(ConnectionId, std::span<const Input>) override;
+    void stream_failed(ConnectionId, uint32_t) override;
     void release(ConnectionId) noexcept override;
 };
 } // namespace arc::host

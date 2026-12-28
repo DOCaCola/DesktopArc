@@ -43,7 +43,8 @@ void Sessions::event(const pb::AgentEvent &event) {
 }
 
 ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &request) {
-    if (streaming)
+    const bool retry = streaming == id && viewers.at(id).failed;
+    if (streaming && !retry)
         return unavailable("a display stream is already running");
     if (request.mode() != pb::DISPLAY_MODE_HOST_DISPLAYS || request.host_monitor_indexes_size() > 1)
         return unavailable("choose one host monitor");
@@ -94,6 +95,16 @@ ServiceResponse Sessions::start(ConnectionId id, const pb::DisplayRequest &reque
     screen->set_bit_depth(codec->bit_depth());
     screen->set_encoder_name(codec->name());
 
+    if (retry) {
+        if (codec->codec() != viewer.codec)
+            return unavailable("the selected monitor needs a different video codec");
+        // The negotiated track and audio subscription are still live.
+        send(std::move(command));
+        viewer.failed = false;
+        pause(viewer);
+        return {{std::move(reply)}, {}, 1};
+    }
+    viewer.codec = codec->codec();
     auto feed = media.attach(1, true);
     send(std::move(command));
     streaming = id;
@@ -106,6 +117,8 @@ void Sessions::pause(const Viewer &viewer) {
     send(std::move(command));
 }
 void Sessions::feedback(Viewer &viewer, const ipc::VideoFeedback &report) {
+    if (viewer.failed)
+        return;
     if (viewer.network_paused != report.paused()) {
         viewer.network_paused = report.paused();
         pause(viewer);
@@ -173,6 +186,16 @@ void Sessions::input(ConnectionId id, std::span<const Input> records) {
         buffer->append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
     }
     send(std::move(command));
+}
+void Sessions::stream_failed(ConnectionId id, uint32_t display) {
+    if (streaming != id || display != 0)
+        return;
+    auto &viewer = viewers.at(id);
+    viewer.failed = true;
+    viewer.network_paused = false;
+    pb::AgentCommand stop;
+    stop.set_stop_stream(true);
+    send(std::move(stop));
 }
 void Sessions::release(ConnectionId id) noexcept {
     viewers.erase(id);
