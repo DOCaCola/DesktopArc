@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "direct_service.hpp"
 #include "agent.hpp"
+#include "config.hpp"
+#include "worker_settings.hpp"
 #include "build_info.hpp"
 #include "log.hpp"
 #include "sessions.hpp"
@@ -185,7 +187,8 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
 }
 
 void run_transport(const fs::path &root, const fs::path &logs, const identity::Device &device,
-                   Access &store, DirectService::Endpoint endpoint, const pb::Hello &hello) {
+                   Access &store, DirectService::Endpoint endpoint, const pb::Hello &hello,
+                   WorkerSettings settings) {
     Sessions sessions;
     sessions.log_directory = logs;
     WorkerBridge bridge(device, store, sessions);
@@ -193,6 +196,7 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
         return Context{Clock::now(), uint64_t(std::time(nullptr))};
     }, {});
     auto worker = network(root / "arc-network.exe");
+    worker->send(frame(settings.encode()), Clock::now() + 5s);
     std::stop_callback stop(stopping.get_token(), [&] { service.stop(); });
     auto supervisor = std::make_shared<Supervisor>();
     {
@@ -220,7 +224,15 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
 }
 
 void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint viewer,
-           DirectService::Endpoint endpoint) {
+           boost::asio::ip::address_v4 bind) {
+    HostConfig preview;
+    preview.signaling_port = 41400;
+    preview.ice_port_first = 41401;
+    preview.ice_port_last = 41499;
+    preview.advertise = false;
+    preview.port_mapping = false;
+    const DirectService::Endpoint endpoint{bind, preview.signaling_port};
+    const WorkerSettings settings{preview.ice_port_first, preview.ice_port_last};
     auto device = identity::Device::generate();
     Access store([](auto, auto) -> Failure {
         return {pb::SIGN_IN_FAILURE_METHOD_DISABLED, "paired devices only"};
@@ -235,7 +247,7 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
     while (!stopping.stop_requested()) {
         auto started = Clock::now();
         try {
-            run_transport(root, logs, device, store, endpoint, hello);
+            run_transport(root, logs, device, store, endpoint, hello, settings);
         } catch (const std::exception &error) {
             if (!stopping.stop_requested())
                 log::write(log::Level::Error, "restarting network worker after " + arc::diagnostic(error));
@@ -263,7 +275,7 @@ void WINAPI service_main(DWORD argc, wchar_t **argv) {
             auto bind = boost::asio::ip::make_address_v4(std::string(address.begin(), address.end()));
             if (bind.is_unspecified())
                 throw std::invalid_argument("preview needs an explicit local address");
-            serve(root, logs, identity::Fingerprint::parse(std::string(pin.begin(), pin.end())), {bind, 41400});
+            serve(root, logs, identity::Fingerprint::parse(std::string(pin.begin(), pin.end())), bind);
         } catch (const std::exception &error) {
             log::write(log::Level::Error, arc::diagnostic(error));
             throw;

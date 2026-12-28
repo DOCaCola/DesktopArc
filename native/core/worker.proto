@@ -11,6 +11,12 @@ message Header {
   uint64 request = 4;
 }
 
+// One service-to-worker startup frame before any connection messages.
+message NetworkSettings {
+  uint32 ice_port_first = 1;
+  uint32 ice_port_last = 2;
+}
+
 message Answer {
   uint64 negotiation = 1;
   string peer_fingerprint = 2;

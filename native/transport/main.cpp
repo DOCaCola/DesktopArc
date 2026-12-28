@@ -6,6 +6,7 @@
 #include "reports.hpp"
 #include "video_source.hpp"
 #include "worker_process.hpp"
+#include "worker_settings.hpp"
 #include <iostream>
 
 namespace arc::direct {
@@ -167,12 +168,12 @@ struct Video {
     }
 };
 
-void session(TransportSocket &stream) {
+void session(TransportSocket &stream, ice::Ports ports) {
     auto wake = std::make_shared<SessionWake>();
     auto notify = [wake] { wake->notify(); };
     auto data = std::make_shared<Channels>();
     HostChannels channels(stream, wake);
-    ice::Options settings{ice::Policy::DirectOnly, {41401, 41499}, {}, {}};
+    ice::Options settings{ice::Policy::DirectOnly, ports, {}, {}};
     auto config = settings.configuration();
     config.pacedWritable = [wake] { wake->signal_writable(); };
     rtc::PeerConnection connection(config);
@@ -283,7 +284,13 @@ void session(TransportSocket &stream) {
 
 int main(int argc, char **argv) try {
     auto channel = arc::ipc::inherited_worker_channel(argc, argv);
-    arc::direct::Transport::run(*channel, arc::direct::session, [](std::exception_ptr failure) {
+    const auto setup = arc::unframe<desktoparc::worker::v1::NetworkSettings>(
+        channel->receive(arc::Clock::now() + std::chrono::seconds(5)));
+    const auto ports = arc::host::WorkerSettings::decode(setup);
+    auto session = [ports](arc::direct::TransportSocket &socket) {
+        arc::direct::session(socket, {ports.first, ports.last});
+    };
+    arc::direct::Transport::run(*channel, session, [](std::exception_ptr failure) {
         try {
             std::rethrow_exception(failure);
         } catch (const std::exception &error) {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "config.hpp"
+#include "worker_settings.hpp"
 #include "temp.hpp"
 #include <iostream>
 
@@ -16,6 +17,19 @@ int main() try {
     check(!std::filesystem::exists(path) && config.signaling_port == 40400 &&
               config.ice_port_first == 40401 && config.ice_port_last == 40499 &&
               config.receives_files() && config.sends_files(), "default settings");
+    auto setup = WorkerSettings{config.ice_port_first, config.ice_port_last}.encode();
+    auto ports = WorkerSettings::decode(setup);
+    check(ports.first == 40401 && ports.last == 40499, "worker port range");
+    for (auto [first, last] : {std::pair{0, 1}, {40499, 40401}, {40000, 65536}}) {
+        setup.set_ice_port_first(first);
+        setup.set_ice_port_last(last);
+        try {
+            WorkerSettings::decode(setup);
+        } catch (const std::invalid_argument &) {
+            continue;
+        }
+        throw std::runtime_error("invalid worker range");
+    }
     pb::Hello hello;
     config.sign_in_methods(hello);
     check(hello.sign_in_methods_size() == 3, "default sign-in methods");
