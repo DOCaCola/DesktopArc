@@ -52,12 +52,22 @@ void session(TransportSocket &stream, const ice::Options &settings) {
         }
         return received;
     };
+    auto announce = [&] {
+        if (auto start = video->take_start())
+            channels.send(std::move(*start));
+    };
     auto apply_layouts = [&]() -> std::optional<pb::DisplayStatus> {
         while (auto layout = channels.take_layout()) {
             if (!video || !video->show(*layout))
                 return layout;
+            announce();
         }
         return {};
+    };
+    // Includes asynchronous removal and requests that reuse existing MIDs.
+    auto follow_layouts = [&] {
+        if (apply_layouts())
+            throw std::invalid_argument("unnegotiated display track");
     };
     bool read_media = false;
     while (!channels.closed() && !control->isClosed()) {
@@ -99,6 +109,7 @@ void session(TransportSocket &stream, const ice::Options &settings) {
                     video->configure(preferences);
                 }
                 video->update(connection, *layout, notify);
+                announce();
                 if (!sound) {
                     rtc::Description::Audio audio("sound", rtc::Description::Direction::SendRecv);
                     audio.addOpusCodec(111);
@@ -133,9 +144,7 @@ void session(TransportSocket &stream, const ice::Options &settings) {
                 read_media = true;
             }
         }
-        // Includes asynchronous removal and requests that reuse existing MIDs.
-        if (apply_layouts())
-            throw std::invalid_argument("unnegotiated display track");
+        follow_layouts();
         work |= forward_input();
         if (auto clipboard = data->get("clipboard"); clipboard && clipboard->isOpen())
             work |= channels.clipboard(*clipboard);
@@ -153,8 +162,12 @@ void session(TransportSocket &stream, const ice::Options &settings) {
             read_media |= channels.take_media_ready();
             if (read_media) {
                 read_media = stream.media([&](ipc::Frame frame) {
+                    // The service can report a new stream while this record
+                    // was read, and the record can be its first keyframe.
+                    follow_layouts();
                     if (frame.kind == ipc::Kind::Video)
-                        video->enqueue(frame.display, frame.data, frame.capture_us, frame.keyframe);
+                        video->enqueue(frame.display, frame.data, frame.capture_us, frame.keyframe,
+                                       frame.stream_id);
                     else
                         channels.send_audio(frame);
                 }, forward_input);

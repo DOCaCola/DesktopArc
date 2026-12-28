@@ -66,6 +66,25 @@ class Video {
     ChannelWriter *writer = nullptr;
     Clock::time_point next_share = Clock::time_point::max();
     double requested = 0, applied = 0;
+    uint64_t stream = 0;
+    bool announce = false;
+
+    bool change(uint64_t next) {
+        if (std::exchange(stream, next) == next)
+            return false;
+        announce = next != 0;
+        return true;
+    }
+    // Nothing of an earlier stream may leave any more. The next picture that
+    // does is a keyframe.
+    void suspend(ScreenVideo &screen, Clock::time_point now) {
+        capture.refund(pacer.suspend(screen.primary, now), now);
+        screen.refresh = false;
+        if (!screen.visible)
+            screen.reports.suspend();
+        capture.set_blocked(blocked || pacer.waiting_for_socket(), now);
+    }
+
   public:
     void share_path(Clock::time_point now) {
         auto limit = requested;
@@ -123,6 +142,9 @@ class Video {
         capture.set_blocked(pacer.waiting_for_socket(), Clock::now());
         blocked = false;
         rate = 0;
+        if (change(layout.stream_id()))
+            for (auto &[number, screen] : screens)
+                suspend(screen, Clock::now());
         std::bitset<max_displays> seen;
         std::vector<rtp::FeedbackInbox::Route> routes;
         for (const auto &display : layout.displays()) {
@@ -154,24 +176,40 @@ class Video {
             shown.set(display.display());
         }
         const auto now = Clock::now();
+        const bool renewed = change(layout.stream_id());
         for (auto &[number, screen] : screens) {
-            if (screen.visible == shown.test(number))
-                continue;
-            screen.visible = shown.test(number);
-            rate = 0;
-            if (screen.visible)
-                continue;
-            capture.refund(pacer.suspend(screen.primary, now), now);
-            screen.refresh = false;
-            screen.reports.suspend();
-            capture.set_blocked(blocked || pacer.waiting_for_socket(), now);
+            const bool seen = std::exchange(screen.visible, shown.test(number));
+            if (seen != screen.visible)
+                rate = 0;
+            if (seen && (renewed || !screen.visible))
+                suspend(screen, now);
         }
         return true;
+    }
+    // What the client has to know about a new stream. Take it after the layout
+    // was applied and before the next picture.
+    std::optional<pb::ControlMessage> take_start() {
+        if (!std::exchange(announce, false))
+            return {};
+        pb::ControlMessage message;
+        auto &start = *message.mutable_video_start();
+        start.set_stream_id(stream);
+        for (auto &[number, screen] : screens)
+            if (auto sequence = pacer.next_sequence(screen.primary)) {
+                auto track = start.add_tracks();
+                track->set_display(number);
+                track->set_first_sequence(*sequence);
+            }
+        return message;
     }
     bool open() const {
         return std::ranges::all_of(screens, [](const auto &entry) { return entry.second.track->isOpen(); });
     }
-    void enqueue(uint32_t number, std::span<const uint8_t> bytes, uint64_t capture_us, bool keyframe) {
+    void enqueue(uint32_t number, std::span<const uint8_t> bytes, uint64_t capture_us, bool keyframe,
+                 uint64_t stream_id) {
+        // The layout can change while a record is still being read.
+        if (stream_id != stream)
+            return;
         auto &screen = screens.at(number);
         if (!screen.visible)
             return;

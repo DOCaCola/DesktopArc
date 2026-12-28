@@ -78,6 +78,7 @@ message MediaChunk {
   uint64 capture_us = 8;
   uint64 encode_start_us = 9;
   uint64 encode_end_us = 10;
+  uint64 stream_id = 11;
 }
 message Upgraded {}
 message Identify {

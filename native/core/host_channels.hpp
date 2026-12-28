@@ -59,6 +59,8 @@ class HostChannels {
     // Drain in service order. A layout can change without another offer.
     std::optional<desktoparc::v1::DisplayStatus> take_layout();
     void forward(const desktoparc::v1::ControlMessage &);
+    // To the client, behind the messages that the service already sent.
+    void send(desktoparc::v1::ControlMessage);
     // Apply after each accepted answer. Drain on the session thread.
     void negotiate_audio(std::shared_ptr<rtc::Track>, const rtc::Description &answer);
     void send_audio(const arc::ipc::Frame &);

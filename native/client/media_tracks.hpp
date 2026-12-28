@@ -23,7 +23,10 @@ class MediaTracks {
     std::map<std::string, std::unique_ptr<Display>> displays;
     std::bitset<max_displays> paused;
     rtp::Time next_report{};
-    uint64_t frames = 0, overruns = 0;
+    uint64_t overruns = 0;
+    // The start that fills the tracks. Empty while no agent runs.
+    std::optional<uint64_t> stream;
+    bool started = false;
     void send_feedback(Display &, rtc::binary packet);
     void bind(Display &, const rtc::Description::Media &, std::shared_ptr<rtc::Track>);
 
@@ -35,8 +38,10 @@ class MediaTracks {
     MediaTracks(const MediaTracks &) = delete;
     MediaTracks &operator=(const MediaTracks &) = delete;
     uint64_t queue_overruns() const { return overruns; }
-    uint64_t delivered() const { return frames; }
     void update(const desktoparc::v1::DisplayStatus &status);
+    void start(const desktoparc::v1::VideoStart &);
+    // The displays whose last picture belongs to the current stream
+    std::bitset<max_displays> current() const;
     // Called on the signaling thread between installing the signed offer
     // and generating the answer. Publish the exact routes to the worker.
     void negotiate(rtc::Description offer);

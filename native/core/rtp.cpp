@@ -223,6 +223,8 @@ void Reorder::flush(Time now, std::chrono::milliseconds rtt) {
             wake = std::min(wake, end->second.arrival + 3 * rtt);
             return;
         }
+        if (result)
+            result->sequence = uint16_t(first->first);
         const bool interrupted = missing_prefix;
         closed_timestamp = first->second.timestamp;
         discard(end->first);

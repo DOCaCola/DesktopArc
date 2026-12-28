@@ -73,8 +73,8 @@ void retire(bool queued) {
         video.send(true);
     };
     const uint8_t picture[]{0, 0, 0, 1, 0x65, 0x81, 0x23};
-    video.enqueue(0, picture, 100000, true);
-    video.enqueue(1, picture, 100000, true);
+    video.enqueue(0, picture, 100000, true, 0);
+    video.enqueue(1, picture, 100000, true, 0);
     until([&] {
         pump();
         return sink.pictures[0] == 1 && sink.pictures[1] == 1 &&
@@ -85,7 +85,7 @@ void retire(bool queued) {
     // Deliver the final packet on either side of the complete status.
     layout.mutable_displays()->RemoveLast();
     auto last = video.estimate().next_sequence();
-    video.enqueue(1, picture, 200000, true);
+    video.enqueue(1, picture, 200000, true, 0);
     if (queued) {
         wake->wait(Clock::now());
         until([&] {
@@ -104,7 +104,7 @@ void retire(bool queued) {
     }
     require(!paused, "capture stalled after display retirement");
     require(video.estimate().fate(last) == rtp::Feedback::Fate::Arrived, "missing final transport receipt");
-    video.enqueue(0, picture, 300000, true);
+    video.enqueue(0, picture, 300000, true, 0);
     until([&] {
         pump();
         return sink.pictures[0] == 2;

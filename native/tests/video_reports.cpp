@@ -184,8 +184,8 @@ void multiple_displays() {
     check(keys == std::set<unsigned>{3} && reported == std::set<unsigned>{1, 3}, "per-screen feedback");
 
     const uint8_t sample[] = {0, 0, 0, 1, 0x65, 0x81, 0x23};
-    video.enqueue(1, sample, 100000, true);
-    video.enqueue(3, sample, 200000, true);
+    video.enqueue(1, sample, 100000, true, 0);
+    video.enqueue(3, sample, 200000, true, 0);
     std::map<uint32_t, uint16_t> sequences;
     auto read = [&](auto &track, uint32_t source, uint32_t timestamp) {
         while (auto message = track->receive()) {
@@ -221,7 +221,7 @@ void multiple_displays() {
     acknowledge(first, 1024, 1);
     auto deliver = [&](auto &track, unsigned source, unsigned serial, unsigned count) {
         for (unsigned i = 0; i < count; ++i)
-            video.enqueue(3, sample, 300000 + (serial + i) * 1000, i == 0);
+            video.enqueue(3, sample, 300000 + (serial + i) * 1000, i == 0, 0);
         unsigned received = 0;
         until([&] {
             while (video.estimate().next_sequence() < serial + count) {
@@ -244,7 +244,7 @@ void multiple_displays() {
     };
     for (unsigned i = 0; i < 20; ++i)
         deliver(second, 1026, 2 + i * 50, 50);
-    video.enqueue(3, sample, 1600000, true); // Retire this unsent packet.
+    video.enqueue(3, sample, 1600000, true, 0); // Retire this unsent packet.
     const auto estimate = video.estimate().kbps;
     layout.mutable_displays(1)->set_mid("replacement");
     video.update(host, layout, [] {});
@@ -293,10 +293,10 @@ void multiple_displays() {
     one.mutable_displays()->RemoveLast();
     auto large = std::vector<uint8_t>(64000, 0x41);
     std::copy(std::begin(sample), std::end(sample), large.begin());
-    video.enqueue(3, large, 2000000, true);
+    video.enqueue(3, large, 2000000, true, 0);
     check(video.capture.poll(Clock::now()), "queued frame consumed capture budget");
     check(video.show(one) && !video.capture.poll(Clock::now()), "hide display and refund waiting picture");
-    video.enqueue(3, sample, 2100000, true); // late frame after the selection changed
+    video.enqueue(3, sample, 2100000, true, 0); // late frame after the selection changed
     std::set<unsigned> active;
     until([&] {
         video.feedback([&](uint8_t number, bool, unsigned, bool, auto rtt, auto...) {

@@ -16,6 +16,13 @@ identity::Proof dtls(identity::Role role, std::string_view fingerprint) {
     identity::validate_dtls_fingerprint(fingerprint);
     return identity::Proof::description(role, "a=fingerprint:" + std::string(fingerprint));
 }
+// The network process and the client both need to know which start a layout
+// describes.
+void append(ipc::Controls &out, pb::ControlMessage &message, uint64_t stream) {
+    if (message.has_display_status())
+        message.mutable_display_status()->set_stream_id(stream);
+    out.add_messages(message.SerializeAsString());
+}
 } // namespace
 Worker::Connection::Connection(identity::PublicKey client, Access &access, const pb::Hello &policy,
                                Fingerprint host, std::optional<std::string> address, std::vector<std::string> macs)
@@ -200,6 +207,7 @@ void Worker::read_media(ConnectionId id, Connection &connection, ipc::Reply &rep
         chunk.set_capture_us(frame->capture_us);
         chunk.set_encode_start_us(frame->encode_start_us);
         chunk.set_encode_end_us(frame->encode_end_us);
+        chunk.set_stream_id(frame->stream_id);
         connection.sending = std::move(frame);
     }
     const auto &data = connection.sending->data;
@@ -393,12 +401,6 @@ void Worker::publish_layouts() {
 }
 void Worker::recover(ConnectionId id, Connection &connection, ServiceResponse response) {
     publish_layouts();
-    for (auto &message : response.messages)
-        notice(id).mutable_control()->add_messages(message.SerializeAsString());
-    if (response.reselect) {
-        notice(id).set_reselect(response.reselect->SerializeAsString());
-        return;
-    }
     // A compatible restart retains the feed and its outstanding read. Only
     // the displays that actually restarted can send events or receive input.
     if (response.stream_id) {
@@ -407,6 +409,10 @@ void Worker::recover(ConnectionId id, Connection &connection, ServiceResponse re
         connection.live_video = response.input_displays;
         connection.displays = response.input_displays;
     }
+    for (auto &message : response.messages)
+        append(*notice(id).mutable_control(), message, connection.stream_id);
+    if (response.reselect)
+        notice(id).set_reselect(response.reselect->SerializeAsString());
 }
 void Worker::console_changed(std::shared_ptr<AgentCommands> agent, const pb::AgentReady &ready) {
     events.console_changed(agent, ready);
@@ -501,11 +507,11 @@ void Worker::stream_event(AgentCommands &source, const pb::AgentEvent &event, Ti
     };
     if (event.has_stream_started()) {
         const auto &started = event.stream_started();
-        route(started, [&](ConnectionId id, Connection &) {
+        route(started, [&](ConnectionId id, Connection &connection) {
             if (auto status = events.stream_started(id, started)) {
                 pb::ControlMessage message;
                 *message.mutable_display_status() = std::move(*status);
-                notice(id).mutable_control()->add_messages(message.SerializeAsString());
+                append(*notice(id).mutable_control(), message, connection.stream_id);
             }
         });
     } else if (event.has_error()) {
@@ -583,8 +589,6 @@ void Worker::microphone(ConnectionId id, bool on, ipc::Controls &reply) {
 void Worker::apply(ConnectionId id, ServiceResponse result, ipc::Controls &reply) {
     publish_layouts();
     auto &connection = connections.at(id);
-    for (auto &message : result.messages)
-        reply.add_messages(message.SerializeAsString());
     if (!result.media && result.input_displays.any()) {
         // Restart a failed display on the same negotiated track.
         require(connection.feed && (result.input_displays & ~connection.feed->video).none());
@@ -595,6 +599,8 @@ void Worker::apply(ConnectionId id, ServiceResponse result, ipc::Controls &reply
         connection.stream_id = result.stream_id;
         connection.live_video = result.media ? result.media->video : result.input_displays;
     }
+    for (auto &message : result.messages)
+        append(reply, message, connection.stream_id);
     if (result.media) {
         require(connection.session.stage() == Stage::Active && connection.verified() &&
                 !connection.outstanding);

@@ -64,9 +64,15 @@ struct MediaTracks::Display {
     bool reactivated = false;
     std::optional<rtp::Time> resumed;
     std::optional<int64_t> capture_ticks;
+    // The last picture that the decoder took, by its first packet
+    std::optional<uint16_t> shown;
+    // Where the current stream starts on a track that carried another one
+    std::optional<uint16_t> first;
+    bool current = false;
     Remote remote;
     Display(uint32_t slot, const pb::StreamedDisplay &stream)
         : index(slot), number(stream.display()), codec(stream.codec()) {}
+    void compare() { current |= shown && (!first || int16_t(*shown - *first) >= 0); }
 };
 
 MediaTracks::MediaTracks(EncodedSink &media, rtc::PeerConnection &connection,
@@ -192,6 +198,8 @@ void MediaTracks::update(const pb::DisplayStatus &status) {
             // A surviving track can move to a new decoder slot without
             // restarting capture. Ask for the keyframe that decoder needs.
             current->reactivated = true;
+            if (!prior->current)
+                current->first = prior->first;
         }
         media.loss(prior->index);
     }
@@ -215,8 +223,35 @@ void MediaTracks::update(const pb::DisplayStatus &status) {
             it->second.subscribed = true;
     }
     displays.swap(next);
+    if (stream != status.stream_id()) {
+        stream = status.stream_id();
+        started = false;
+        for (auto &[mid, display] : displays) {
+            display->current = false;
+            display->first.reset();
+        }
+    }
     for (auto i = displays.size(); i < paused.size(); ++i)
         paused.reset(i);
+}
+
+void MediaTracks::start(const pb::VideoStart &start) {
+    if (stream != start.stream_id())
+        return; // A later layout has replaced it.
+    started = true;
+    for (auto &[mid, display] : displays) {
+        for (auto &track : start.tracks())
+            if (track.display() == display->number)
+                display->first = uint16_t(track.first_sequence());
+        // A picture can arrive before this message.
+        display->compare();
+    }
+}
+std::bitset<max_displays> MediaTracks::current() const {
+    std::bitset<max_displays> result;
+    for (auto &[mid, display] : displays)
+        result.set(display->index, display->current);
+    return result;
 }
 
 void MediaTracks::send_feedback(Display &display, rtc::binary packet) {
@@ -265,8 +300,11 @@ void MediaTracks::bind(Display &display, const rtc::Description::Media &descript
             auto data = reinterpret_cast<const uint8_t *>(frame.data.data());
             reception.picture(display.index, frame.timestamp, frame.data.size(), Clock::now());
             if (media.video(display.index, display.codec, frame.key, uint64_t(*ticks) * 100 / 9,
-                            {data, frame.data.size()}))
-                ++frames;
+                            {data, frame.data.size()})) {
+                display.shown = frame.sequence;
+                if (started)
+                    display.compare();
+            }
         });
     display.receiver->feedback_result = [this](unsigned kind, bool sent) { media.feedback.record(kind, sent); };
     display.receiver->lost = [this, &display] { media.loss(display.index); };
@@ -440,9 +478,12 @@ void MediaTracks::agent_stopped() {
     // The host keeps the negotiated tracks. Start a new decoding sequence
     // on each without changing which displays the user has paused.
     auto now = Clock::now();
+    stream.reset();
+    started = false;
     for (auto &[mid, state] : displays) {
         state->remote.reset();
         state->resumed = now;
+        state->current = false;
     }
 }
 

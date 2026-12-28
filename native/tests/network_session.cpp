@@ -20,12 +20,14 @@ struct Host : Events {
     // Reports already received when the renewed selection arrived.
     std::atomic_uint retired = 0;
     pb::ControlMessage layout;
+    unsigned stream = 0;
     ServiceResponse dispatch(ConnectionId id, pb::ControlMessage command) override {
         if (!command.has_display_request())
             return Events::dispatch(id, std::move(command));
         ServiceResponse response;
         if (!requests) {
             response = Events::dispatch(id, std::move(command));
+            response.messages.front().mutable_display_status()->add_monitors()->set_primary(true);
             layout = response.messages.front();
             response.feedback = [this](const ipc::VideoFeedback &) { ++reports; };
         } else if (requests == 1) {
@@ -34,16 +36,48 @@ struct Host : Events {
         } else {
             response.messages.push_back(layout);
             response.input_displays.set(0);
-            response.stream_id = 1;
+            response.stream_id = stream = std::max(1u, requests - 1);
         }
         ++requests;
         return response;
     }
-    ServiceResponse resume(ConnectionId) override { return {{display_offer()}, {}}; }
+    ServiceResponse resume(ConnectionId) override {
+        if (stream < 2)
+            return {{display_offer()}, {}};
+        // The agent starts the same display again.
+        ServiceResponse response{{layout}, {}};
+        response.input_displays.set(0);
+        response.stream_id = ++stream;
+        source.publish(first_picture(stream));
+        return response;
+    }
     void input(ConnectionId, std::span<const arc::Input> batch) override {
-        for (auto &item : batch)
+        for (auto &item : batch) {
             if (item.code == 4 && (item.kind == arc::Input::KeyDown || item.kind == arc::Input::KeyUp))
                 keys |= item.kind == arc::Input::KeyDown ? 1u : 2u;
+            std::lock_guard lock(mutex);
+            records.push_back(item);
+        }
+    }
+    static arc::ipc::Frame first_picture(uint64_t stream) {
+        auto frame = picture(stream * 1000000);
+        frame.stream_id = stream;
+        return frame;
+    }
+    std::mutex mutex;
+    std::vector<arc::Input> records;
+    // The newest record of each kind, and how many arrived
+    std::pair<unsigned, arc::Input> last(uint8_t kind) {
+        std::lock_guard lock(mutex);
+        std::pair<unsigned, arc::Input> result{};
+        for (auto &item : records)
+            if (item.kind == kind)
+                result = {result.first + 1, item};
+        return result;
+    }
+    unsigned positions() {
+        using enum arc::Input::Kind;
+        return last(PointerMove).first + last(ButtonDown).first + last(PenMove).first + last(Touch).first;
     }
 };
 
@@ -155,6 +189,58 @@ void exercise(arc::client::SessionConfig config, Host &host, Console &console, H
         require(host.requests == 3);
         host.source.publish(Events::picture(200000));
         wait([&] { return capture.matches == 2; }, "picture after the renewed offer missing");
+
+        // The next selection uses the same track, so only a picture can show
+        // that the client sees the monitor that its positions refer to.
+        using enum arc::Input::Kind;
+        const Pen pen{{0, 30, 30}, 500, 0, 0, 0, true, false, false};
+        const Contact finger{2, {0, 40, 40}}, second{3, {0, 50, 50}};
+        wait([&] { return input.pointer({0, 10, 10}); }, "pointer after the picture refused");
+        require(input.button({0, 10, 10}, 1, true) && input.pen(pen) && input.touch({&finger, 1}));
+        wait([&] { return host.last(Touch).first == 1; }, "touch missing");
+        std::array<uint32_t, 1> monitor{0};
+        require(preferences.displays(monitor));
+        wait([&] { return !input.pointer({0, 11, 11}); }, "pointer accepted without a new picture");
+        const auto keys = host.last(KeyDown).first, frames = host.last(TouchFrame).first;
+        require(input.key(4, true) && input.key(4, false) && input.move(0, 5, 5) && input.wheel(0, 0, 120));
+        require(!input.button({0, 20, 20}, 2, true) && input.button({0, 20, 20}, 1, false));
+        require(input.pen(pen) && input.touch({&finger, 1}));
+        wait([&] {
+            return host.last(TouchFrame).first > frames && host.last(KeyDown).first == keys + 1 &&
+                   host.last(RelativeMove).first && host.last(Wheel).first && host.last(ButtonUp).first &&
+                   host.last(PenLeave).first;
+        }, "input without a position missing");
+        // Moves from before the change can still be on their way.
+        quiet = arc::Clock::now() + 50ms;
+        wait([&] { return arc::Clock::now() >= quiet; }, "");
+        const auto positions = host.positions();
+        require(host.last(ButtonUp).second.display == arc::max_displays);
+        // A picture of the earlier stream that the service reads only now
+        host.source.publish(Events::picture(300000));
+        quiet = arc::Clock::now() + 200ms;
+        wait([&] { return arc::Clock::now() >= quiet; }, "");
+        require(!input.pointer({0, 12, 12}) && host.positions() == positions && capture.matches == 2);
+        capture.captured = 2000000;
+        host.source.publish(Host::first_picture(2));
+        wait([&] { return input.pointer({0, 13, 13}); }, "pointer after the new picture refused");
+        require(capture.matches == 3);
+        // Contacts from before the picture have to leave the glass first.
+        const Contact both[]{finger, second};
+        require(input.pen(pen) && input.touch(both));
+        wait([&] { return host.last(Touch).second.code == 3; }, "new finger missing");
+        require(host.last(Touch).first == 2 && host.last(PenMove).first == 1);
+        Pen hover = pen;
+        hover.touching = false;
+        require(input.pen(hover) && input.pen(pen) && input.touch({}) && input.touch({&finger, 1}));
+        wait([&] { return host.last(Touch).first == 3 && host.last(PenMove).first == 3; }, "contacts missing");
+        // The first keyframe can reach the network session together with the
+        // layout. It is sent once and must not be lost.
+        for (unsigned stream = 3; stream < 23; ++stream) {
+            capture.captured = stream * 1000000;
+            console.service.stream_event(console.shared_from_this(), inventory);
+            wait([&] { return capture.matches == stream + 1; }, "first picture of the stream lost");
+            wait([&] { return input.pointer({0, 14, 14}); }, "pointer after the first picture refused");
+        }
         stop.request_stop();
         client.get();
     } catch (...) {
@@ -184,6 +270,8 @@ void run() {
     pb::Hello policy;
     policy.set_device_name("Loopback host");
     policy.set_instance_id(123);
+    policy.set_pen_input(true);
+    policy.set_touch_input(true);
     policy.add_sign_in_methods(pb::SIGN_IN_METHOD_PAIRED_DEVICE);
     Host events;
     events.clipboard.set_from_client(true);

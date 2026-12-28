@@ -340,6 +340,23 @@ message DisplayStatus {
   // was sent. A restore, a replaced virtual display, or a monitor that was
   // plugged in or removed changes them, and the host sends a status then.
   repeated HostMonitor monitors = 4;
+  // Changes when the host starts the displays again. VideoStart then tells
+  // which pictures belong to the new stream.
+  uint64 stream_id = 5;
+}
+
+// Follows a DisplayStatus with a new stream_id. Until the client has it and
+// shows a picture from it, a display can still show an earlier monitor.
+message VideoStart {
+  message Track {
+    uint32 display = 1;
+    // The RTP sequence number of the first packet of the new stream.
+    uint32 first_sequence = 2;
+  }
+  uint64 stream_id = 1;
+  // The tracks that carried an earlier stream. Every picture on another track
+  // of the layout belongs to the new one.
+  repeated Track tracks = 2;
 }
 
 enum BandwidthMode {
@@ -648,6 +665,7 @@ message ControlMessage {
     Participants participants = 30;
     ConsoleSignIn console_sign_in = 31;
     ConsoleSignInResult console_sign_in_result = 32;
+    VideoStart video_start = 33;
   }
 }
 

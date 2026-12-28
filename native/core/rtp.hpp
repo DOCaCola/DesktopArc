@@ -77,6 +77,8 @@ struct Frame {
     binary data;
     // A surviving slice can identify an IDR without containing its beginning.
     bool picture_start = false;
+    // Of its first packet
+    uint16_t sequence = 0;
 };
 struct VideoRoute {
     struct Repair {

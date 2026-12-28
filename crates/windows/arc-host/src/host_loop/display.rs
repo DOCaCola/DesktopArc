@@ -878,7 +878,7 @@ fn display_status(
             ..display.clone()
         })
         .collect();
-    DisplayStatus { mode: mode as i32, displays, notice, monitors: monitors.to_vec() }
+    DisplayStatus { mode: mode as i32, displays, notice, monitors: monitors.to_vec(), stream_id: 0 }
 }
 
 /// The agent's start command for the session's targets. The codec suits

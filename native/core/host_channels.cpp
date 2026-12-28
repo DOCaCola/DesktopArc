@@ -191,6 +191,9 @@ void HostChannels::forward(const pb::ControlMessage &message) {
     }
     stream.forward_control(message);
 }
+void HostChannels::send(pb::ControlMessage message) {
+    inbox->push(std::move(message));
+}
 void HostChannels::negotiate_audio(std::shared_ptr<rtc::Track> track, const rtc::Description &answer) {
     using Direction = rtc::Description::Direction;
     auto local = track->description();

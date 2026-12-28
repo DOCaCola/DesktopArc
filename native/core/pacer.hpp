@@ -93,6 +93,8 @@ class Pacer {
     void add(uint32_t primary, uint32_t repair, unsigned repair_pt);
     // Hide an idle track until its next keyframe. Preserve RTP numbering.
     size_t suspend(uint32_t primary, Time now);
+    // The number of the next original packet, once the source had one.
+    std::optional<uint16_t> next_sequence(uint32_t primary) const { return sources.at(primary).sequence; }
     // Retire one track without resetting the connection's send clock or
     // transport feedback. Return the unsent original payload for a refund.
     size_t retire(uint32_t primary, Time now);

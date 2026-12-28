@@ -47,6 +47,10 @@ void DirectInput::displays(const std::vector<uint8_t> &ids) {
     }
     pointer_record.reset();
 }
+void DirectInput::pictures(std::bitset<max_displays> shown) {
+    std::lock_guard lock(mutex);
+    current = shown;
+}
 void DirectInput::revoke() {
     typing = owns = false;
     pad_changes(gamepads.set_active(false));
@@ -252,7 +256,7 @@ void DirectInput::participants(bool multiple) {
 }
 bool DirectInput::point_at(Point point, bool visible) {
     std::lock_guard lock(mutex);
-    if (point.display >= host_displays.size())
+    if (point.display >= host_displays.size() || (visible && !current.test(point.display)))
         return false;
     point.display = host_displays[point.display];
     if (owns && visible)
@@ -281,9 +285,13 @@ bool DirectInput::move(uint8_t display, int32_t dx, int32_t dy) {
 bool DirectInput::button(Point point, uint16_t number, bool down) {
     return submit(
         [&] {
+            const bool usable = current.test(point.display);
+            if (down && !usable)
+                return false;
             if (down)
                 actions(keyboard.button_down());
-            point.display = host_displays[point.display];
+            // Without a display the host releases the button where the pointer is.
+            point.display = usable ? host_displays[point.display] : uint8_t(max_displays);
             append(encoder.button(point, number, down));
             return true;
         },
@@ -302,8 +310,10 @@ bool DirectInput::pen(Pen state) {
         [&] {
             if (!pen_enabled)
                 return false;
+            const bool usable = current.test(state.point.display);
+            pen_stale = state.touching && (pen_stale || !usable);
             state.point.display = host_displays[state.point.display];
-            append(encoder.pen(state));
+            append(usable && !pen_stale ? encoder.pen(state) : encoder.pen_leave(state.point.display));
             return true;
         },
         state.point.display);
@@ -325,13 +335,19 @@ bool DirectInput::touch(std::span<const Contact> fingers) {
         std::bitset<Input::max_contacts> ids;
         std::array<Contact, Input::max_contacts> mapped;
         size_t used = 0;
+        auto stale = fingers_stale;
         for (auto finger : fingers) {
             if (finger.point.display >= host_displays.size() || finger.id >= ids.size() || ids.test(finger.id))
                 return false;
             ids.set(finger.id);
+            if (!current.test(finger.point.display))
+                stale.set(finger.id);
+            if (stale.test(finger.id))
+                continue;
             finger.point.display = host_displays[finger.point.display];
             mapped[used++] = finger;
         }
+        fingers_stale = stale & ids;
         append(encoder.touch({mapped.data(), used}));
         return true;
     }, 0);

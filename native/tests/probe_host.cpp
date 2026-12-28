@@ -230,7 +230,14 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
     std::shared_ptr<rtc::DataChannel> channel;
     while (!(channel = std::atomic_load(control.get())))
         tick();
-    auto send = [&](const pb::ControlMessage &message) { channel->sendBuffer(message.SerializeAsString()); };
+    auto send = [&](const pb::ControlMessage &message) {
+        channel->sendBuffer(message.SerializeAsString());
+        if (message.has_display_status()) {
+            pb::ControlMessage start;
+            start.mutable_video_start()->set_stream_id(message.display_status().stream_id());
+            channel->sendBuffer(start.SerializeAsString());
+        }
+    };
     bool swift_profile = false, synchronized = false;
     unsigned prompts = 0;
     auto process = [&] {

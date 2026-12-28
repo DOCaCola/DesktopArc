@@ -43,6 +43,13 @@ class DirectInput {
     void pad_state(Message);
     std::bitset<max_displays> keyframes, paused, reported_pauses;
     std::vector<uint8_t> host_displays;
+    // Displays that show a picture of the current stream. Positions on the
+    // others may belong to another monitor.
+    std::bitset<max_displays> current;
+    // A pen or finger that touched without a current picture has to leave the
+    // glass first.
+    bool pen_stale = false;
+    std::bitset<Input::max_contacts> fingers_stale;
     void append(Message);
     void actions(const keys::Actions &);
     void attention();
@@ -68,6 +75,7 @@ class DirectInput {
     std::optional<desktoparc::v1::GamepadFeedback> feedback(std::string_view packet);
     void welcome(const desktoparc::v1::Hello &);
     void displays(const std::vector<uint8_t> &ids);
+    void pictures(std::bitset<max_displays> shown);
     void agent_stopped();
     void access(desktoparc::v1::Role role);
     void participants(bool multiple);

@@ -669,6 +669,7 @@ bool TransportSocket::media(const std::function<void(arc::ipc::Frame)> &consume,
             record.capture_us = chunk.capture_us();
             record.encode_start_us = chunk.encode_start_us();
             record.encode_end_us = chunk.encode_end_us();
+            record.stream_id = chunk.stream_id();
             record.data.reserve(total);
         }
         check(chunk.total() == total && !chunk.payload().empty() &&

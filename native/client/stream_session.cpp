@@ -504,8 +504,7 @@ ProbeResult exchange(Link &link, rtc::PeerConnection &connection, Channels &chan
         return message;
     };
     bool offered = false, requested = false, streaming = false;
-    uint64_t frames_before_offer = 0;
-    std::optional<uint64_t> interrupted_at;
+    bool interrupted = false;
     std::string agent_notice;
     auto input_mode = DirectInput::Mode::Waiting;
     auto request_displays = [&] {
@@ -515,7 +514,7 @@ ProbeResult exchange(Link &link, rtc::PeerConnection &connection, Channels &chan
             *request = config.preferences->take_displays(!requested);
         else
             request->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
-        if (!streaming && !interrupted_at && deadline == Deadline::max())
+        if (!streaming && !interrupted && deadline == Deadline::max())
             deadline = Clock::now() + config.timeout;
         if (!streaming) {
             // The request numbers displays in selection order, independently
@@ -569,7 +568,7 @@ ProbeResult exchange(Link &link, rtc::PeerConnection &connection, Channels &chan
                 if (requests.changed_pauses.test(display))
                     video->pause(display, requests.paused.test(display));
             layout.sync_pauses(requests.paused, send);
-            if (!streaming && !interrupted_at && requests.display_count) {
+            if (!streaming && !interrupted && requests.display_count) {
                 // All pictures can be intentionally suspended across a resume.
                 // Keep the host activity timer independent of frame delivery.
                 if (requests.paused.count() == requests.display_count) {
@@ -641,8 +640,11 @@ ProbeResult exchange(Link &link, rtc::PeerConnection &connection, Channels &chan
         auto sent = writer.flush(Clock::now());
         if (media_requested) {
             auto media_deadline = video->poll();
-            if ((!streaming || interrupted_at) && video->delivered() > interrupted_at.value_or(frames_before_offer)) {
-                interrupted_at.reset();
+            const auto current = video->current();
+            if (input)
+                input->pictures(current);
+            if ((!streaming || interrupted) && current.any()) {
+                interrupted = false;
                 agent_notice.clear();
                 streaming = true;
                 starting.reset();
@@ -784,12 +786,11 @@ ProbeResult exchange(Link &link, rtc::PeerConnection &connection, Channels &chan
             }
             requested = streaming = false;
             starting.reset();
-            frames_before_offer = video->delivered();
             const auto &offer = reply.display_offer();
             bool choose = config.choose_displays &&
                           (!resume.display_selected || offered || offer.monitors().empty());
             offered = true;
-            interrupted_at.reset();
+            interrupted = false;
             agent_notice.clear();
             if (config.preferences)
                 config.preferences->offer(offer);
@@ -823,12 +824,16 @@ ProbeResult exchange(Link &link, rtc::PeerConnection &connection, Channels &chan
                 for (auto id : layout.host)
                     starting.set(id);
             }
-            if (input)
+            if (input) {
                 input->displays(layout.host);
+                input->pictures(video->current());
+            }
             if (config.preferences)
                 config.preferences->layout(status);
             if (config.events)
                 config.events->streaming(status);
+        } else if (result.signed_in && reply.has_video_start()) {
+            video->start(reply.video_start());
         } else if (result.signed_in && reply.has_input_ownership()) {
             owns_input = reply.input_ownership().owns_input();
             if (input)
@@ -916,14 +921,14 @@ ProbeResult exchange(Link &link, rtc::PeerConnection &connection, Channels &chan
                 guard->connected();
             deadline = Deadline::max();
             if (reply.error().code() == pb::ERROR_CODE_AGENT_UNAVAILABLE) {
-                if (!interrupted_at || input_mode != DirectInput::Mode::Waiting) {
-                    interrupted_at = video->delivered();
+                if (!interrupted || input_mode != DirectInput::Mode::Waiting) {
+                    interrupted = true;
                     input_mode = DirectInput::Mode::Waiting;
                     writer.discard_input();
                     input->agent_stopped();
                     video->agent_stopped();
                 }
-            } else if (interrupted_at) {
+            } else if (interrupted) {
                 input_mode = DirectInput::Mode::Keyboard;
                 owns_input = input->ownership(owns_input, input_mode);
             }
@@ -940,7 +945,7 @@ ProbeResult exchange(Link &link, rtc::PeerConnection &connection, Channels &chan
             }
             if (!streaming && (error.displays().empty() || starting.none()))
                 throw std::runtime_error(error.message());
-            if (input && interrupted_at && display_failure) {
+            if (input && interrupted && display_failure) {
                 // A replacement agent can accept keys to wake a monitor.
                 // Keep coordinates disabled until a fresh picture arrives.
                 input_mode = DirectInput::Mode::Keyboard;

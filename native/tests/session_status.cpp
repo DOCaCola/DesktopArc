@@ -191,6 +191,7 @@ void participants() {
     input.attach(std::make_shared<SessionWake>());
     input.access(pb::ROLE_VIEWER);
     input.displays({0});
+    input.pictures(1);
     input.ownership(false, DirectInput::Mode::Display);
     require(!input.request_logs() && !input.pointer({0, 1, 2}));
     input.participants(true);

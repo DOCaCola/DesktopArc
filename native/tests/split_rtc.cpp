@@ -118,7 +118,12 @@ void peer_session(arc::direct::TransportSocket &stream) {
         require(process().has_display_request() && stream.offer_pending());
         auto layout = channels.take_layout();
         require(layout && layout->displays_size() == 1 && !layout->displays(0).mid().empty());
-        require(!channels.take_layout());
+        require(!channels.take_layout() && layout->stream_id() == 1);
+        pb::ControlMessage start;
+        start.mutable_video_start()->set_stream_id(layout->stream_id());
+        channels.send(std::move(start));
+        while (channels.flush()) {
+        }
         rtc::Description::Video desc(layout->displays(0).mid(), rtc::Description::Direction::SendOnly);
         desc.addH264Codec(96);
         desc.addSSRC(100, "screen", "screen", "screen");
