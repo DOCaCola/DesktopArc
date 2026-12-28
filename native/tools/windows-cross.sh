@@ -115,8 +115,9 @@ for arch in x86_64 aarch64; do
         x86_64) machine=IMAGE_FILE_MACHINE_AMD64 ;;
         aarch64) machine=IMAGE_FILE_MACHINE_ARM64 ;;
     esac
-    find "$build" -type f -name '*.exe' ! -path '*/CMakeFiles/*' > "$prefix/products.txt"
+    find "$build" -type f \( -name '*.exe' -o -name '*.dll' \) ! -path '*/CMakeFiles/*' > "$prefix/products.txt"
     grep -q '/relay-stream-test.exe$' "$prefix/products.txt"
+    grep -q '/arc_credprov.dll$' "$prefix/products.txt"
     while IFS= read -r exe; do
         file "$exe"
         llvm-readobj --file-headers "$exe" | grep -F "$machine"
@@ -129,7 +130,7 @@ for arch in x86_64 aarch64; do
         {
             find "$arch" -type f -print0
             find "build-$arch" -type f ! -path '*/CMakeFiles/*' \
-                \( -name '*.a' -o -name '*.exe' \) -print0
+                \( -name '*.a' -o -name '*.exe' -o -name '*.dll' \) -print0
         } | xargs -0 shasum -a 256 > "$arch.sha256"
     )
 done

@@ -15,6 +15,16 @@ ctest --test-dir target/native-windows/build-x86_64 --output-on-failure -E '^(sc
 
 Reserve `screen_capture` for an idle desktop because it moves the pointer. The `encoders` test exercises the GPU. The process isolation tests require a separate LocalSystem runner.
 
+### Windows credential provider
+
+The [credential provider](credprov) builds as `credprov/arc_credprov.dll`. The host installer does not register it yet. Keep the existing apartment threading model. Do not deploy the console sign-in service with the legacy provider registered. The old provider can block LogonUI during shutdown.
+
+Run `ctest --test-dir <build> -R '^credential_provider(_timeout)?$' --output-on-failure` as an ordinary user. The [test](tests/credential_provider.cpp) loads the production DLL by path, asks its COM factory for a provider and inspects the idle state. Only the fixture DLL receives `Advise`. It differs in the pipe name alone. The stand-ins use a process-specific pipe, synthetic credentials and a COM-only wait. They neither register the class nor submit a real logon. The timeout test includes the full 50-second result deadline. For an idle COM check alone, run `credential-provider-test.exe <absolute path to the production DLL>`.
+
+The service and provider use the same Windows account. The provider verifies that account on the server end before sending `ready`. Each offer owns a separate credential. The provider clears its input, decoded fields and account on use or withdrawal. A successful serialization writes directly into a COM allocation whose ownership passes to LogonUI. The test caller clears this allocation before freeing it.
+
+The advising apartment detaches the event sink on shutdown and signals the worker without joining it. The DLL stays loaded for the life of the process. A worker sends the result before requesting a refresh and waits at most two seconds for the write. A subsequent worker waits for earlier workers to exit before sending `ready`.
+
 ### Required Windows LocalSystem tests
 
 Run the following tests on an isolated Windows runner after each change to the host, agent, worker or their dependencies. An administrator session still skips these tests. Exit code 77 means skipped. Require every test in the table to pass.
