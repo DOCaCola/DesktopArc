@@ -3,7 +3,6 @@
 #include "hardware.hpp"
 #include "kmt.hpp"
 #include "vpl_parameters.hpp"
-#include <d3d11_4.h>
 #include <filesystem>
 #include <vpl/mfxmemory.h>
 
@@ -71,11 +70,6 @@ struct Session {
     mfxSession handle = nullptr;
     bool encoding = false;
     Session(const Adapter &adapter, ID3D11Device &device) : api(runtime(adapter.description.AdapterLuid)) {
-        ComPtr<ID3D11DeviceContext> context;
-        device.GetImmediateContext(&context);
-        ComPtr<ID3D11Multithread> sharing;
-        check(context.As(&sharing), "share the D3D11 context with Intel VPL");
-        sharing->SetMultithreadProtected(TRUE);
         mfxInitializationParam init{};
         init.AccelerationMode = MFX_ACCEL_MODE_VIA_D3D11;
         init.VendorImplID = adapter.index;
@@ -184,9 +178,11 @@ class Vpl {
 
 std::vector<Candidate> vpl_encoders(const Adapter &adapter) {
     ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
     auto level = D3D_FEATURE_LEVEL_11_0;
     check(D3D11CreateDevice(adapter.gpu.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                            &level, 1, D3D11_SDK_VERSION, &device, nullptr, nullptr), "probe Intel GPU");
+                            &level, 1, D3D11_SDK_VERSION, &device, nullptr, &context), "probe Intel GPU");
+    share_context(*context.Get());
     Session session(adapter, *device.Get());
     std::vector<Candidate> result;
     for (unsigned depth : {8u, 10u}) {

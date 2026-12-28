@@ -72,6 +72,7 @@ template<class Backend> Candidate hevc444(std::string name, unsigned depth) {
     cap.set_bit_depth(depth);
     cap.set_name(std::move(name));
     return {cap, [](auto &device, auto &context, const Settings &settings, Sink sink) {
+        share_context(context);
         return std::make_unique<HardwareEncoder<Backend>>(device, context, settings, std::move(sink));
     }};
 }

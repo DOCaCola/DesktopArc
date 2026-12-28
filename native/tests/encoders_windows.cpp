@@ -14,6 +14,8 @@
 #include <mutex>
 #include <objbase.h>
 #include <optional>
+#include <thread>
+#include <algorithm>
 
 using namespace arc::encode;
 using namespace std::chrono_literals;
@@ -35,12 +37,19 @@ class Receiver {
     std::optional<Video> video;
     unsigned signals = 0;
     std::vector<uint8_t> access_unit;
+    std::ofstream stream;
 
   public:
+    void save(const std::filesystem::path &path) {
+        stream.exceptions(std::ios::failbit | std::ios::badbit);
+        stream.open(path, std::ios::binary);
+    }
     Sink sink() {
         return {[this](const Encoded &encoded) {
                     std::lock_guard lock(mutex);
                     require(!video, "one output for a picture");
+                    if (stream.is_open())
+                        stream.write(reinterpret_cast<const char *>(encoded.data.data()), encoded.data.size());
                     if (encoded.keyframe)
                         access_unit.assign(encoded.data.begin(), encoded.data.end());
                     video = Video{encoded.data.size(), encoded.keyframe, encoded.captured,
@@ -108,6 +117,60 @@ void draw(ID3D11DeviceContext &context, ID3D11Texture2D &picture, const Settings
         }
     context.UpdateSubresource(&picture, 0, nullptr, pixels.data(), settings.width * 4, 0);
 }
+// Model the capture thread accepting another desktop picture during a
+// hardware encode. The decode check verifies the content of every frame.
+void overlap(const Candidate &candidate, ID3D11Device &device, ID3D11DeviceContext &context, unsigned adapter) {
+    auto directory = _wgetenv(L"ARC_HEVC_SAMPLES");
+    require(directory, "set ARC_HEVC_SAMPLES for the overlap test");
+    const Settings settings{640, 384, 60, 20000, candidate.capability.bit_depth(), pb::CHROMA_FORMAT_444, false};
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = settings.width;
+    desc.Height = settings.height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> current, next;
+    check(device.CreateTexture2D(&desc, nullptr, &current), "create the encoder picture");
+    check(device.CreateTexture2D(&desc, nullptr, &next), "create the capture picture");
+    Receiver receiver;
+    receiver.save(std::filesystem::path(directory) /
+                  (std::to_string(adapter) + "-" + std::to_string(settings.bit_depth) + ".hevc"));
+    ComPtr<ID3D11Multithread> sharing;
+    check(context.QueryInterface(IID_PPV_ARGS(&sharing)), "query the test context");
+    sharing->SetMultithreadProtected(FALSE);
+    auto encoder = candidate.open(device, context, settings, receiver.sink());
+    require(sharing->GetMultithreadProtected(), "unprotected hardware encoder context");
+
+    unsigned overlapped = 0;
+    for (unsigned frame = 0; frame < 48; ++frame) {
+        receiver.wait(*encoder);
+        std::vector<uint32_t> pixels(size_t(desc.Width) * desc.Height);
+        // Eight bars, each encoding three bits of the frame and bar index.
+        for (unsigned x = 0; x < desc.Width; ++x) {
+            unsigned value = (frame + x / 80) % 8;
+            pixels[x] = 0xff202020 | (value & 1 ? 0xc00000 : 0) | (value & 2 ? 0xc000 : 0) |
+                        (value & 4 ? 0xc0 : 0);
+        }
+        for (unsigned y = 1; y < desc.Height; ++y)
+            std::copy_n(pixels.begin(), desc.Width, pixels.begin() + y * desc.Width);
+        context.UpdateSubresource(current.Get(), 0, nullptr, pixels.data(), desc.Width * 4, 0);
+        encoder->encode(*current.Get(), frame + 1, frame % 16 ? FrameKind::Regular : FrameKind::Keyframe);
+        auto deadline = std::chrono::steady_clock::now() + 5s;
+        unsigned copies = 0;
+        while (!encoder->ready()) {
+            require(std::chrono::steady_clock::now() < deadline, "concurrent encode stalled");
+            context.CopyResource(next.Get(), current.Get());
+            if (++copies % 8 == 0)
+                std::this_thread::sleep_for(100us);
+        }
+        overlapped += copies != 0;
+        require(receiver.take().captured == frame + 1, "wrong picture timestamp");
+        std::swap(current, next);
+    }
+    require(overlapped != 0, "no capture copies overlapped an encode");
+    std::cout << candidate.capability.name() << " " << settings.bit_depth << " bit, " << overlapped
+              << "/48 frames with concurrent copies" << std::endl;
+}
 void test(const Candidate &candidate, ID3D11Device &device, ID3D11DeviceContext &context, uint32_t width,
           uint32_t height, bool startup, unsigned adapter, bool hdr = false) {
     const Settings settings{width, height, 60, 20'000, candidate.capability.bit_depth(), candidate.capability.chroma(),
@@ -173,7 +236,8 @@ void test(const Candidate &candidate, ID3D11Device &device, ID3D11DeviceContext 
 int main(int argc, char **argv) try {
     check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "start COM");
     const bool startup = argc == 2 && std::string_view(argv[1]) == "--startup";
-    const bool only444 = argc == 2 && std::string_view(argv[1]) == "--444";
+    const bool copies = argc == 2 && std::string_view(argv[1]) == "--overlap";
+    const bool only444 = copies || (argc == 2 && std::string_view(argv[1]) == "--444");
     const auto openh264 = _wgetenv(L"ARC_OPENH264");
     // Use the agent's initialization path in a fresh process. A separate
     // MFStartup here would hide a missing runtime in the agent.
@@ -200,6 +264,11 @@ int main(int argc, char **argv) try {
             // The startup regression specifically requires a Media Foundation encoder.
             if ((only444 && !full_color) || (startup && full_color))
                 continue;
+            if (copies) {
+                overlap(candidate, *device.Get(), *context.Get(), n);
+                ++tested;
+                continue;
+            }
             test(candidate, *device.Get(), *context.Get(), 1920, 1080, startup, n);
             if (startup)
                 return 0;

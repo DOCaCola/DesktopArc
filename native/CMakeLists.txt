@@ -627,6 +627,10 @@ if(BUILD_TESTING)
   add_test(NAME relay_stream COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/relay_stream.py" $<TARGET_FILE:relay-stream-test>)
   set_tests_properties(relay_stream PROPERTIES TIMEOUT 60)
   if(WIN32)
+    add_test(NAME encoder_overlap COMMAND Python3::Interpreter -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/encoder_overlap.py" $<TARGET_FILE:encoders-test>)
+    set_tests_properties(encoder_overlap PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77 RESOURCE_LOCK encoder_gpu)
+    set_tests_properties(encoders encoder_startup PROPERTIES RESOURCE_LOCK encoder_gpu)
     set(prefix_check "${CMAKE_CURRENT_SOURCE_DIR}/tools/check-windows-prefix.py")
     add_custom_command(OUTPUT windows-prefix.checked
       COMMAND Python3::Interpreter "${prefix_check}"

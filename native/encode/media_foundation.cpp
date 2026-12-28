@@ -4,7 +4,6 @@
 #include "converter.hpp"
 #include <algorithm>
 #include <codecapi.h>
-#include <d3d11_4.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -221,10 +220,7 @@ class MediaFoundationEncoder : public Encoder {
                            const Settings &settings, Sink receiver)
         : converter(device, context, settings), sink(std::move(receiver)), transform(encoder),
           kbps(settings.bitrate_kbps), duration(10'000'000 / settings.frame_rate) {
-        // The encoder uses the device on threads of its own.
-        ComPtr<ID3D11Multithread> sharing;
-        check(context.QueryInterface(IID_PPV_ARGS(&sharing)), "share the device with an encoder");
-        sharing->SetMultithreadProtected(TRUE);
+        share_context(context);
         ComPtr<IMFAttributes> attributes;
         check(transform->GetAttributes(&attributes), "configure an encoder");
         check(attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE), "configure an encoder");
