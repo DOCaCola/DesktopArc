@@ -18,8 +18,8 @@ identity::Proof dtls(identity::Role role, std::string_view fingerprint) {
 }
 } // namespace
 Worker::Connection::Connection(identity::PublicKey client, Access &access, const pb::Hello &policy,
-                               Fingerprint host, std::optional<std::string> address)
-    : peer(std::move(client)), session(access, policy, {}, host, peer, std::move(address)) {
+                               Fingerprint host, std::optional<std::string> address, std::vector<std::string> macs)
+    : peer(std::move(client)), session(access, policy, std::move(macs), host, peer, std::move(address)) {
 }
 Worker::Worker(uint64_t id, const identity::Device &key, Access &store, ServiceEvents &owner)
     : signer(key), access(store), events(owner), generation(id) {
@@ -48,7 +48,7 @@ ConnectionId Worker::open(identity::PublicKey peer, const pb::Hello &policy,
     if (events.audit)
         events.audit->begin(id, peer.fingerprint(), address.value_or("local"));
     connections.try_emplace(id, std::move(peer), access, greeting, signer.public_key().fingerprint(),
-                            std::move(address));
+                            std::move(address), events.wake_addresses ? events.wake_addresses() : std::vector<std::string>{});
     return id;
 }
 ConnectionId Worker::allocate() {
@@ -714,7 +714,8 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
             if (events.audit)
                 events.audit->begin(id, key.fingerprint(), link.endpoint->origin);
             connections.try_emplace(id, std::move(key), access, link.policy,
-                                    signer.public_key().fingerprint(), std::move(link.address));
+                                    signer.public_key().fingerprint(), std::move(link.address),
+                                    events.wake_addresses ? events.wake_addresses() : std::vector<std::string>{});
             link.endpoint->identified();
             reply.mutable_permit()->set_negotiation(permit_answer(id));
             return reply;

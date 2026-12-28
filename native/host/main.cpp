@@ -242,6 +242,7 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
     Sessions sessions = preview ? Sessions{} : Sessions(config, logs.parent_path(), VirtualDriver::find);
     sessions.audit = audit;
 #ifndef ARC_PREVIEW
+    sessions.wake_addresses = wake_mac_addresses;
     sessions.attention = [] {
         auto library = LoadLibraryExW(L"sas.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (library) {

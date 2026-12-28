@@ -62,6 +62,7 @@ struct UserCommands {
 };
 struct ServiceEvents {
     SessionAudit *audit = nullptr;
+    std::function<std::vector<std::string>()> wake_addresses;
     // A shared display change can require offers on other connections.
     // Their own session threads serialize negotiation with outstanding reads.
     std::set<ConnectionId> layout_updates;
@@ -161,7 +162,8 @@ class Worker {
         std::shared_ptr<const arc::ipc::Frame> sending;
         size_t offset = 0, outstanding = 0;
         std::bitset<256> displays;
-        Connection(identity::PublicKey, Access &, const pb::Hello &, Fingerprint, std::optional<std::string>);
+        Connection(identity::PublicKey, Access &, const pb::Hello &, Fingerprint, std::optional<std::string>,
+                   std::vector<std::string>);
     };
     const identity::Device &signer;
     Access &access;

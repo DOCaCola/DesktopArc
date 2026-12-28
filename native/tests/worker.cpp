@@ -590,6 +590,7 @@ struct Helper : UserCommands {
 };
 void helper_session() {
     Shared f;
+    f.service.wake_addresses = [] { return std::vector<std::string>{"02:00:00:00:00:01"}; };
     f.service.attended_helper = true;
     f.service.files.set_allowed(true);
     f.service.files.set_may_send(true);
@@ -637,6 +638,8 @@ void helper_session() {
     auto answers = f.worker.take_notices();
     pb::ControlMessage accepted;
     check(answers.size() == 1 && accepted.ParseFromString(answers[0].control().messages(0)) &&
+          accepted.sign_in_result().mac_addresses_size() == 1 &&
+          accepted.sign_in_result().mac_addresses(0) == "02:00:00:00:00:01" &&
           accepted.sign_in_result().account_name() == "Fixture" && accepted.sign_in_result().role() == pb::ROLE_VIEWER);
     f.worker.disconnect(guest, f.service.context.now);
     f.login(first, "owner");

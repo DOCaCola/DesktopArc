@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "advertise.hpp"
 #include "log.hpp"
+#include <ws2tcpip.h>
 #include "adapters.hpp"
 #include <netlistmgr.h>
 #include <windns.h>
@@ -8,6 +9,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
+#include <future>
+#include <cstring>
 #include <set>
 
 namespace arc::host {
@@ -44,34 +47,44 @@ std::vector<Interface> profiles() {
         if (ConvertInterfaceGuidToLuid(&id, &luid) || ConvertInterfaceLuidToIndex(&luid, &index))
             continue;
         bool trusted = category == NLM_NETWORK_CATEGORY_PRIVATE || category == NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED;
-        interfaces.push_back({index, trusted, {}});
+        interfaces.push_back({index, trusted});
     }
-    std::vector<Interface> up;
+    return interfaces;
+}
+
+struct Addresses {
+    std::optional<IP4_ADDRESS> v4;
+    std::optional<std::array<unsigned char, 16>> v6;
+    bool operator==(const Addresses &) const = default;
+};
+std::map<uint32_t, Addresses> local_addresses() {
+    auto trusted = eligible(profiles());
+    std::map<uint32_t, Addresses> result;
     visit_adapters([&](auto &adapter) {
-        if (!adapter.FirstUnicastAddress || adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK)
-            return;
         auto index = adapter.IfIndex ? adapter.IfIndex : adapter.Ipv6IfIndex;
-        for (auto item : interfaces) {
-            if (item.index != index)
+        if (adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK || !trusted.contains(index))
+            return;
+        Addresses addresses;
+        for (auto item = adapter.FirstUnicastAddress; item; item = item->Next) {
+            if (item->DadState != IpDadStatePreferred)
                 continue;
-            if (adapter.PhysicalAddressLength == 6 &&
-                (adapter.IfType == IF_TYPE_ETHERNET_CSMACD || adapter.IfType == IF_TYPE_IEEE80211)) {
-                constexpr auto digits = "0123456789abcdef";
-                for (int i = 0; i < 6; ++i) {
-                    if (i)
-                        item.mac.push_back(':');
-                    auto byte = adapter.PhysicalAddress[i];
-                    item.mac.push_back(digits[byte >> 4]);
-                    item.mac.push_back(digits[byte & 15]);
-                }
+            auto address = item->Address.lpSockaddr;
+            if (address->sa_family == AF_INET && !addresses.v4) {
+                addresses.v4 = reinterpret_cast<sockaddr_in *>(address)->sin_addr.s_addr;
+            } else if (address->sa_family == AF_INET6) {
+                auto &ip = reinterpret_cast<sockaddr_in6 *>(address)->sin6_addr;
+                if (addresses.v6 && IN6_IS_ADDR_LINKLOCAL(&ip))
+                    continue;
+                std::memcpy(addresses.v6.emplace().data(), &ip, sizeof ip);
             }
-            up.push_back(std::move(item));
         }
+        if (addresses.v4 || addresses.v6)
+            result.emplace(index, addresses);
     });
-    return up;
+    return result;
 }
 using Instance = std::unique_ptr<DNS_SERVICE_INSTANCE, decltype(&DnsServiceFreeInstance)>;
-Instance build(const discovery::Service &service) {
+Instance build(const discovery::Service &service, Addresses addresses) {
     auto name = instance_label(service.instance) + L"._desktoparc._tcp.local.";
     auto host = wide(service.hostname());
     std::vector<std::wstring> keys, values;
@@ -84,7 +97,11 @@ Instance build(const discovery::Service &service) {
         names.push_back(keys[i].c_str());
         data.push_back(values[i].c_str());
     }
-    Instance instance(DnsServiceConstructInstance(name.c_str(), host.c_str(), nullptr, nullptr, service.port, 0,
+    IP6_ADDRESS ipv6{};
+    if (addresses.v6)
+        std::memcpy(&ipv6, addresses.v6->data(), sizeof ipv6);
+    Instance instance(DnsServiceConstructInstance(name.c_str(), host.c_str(),
+                      addresses.v4 ? &*addresses.v4 : nullptr, addresses.v6 ? &ipv6 : nullptr, service.port, 0,
                       0, DWORD(names.size()), names.data(), data.data()), DnsServiceFreeInstance);
     if (!instance)
         throw std::runtime_error("construct LAN advertisement");
@@ -95,9 +112,11 @@ Instance build(const discovery::Service &service) {
 struct Registration : std::enable_shared_from_this<Registration> {
     Instance instance;
     DNS_SERVICE_REGISTER_REQUEST request{};
+    std::promise<void> done;
     std::atomic<bool> retired{false}, registered{false}, failed{false}, removing{false};
     using Reference = std::shared_ptr<Registration>;
-    Registration(uint32_t index, discovery::Service service) : instance(build(service)) {
+    Registration(uint32_t index, const discovery::Service &service, Addresses addresses)
+        : instance(build(service, addresses)) {
         request.Version = DNS_QUERY_REQUEST_VERSION1;
         request.InterfaceIndex = index;
         request.pServiceInstance = instance.get();
@@ -109,9 +128,15 @@ struct Registration : std::enable_shared_from_this<Registration> {
         auto &self = **owner;
         if (status != ERROR_SUCCESS) {
             self.failed = true;
+            log::write(log::Level::Warning, "LAN completion failed " + std::to_string(status));
+            self.done.set_value();
             return;
         }
-        if (!self.removing) {
+        if (self.removing) {
+            log::write(log::Level::Info, "LAN advertisement removed");
+            self.done.set_value();
+        } else {
+            log::write(log::Level::Info, "LAN advertisement registered");
             if (released) {
                 self.instance = std::move(released);
                 self.request.pServiceInstance = self.instance.get();
@@ -128,6 +153,8 @@ struct Registration : std::enable_shared_from_this<Registration> {
         if (status != DNS_REQUEST_PENDING) {
             delete pending;
             failed = true;
+            log::write(log::Level::Warning, "LAN request failed " + std::to_string(status));
+            done.set_value();
         }
     }
     void remove() {
@@ -141,56 +168,85 @@ void run(std::stop_token cancel, discovery::Service service) {
     struct Cleanup { ~Cleanup() { CoUninitialize(); } } cleanup;
     struct Record {
         std::vector<std::string> macs;
+        Addresses addresses;
         Registration::Reference registration;
     };
     std::map<uint32_t, Record> active;
     std::mutex mutex;
     std::condition_variable_any wait;
     while (!cancel.stop_requested()) {
-        std::map<uint32_t, std::vector<std::string>> wanted;
-        log::attempt([&] { wanted = eligible(profiles()); });
+        std::map<uint32_t, Addresses> wanted;
+        log::attempt([&] { wanted = local_addresses(); });
+        service.adapters = wake_mac_addresses();
         std::erase_if(active, [&](auto &item) {
             auto &[index, record] = item;
             if (record.registration->failed)
                 log::write(log::Level::Warning, "LAN registration failed");
-            else if (wanted.contains(index) && record.macs == wanted.at(index))
+            else if (wanted.contains(index) && record.macs == service.adapters &&
+                     record.addresses == wanted.at(index))
                 return false;
             record.registration->remove();
             return true;
         });
-        for (auto &[index, macs] : wanted) {
+        for (auto &[index, addresses] : wanted) {
             if (active.contains(index))
                 continue;
             log::attempt([&] {
-                service.adapters = macs;
-                auto registration = std::make_shared<Registration>(index, service);
-                active.emplace(index, Record{macs, registration});
+                auto registration = std::make_shared<Registration>(index, service, addresses);
+                active.emplace(index, Record{service.adapters, addresses, registration});
                 registration->submit(false);
             });
         }
         std::unique_lock lock(mutex);
         wait.wait_for(lock, cancel, 5s, [] { return false; });
     }
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
     for (auto &[index, record] : active)
         record.registration->remove();
+    for (auto &[index, record] : active)
+        if (record.registration->done.get_future().wait_until(deadline) == std::future_status::timeout)
+            log::write(log::Level::Warning, "LAN removal timed out");
 }
 } // namespace
 
-std::map<uint32_t, std::vector<std::string>> eligible(std::span<const Interface> interfaces) {
-    std::map<uint32_t, std::vector<std::string>> result;
-    std::set<uint32_t> blocked;
+std::set<uint32_t> eligible(std::span<const Interface> interfaces) {
+    std::set<uint32_t> result, blocked;
     for (auto &entry : interfaces) {
-        if (!entry.trusted || !entry.index) {
+        if (!entry.trusted || !entry.index)
             blocked.insert(entry.index);
-            continue;
-        }
-        auto &macs = result[entry.index];
-        if (!entry.mac.empty() && std::ranges::find(macs, entry.mac) == macs.end())
-            macs.push_back(entry.mac);
+        else
+            result.insert(entry.index);
     }
     for (auto index : blocked)
         result.erase(index);
     return result;
+}
+
+std::vector<std::string> wake_mac_addresses() {
+    MIB_IF_TABLE2 *raw;
+    if (GetIfTable2(&raw) != NO_ERROR) {
+        log::write(log::Level::Warning, "Wake-on-LAN adapter enumeration failed");
+        return {};
+    }
+    std::unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> table(raw, FreeMibTable);
+    std::set<std::string> unique;
+    for (auto &row : std::span(raw->Table, raw->NumEntries)) {
+        auto flags = row.InterfaceAndOperStatusFlags;
+        if (!flags.HardwareInterface || flags.FilterInterface || row.OperStatus != IfOperStatusUp ||
+            (row.Type != IF_TYPE_ETHERNET_CSMACD && row.Type != IF_TYPE_IEEE80211) ||
+            row.PhysicalAddressLength != 6)
+            continue;
+        constexpr auto digits = "0123456789abcdef";
+        std::string mac;
+        for (auto byte : std::span(row.PhysicalAddress, 6)) {
+            if (!mac.empty())
+                mac.push_back(':');
+            mac.push_back(digits[byte >> 4]);
+            mac.push_back(digits[byte & 15]);
+        }
+        unique.insert(std::move(mac));
+    }
+    return {unique.begin(), unique.end()};
 }
 std::wstring instance_label(std::string name) {
     if (name.size() > 63) {
