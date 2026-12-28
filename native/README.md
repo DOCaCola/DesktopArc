@@ -17,7 +17,7 @@ Reserve `screen_capture` for an idle desktop because it moves the pointer. The `
 
 ### Required Windows LocalSystem tests
 
-Run the following seven tests on an isolated Windows runner after each change to the host, agent, worker or their dependencies. An administrator session still skips these tests. Exit code 77 means skipped. Require seven passes.
+Run the following tests on an isolated Windows runner after each change to the host, agent, worker or their dependencies. An administrator session still skips these tests. Exit code 77 means skipped. Require every test in the table to pass.
 
 | CTest name | Executable relative to the build directory |
 | --- | --- |
@@ -29,13 +29,17 @@ Run the following seven tests on an isolated Windows runner after each change to
 | `agent_ipc` | `ipc/agent-ipc-test.exe` |
 | `console_commands` | `console-commands-test.exe` |
 | `host_store` | `identity/host-store-test.exe` |
+| `user_session_service` | `user-session-test.exe --service` |
+| `user_helper` | `user-helper-test.exe --service <path to arc-user.exe>` |
 
-For a local run, stage the seven reviewed executables together in an administrator-controlled directory readable by LocalService. Start a demand-start test service as LocalSystem through the Service Control Manager. The test service launches each executable without arguments in session zero, waits for completion and records stdout, stderr and the exit code. Fail the run on a missing executable, timeout or any nonzero exit. Remove the test service and staging directory afterwards. Keep the installation and its keys out of the test directory.
+The [helper test](tests/user_helper.cpp) starts the built `arc-user.exe` through the supervisor of the host and waits for its greeting. Someone must be signed in at the console, otherwise it is skipped. The helper runs in that session as a new standard account named `DesktopArcHelper`, because it clears its Send To entries and paste directory at startup. The test removes the account and its profile afterwards. It stops if the account already exists. After an interrupted run, delete the account and its profile by hand. The directory of `arc-user.exe` must be readable by Users.
+
+For a local run, stage the reviewed executables and `arc-user.exe` together in an administrator-controlled directory readable by LocalService and Users. Start a demand-start test service as LocalSystem through the Service Control Manager. The test service launches each executable with the arguments in the table in session zero, waits for completion and records stdout, stderr and the exit code. Fail the run on a missing executable, timeout or any nonzero exit. Remove the test service and staging directory afterwards. Keep the installation and its keys out of the test directory.
 
 On a dedicated CI runner whose agent service already runs as LocalSystem, use a protected build tree and run the same set directly.
 
 ```sh
-ctest --test-dir target/native-windows/build-x86_64 --output-on-failure --no-tests=error -R '^(worker_process|worker_bridge|split_direct|split_media|agent_ipc|console_commands|host_store)$'
+ctest --test-dir target/native-windows/build-x86_64 --output-on-failure --no-tests=error -L localsystem
 ```
 
 Check the test count and the skipped section even when CTest exits successfully.
