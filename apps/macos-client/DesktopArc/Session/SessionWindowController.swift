@@ -748,6 +748,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             menuState.hostSignsInAtConsole = consoleSignIn
             showOffer(monitors, virtualDisplay, virtualDisplayAbsence)
         case .displayOffer(let monitors, let virtualDisplay, let virtualDisplayAbsence):
+            // A resumed connection can ask for a display before its first picture.
+            activity = .connected
             menuState.isStreaming = false
             menuState.shownMonitors = []
             streamedDisplays = []
@@ -756,7 +758,7 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             showOffer(monitors, virtualDisplay, virtualDisplayAbsence)
         case .streaming(let displays, let monitors, let virtualDisplays, let notice):
             Self.logger.notice("Streaming \(displays.count) displays")
-            // A resumed session reports no sign-in, only the stream.
+            // A resumed session can also go straight to the stream.
             activity = .connected
             guard !displays.isEmpty else { return }
             hideStatus()
@@ -1819,7 +1821,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             return
         }
         guard let monitor = monitors.first(where: \.primary) ?? monitors.first else {
-            showStatus("\(computer.name) has no active display.")
+            if menuState.virtualDisplayOffer != nil {
+                showStatus("Choose Virtual Display in the Session menu to start the stream.")
+            } else {
+                showStatus("\(computer.name) has no active display.")
+            }
             return
         }
         selectDisplays(menuState.showsAllDisplays ? menuState.allMonitorIndexes : [monitor.index])
@@ -1839,11 +1845,17 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
             displayPopUp.lastItem?.tag = Self.allDisplaysTag
         }
         if menuState.virtualDisplayOffer != nil {
-            displayPopUp.menu?.addItem(.separator())
+            if !monitors.isEmpty {
+                displayPopUp.menu?.addItem(.separator())
+            }
             displayPopUp.addItem(withTitle: "Virtual Display")
             displayPopUp.lastItem?.tag = Self.virtualDisplayTag
         }
-        displayPopUp.isEnabled = displayPopUp.numberOfItems > 1
+        let waitingForSelection = monitors.isEmpty && menuState.virtualDisplayOffer != nil
+        if waitingForSelection {
+            displayPopUp.select(nil)
+        }
+        displayPopUp.isEnabled = waitingForSelection || displayPopUp.numberOfItems > 1
     }
 
     /// The tags of All Displays and Virtual Display in the toolbar's display menu.
@@ -2046,8 +2058,10 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func applyDisplay(_ settings: DisplaySettings) {
         menuState.display = settings
         computer.display = settings
-        guard menuState.isStreaming || menuState.showsVirtualDisplay else { return }
-        if settings.mode == .virtualDisplay {
+        // A host with only a virtual display needs this selection to start
+        // its first picture. An offer is usable as soon as we are signed in.
+        guard activity == .connected else { return }
+        if settings.mode == .virtualDisplay, menuState.virtualDisplayOffer != nil {
             requestVirtualDisplay()
         } else if menuState.showsVirtualDisplay {
             showMonitors(menuState.monitors)

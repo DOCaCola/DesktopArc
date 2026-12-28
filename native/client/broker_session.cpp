@@ -6,6 +6,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <algorithm>
+#include <utility>
 
 namespace arc::client {
 using broker::Json;
@@ -80,7 +81,13 @@ BrokerSession::BrokerSession(BrokerAccount &account, std::shared_ptr<BrokerChann
     : account(account), channel(std::move(channel)) {
 }
 BrokerSession::~BrokerSession() {
-    account.close(channel);
+    // Opening the session can fail before the signaling reader starts,
+    // for example if the broker has no relay for a relay-only request.
+    if (channel)
+        finish("error", true);
+}
+void BrokerSession::finish(std::string_view reason, bool wait) noexcept {
+    account.close(std::exchange(channel, {}), reason, wait);
 }
 const PublicKey &BrokerSession::host_key() const {
     return channel->peer;
@@ -289,19 +296,21 @@ void BrokerAccount::delivered() {
     outgoing.pop_front();
     changed.notify_all();
 }
-void BrokerAccount::end(const std::string &id) {
-    enqueue(wire::broker_signal(id, {{"type", "bye"}, {"reason", "ended"}, {"message", ""}}), id);
+void BrokerAccount::end(const std::string &id, std::string_view reason) {
+    enqueue(wire::broker_signal(id, {{"type", "bye"}, {"reason", reason}, {"message", ""}}), id);
 }
 void BrokerAccount::retire(const Channel &channel, std::exception_ptr error) {
     channel->error = std::move(error);
     changed.notify_all();
 }
-void BrokerAccount::close(const Channel &channel) noexcept {
+void BrokerAccount::close(const Channel &channel, std::string_view reason, bool wait) noexcept {
     std::unique_lock lock(mutex);
     if (!sessions.erase(channel->id) || terminal || leaving)
         return;
     try {
-        end(channel->id);
+        end(channel->id, reason);
+        if (!wait)
+            return;
         // This session may be the account's last owner. Allow its Bye
         // to leave the socket without waiting for sibling streams to drain.
         changed.wait_for(lock, 300ms, [&] {
@@ -378,7 +387,7 @@ BrokerSession BrokerAccount::open(std::string_view host, std::optional<identity:
         pending.erase(request);
         lock.unlock();
         if (!channel->id.empty())
-            close(channel);
+            close(channel, stop.stop_requested() ? "ended" : "error", false);
         throw;
     }
 }
@@ -413,7 +422,7 @@ void BrokerAccount::update(Json message) {
     std::erase_if(sessions, [&](auto &item) {
         if (!verify(item.second))
             return false;
-        end(item.first);
+        end(item.first, "error");
         return true;
     });
     if (events) {
@@ -449,7 +458,7 @@ void BrokerAccount::receive(Json message) {
             throw std::invalid_argument("invalid broker session ID");
         if (it == pending.end()) {
             // The caller cancelled while the request was in flight.
-            end(id);
+            end(id, "ended");
             return;
         }
         auto channel = it->second;
@@ -481,7 +490,7 @@ void BrokerAccount::receive(Json message) {
     if (channel->inbox.size() >= 256 || text.size() > max_frame - channel->bytes) {
         retire(channel, std::make_exception_ptr(std::length_error("broker session inbox full")));
         sessions.erase(it);
-        end(id);
+        end(id, "error");
         return;
     }
     channel->bytes += text.size();

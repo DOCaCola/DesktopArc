@@ -123,6 +123,7 @@ void run(const broker::Address &address, const std::filesystem::path &root, cons
             send(*host, a, "A-resumed");
             expect(second, "B-resumed");
             expect(first, "A-resumed");
+            second.finish("ended", true);
         }
         expect(*host, b, bye);
         send(*host, a, "still active");
@@ -147,6 +148,7 @@ void run(const broker::Address &address, const std::filesystem::path &root, cons
         expect(after, "after restart");
         after.send(candidate("ack").dump());
         expect(*host, replacement, candidate("ack"));
+        after.finish("ended", true);
     }
     expect(*host, replacement, bye);
     account.sign_out();

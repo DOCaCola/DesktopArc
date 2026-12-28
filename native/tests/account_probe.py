@@ -81,7 +81,7 @@ def proxy(ports):
             thread.join()
 
 
-def test(root, broker, peer, probe, fixtures, relay=None, swift=None, shared=None):
+def test(root, broker, peer, probe, fixtures, relay=None, swift=None, shared=None, endings=None):
     if relay and not Path("/.dockerenv").exists():
         raise RuntimeError("run the relay fixture in an isolated container")
     with socket.socket() as reserve:
@@ -161,7 +161,7 @@ key = "{key}"
         server = start_broker()
         tunnel, accepted = stack.enter_context(proxy(ports))
         cookie = web("/login", account).getheader("Set-Cookie").split(";")[0]
-        with process([peer, root, "broker-resume" if swift else "broker", fixtures, url]) as host:
+        with process([peer, root, "broker-resume" if swift else "broker-close" if endings else "broker", fixtures, url]) as host:
             host.stdin.write(token + "\n")
             host.stdin.flush()
             device, pin = host.stdout.readline().strip().split()
@@ -222,6 +222,10 @@ key = "{key}"
                                                  "--connection-mode", "direct"], text=True, timeout=20)
                 check(f"codec 1 keyframe {size} bytes at 100000 us" in video and pin in video, "missing video")
             check(host.stdout.readline().strip() == "direct_only session ended", "missing direct session end")
+            if endings:
+                for mode in ("stop-end", "stop-resume", "bad-offer", "stop-unread", "stop-login"):
+                    subprocess.run([endings, url, pin, root / "client.key", mode, device], check=True, timeout=15)
+                    check(host.stdout.readline().strip() == mode + " passed", "missing session end")
             if relay:
                 before = accepted.count(relay_port)
                 video = subprocess.check_output([probe, device, *common, *via, "--video", "--pin", pin,
@@ -271,5 +275,7 @@ if __name__ == "__main__":
             test(Path(work), *sys.argv[1:5], swift=sys.argv[6])
         elif sys.argv[5:6] == ["--shared"]:
             test(Path(work), *sys.argv[1:5], shared=sys.argv[6])
+        elif sys.argv[5:6] == ["--endings"]:
+            test(Path(work), *sys.argv[1:5], endings=sys.argv[6])
         else:
             test(Path(work), *sys.argv[1:])

@@ -5,6 +5,7 @@
 #include "direct_input.hpp"
 #include "stream_session.hpp"
 #include "session_end.hpp"
+#include "signals.hpp"
 #include "worker_fixture.hpp"
 #include "rtc_loop.hpp"
 #include "rtc_host_fixture.hpp"
@@ -186,9 +187,8 @@ void peer_session(arc::direct::TransportSocket &stream) {
             stream.on_gamepad_feedback({});
         }
     }
-    // The probe closes signaling after sign-in or the first complete frame.
-    stream.receive();
-    throw std::runtime_error("unexpected probe signal");
+    auto bye = arc::wire::parse(arc::wire::Link::Direct, stream.receive());
+    require(bye.at("type") == "bye" && bye.at("reason") == "ended");
 }
 struct Controller : VirtualGamepad {
     Motors notify;

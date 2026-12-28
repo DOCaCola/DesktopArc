@@ -32,6 +32,11 @@ def exercise(root, mode, swift, api):
                 request.append("--paired")
             if mode in codecs or (mode in errors and mode != "changed"):
                 request.append("--video")
+            if "--disconnect" in sys.argv:
+                subprocess.run([sys.argv[2], port, pin, key, mode], check=True, timeout=15)
+                assert server.wait(timeout=5) == 0
+                print(mode, "passed")
+                return
             if swift:
                 request = [sys.argv[2], "direct", port, pin, str(key), str(1 if mode in ("resume", "auth-account") else codecs[mode]), mode]
             if api:
@@ -85,5 +90,8 @@ with tempfile.TemporaryDirectory() as work:
                  "live-reoffer")
     if swift:
         modes = (*codecs, "resume", "auth-account")
+    if "--disconnect" in sys.argv:
+        modes = ("stop-end", "stop-resume", "bad-offer", "stop-unread", "stop-login",
+                 "virtual-saved", "virtual-menu")
     for mode in modes:
         exercise(Path(work), mode, swift, api)

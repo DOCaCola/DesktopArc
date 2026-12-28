@@ -141,6 +141,7 @@ class DeadlineGuard {
     std::mutex mutex;
     std::condition_variable_any changed;
     std::jthread timer;
+    std::optional<std::stop_callback<std::function<void()>>> cancel;
 
   public:
     DeadlineGuard(Tcp::socket::native_handle_type fd, Deadline deadline)
@@ -151,35 +152,50 @@ class DeadlineGuard {
                   interrupt();
           }) {}
     void connected() { timer.request_stop(); }
+    void cancel_on(std::stop_token stop) { cancel.emplace(stop, [this] { interrupt(); }); }
+    void signed_in() { cancel.reset(); }
     void interrupt() const { handle.interrupt(); }
 };
 struct Unconfirmed {
     identity::Fingerprint pin;
 };
+// Keep RTC, the channels and the reader alive until the session knows
+// whether it is leaving or resuming. Only the reader can answer offers.
 struct Signals {
-    DeadlineGuard *direct;
     std::stop_source stop;
     std::future<void> task;
-    ~Signals() {
+    std::atomic_bool media_requested = false;
+    bool signed_in = false;
+    bool peer_ended = false;
+    void finish(direct::Socket &socket, DeadlineGuard *guard, std::string_view reason, bool cancel) {
+        const auto until = Clock::now() + 1s;
         stop.request_stop();
-        if (direct)
-            direct->interrupt();
+        if (cancel || task.wait_until(until) != std::future_status::ready)
+            guard->interrupt();
         task.get();
+        if (!cancel && !peer_ended && Clock::now() < until) {
+            // The reader has returned. A socket write can no longer race
+            // an answer. A pending asynchronous read uses the same executor.
+            try {
+                socket.send_final(wire::Json{{"type", "bye"}, {"reason", reason}, {"message", ""}}.dump(), until);
+            } catch (const boost::system::system_error &) {
+                // A failed final write must not replace the session result.
+            }
+        }
+        guard->interrupt();
+    }
+    void finish(BrokerSession &socket, DeadlineGuard *, std::string_view reason, bool cancel) {
+        stop.request_stop();
+        task.get();
+        socket.finish(reason, !cancel);
     }
 };
-std::optional<std::string> receive_signal(direct::Socket &socket, std::stop_token) {
-    return socket.receive();
-}
-std::optional<std::string> receive_signal(BrokerSession &socket, std::stop_token stop) {
-    return socket.receive(stop);
-}
 template <class Link>
 void signaling(Link &socket, rtc::PeerConnection &connection, direct::Peer host, const identity::Device &key,
-               const std::atomic_bool &media_requested, MediaTracks *tracks, SessionWake &wake,
-               std::stop_token stop) {
+               Signals &signals, MediaTracks *tracks, SessionWake &wake) {
     bool answered = false;
     ice::RemoteCandidates candidates(connection);
-    while (auto signal = receive_signal(socket, stop)) {
+    while (auto signal = socket.receive(signals.stop.get_token())) {
         auto &text = *signal;
         wire::Json msg = wire::parse(wire::Link::Direct, text);
         auto &type = msg.at("type");
@@ -187,7 +203,7 @@ void signaling(Link &socket, rtc::PeerConnection &connection, direct::Peer host,
             auto sdp = host.verify(direct::Kind::Answer, text);
             candidates.install(rtc::Description(sdp, rtc::Description::Type::Answer));
             answered = true;
-        } else if (type == "offer" && answered && media_requested.load()) {
+        } else if (type == "offer" && answered && signals.media_requested.load()) {
             auto sdp = host.verify(direct::Kind::Offer, text);
             candidates.install(rtc::Description(sdp, rtc::Description::Type::Offer));
             tracks->negotiate(connection.remoteDescription().value());
@@ -201,6 +217,7 @@ void signaling(Link &socket, rtc::PeerConnection &connection, direct::Peer host,
             else
                 candidates.receive(msg.at("candidate").get_ref<const std::string &>());
         } else if (type == "bye") {
+            signals.peer_ended = true;
             auto reason = end_reason(msg.at("reason").get_ref<const std::string &>());
             auto message = msg.at("message").get<std::string>();
             if (reason == ARC_CONNECTION_LOST)
@@ -390,22 +407,14 @@ bool receive_pointers(const Channels &channels, const Participants &participants
     return read;
 }
 template <class Link>
-ProbeResult run_session(Link &link, const ice::Options &settings, const SessionConfig &config, Media *media,
-                        std::stop_token stop, DirectInput *input, Resume &resume, DeadlineGuard *guard,
-                        Deadline deadline, const std::shared_ptr<SessionWake> &wake) {
+ProbeResult exchange(Link &link, rtc::PeerConnection &connection, Channels &channels,
+                     std::optional<MediaTracks> &video, Signals &signals, const SessionConfig &config,
+                     Media *media, std::stop_token stop, DirectInput *input, Resume &resume,
+                     DeadlineGuard *guard, Deadline deadline, const std::shared_ptr<SessionWake> &wake) {
     auto peer = link.host_key();
     auto &key = *resume.key;
     const bool resuming = !resume.token.empty();
-    auto rtc_config = settings.configuration();
-    rtc_config.pacedWritable = [wake] { wake->signal_writable(); };
-    rtc::PeerConnection connection(rtc_config);
-    connection.onGatheringStateChange([wake](auto) { wake->notify(); });
-    connection.onStateChange([wake](auto) { wake->notify(); });
-    std::optional<MediaTracks> video;
-    if (media)
-        video.emplace(*media, connection, wake);
-    std::atomic_bool media_requested{false};
-    auto channels = open_channels(connection);
+    auto &media_requested = signals.media_requested;
     auto control = channels.front();
     auto notify = [wake] { wake->notify(); };
     control->onOpen(notify);
@@ -456,15 +465,13 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
     link.send(direct::hello(key, config.device_name));
     link.send(direct::sign(key, Role::Client, direct::Kind::Offer,
                            std::string(connection.localDescription().value())));
-    std::stop_source finish;
-    Signals signals{guard, finish, std::async(std::launch::async, [&, token = finish.get_token()] {
-                        try {
-                            signaling(link, connection, direct::Peer::host(peer), key, media_requested,
-                                      video ? &*video : nullptr, *wake, token);
-                        } catch (...) {
-                            wake->fail(std::current_exception());
-                        }
-                    })};
+    signals.task = std::async(std::launch::async, [&, peer] {
+        try {
+            signaling(link, connection, direct::Peer::host(peer), key, signals, video ? &*video : nullptr, *wake);
+        } catch (...) {
+            wake->fail(std::current_exception());
+        }
+    });
     listening = true;
     while (!control->isOpen()) {
         check();
@@ -742,6 +749,9 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
             }
             if (login)
                 deadline = Clock::now() + config.timeout;
+            signals.signed_in = true;
+            if (guard)
+                guard->signed_in();
             resume.token = reply.sign_in_result().resume_token();
             resume.until = Deadline::max();
             resume.failures = 0;
@@ -949,6 +959,44 @@ ProbeResult run_session(Link &link, const ice::Options &settings, const SessionC
     }
 }
 
+template <class Link>
+ProbeResult run_session(Link &link, const ice::Options &settings, const SessionConfig &config, Media *media,
+                        std::stop_token stop, DirectInput *input, Resume &resume, DeadlineGuard *guard,
+                        Deadline deadline, const std::shared_ptr<SessionWake> &wake) {
+    auto rtc_config = settings.configuration();
+    rtc_config.pacedWritable = [wake] { wake->signal_writable(); };
+    rtc::PeerConnection connection(rtc_config);
+    connection.onGatheringStateChange([wake](auto) { wake->notify(); });
+    connection.onStateChange([wake](auto) { wake->notify(); });
+    std::optional<MediaTracks> video;
+    if (media)
+        video.emplace(*media, connection, wake);
+    Signals signals;
+    auto channels = open_channels(connection);
+    auto finish = [&](std::string_view reason) {
+        if (signals.task.valid()) {
+            bool stopped = stop.stop_requested();
+            signals.finish(link, guard, stopped ? "ended" : reason, stopped && !signals.signed_in);
+        }
+    };
+    ProbeResult result;
+    try {
+        result = exchange(link, connection, channels, video, signals, config, media, stop, input, resume,
+                          guard, deadline, wake);
+    } catch (const Lost &) {
+        finish("connection_lost");
+        throw;
+    } catch (const boost::system::system_error &error) {
+        finish(lost_connection(error.code()) ? "connection_lost" : "error");
+        throw;
+    } catch (...) {
+        finish("error");
+        throw;
+    }
+    finish("ended");
+    return result;
+}
+
 // Keep the deadline and cancellation active across CONNECT, TLS, broker
 // authentication, directory lookup and the first usable session response.
 struct BrokerDial {
@@ -1004,10 +1052,12 @@ ProbeResult connect_session(const SessionConfig &config, Media *media, std::stop
                            wake);
     }
     boost::asio::io_context loop;
-    std::stop_callback stop_dial(stop, [&] { loop.stop(); });
-    auto tcp = dial(loop, config.host, config.port, deadline);
+    auto tcp = [&] {
+        std::stop_callback stop_dial(stop, [&] { loop.stop(); });
+        return dial(loop, config.host, config.port, deadline);
+    }();
     DeadlineGuard guard(tcp.native_handle(), deadline);
-    std::stop_callback interrupt(stop, [&] { guard.interrupt(); });
+    guard.cancel_on(stop);
     auto authority = config.host.find(':') == std::string::npos ? config.host : "[" + config.host + "]";
     authority += ":" + std::to_string(config.port);
     auto local = tcp.local_endpoint().address();

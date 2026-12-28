@@ -743,6 +743,11 @@ if(BUILD_TESTING)
     add_executable(session-status-test tests/session_status.cpp)
     target_link_libraries(session-status-test PRIVATE arc-client-session)
     add_test(NAME session_status COMMAND session-status-test)
+    add_executable(disconnect-test tests/disconnect.cpp)
+    target_link_libraries(disconnect-test PRIVATE arc-client-session)
+    add_test(NAME disconnect COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/probe.py"
+             $<TARGET_FILE:probe-host-test> $<TARGET_FILE:disconnect-test> --disconnect)
+    set_tests_properties(disconnect PROPERTIES TIMEOUT 65 RESOURCE_LOCK host_udp)
     add_executable(direct-api-test tests/direct_api.cpp)
     target_link_libraries(direct-api-test PRIVATE arc-client-session)
     add_test(NAME direct_api COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/probe.py"
@@ -771,7 +776,10 @@ if(BUILD_TESTING)
     add_test(NAME account_probe COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/account_probe.py"
              $<TARGET_FILE:arc-broker> $<TARGET_FILE:probe-host-test> $<TARGET_FILE:arc-probe>
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures" --shared $<TARGET_FILE:account-sessions-test>)
-    set_tests_properties(account_probe PROPERTIES TIMEOUT 85 RESOURCE_LOCK host_udp)
+    add_test(NAME broker_disconnect COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/account_probe.py"
+             $<TARGET_FILE:arc-broker> $<TARGET_FILE:probe-host-test> $<TARGET_FILE:arc-probe>
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures" --endings $<TARGET_FILE:disconnect-test>)
+    set_tests_properties(account_probe broker_disconnect PROPERTIES TIMEOUT 85 RESOURCE_LOCK host_udp)
     add_test(NAME broker_network COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/broker.py"
              $<TARGET_FILE:arc-broker> $<TARGET_FILE:broker-link-test>)
     add_test(NAME broker_proxy COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/broker.py"

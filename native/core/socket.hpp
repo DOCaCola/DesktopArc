@@ -3,8 +3,10 @@
 #include "direct.hpp"
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/context.hpp>
+#include <chrono>
 #include <functional>
 #include <optional>
+#include <stop_token>
 
 namespace arc::direct {
 using Tcp = boost::asio::ip::tcp;
@@ -32,5 +34,9 @@ class Socket {
     ~Socket();
     void send(std::string_view);
     std::string receive();
+    // Client receive loop only. A stop leaves any outstanding read on the
+    // executor so the last write can complete without a second socket owner.
+    std::optional<std::string> receive(std::stop_token);
+    void send_final(std::string, std::chrono::steady_clock::time_point);
 };
 } // namespace arc::direct

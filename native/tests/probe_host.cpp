@@ -30,14 +30,6 @@ void check(bool valid) {
     if (!valid)
         throw std::runtime_error("probe host rejected session");
 }
-void finish(Socket &link) {
-    try {
-        link.receive();
-    } catch (const boost::system::system_error &) {
-        return;
-    }
-    throw std::runtime_error("unexpected signaling after completion");
-}
 struct BrokerPeer {
     broker::Link &connection;
     std::string id;
@@ -51,9 +43,10 @@ struct BrokerPeer {
         return body.at("signal").dump();
     }
 };
-void finish(BrokerPeer &link) {
+void finish(auto &link, std::string_view expected) {
     auto signal = wire::parse(wire::Link::Direct, link.receive());
-    check(signal.at("type") == "bye" && signal.at("reason") == "ended");
+    std::cerr << "host received " << signal.at("reason") << std::endl;
+    check(signal.at("type") == "bye" && signal.at("reason") == expected);
 }
 void check_microphone(rtc::PeerConnection &connection, const std::shared_ptr<rtc::Track> &sound,
                       auto &process, auto &send, auto &tick) {
@@ -119,7 +112,9 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
     const bool sparse = mode == "live-sparse";
     const bool controller = interactive || sharing || failure || restart || live;
     const bool reconnect = interrupt || generation;
-    const bool video = prompted || mode == "status" || controller || reconnect || mode == "h264" ||
+    const bool headless = mode.starts_with("virtual-");
+    const bool closing = mode.starts_with("stop-") || headless;
+    const bool video = closing || prompted || mode == "status" || controller || reconnect || mode == "h264" ||
                        mode == "hevc" || mode == "av1" || mode == "bad-offer" || mode == "bad-codec" ||
                        mode == "no-monitor";
     auto peer = Peer::accept(link.receive(), Role::Client, client.public_key().fingerprint());
@@ -296,9 +291,27 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
                 return dispatched;
         }
     };
-    auto disconnected = [&] { finish(link); };
+    auto disconnected = [&] {
+        const bool error = mode == "expired" || mode == "restarted" || mode == "bad-offer" ||
+                           mode == "bad-codec" || mode == "no-monitor" || mode == "display-only" ||
+                           mode == "display-both" || mode == "display-refused" || mode == "display-unnamed";
+        finish(link, error ? "error" : "ended");
+    };
     process();
     check(session.stage() == host::Stage::SignIn);
+    if (mode == "stop-login") {
+        if constexpr (std::is_same_v<Link, BrokerPeer>)
+            finish(link, "ended");
+        else {
+            try {
+                link.receive();
+                throw std::runtime_error("expected immediate setup cancellation");
+            } catch (const boost::system::system_error &) {
+                std::cerr << "setup socket closed" << std::endl;
+            }
+        }
+        return;
+    }
     if (relay) {
         rtc::Candidate local, remote;
         check(connection.getSelectedCandidatePair(&local, &remote) &&
@@ -385,19 +398,21 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
         if (mode == "agent-offer-encoder")
             notice(pb::ERROR_CODE_ENCODER_FAILED, "No encoder");
         auto capabilities = available.mutable_display_offer();
-        capabilities->add_modes(mode == "no-monitor" ? pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY
+        capabilities->add_modes(headless || mode == "no-monitor" ? pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY
                                                      : pb::DISPLAY_MODE_HOST_DISPLAYS);
         if (mode == "agent-empty") {
             capabilities->set_virtual_display_absence(pb::VIRTUAL_DISPLAY_ABSENCE_TURNED_OFF);
             send(available);
         }
-        *capabilities->add_monitors() = monitor;
+        if (!headless)
+            *capabilities->add_monitors() = monitor;
         if (interactive || failure || sparse || mode == "live-select")
             *capabilities->add_monitors() = second;
         if (sparse)
             *capabilities->add_monitors() = third;
-        if (account_login) {
-            capabilities->add_modes(pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY);
+        if (account_login || headless) {
+            if (account_login)
+                capabilities->add_modes(pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY);
             capabilities->set_max_virtual_displays(1);
             capabilities->set_max_virtual_width(4096);
             capabilities->set_max_virtual_height(2160);
@@ -472,7 +487,10 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
                 return;
             }
         }
-        if (account_login)
+        if (headless)
+            check(request.display_request().mode() == pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY &&
+                  request.display_request().virtual_displays_size() == 1);
+        else if (account_login)
             virtual_request(request.display_request(), false, generation != 0);
         else
             check(request.display_request().mode() == pb::DISPLAY_MODE_HOST_DISPLAYS);
@@ -481,8 +499,8 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
         auto layout = status.mutable_display_status();
         layout->set_mode(request.display_request().mode());
         auto display = layout->add_displays();
-        display->set_is_virtual(account_login);
-        monitor.set_is_virtual(account_login);
+        display->set_is_virtual(account_login || headless);
+        monitor.set_is_virtual(account_login || headless);
         *layout->add_monitors() = monitor;
         if (interactive || failure || sparse || mode == "live-select")
             *layout->add_monitors() = second;
@@ -564,7 +582,7 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
                 auto frame = test::read(
                     fixtures /
                     ("frame." +
-                     std::string(controller || reconnect || prompted || mode == "status" ? "h264" : mode)));
+                     std::string(controller || reconnect || prompted || closing || mode == "status" ? "h264" : mode)));
                 auto bytes = std::as_bytes(std::span(frame));
                 auto transmit = [&](uint32_t time) {
                     source.enqueue(rtc::binary(bytes.begin(), bytes.end()), time, true);
@@ -863,7 +881,10 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
                             if (rtp::rtcp_kind(item.packet) != 0x81ce)
                                 continue;
                             session.finish(Clock::now());
-                            if constexpr (std::is_same_v<Link, BrokerPeer>)
+                            if (mode == "stop-resume") {
+                                channel->close();
+                                finish(link, "connection_lost");
+                            } else if constexpr (std::is_same_v<Link, BrokerPeer>)
                                 channel->close();
                             if (mode == "expired")
                                 access.purge(Clock::now() + 61s);
@@ -1179,6 +1200,8 @@ void exchange(Link &link, const ice::Options &settings, const Device &host, cons
             }
         }
     }
+    if (mode == "stop-unread")
+        std::this_thread::sleep_for(1500ms);
     disconnected();
 }
 void serve(Tcp::acceptor &acceptor, Listener &listener, const Device &host, host::Access &access,
@@ -1200,7 +1223,7 @@ void serve(Tcp::acceptor &acceptor, Listener &listener, const Device &host, host
     exchange(link, settings, host, client, access, mode, fixtures, generation, interrupt);
 }
 void broker_test(const std::filesystem::path &root, const std::filesystem::path &fixtures, const Device &host,
-                 const broker::Address &address, bool resume) {
+                 const broker::Address &address, bool resume, bool endings) {
     std::string token;
     check(bool(std::getline(std::cin, token)));
     broker::Profile profile{host, wire::DeviceRole::Host, "Probe Host", "windows"};
@@ -1216,7 +1239,7 @@ void broker_test(const std::filesystem::path &root, const std::filesystem::path 
         check(incoming.at("client").at("key") == client.public_key().encode());
         BrokerPeer peer{link, incoming.at("session_id").get<std::string>()};
         if (mode == "relay_only" && incoming.at("relays").at("urls").empty()) {
-            finish(peer);
+            finish(peer, "error");
             std::cout << "relay_only setup cancelled" << std::endl;
             break;
         }
@@ -1244,9 +1267,24 @@ void broker_test(const std::filesystem::path &root, const std::filesystem::path 
             exchange(peer, settings, host, client, access, mode == "automatic" ? "paired" : "h264", fixtures,
                      generation, drop);
             if (drop)
-                finish(peer);
+                finish(peer, "connection_lost");
         }
         std::cout << mode << " session ended" << std::endl;
+        if (endings && mode == "direct_only") {
+            for (std::string_view test : {"stop-end", "stop-resume", "bad-offer", "stop-unread", "stop-login"}) {
+                host::Access paired([](auto, auto) -> host::Failure { throw std::logic_error("unexpected login"); });
+                unsigned drops = test == "stop-resume";
+                for (unsigned generation = 0; generation <= drops; ++generation) {
+                    auto start = link.receive();
+                    check(start.at("type") == "incoming" && start.at("mode") == "direct_only" &&
+                          start.at("client").at("key") == client.public_key().encode());
+                    BrokerPeer next{link, start.at("session_id").get<std::string>()};
+                    ice::Options direct{ice::Policy::DirectOnly, ice::host_ports, "127.0.0.1", {}};
+                    exchange(next, direct, host, client, paired, test, fixtures, generation, generation < drops);
+                }
+                std::cout << test << " passed" << std::endl;
+            }
+        }
     }
     static_cast<void>(link.close());
 }
@@ -1276,7 +1314,7 @@ void run(const std::filesystem::path &root, std::string_view mode, const std::fi
             return;
         }
     }
-    unsigned drops = (mode == "resume" || mode == "auth-account")
+    unsigned drops = mode == "stop-resume" ? 1 : (mode == "resume" || mode == "auth-account")
                          ? 2
                          : mode == "restarted" || mode == "expired" || mode == "changed-resume";
     for (unsigned generation = 0; generation <= drops; ++generation) {
@@ -1292,13 +1330,14 @@ void run(const std::filesystem::path &root, std::string_view mode, const std::fi
 int main(int argc, char **argv) try {
     std::signal(SIGPIPE, SIG_IGN);
     bool resume = argc == 5 && std::string_view(argv[2]) == "broker-resume";
-    bool brokered = resume || (argc == 5 && std::string_view(argv[2]) == "broker");
+    bool endings = argc == 5 && std::string_view(argv[2]) == "broker-close";
+    bool brokered = endings || resume || (argc == 5 && std::string_view(argv[2]) == "broker");
     check(brokered || argc == 4 || (argc == 5 && std::string_view(argv[4]) == "--platform"));
     configure_sctp();
     auto host = argc == 5 ? platform_device(std::make_shared<arc::test::TestKey>())
                           : Device::load_or_create(std::filesystem::path(argv[1]) / "host.key");
     if (brokered)
-        broker_test(argv[1], argv[3], host, broker::Address::parse(argv[4]), resume);
+        broker_test(argv[1], argv[3], host, broker::Address::parse(argv[4]), resume, endings);
     else
         run(argv[1], argv[2], argv[3], host);
     rtc::Cleanup().get();

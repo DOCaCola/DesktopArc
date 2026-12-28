@@ -19,6 +19,13 @@ Listener::Listener(const identity::Device &device, const std::string &host)
 struct Socket::Stream {
     ws::stream<ssl::stream<Tcp::socket>, false> socket;
     std::optional<identity::PublicKey> peer;
+    boost::beast::flat_buffer incoming;
+    std::optional<boost::system::error_code> read_result;
+    std::string final_message;
+    bool finished = false;
+    boost::asio::io_context &loop() {
+        return static_cast<boost::asio::io_context &>(socket.get_executor().context());
+    }
     Stream(Tcp::socket transport, ssl::context &context) : socket(std::move(transport), context) {
         socket.read_message_max(max_frame);
         socket.text(true);
@@ -79,5 +86,37 @@ std::string Socket::receive() {
     if (!stream->socket.got_text())
         throw std::invalid_argument("direct signaling requires text");
     return boost::beast::buffers_to_string(data.data());
+}
+std::optional<std::string> Socket::receive(std::stop_token stop) {
+    auto &io = stream->loop();
+    if (io.stopped())
+        io.restart();
+    std::stop_callback wake(stop, [&] { boost::asio::post(io, [] {}); });
+    stream->read_result.reset();
+    stream->socket.async_read(stream->incoming, [s = stream.get()](boost::system::error_code ec, size_t) {
+        s->read_result = ec;
+    });
+    while (!stream->read_result) {
+        if (stop.stop_requested())
+            return {};
+        io.run_one();
+    }
+    if (auto error = *stream->read_result)
+        throw boost::system::system_error(error);
+    if (!stream->socket.got_text())
+        throw std::invalid_argument("direct signaling requires text");
+    auto text = boost::beast::buffers_to_string(stream->incoming.data());
+    stream->incoming.consume(stream->incoming.size());
+    return text;
+}
+
+void Socket::send_final(std::string text, std::chrono::steady_clock::time_point until) {
+    auto &io = stream->loop();
+    if (io.stopped())
+        io.restart();
+    stream->final_message = std::move(text);
+    stream->socket.async_write(boost::asio::buffer(stream->final_message),
+                               [s = stream.get()](boost::system::error_code, size_t) { s->finished = true; });
+    while (!stream->finished && io.run_one_until(until)) {}
 }
 } // namespace arc::direct

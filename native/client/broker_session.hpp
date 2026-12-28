@@ -57,6 +57,7 @@ class BrokerSession {
     const identity::PublicKey &host_key() const;
     ice::Options options() const;
     void send(std::string_view);
+    void finish(std::string_view reason, bool wait) noexcept;
     std::optional<std::string> receive(std::stop_token);
 };
 
@@ -99,9 +100,9 @@ class BrokerAccount {
     void update(Json);
     const AccountHost &find(std::string_view) const;
     void enqueue(std::string text, std::string closing = {}, uint32_t request = 0);
-    void end(const std::string &id);
+    void end(const std::string &id, std::string_view reason);
     void retire(const Channel &, std::exception_ptr);
-    void close(const Channel &) noexcept;
+    void close(const Channel &, std::string_view reason, bool wait) noexcept;
 
   public:
     // The command-line probe has no observer and reports the first link error.
