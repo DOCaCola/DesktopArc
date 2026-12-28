@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "configuration.hpp"
 #include "restore_keys.hpp"
+#include "inventory_refresh.hpp"
 #include "temp.hpp"
 #include <iostream>
 
@@ -47,6 +48,18 @@ void rejects(auto work) {
     throw std::runtime_error("expected failure");
 }
 int main() try {
+    using namespace std::chrono_literals;
+    arc::agent::InventoryRefresh refresh;
+    auto now = std::chrono::steady_clock::now();
+    int published = 0;
+    refresh.request();
+    rejects([&] { refresh.poll(now, [] { throw std::runtime_error("adapter not ready"); }); });
+    refresh.poll(now + 499ms, [&] { ++published; });
+    expect(published == 0);
+    refresh.poll(now + 500ms, [&] { ++published; refresh.request(); });
+    refresh.poll(now + 501ms, [&] { ++published; });
+    refresh.poll(now + 502ms, [&] { ++published; });
+    expect(published == 2);
     arc::agent::RestoreKeys keys;
     desktoparc::v1::LocalRestoreShortcut shortcut;
     for (auto key : {VK_CONTROL, VK_MENU, VK_SHIFT, VK_F12})
@@ -92,7 +105,8 @@ int main() try {
     ++os.id;
     restore(os, file);
     expect(os.applied.paths.empty() && (os.last & SDC_USE_DATABASE_CURRENT));
-    expect(!activate(os, 1));
+    expect(activate(os, 1).empty());
+    expect(scale_step(149) == 1 && scale_step(150) == 2 && scale_step(299) == 6);
     for (unsigned i = 0; i < 2; ++i) {
         DISPLAYCONFIG_PATH_INFO path{};
         path.sourceInfo.id = path.targetInfo.id = i;
@@ -101,7 +115,8 @@ int main() try {
         os.all.paths.push_back(path);
         os.all.paths.push_back(path);
     }
-    expect(activate(os, 2));
+    auto order = activate(os, 2);
+    expect(order.size() == 2);
     os.active = os.applied;
     Specs specs;
     for (unsigned i = 0; i < 2; ++i) {
@@ -110,16 +125,30 @@ int main() try {
         source.modeInfoIdx = i << 16;
         os.active.modes.emplace_back().infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
         auto spec = specs.Add();
-        spec->set_width_px(1920);
+        spec->set_width_px(i ? 1600 : 1920);
         spec->set_height_px(1080);
         spec->set_refresh_mhz(59940);
         spec->set_x(i ? -960 : 960);
     }
-    expect(resize(os, specs));
+    std::ranges::reverse(os.active.paths);
+    expect(resize(os, specs, order));
+    expect(os.applied.modes.at(0).sourceMode.width == 1920 && os.applied.modes.at(1).sourceMode.width == 1600);
+    std::vector<desktoparc::v1::HostMonitor> screens(2);
+    screens[0].set_device_name("right");
+    screens[1].set_device_name("left");
+    for (auto &screen : screens)
+        screen.set_is_virtual(true);
+    auto result = applied(screens, {order[1], order[0]}, order);
+    expect(result.targets(0).device_name() == "left" && result.targets(1).device_name() == "right" &&
+           result.monitors(0).device_name() == "right");
+    auto other = order;
+    ++other[0].high;
+    rejects([&] { applied(screens, other, order); });
+    rejects([&] { resize(os, specs, other); });
     expect(os.scales == 2 && os.applied.modes[1].sourceMode.position.x == -1920 &&
            os.applied.paths[1].targetInfo.refreshRate.Numerator == 60);
     os.active.paths.pop_back();
-    rejects([&] { resize(os, specs); });
+    rejects([&] { resize(os, specs, order); });
 } catch (const std::exception &error) {
     std::cerr << error.what() << std::endl;
     return 1;

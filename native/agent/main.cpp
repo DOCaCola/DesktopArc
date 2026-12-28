@@ -9,6 +9,7 @@
 #include "priority.hpp"
 #include "configuration.hpp"
 #include "restore_keys.hpp"
+#include "inventory_refresh.hpp"
 #include "wasapi.hpp"
 #include <atomic>
 #include <iostream>
@@ -52,15 +53,18 @@ pb::AgentReady inventory(std::vector<pb::HostMonitor> screens, const encode::Cat
 
 class Console {
     const encode::Catalog catalog;
-    const std::wstring instance;
+    std::wstring instance;
+    display::TargetOrder targets;
     Events events;
     ConsoleInput input{open_input, ipc::now_micros, report};
     ConsoleAudio audio;
     std::atomic<bool> suppressed = false;
+    InventoryRefresh refresh;
     StreamSink sink;
     std::map<uint32_t, std::unique_ptr<DisplayStream>> streams;
 
     RestoreKeys shortcut;
+    std::atomic<bool> watch_shortcut = false;
     std::mutex snapshots, layout_mutex;
     std::map<uint8_t, std::string> input_targets;
 
@@ -99,16 +103,19 @@ class Console {
         HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
                                       GetModuleHandleW(nullptr), nullptr);
         ipc::win::check(window != nullptr, "create display notification window");
-        if (!instance.empty()) {
-            RAWINPUTDEVICE keyboard{1, 6, RIDEV_INPUTSINK, window};
-            ipc::win::check(RegisterRawInputDevices(&keyboard, 1, sizeof keyboard), "watch local restore shortcut");
-        }
-        auto retry = Clock::time_point::min();
+        bool registered = false;
+        if (changed)
+            refresh.request();
         while (!stop.stop_requested()) {
+            if (!registered && watch_shortcut) {
+                RAWINPUTDEVICE keyboard{1, 6, RIDEV_INPUTSINK, window};
+                ipc::win::check(RegisterRawInputDevices(&keyboard, 1, sizeof keyboard), "watch local restore shortcut");
+                registered = true;
+            }
             MSG message;
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 if (message.message == WM_DISPLAYCHANGE)
-                    changed = true;
+                    refresh.request();
                 if (message.message == WM_INPUT && shortcut.pressed(reinterpret_cast<HRAWINPUT>(message.lParam))) {
                     pb::AgentEvent event;
                     event.set_local_restore_requested(true);
@@ -118,14 +125,7 @@ class Console {
             }
             // Windows can announce the mode before DXGI exposes its output.
             // Only a complete snapshot, including a real empty catalog, clears the change.
-            if (changed && Clock::now() >= retry) {
-                retry = Clock::now() + 500ms;
-                log::attempt([&] {
-                    monitors_changed();
-                    changed = false;
-                    retry = Clock::time_point::min();
-                });
-            }
+            log::attempt([&] { refresh.poll(Clock::now(), [&] { monitors_changed(); }); });
             const auto state = desktop_state();
             if (state.cursor)
                 suppressed = state.cursor->suppressed;
@@ -185,7 +185,7 @@ class Console {
         }
         input.set_displays(std::move(areas));
     }
-    static std::filesystem::path restore_file(const std::string &name) {
+    static std::filesystem::path utf8_path(const std::string &name) {
         std::u8string text(name.begin(), name.end());
         return std::filesystem::path(text);
     }
@@ -193,12 +193,14 @@ class Console {
         pb::AgentEvent event;
         std::lock_guard sequence(snapshots);
         try {
+            if (command.has_apply_topology())
+                instance = utf8_path(command.apply_topology().vdd_instance_id()).native();
             display::WindowsDisplays os(instance);
             if (command.has_restore_topology()) {
-                display::restore(os, restore_file(command.restore_topology()));
+                display::restore(os, utf8_path(command.restore_topology()));
                 event.set_topology_restored(true);
             } else if (command.has_save_topology()) {
-                display::save(os, restore_file(command.save_topology()));
+                display::save(os, utf8_path(command.save_topology()));
                 event.set_topology_saved(true);
             } else {
                 const bool apply = command.has_apply_topology();
@@ -208,14 +210,17 @@ class Console {
                     throw std::invalid_argument("invalid virtual desktop");
                 if (apply) {
                     const auto until = Clock::now() + 5s;
-                    while (!display::activate(os, unsigned(specs.size()))) {
+                    while ((targets = display::activate(os, unsigned(specs.size()))).empty()) {
                         if (Clock::now() >= until)
                             throw std::runtime_error("virtual displays did not appear");
                         std::this_thread::sleep_for(100ms);
                     }
+                } else if (targets.empty() && specs.size() == 1) {
+                    // After an agent restart live fit is only legal for a single output.
+                    display::monitors(instance, &targets);
                 }
                 try {
-                    if (!display::resize(os, specs))
+                    if (!display::resize(os, specs, targets))
                         log::write(log::Level::Warning, "Windows declined virtual display scaling");
                 } catch (const std::exception &) {
                     if (apply)
@@ -223,21 +228,9 @@ class Console {
                     // A running resize can be refused. Report the actual mode.
                     report(std::current_exception());
                 }
-                auto result = event.mutable_topology_applied();
-                auto screens = display::monitors(instance);
-                for (auto &monitor : screens) {
-                    if (!monitor.is_virtual())
-                        throw std::runtime_error("Windows reverted the virtual desktop");
-                    auto target = result->add_targets();
-                    target->set_display(monitor.index());
-                    target->set_device_name(monitor.device_name());
-                    target->set_is_virtual(true);
-                    target->set_width_px(monitor.width_px());
-                    target->set_height_px(monitor.height_px());
-                    *result->add_monitors() = monitor;
-                }
-                if (result->targets_size() != specs.size())
-                    throw std::runtime_error("virtual display disappeared");
+                display::TargetOrder actual;
+                auto screens = display::monitors(instance, &actual);
+                *event.mutable_topology_applied() = display::applied(screens, actual, targets);
                 // The first active display on a headless PC also supplies
                 // the adapter on which we can discover available encoders.
                 publish_inventory();
@@ -255,6 +248,7 @@ class Console {
         switch (command.body_case()) {
         case Command::kLocalRestoreShortcut:
             shortcut.configure(command.local_restore_shortcut());
+            watch_shortcut = true;
             break;
         case Command::kSaveTopology:
         case Command::kApplyTopology:
@@ -263,7 +257,7 @@ class Console {
             topology(command);
             break;
         case Command::kListMonitors:
-            monitors_changed();
+            refresh.request();
             break;
         case Command::kStartStream:
             start(command.start_stream());

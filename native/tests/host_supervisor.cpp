@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "supervisor.hpp"
+#include "service_config.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <thread>
@@ -12,6 +13,12 @@ void check(bool valid, const char *why) {
 }
 
 int main() try {
+    bool configured = false;
+    configure_preshutdown(nullptr, [&](SC_HANDLE, DWORD level, SERVICE_PRESHUTDOWN_INFO *info) {
+        configured = level == SERVICE_CONFIG_PRESHUTDOWN_INFO && info->dwPreshutdownTimeout >= 17000;
+        return TRUE;
+    });
+    check(configured, "allow time for restore and agent exit");
     RestartDelay retry;
     for (auto expected : {1s, 2s, 4s, 8s, 16s, 30s, 30s})
         check(retry.failed(59s) == expected, "bounded restart delay");

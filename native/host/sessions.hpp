@@ -32,14 +32,24 @@ class Sessions final : public ServiceEvents {
     };
     enum class Phase { Idle, Saving, Applying, Running, Resizing, Restoring, Refreshing };
     struct Desktop {
-        std::unique_ptr<VirtualDevice> device;
+        std::function<std::shared_ptr<VirtualDevice>()> discover;
+        std::shared_ptr<VirtualDevice> device;
+        bool enabled = false, lookup_failed = false;
+        bool available() const { return enabled && device; }
+        mutable std::mutex adapter_mutex;
+        std::wstring adapter;
         std::filesystem::path journal;
         std::vector<uint32_t> shortcut;
         Phase phase = Phase::Idle;
         bool keep_allowed = false, keep = false, stopping = false, cancel = false;
         bool attached = false, recovering = false, confirm_physical = false;
         std::optional<pb::DisplayRequest> waiting;
-        Time expires = Time::max();
+        Time expires = Time::max(), missing = Time::max();
+        bool saving_failure = false;
+        bool holds_layout() const {
+            return phase == Phase::Saving || phase == Phase::Applying ||
+                   phase == Phase::Running || phase == Phase::Resizing;
+        }
         std::optional<ConnectionId> owner;
         std::optional<display::VirtualCatalog> catalog;
         display::VirtualLayout layout;
@@ -50,6 +60,7 @@ class Sessions final : public ServiceEvents {
         std::string notice, error;
         bool busy() const { return phase != Phase::Idle && phase != Phase::Running; }
     } desktop;
+    void discover();
     void topology_attached();
     void topology_lost();
     void topology_updated();
@@ -61,6 +72,7 @@ class Sessions final : public ServiceEvents {
     void stop_capture();
     void fit(display::VirtualLayout);
     void update_modes();
+    void check_outputs();
     ServiceResponse select(ConnectionId, const pb::DisplayRequest &);
     std::map<ConnectionId, Viewer> viewers;
     std::optional<ConnectionId> streaming;
@@ -83,12 +95,13 @@ class Sessions final : public ServiceEvents {
 
   public:
     Sessions() = default;
-    Sessions(const HostConfig &, std::filesystem::path data, std::unique_ptr<VirtualDevice>);
+    using Lookup = std::function<std::shared_ptr<VirtualDevice>()>;
+    Sessions(const HostConfig &, std::filesystem::path data, Lookup);
     ~Sessions() override;
     std::wstring adapter() const;
     void topology_event(const pb::AgentEvent &) override;
     void ending(ConnectionId, bool lost, Time now) override;
-    Time display_deadline() const override { return desktop.expires; }
+    Time display_deadline() const override { return std::min(desktop.expires, desktop.missing); }
     void expire_displays(Time) override;
     bool shutdown_displays() override;
     AgentMedia media;

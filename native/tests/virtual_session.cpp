@@ -57,14 +57,14 @@ pb::ControlMessage request(unsigned width = 1920, bool fit = false) {
 struct Fixture {
     arc::test::Temp temp;
     std::filesystem::path journal = temp.root / "display-restore.json";
-    Device *device = new Device(journal);
+    std::shared_ptr<Device> device = std::make_shared<Device>(journal);
     Sessions sessions;
     std::shared_ptr<Commands> agent = std::make_shared<Commands>();
     pb::AgentReady ready;
     SignedIn viewer{};
     explicit Fixture(bool allow = true, bool leftover = false, bool orphan = false)
         : sessions([&] { HostConfig config; config.keep_virtual_displays = allow; return config; }(),
-                   temp.root, std::unique_ptr<Device>(device)) {
+                   temp.root, [this] { return device; }) {
         auto codec = viewer.client_hello.add_codecs();
         codec->set_codec(pb::CODEC_H264);
         codec->set_chroma(pb::CHROMA_FORMAT_420);
@@ -174,6 +174,7 @@ void fallback(bool shortcut) {
         f.sessions.topology_event(event);
     } else {
         f.monitor(1600, false);
+        f.sessions.expire_displays(f.sessions.display_deadline());
     }
     check(f.agent->last().has_restore_topology(), "physical fallback");
     f.restored();
@@ -269,6 +270,9 @@ void interruptions() {
                       reply.messages.at(0).display_status().displays(0).width_px() == 1600,
                       "reuse active virtual outputs");
             } else {
+                check(f.sessions.resume(1).messages.empty() && f.sessions.display_deadline() != Time::max(),
+                      "replacement waits for virtual outputs");
+                f.sessions.expire_displays(f.sessions.display_deadline());
                 check(f.agent->last().has_restore_topology(), "lost outputs must restore");
                 f.restored();
                 f.monitor(1600, false);
@@ -367,6 +371,128 @@ void lifecycle() {
     check(absent.sessions.resume(1).messages.at(0).has_error() && absent.agent->last().has_restore_topology(),
           "headless activation without encoder");
 }
+void faults() {
+    pb::ControlMessage host;
+    host.mutable_display_request()->set_mode(pb::DISPLAY_MODE_HOST_DISPLAYS);
+    for (int phase = 0; phase < 3; ++phase) {
+        Fixture f;
+        f.running();
+        f.sessions.dispatch(1, host);
+        if (phase == 0)
+            f.sessions.ending(1, true, {});
+        f.restored();
+        if (phase == 1)
+            f.sessions.ending(1, true, {});
+        f.monitor(1600, false);
+        if (phase == 2)
+            f.sessions.ending(1, true, {});
+        f.sessions.action(2, f.viewer);
+        check(f.sessions.dispatch(2, host).stream_id && f.sessions.display_deadline() == Time::max(),
+              "restore cannot outlive virtual desktop");
+        auto before = f.agent->sent.size();
+        f.sessions.expire_displays(Time{} + 60s);
+        check(f.agent->sent.size() == before && !exists(f.journal), "stale timeout disturbed physical stream");
+    }
+    pb::AgentError failure;
+    failure.set_code(pb::ERROR_CODE_ENCODER_FAILED);
+    for (bool resizing : {true, false}) {
+        Fixture f;
+        f.running();
+        if (resizing)
+            f.sessions.dispatch(1, request(1280, true));
+        f.sessions.stream_failed(1, failure);
+        if (resizing)
+            f.applied(1280);
+        check(f.agent->last().has_restore_topology() && f.sessions.resume(1).messages.empty(),
+              "encoder failure survives resize");
+    }
+    Fixture saving;
+    saving.monitor(1600, false);
+    check(saving.sessions.dispatch(1, host).stream_id, "initial physical stream");
+    saving.sessions.dispatch(1, request());
+    saving.sessions.stream_failed(1, failure);
+    pb::AgentEvent refused;
+    refused.set_topology_saved(false);
+    saving.sessions.topology_event(refused);
+    check(saving.sessions.resume(1).reselect && saving.sessions.reselect(1).stream_id,
+          "failed save restarts failed physical stream");
+
+    for (bool replace : {true, false}) {
+        Fixture f;
+        f.running();
+        if (replace) {
+            f.sessions.console_changed({}, {});
+            f.agent = std::make_shared<Commands>();
+        }
+        auto now = arc::Clock::now();
+        f.monitor(1600, false);
+        auto due = f.sessions.display_deadline();
+        f.monitor(1600, false);
+        check(due >= now + 5s && due <= arc::Clock::now() + 5s && f.sessions.display_deadline() == due,
+              "first missing output starts grace period");
+        f.sessions.expire_displays(due - 1ms);
+        f.monitor(1920, true);
+        f.sessions.expire_displays(due);
+        check(f.sessions.display_deadline() == Time::max() &&
+              !std::ranges::any_of(f.agent->sent, &pb::AgentCommand::has_restore_topology),
+              "transient output loss restored a healthy layout");
+        if (replace)
+            check(f.sessions.resume(1).stream_id, "replacement resumes after output returns");
+    }
+    Fixture late(true, true);
+    late.restored(false);
+    late.sessions.console_changed(late.agent, {});
+    check(exists(late.journal), "empty snapshot cannot confirm restore");
+    late.monitor(1920, false);
+    check(!exists(late.journal), "late physical monitor must clear journal");
+    late.sessions.dispatch(1, request());
+    check(late.agent->last().has_save_topology(), "new session saves fresh layout");
+}
+void lookup() {
+    arc::test::Temp temp;
+    auto journal = temp.root / "display-restore.json";
+    auto device = std::make_shared<Device>(journal);
+    auto agent = std::make_shared<Commands>();
+    pb::AgentReady ready;
+    ready.add_monitors()->set_primary(true);
+    ready.add_encoders()->set_codec(pb::CODEC_H264);
+    pb::ControlMessage settings;
+    settings.mutable_stream_settings();
+    HostConfig config;
+    config.virtual_displays = false;
+    device->enabled = true;
+    {
+        Sessions off(config, temp.root, [&] { return device; });
+        off.console_changed(agent, ready);
+        check(!device->enabled, "disabled setting must still recover the adapter");
+        off.action(1, SignedIn{});
+        auto offer = off.dispatch(1, settings).messages.at(0).display_offer();
+        check(offer.virtual_display_absence() == pb::VIRTUAL_DISPLAY_ABSENCE_TURNED_OFF &&
+              off.dispatch(1, request()).messages.at(0).has_error(), "respect virtual display policy");
+        std::ofstream(journal) << "original";
+        Sessions leftover(config, temp.root, [&] { return device; });
+        leftover.console_changed(agent, ready);
+        check(agent->last().has_restore_topology(), "recover journal even with setting disabled");
+        pb::AgentEvent done;
+        done.set_topology_restored(true);
+        leftover.topology_event(done);
+    }
+    config.virtual_displays = true;
+    bool broken = true;
+    Sessions sessions(config, temp.root, [&] {
+        if (broken)
+            throw std::runtime_error("device lookup failed");
+        return device;
+    });
+    sessions.console_changed(agent, ready);
+    sessions.action(1, SignedIn{});
+    auto offer = sessions.dispatch(1, settings).messages.at(0).display_offer();
+    check(offer.modes_size() == 1 && offer.modes(0) == pb::DISPLAY_MODE_HOST_DISPLAYS &&
+          offer.virtual_display_absence() == pb::VIRTUAL_DISPLAY_ABSENCE_DRIVER_FAILED, "isolate lookup failure");
+    broken = false;
+    sessions.dispatch(1, request());
+    check(agent->last().has_save_topology() && sessions.adapter() == device->name, "driver installed after startup");
+}
 int main() try {
     ownership();
     fallback(true);
@@ -374,6 +500,8 @@ int main() try {
     changes();
     interruptions();
     lifecycle();
+    faults();
+    lookup();
 } catch (const std::exception &error) {
     std::cerr << error.what() << std::endl;
     return 1;

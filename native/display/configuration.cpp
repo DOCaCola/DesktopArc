@@ -107,7 +107,8 @@ void restore(DisplaySystem &os, const std::filesystem::path &file) {
     os.apply({}, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
 }
 
-bool activate(DisplaySystem &os, unsigned count) {
+TargetOrder activate(DisplaySystem &os, unsigned count) {
+    TargetOrder targets;
     auto all = os.read(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE);
     Configuration chosen;
     for (auto path : all.paths) {
@@ -121,27 +122,34 @@ bool activate(DisplaySystem &os, unsigned count) {
         // A separate clone group per source selects an extended desktop.
         path.sourceInfo.modeInfoIdx = 0xffff0000u | UINT32(chosen.paths.size());
         path.targetInfo.modeInfoIdx = UINT32_MAX;
+        const auto &target = path.targetInfo;
+        targets.push_back({target.adapterId.HighPart, target.adapterId.LowPart, target.id});
         chosen.paths.push_back(path);
         if (chosen.paths.size() == count) {
             os.apply(std::move(chosen), supplied | SDC_VIRTUAL_MODE_AWARE);
-            return true;
+            return targets;
         }
     }
-    return false;
+    return {};
 }
 
-bool resize(DisplaySystem &os, const Specs &specs) {
+bool resize(DisplaySystem &os, const Specs &specs, const TargetOrder &targets) {
     auto config = os.read(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE);
-    if (specs.empty() || config.paths.size() != size_t(specs.size()))
+    if (specs.empty() || config.paths.size() != size_t(specs.size()) || targets.size() != config.paths.size())
         throw std::runtime_error("virtual desktop changed");
-    int i = 0;
+    std::vector<int> slots;
     for (auto &path : config.paths) {
+        const auto &target = path.targetInfo;
+        auto found = std::ranges::find(targets, Target{target.adapterId.HighPart, target.adapterId.LowPart, target.id});
+        if (found == targets.end())
+            throw std::runtime_error("virtual display identity changed");
+        slots.push_back(int(found - targets.begin()));
         auto index = path.sourceInfo.modeInfoIdx >> 16;
         if (!os.managed(path.targetInfo.adapterId) || index >= config.modes.size() ||
             config.modes[index].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
             throw std::runtime_error("virtual display disappeared");
         auto &source = config.modes[index].sourceMode;
-        const auto &spec = specs.Get(i++);
+        const auto &spec = specs.Get(slots.back());
         source.width = spec.width_px();
         source.height = spec.height_px();
         source.position = {relative(spec.x(), specs.Get(0).x()), relative(spec.y(), specs.Get(0).y())};
@@ -150,9 +158,32 @@ bool resize(DisplaySystem &os, const Specs &specs) {
     }
     os.apply(config, supplied | SDC_VIRTUAL_MODE_AWARE | SDC_SAVE_TO_DATABASE);
     bool scaled = true;
-    i = 0;
-    for (auto &path : config.paths)
-        scaled &= os.scale(path.sourceInfo, specs.Get(i++).scale_percent());
+    for (size_t i = 0; i < slots.size(); ++i)
+        scaled &= os.scale(config.paths[i].sourceInfo, specs.Get(slots[i]).scale_percent());
     return scaled;
+}
+
+desktoparc::v1::TopologyApplied applied(const std::vector<desktoparc::v1::HostMonitor> &screens,
+                                       const TargetOrder &actual, const TargetOrder &requested) {
+    if (screens.size() != actual.size() || requested.size() != actual.size())
+        throw std::runtime_error("virtual display disappeared");
+    desktoparc::v1::TopologyApplied result;
+    for (const auto &screen : screens)
+        *result.add_monitors() = screen;
+    // Keep Windows inventory order and client stream order independent.
+    for (auto &id : requested) {
+        auto found = std::ranges::find(actual, id);
+        if (found == actual.end() || !screens[found - actual.begin()].is_virtual())
+            throw std::runtime_error("Windows reverted the virtual desktop");
+        const auto &monitor = screens[found - actual.begin()];
+        auto slot = result.targets_size();
+        auto target = result.add_targets();
+        target->set_display(slot);
+        target->set_device_name(monitor.device_name());
+        target->set_is_virtual(true);
+        target->set_width_px(monitor.width_px());
+        target->set_height_px(monitor.height_px());
+    }
+    return result;
 }
 } // namespace arc::display

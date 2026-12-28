@@ -21,9 +21,11 @@ ServiceResponse error(std::string reason, pb::ErrorCode code = pb::ERROR_CODE_DI
 }
 } // namespace
 
-Sessions::Sessions(const HostConfig &config, std::filesystem::path data, std::unique_ptr<VirtualDevice> device) {
+Sessions::Sessions(const HostConfig &config, std::filesystem::path data, Lookup lookup) {
     desktop.journal = data / "display-restore.json";
-    desktop.device = std::move(device);
+    desktop.discover = std::move(lookup);
+    desktop.enabled = config.virtual_displays;
+    discover();
     desktop.keep_allowed = config.keep_virtual_displays;
     desktop.shortcut = config.restore_shortcut;
 }
@@ -32,11 +34,29 @@ Sessions::~Sessions() {
         stop_adapter();
 }
 std::wstring Sessions::adapter() const {
-    return desktop.device ? desktop.device->instance_id() : std::wstring{};
+    std::lock_guard lock(desktop.adapter_mutex);
+    return desktop.adapter;
+}
+void Sessions::discover() {
+    // Pin the device for the complete transaction, including recovery.
+    if (!desktop.discover || desktop.phase != Phase::Idle)
+        return;
+    try {
+        desktop.device = desktop.discover();
+        desktop.lookup_failed = false;
+    } catch (const std::exception &failure) {
+        log::write(log::Level::Warning, arc::diagnostic(failure));
+        desktop.lookup_failed = true;
+        desktop.device.reset();
+    }
+    std::lock_guard lock(desktop.adapter_mutex);
+    desktop.adapter = desktop.device ? desktop.device->instance_id() : std::wstring{};
 }
 bool Sessions::stop_adapter() noexcept {
     desktop.catalog.reset();
     try {
+        if (desktop.lookup_failed)
+            return false;
         if (desktop.device)
             desktop.device->stop();
         return true;
@@ -49,7 +69,7 @@ bool Sessions::stop_adapter() noexcept {
 void Sessions::topology_attached() {
     if (desktop.journal.empty())
         return;
-    if (desktop.device) {
+    if (desktop.enabled) {
         pb::AgentCommand command;
         for (auto key : desktop.shortcut)
             command.mutable_local_restore_shortcut()->add_virtual_keys(key);
@@ -78,6 +98,8 @@ void Sessions::topology_attached() {
     }
 }
 void Sessions::topology_lost() {
+    desktop.missing = Time::max();
+    desktop.saving_failure = false;
     // All outstanding replies die with their command queue. A running
     // desktop belongs to the service, independently of the console process.
     if (desktop.phase == Phase::Running || desktop.phase == Phase::Resizing) {
@@ -134,7 +156,8 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
         restore_layout();
         return {};
     }
-    if (!desktop.device)
+    discover();
+    if (!desktop.available())
         return error("Virtual displays are unavailable.");
     if (request.host_monitor_indexes_size() || !pb::VirtualDisplaySizing_IsValid(request.sizing()))
         return error("Invalid virtual display request.", pb::ERROR_CODE_INVALID_MESSAGE);
@@ -174,7 +197,8 @@ ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &requ
     if (!reuse)
         desktop.catalog = display::VirtualCatalog::build(layout, screens);
     desktop.owner = id;
-    desktop.expires = Time::max();
+    desktop.missing = desktop.expires = Time::max();
+    desktop.confirm_physical = false;
     desktop.selection.reset();
     desktop.queued.reset();
     desktop.notice.clear();
@@ -225,7 +249,7 @@ void Sessions::apply_layout(bool reuse) {
 }
 
 void Sessions::restore_layout(std::string notice) {
-    desktop.expires = Time::max();
+    desktop.missing = desktop.expires = Time::max();
     desktop.keep = false;
     desktop.resizing.reset();
     desktop.queued.reset();
@@ -291,14 +315,18 @@ void Sessions::topology_event(const pb::AgentEvent &event) {
     if (previous != Phase::Saving && previous != Phase::Applying && previous != Phase::Resizing)
         return;
     const bool cancel = std::exchange(desktop.cancel, false);
+    const bool restart = std::exchange(desktop.saving_failure, false);
     if (previous == Phase::Saving && !event.topology_saved()) {
         desktop.phase = Phase::Idle;
         desktop.catalog.reset();
         desktop.selection.reset();
         desktop.keep = false;
         desktop.expires = Time::max();
-        if (desktop.owner)
+        if (desktop.owner) {
             desktop.error = "Windows could not save the physical desktop.";
+            if (restart && streaming == desktop.owner)
+                desktop.selection = viewers.at(*streaming).request;
+        }
         return;
     }
     desktop.phase = Phase::Running;
@@ -319,8 +347,8 @@ void Sessions::topology_event(const pb::AgentEvent &event) {
         auto &target = result.targets(0);
         if (mode && mode->width_px() == target.width_px() && mode->height_px() == target.height_px())
             desktop.layout.displays = {*mode};
-        update_modes();
-        if (desktop.queued)
+        check_outputs();
+        if (desktop.queued && desktop.missing == Time::max())
             fit(std::move(*std::exchange(desktop.queued, {})));
         return;
     }
@@ -362,10 +390,8 @@ void Sessions::update_modes() {
     auto &viewer = viewers.at(*desktop.owner);
     for (auto &[number, screen] : viewer.screens) {
         auto actual = std::ranges::find(inventory.monitors(), screen.device, &pb::HostMonitor::device_name);
-        if (actual == inventory.monitors().end() || !actual->is_virtual()) {
-            restore_layout("A virtual display was removed. Returning to the primary monitor.");
+        if (actual == inventory.monitors().end() || !actual->is_virtual())
             return;
-        }
         auto &track = screen.track;
         auto &expected = desktop.layout.displays.at(number);
         track.set_resolution_set_by_app(actual->width_px() != expected.width_px() ||
@@ -377,23 +403,45 @@ void Sessions::update_modes() {
     }
 }
 
-void Sessions::topology_updated() {
-    if (desktop.phase == Phase::Refreshing) {
-        desktop.phase = Phase::Idle;
-        if (desktop.confirm_physical && std::ranges::any_of(inventory.monitors(),
-                [](const auto &monitor) { return !monitor.is_virtual(); }))
-            forget_journal();
+void Sessions::check_outputs() {
+    const auto &monitors = inventory.monitors();
+    bool present = std::ranges::count_if(monitors, &pb::HostMonitor::is_virtual) >=
+                   int(desktop.layout.displays.size());
+    if (present && desktop.owner && desktop.owner == streaming && !desktop.selection) {
+        for (auto &[slot, screen] : viewers.at(*streaming).screens) {
+            auto match = std::ranges::find(monitors, screen.device, &pb::HostMonitor::device_name);
+            if (match == monitors.end() || !match->is_virtual()) {
+                present = false;
+                break;
+            }
+        }
     }
+    if (!present) {
+        // A mode change can temporarily remove a DXGI output. Keep the
+        // original deadline across repeated incomplete inventories.
+        if (desktop.missing == Time::max())
+            desktop.missing = Clock::now() + std::chrono::seconds(5);
+        return;
+    }
+    desktop.missing = Time::max();
+    update_modes();
+}
+void Sessions::topology_updated() {
+    if (desktop.phase == Phase::Refreshing)
+        desktop.phase = Phase::Idle;
+    if (desktop.phase == Phase::Idle && desktop.confirm_physical &&
+        std::ranges::any_of(inventory.monitors(), [](const auto &monitor) { return !monitor.is_virtual(); }))
+        forget_journal();
     if (desktop.phase == Phase::Running) {
-        if (std::ranges::count_if(inventory.monitors(), &pb::HostMonitor::is_virtual) <
-            int(desktop.layout.displays.size()))
-            restore_layout("A virtual display was removed. Returning to the primary monitor.");
-        else
-            update_modes();
+        check_outputs();
+        if (desktop.missing == Time::max() && desktop.queued && !desktop.selection)
+            fit(std::move(*std::exchange(desktop.queued, {})));
     }
 }
 void Sessions::expire_displays(Time now) {
-    if (desktop.expires != Time::max() && now >= desktop.expires)
+    if (desktop.missing != Time::max() && now >= desktop.missing)
+        restore_layout("A virtual display was removed. Returning to the primary monitor.");
+    else if (desktop.holds_layout() && desktop.expires != Time::max() && now >= desktop.expires)
         restore_layout();
 }
 bool Sessions::shutdown_displays() {

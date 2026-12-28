@@ -70,15 +70,16 @@ void Sessions::console_changed(std::shared_ptr<AgentCommands> next, const pb::Ag
 ServiceResponse Sessions::offer() {
     if (!commands)
         return offline();
-    if (!desktop.device && inventory.monitors().empty())
+    discover();
+    if (!desktop.available() && inventory.monitors().empty())
         return unavailable("No monitors are active on the Windows desktop.");
-    if (!desktop.device && inventory.encoders().empty())
+    if (!desktop.available() && inventory.encoders().empty())
         return unavailable("No video encoder is available on the Windows desktop.", pb::ERROR_CODE_ENCODER_FAILED);
     pb::ControlMessage reply;
     auto offer = reply.mutable_display_offer();
     if (!inventory.monitors().empty() && !inventory.encoders().empty())
         offer->add_modes(pb::DISPLAY_MODE_HOST_DISPLAYS);
-    if (desktop.device) {
+    if (desktop.available()) {
         offer->add_modes(pb::DISPLAY_MODE_VIRTUAL_DISPLAYS_ONLY);
         offer->set_keeps_virtual_displays(desktop.keep_allowed);
         offer->set_max_virtual_displays(max_displays);
@@ -86,8 +87,9 @@ ServiceResponse Sessions::offer() {
         offer->set_max_virtual_height(display::max_virtual_height);
         offer->set_default_scale_percent(100);
     } else {
-        offer->set_virtual_display_absence(desktop.journal.empty() ? pb::VIRTUAL_DISPLAY_ABSENCE_TURNED_OFF
-                                                                  : pb::VIRTUAL_DISPLAY_ABSENCE_NOT_INSTALLED);
+        offer->set_virtual_display_absence(!desktop.enabled ? pb::VIRTUAL_DISPLAY_ABSENCE_TURNED_OFF :
+                                           desktop.lookup_failed ? pb::VIRTUAL_DISPLAY_ABSENCE_DRIVER_FAILED :
+                                                                   pb::VIRTUAL_DISPLAY_ABSENCE_NOT_INSTALLED);
     }
     *offer->mutable_monitors() = inventory.monitors();
     return {{std::move(reply)}, {}};
@@ -104,7 +106,7 @@ ServiceResponse Sessions::resume(ConnectionId id) {
             desktop.owner.reset();
         return response;
     }
-    if (desktop.busy() || desktop.stopping)
+    if (desktop.busy() || desktop.stopping || desktop.missing != Time::max())
         return {};
     if (desktop.owner == id && (desktop.selection || desktop.waiting)) {
         ServiceResponse response;
@@ -134,7 +136,7 @@ ServiceResponse Sessions::resume(ConnectionId id) {
 
 ServiceResponse Sessions::reselect(ConnectionId id) {
     auto &viewer = viewers.at(id);
-    if (desktop.busy() || desktop.stopping)
+    if (desktop.busy() || desktop.stopping || desktop.missing != Time::max())
         return {};
     if (desktop.owner == id && desktop.waiting) {
         pb::ControlMessage message;
@@ -557,12 +559,22 @@ std::optional<pb::DisplayStatus> Sessions::stream_started(ConnectionId id, const
     return layout;
 }
 ServiceResponse Sessions::stream_failed(ConnectionId id, const pb::AgentError &error) {
-    if (streaming != id || desktop.busy())
+    if (streaming != id)
         return {};
-    if (desktop.phase == Phase::Running && desktop.owner == id) {
+    if (desktop.phase == Phase::Saving) {
+        // The old physical stream is still the active selection until save succeeds.
+        desktop.saving_failure = true;
+        viewers.at(id).failed = true;
+        return {};
+    }
+    if ((desktop.phase == Phase::Running || desktop.phase == Phase::Resizing) && desktop.owner == id) {
+        // During resize restore_layout serializes recovery after the mode reply.
+        viewers.at(id).failed = true;
         restore_layout("The virtual display is no longer available.");
         return {};
     }
+    if (desktop.busy())
+        return {};
     auto &viewer = viewers.at(id);
     auto screen = viewer.screens.find(error.display());
     if (screen == viewer.screens.end() || viewer.failed)
@@ -645,7 +657,7 @@ void Sessions::ending(ConnectionId id, bool lost, Time now) {
         log::write(log::Level::Info, "screen session ended");
     }
     viewers.erase(id);
-    if (viewers.empty() && !desktop.owner && desktop.phase != Phase::Idle &&
+    if (viewers.empty() && !desktop.owner && desktop.holds_layout() &&
         !desktop.keep && desktop.expires == Time::max()) {
         if (lost)
             desktop.expires = now + resume_window;

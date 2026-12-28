@@ -35,6 +35,8 @@ void save(DisplaySystem &, const std::filesystem::path &);
 // The service removes the journal only after the driver also stopped.
 void restore(DisplaySystem &, const std::filesystem::path &);
 using Specs = google::protobuf::RepeatedPtrField<desktoparc::v1::VirtualDisplaySpec>;
-bool activate(DisplaySystem &, unsigned count);
-bool resize(DisplaySystem &, const Specs &);
+TargetOrder activate(DisplaySystem &, unsigned count);
+bool resize(DisplaySystem &, const Specs &, const TargetOrder &);
+desktoparc::v1::TopologyApplied applied(const std::vector<desktoparc::v1::HostMonitor> &,
+                                       const TargetOrder &actual, const TargetOrder &requested);
 } // namespace arc::display

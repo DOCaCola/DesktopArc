@@ -93,6 +93,10 @@ void WindowsDisplays::apply(Configuration config, UINT32 flags) {
                            UINT32(config.modes.size()), config.modes.empty() ? nullptr : config.modes.data(), flags),
           "apply display configuration");
 }
+int scale_step(uint32_t percent) {
+    auto above = std::ranges::upper_bound(steps, percent);
+    return std::max(0, int(above - steps) - 1);
+}
 bool WindowsDisplays::scale(const DISPLAYCONFIG_PATH_SOURCE_INFO &source, uint32_t percent) {
     struct {
         DISPLAYCONFIG_DEVICE_INFO_HEADER header;
@@ -101,17 +105,18 @@ bool WindowsDisplays::scale(const DISPLAYCONFIG_PATH_SOURCE_INFO &source, uint32
     dpi.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3), sizeof dpi, source.adapterId, source.id};
     if (DisplayConfigGetDeviceInfo(&dpi.header) != ERROR_SUCCESS || dpi.minimum > dpi.maximum)
         return false;
-    auto step = std::ranges::min_element(steps, {}, [=](auto value) { return std::abs(int(value) - int(percent)); });
     struct {
         DISPLAYCONFIG_DEVICE_INFO_HEADER header;
         int32_t offset;
     } set{};
     set.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4), sizeof set, source.adapterId, source.id};
-    set.offset = std::clamp(dpi.minimum + int(step - steps), dpi.minimum, dpi.maximum);
+    set.offset = std::clamp(dpi.minimum + scale_step(percent), dpi.minimum, dpi.maximum);
     return set.offset == dpi.current || DisplayConfigSetDeviceInfo(&set.header) == ERROR_SUCCESS;
 }
 
-std::vector<desktoparc::v1::HostMonitor> monitors(std::wstring_view instance_id) {
+std::vector<desktoparc::v1::HostMonitor> monitors(std::wstring_view instance_id, TargetOrder *order) {
+    if (order)
+        order->clear();
     WindowsDisplays displays(instance_id);
     const auto config = query(QDC_ONLY_ACTIVE_PATHS);
     std::vector<desktoparc::v1::HostMonitor> result;
@@ -131,6 +136,8 @@ std::vector<desktoparc::v1::HostMonitor> monitors(std::wstring_view instance_id)
         DISPLAYCONFIG_TARGET_DEVICE_NAME name{};
         name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof name, target.adapterId, target.id};
 
+        if (order)
+            order->push_back({target.adapterId.HighPart, target.adapterId.LowPart, target.id});
         auto &monitor = result.emplace_back();
         monitor.set_index(uint32_t(result.size() - 1));
         monitor.set_device_name(utf8(device.viewGdiDeviceName));

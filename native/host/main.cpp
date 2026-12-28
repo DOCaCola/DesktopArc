@@ -7,6 +7,7 @@
 #include "log.hpp"
 #include "sessions.hpp"
 #include "supervisor.hpp"
+#include "service_config.hpp"
 #include "win_pipe.hpp"
 #include "worker_process.hpp"
 #include <atomic>
@@ -191,11 +192,10 @@ void run_agent(const fs::path &root, const fs::path &logs, Sessions &sessions, D
 
 void run_transport(const fs::path &root, const fs::path &logs, const identity::Device &device,
                    Access &store, DirectService::Endpoint endpoint, const pb::Hello &hello,
-                   WorkerSettings settings, const HostConfig &config) {
+                   WorkerSettings settings, const HostConfig &config, bool preview) {
     // A side-by-side preview must never claim the installed host's driver,
     // including the orphan recovery path.
-    Sessions sessions = config.virtual_displays ? Sessions(config, logs.parent_path(), VirtualDriver::find())
-                                               : Sessions{};
+    Sessions sessions = preview ? Sessions{} : Sessions(config, logs.parent_path(), VirtualDriver::find);
     sessions.log_directory = logs;
     WorkerBridge bridge(device, store, sessions);
     DirectService service(bridge, device, "desktoparc-preview", endpoint, hello, [] {
@@ -254,7 +254,7 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
     while (!stopping.stop_requested()) {
         auto started = Clock::now();
         try {
-            run_transport(root, logs, device, store, endpoint, hello, settings, preview);
+            run_transport(root, logs, device, store, endpoint, hello, settings, preview, true);
         } catch (const std::exception &error) {
             if (!stopping.stop_requested())
                 log::write(log::Level::Error, "restarting network worker after " + arc::diagnostic(error));
@@ -295,7 +295,15 @@ void WINAPI service_main(DWORD argc, wchar_t **argv) {
 }
 } // namespace arc::host
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--configure-service") {
+        try {
+            arc::host::configure_installed_service(arc::host::service_name);
+            return 0;
+        } catch (const std::system_error &failure) {
+            return failure.code().value();
+        }
+    }
     SERVICE_TABLE_ENTRYW services[] = {{arc::host::service_name, arc::host::service_main}, {}};
     return StartServiceCtrlDispatcherW(services) ? 0 : int(GetLastError());
 }
