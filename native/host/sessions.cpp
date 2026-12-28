@@ -262,7 +262,7 @@ void Sessions::action(ConnectionId id, Action action) {
     }
 }
 void Sessions::input(ConnectionId id, std::span<const Input> records) {
-    if (streaming != id || !commands || viewers.at(id).failed)
+    if (streaming != id || !commands || viewers.at(id).interrupted)
         return;
     pb::AgentCommand command;
     auto buffer = command.mutable_input()->mutable_records();

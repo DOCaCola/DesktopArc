@@ -42,6 +42,8 @@ void recovery() {
     initial.feedback(feedback);
     sessions.console_changed({}, {});
     check(sessions.resume(1).messages.at(0).error().code() == pb::ERROR_CODE_AGENT_UNAVAILABLE, "loss");
+    const arc::Input ignored[]{{arc::Input::KeyDown, 0, 4}};
+    sessions.input(1, ignored);
     paused.mutable_video_pause()->set_paused(true);
     sessions.dispatch(1, paused);
     settings.mutable_stream_settings()->set_frame_rate_limit(30);
@@ -115,6 +117,9 @@ int main() try {
               stats.encoder_name() == "AV1" && stats.frame_rate() == 100 &&
               stats.encode_p50_us() == 701 && stats.encode_p95_us() == 1100, "per-display statistics");
     sessions.stream_failed(1, {});
+    const arc::Input keys[]{{arc::Input::KeyDown, 0, 4}, {arc::Input::KeyUp, 0, 4},
+                            {arc::Input::Text, 0, 0, 'a'}, {arc::Input::ReleaseAll}};
+    sessions.input(1, keys);
     check(!sessions.statistics(1, sample, now + 1s), "late report after failure");
     first.feedback({});
     check(sessions.dispatch(2, request).messages.at(0).has_error(), "no stream takeover");
@@ -131,7 +136,12 @@ int main() try {
     queue->close();
     std::vector<pb::AgentCommand> commands;
     queue->forward([&](auto frame) { commands.push_back(arc::unframe<pb::AgentCommand>(frame)); });
-    check(commands.size() == 10 && commands[0].start_stream().stream_id() == first.stream_id &&
+    check(commands.size() == 11 && commands[3].has_input(), "keyboard after encoder failure");
+    const auto &bytes = commands[3].input().records();
+    auto batch = arc::InputBatch::decode({reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
+    check(std::ranges::equal(batch.records(), keys), "forward all keyboard records without a picture");
+    commands.erase(commands.begin() + 3);
+    check(commands[0].start_stream().stream_id() == first.stream_id &&
               commands[3].start_stream().stream_id() == retry.stream_id &&
               commands[7].start_stream().stream_id() == successor.stream_id, "start identifiers on agent pipe");
     check(commands[0].has_start_stream() && commands[1].release_all_input() &&
