@@ -516,7 +516,8 @@ int command(std::string_view verb) {
     } else if (verb == "--version") {
         std::cout << version << std::endl;
     } else {
-        std::cerr << "arc-host run | console | prepare-worker | stop | install [options] | uninstall | restore-displays | "
+        std::cerr << "arc-host run | console | prepare-worker | stop | install [options] | uninstall | "
+                     "vdd add --package DIR --sha256 HASH | vdd remove | restore-displays | "
                      "enroll <url> [--token T] | leave | status | provision-tpm | provision-dpapi | --version" << std::endl;
         return 2;
     }
@@ -531,7 +532,7 @@ int main(int argc, char **argv) {
         std::string_view verb = argc >= 2 ? argv[1] : "";
         if (verb == "enroll" || verb == "status" || verb == "leave")
             return arc::host::admin::command(argc, argv);
-        if (verb == "install" || verb == "uninstall" || verb == "stop") {
+        if (verb == "install" || verb == "uninstall" || verb == "stop" || verb == "vdd") {
             int count;
             auto wide = CommandLineToArgvW(GetCommandLineW(), &count);
             if (!wide)

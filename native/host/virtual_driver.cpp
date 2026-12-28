@@ -7,6 +7,7 @@
 #include <cstring>
 #include <devguid.h>
 #include <setupapi.h>
+#include <newdev.h>
 
 namespace arc::host {
 namespace fs = std::filesystem;
@@ -130,6 +131,28 @@ std::unique_ptr<VirtualDriver> VirtualDriver::find() {
         entry->instance = instance;
         return std::unique_ptr<VirtualDriver>(new VirtualDriver(std::move(entry)));
     }
+}
+void VirtualDriver::create_node() {
+    Device entry;
+    entry.info.cbSize = sizeof(SP_DEVINFO_DATA);
+    check(SetupDiCreateDeviceInfoW(entry.devices, L"Display", &GUID_DEVCLASS_DISPLAY, nullptr, nullptr,
+                                   DICD_GENERATE_ID, &entry.info), "create virtual display device");
+    wchar_t ids[std::size(hardware) + 1]{};
+    std::copy_n(hardware, std::size(hardware), ids);
+    check(SetupDiSetDeviceRegistryPropertyW(entry.devices, &entry.info, SPDRP_HARDWAREID,
+                                            reinterpret_cast<const BYTE *>(ids), sizeof ids),
+          "set virtual display hardware ID");
+    check(SetupDiCallClassInstaller(DIF_REGISTERDEVICE, entry.devices, &entry.info), "register virtual display");
+}
+void VirtualDriver::update(const fs::path &inf) {
+    BOOL reboot = FALSE;
+    check(UpdateDriverForPlugAndPlayDevicesW(nullptr, hardware, inf.c_str(), INSTALLFLAG_FORCE | INSTALLFLAG_NONINTERACTIVE,
+                                             &reboot), "bind virtual display driver");
+    if (reboot)
+        throw std::runtime_error("virtual display driver requires a restart");
+}
+void VirtualDriver::remove_node() {
+    check(SetupDiCallClassInstaller(DIF_REMOVE, device->devices, &device->info), "remove virtual display");
 }
 const std::wstring &VirtualDriver::instance_id() const {
     return device->instance;

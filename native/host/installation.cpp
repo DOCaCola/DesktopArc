@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "setup.hpp"
+#include "identity.hpp"
+#include <setupapi.h>
 #include "provider_keys.hpp"
 #include "state_file.hpp"
 #include <nlohmann/json.hpp>
@@ -210,6 +212,35 @@ struct Windows final : Machine {
             std::this_thread::sleep_for(milliseconds(250));
         }
     }
+    bool driver_present() override { return bool(VirtualDriver::find()); }
+    Published publish(const fs::path &inf) override {
+        wchar_t path[MAX_PATH];
+        bool added = SetupCopyOEMInfW(inf.c_str(), nullptr, SPOST_PATH, SP_COPY_NOOVERWRITE,
+                                      path, MAX_PATH, nullptr, nullptr);
+        if (!added && GetLastError() != ERROR_FILE_EXISTS)
+            fail("publish virtual display package");
+        return {fs::path(path).filename().string(), added};
+    }
+    void create_node() override { VirtualDriver::create_node(); }
+    void bind(const fs::path &inf) override { VirtualDriver::update(inf); }
+    void disable_node() override {
+        auto device = VirtualDriver::find();
+        if (!device)
+            throw std::runtime_error("virtual display disappeared during installation");
+        device->stop();
+    }
+    void remove_node() override {
+        if (auto device = VirtualDriver::find())
+            device->remove_node();
+    }
+    void remove_package(const std::string &name) override {
+        auto inf = fs::path(name).native();
+        if (inf.size() < 8 || _wcsnicmp(inf.c_str(), L"oem", 3) || _wcsicmp(inf.c_str() + inf.size() - 4, L".inf") ||
+            inf.find_first_not_of(L"0123456789", 3) != inf.size() - 4)
+            throw std::invalid_argument("invalid published INF name");
+        if (!SetupUninstallOEMInfW(inf.c_str(), 0, nullptr) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            fail("remove virtual display package");
+    }
     void prepare_display_directory() override {
         auto previous = VirtualDriver::install_settings(VirtualDriver::settings_directory);
         if (!previous.empty())
@@ -390,17 +421,205 @@ void register_provider(HKEY hive, const fs::path &dll, Record &record) {
 }
 } // namespace
 
-Options options(std::span<const std::wstring_view> args) {
+namespace {
+Options parse_options(std::span<const std::wstring_view> args, bool add) {
     Options opts;
-    for (auto arg : args) {
-        if ((arg == L"--advertise" || arg == L"--no-advertise") && !opts.advertise)
+    std::optional<fs::path> package;
+    std::optional<std::wstring_view> pin;
+    while (!args.empty()) {
+        auto arg = args.front();
+        args = args.subspan(1);
+        auto value = [&] {
+            if (args.empty() || args.front().empty() || args.front().starts_with(L"--"))
+                throw std::invalid_argument("missing driver option value");
+            auto text = args.front();
+            args = args.subspan(1);
+            return text;
+        };
+        if (arg == (add ? L"--package" : L"--vdd-package") && !package)
+            package = value();
+        else if (arg == (add ? L"--sha256" : L"--vdd-sha256") && !pin)
+            pin = value();
+        else if (!add && arg == L"--no-vdd" && !opts.virtual_displays)
+            opts.virtual_displays = false;
+        else if (!add && (arg == L"--advertise" || arg == L"--no-advertise") && !opts.advertise)
             opts.advertise = arg == L"--advertise";
-        else if ((arg == L"--console-sign-in" || arg == L"--no-console-sign-in") && !opts.console_sign_in)
+        else if (!add && (arg == L"--console-sign-in" || arg == L"--no-console-sign-in") && !opts.console_sign_in)
             opts.console_sign_in = arg == L"--console-sign-in";
         else
             throw std::invalid_argument("unknown or conflicting installation options");
     }
+    if (package || pin || add) {
+        if (!package || !pin || opts.virtual_displays)
+            throw std::invalid_argument("specify a driver package and SHA-256 together, without --no-vdd");
+        if (pin->size() != 64 || pin->find_first_not_of(L"0123456789abcdefABCDEF") != pin->npos)
+            throw std::invalid_argument("expected a SHA-256 in hexadecimal");
+        opts.virtual_displays = true;
+        opts.package = *package;
+        opts.pin = identity::Fingerprint::parse(std::string(pin->begin(), pin->end())).hex();
+    }
     return opts;
+}
+} // namespace
+Options options(std::span<const std::wstring_view> args) {
+    return parse_options(args, false);
+}
+Options driver_options(std::span<const std::wstring_view> args) {
+    if (args.size() == 1 && args.front() == L"remove")
+        return options(std::array<std::wstring_view, 1>{L"--no-vdd"});
+    if (!args.empty() && args.front() == L"add")
+        return parse_options(args.subspan(1), true);
+    throw std::invalid_argument("expected vdd add --package DIR --sha256 HASH or vdd remove");
+}
+
+namespace {
+// Hash the private copy SetupAPI will consume. Only the flat signed package
+// is copied. Nothing outside it can supply a file after verification.
+struct Package {
+    fs::path directory, inf;
+    std::string hash;
+    ~Package() {
+        if (!directory.empty()) {
+            std::error_code error;
+            fs::remove_all(directory, error);
+            if (error)
+                std::cerr << "Cannot clean driver staging directory: " << error.message() << std::endl;
+        }
+    }
+    void verify(const fs::path &data, const Options &opts) {
+        if (!opts.virtual_displays.value_or(false))
+            return;
+        std::vector<fs::path> files;
+        for (auto &entry : fs::directory_iterator(opts.package)) {
+            if (entry.is_regular_file())
+                files.push_back(entry.path());
+        }
+        std::ranges::sort(files, {}, [](const auto &path) { return path.filename().u8string(); });
+        auto staging = data / ("vdd-package-" + std::to_string(GetCurrentProcessId()) + "-" +
+                               std::to_string(GetTickCount64()));
+        if (!fs::create_directory(staging))
+            throw std::runtime_error("driver staging directory already exists");
+        directory = staging;
+        std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+        if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1)
+            throw std::runtime_error("initialize package hash");
+        auto append = [&](const void *bytes, size_t count) {
+            if (EVP_DigestUpdate(digest.get(), bytes, count) != 1)
+                throw std::runtime_error("hash driver package");
+        };
+        for (const auto &source : files) {
+            auto path = directory / source.filename();
+            fs::copy_file(source, path);
+            if (!_wcsicmp(path.extension().c_str(), L".inf")) {
+                if (!inf.empty())
+                    throw std::invalid_argument("multiple driver INF files");
+                inf = path;
+            }
+            auto name = path.filename().u8string();
+            auto content = state::read(path).value();
+            uint64_t length = content.size();
+            append(name.c_str(), name.size() + 1);
+            // Both Windows targets are little endian.
+            append(&length, sizeof length);
+            append(content.data(), content.size());
+        }
+        if (inf.empty())
+            throw std::invalid_argument("missing driver INF");
+        identity::Fingerprint result;
+        if (EVP_DigestFinal_ex(digest.get(), result.bytes.data(), nullptr) != 1)
+            throw std::runtime_error("finish package hash");
+        hash = result.hex();
+        if (hash != opts.pin)
+            throw std::invalid_argument("driver package SHA-256 does not match the pin");
+    }
+};
+
+void remove_driver(Machine &os, Record &record) {
+    if (!record.vdd_installed_by_us)
+        return;
+    os.remove_node();
+    if (record.vdd_published_inf)
+        os.remove_package(*record.vdd_published_inf);
+    record.vdd_installed_by_us = false;
+    record.vdd_published_inf.reset();
+    record.vdd_package_hash.reset();
+}
+
+void add_driver(Machine &os, Record &record, const Package &package) {
+    bool found = os.driver_present();
+    if (found && !record.vdd_installed_by_us) {
+        std::clog << "Keeping existing third-party virtual display" << std::endl;
+        return;
+    }
+    if (found && record.vdd_package_hash == package.hash) {
+        os.disable_node();
+        return;
+    }
+    auto old = record.vdd_published_inf;
+    auto [name, added] = os.publish(package.inf);
+    // SetupAPI returns the published name even if the package already exists.
+    // Keep ownership when reusing our own package, never adopt someone else's.
+    std::optional<std::string> published;
+    if (added || old == name)
+        published = name;
+    bool created = false;
+    try {
+        if (!found) {
+            os.create_node();
+            created = true;
+        }
+        os.bind(package.inf);
+    } catch (const std::exception &error) {
+        Failures errors{error.what()};
+        if (created)
+            errors.attempt("remove incomplete virtual display", [&] { os.remove_node(); });
+        if (published && published != old)
+            errors.attempt("remove incomplete package", [&] { os.remove_package(*published); });
+        errors.finish();
+    }
+    record.vdd_installed_by_us = true;
+    record.vdd_published_inf = published;
+    record.vdd_package_hash = package.hash;
+    os.disable_node();
+    if (old && old != published) {
+        try {
+            os.remove_package(*old);
+        } catch (const std::exception &error) {
+            std::cerr << "Previous driver package retained: " << *old << " " << error.what() << std::endl;
+        }
+    }
+}
+void driver_step(Machine &os, Record &record, const Options &opts, const Package &package) {
+    if (opts.virtual_displays) {
+        std::clog << "Virtual display driver" << std::endl;
+        if (*opts.virtual_displays)
+            add_driver(os, record, package);
+        else
+            remove_driver(os, record);
+    }
+}
+} // namespace
+
+void change_driver(Machine &os, const fs::path &data, const Options &opts) {
+    auto record = Record::load(data);
+    auto config = HostConfig::load(data);
+    Package package;
+    package.verify(data, opts);
+    const bool owned = record.vdd_installed_by_us;
+    try {
+        if (*opts.virtual_displays)
+            os.prepare_display_directory();
+        driver_step(os, record, opts, package);
+        record.save(data);
+        if (config.virtual_displays != *opts.virtual_displays)
+            HostConfig::update_installation(data, std::nullopt, opts.virtual_displays);
+    } catch (const std::exception &error) {
+        Failures errors{error.what()};
+        if (!owned)
+            errors.attempt("remove new driver", [&] { remove_driver(os, record); });
+        errors.attempt("save driver state", [&] { record.save(data); });
+        errors.finish();
+    }
 }
 
 void install(Machine &os, const fs::path &root, const fs::path &data, const Options &opts) {
@@ -408,12 +627,17 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
         if (!fs::is_regular_file(root / name))
             throw std::runtime_error("incomplete DesktopArc installation directory");
     const auto path = data / "host.toml";
+    const bool upgrade = fs::exists(path);
+    if (!upgrade && !opts.virtual_displays)
+        throw std::invalid_argument("first install requires --no-vdd or --vdd-package and --vdd-sha256");
     const bool had_provider = registered(os.registry());
-    const bool enable_provider = opts.console_sign_in.value_or(fs::exists(path) && had_provider);
+    const bool enable_provider = opts.console_sign_in.value_or(upgrade && had_provider);
     const auto dll = root / "arc_credprov.dll";
     if (enable_provider && !fs::is_regular_file(dll))
         throw std::runtime_error("arc_credprov.dll is missing");
     os.prepare(data);
+    Package package;
+    package.verify(data, opts);
     const auto before = Record::load(data);
     auto record = before;
     bool created = false, account = false, edited = false;
@@ -425,8 +649,10 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
     try {
         original = state::read(path);
         auto config = HostConfig::load(data);
-        std::clog << "Virtual display directory" << std::endl;
-        os.prepare_display_directory();
+        if (opts.virtual_displays.value_or(config.virtual_displays)) {
+            std::clog << "Virtual display directory" << std::endl;
+            os.prepare_display_directory();
+        }
         std::clog << "Worker account" << std::endl;
         account = !fs::exists(data / account_record);
         os.account(data, true);
@@ -445,6 +671,7 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
         }
         std::clog << "SAS policy" << std::endl;
         enable_sas(os.registry(), record);
+        driver_step(os, record, opts, package);
         std::clog << "Console sign-in" << std::endl;
         if (enable_provider) {
             new_provider = !had_provider;
@@ -455,8 +682,8 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
         std::clog << "Host service" << std::endl;
         os.configure(root, created);
         record.service_installed = true;
-        if (!original || opts.advertise) {
-            HostConfig::update_installation(data, opts.advertise, std::nullopt);
+        if (!original || opts.advertise || opts.virtual_displays) {
+            HostConfig::update_installation(data, opts.advertise, opts.virtual_displays);
             edited = true;
         }
         record.save(data);
@@ -472,6 +699,8 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
         }
         if (new_provider)
             errors.attempt("remove new provider", [&] { unregister_provider(os.registry(), record); });
+        if (!before.vdd_installed_by_us)
+            errors.attempt("remove new driver", [&] { remove_driver(os, record); });
         if (!before.sas_changed)
             errors.attempt("restore SAS policy", [&] { restore_sas(os.registry(), record); });
         for (auto name : added)
@@ -479,7 +708,7 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
                 os.firewall(name, nullptr);
                 std::erase(record.firewall_rules, rule_name(name));
             });
-        if (account && fs::exists(data / account_record))
+        if (account)
             errors.attempt("remove new account", [&] { os.account(data, false); });
         if (edited)
             errors.attempt("restore settings", [&] {
@@ -505,6 +734,7 @@ void uninstall(Machine &os, const fs::path &data) {
         record.service_installed = false;
     });
     errors.attempt("provider removal", [&] { unregister_provider(os.registry(), record); });
+    errors.attempt("virtual display removal", [&] { remove_driver(os, record); });
     errors.attempt("restore SAS policy", [&] { restore_sas(os.registry(), record); });
     if (present)
         errors.attempt("account removal", [&] { os.account(data, false); });
@@ -528,6 +758,10 @@ void command(const fs::path &root, std::span<const std::wstring_view> args) {
     if (args.front() == L"install") {
         auto opts = options(args.subspan(1));
         install(os, root, data, opts);
+    } else if (args.front() == L"vdd") {
+        auto opts = driver_options(args.subspan(1));
+        check_directory(data);
+        change_driver(os, data, opts);
     } else if (args.front() == L"uninstall" && args.size() == 1) {
         if (fs::exists(data))
             check_directory(data);

@@ -37,6 +37,31 @@ struct Scratch {
     }
 };
 struct Fake : Machine {
+    bool present = false, disabled = false, fail_bind = false;
+    int binds = 0, publishes = 0, creates = 0, deletes = 0;
+    std::optional<std::string> package = "oem8.inf";
+    std::vector<std::string> packages_removed;
+    bool driver_present() override { return present; }
+    Published publish(const fs::path &inf) override {
+        require(fs::is_regular_file(inf), "driver staging");
+        ++publishes;
+        return {package.value_or("oem33.inf"), package.has_value()};
+    }
+    void create_node() override {
+        ++creates;
+        present = true;
+    }
+    void bind(const fs::path &) override {
+        ++binds;
+        if (fail_bind)
+            throw std::runtime_error("fixture driver bind");
+    }
+    void disable_node() override { disabled = true; }
+    void remove_node() override {
+        ++deletes;
+        present = false;
+    }
+    void remove_package(const std::string &name) override { packages_removed.push_back(name); }
     Scratch scratch;
     bool prepared = false;
     void prepare(const fs::path &) override { prepared = true; }
@@ -109,9 +134,9 @@ void policy() {
             return result;
         };
         os.fail_start = true;
-        rejected([&] { install(os, data, data, {}); });
+        rejected([&] { install(os, data, data, parse({L"--no-vdd"})); });
         require(read() == previous, "rollback SAS");
-        install(os, data, data, {});
+        install(os, data, data, parse({L"--no-vdd"}));
         install(os, data, data, {});
         auto saved = Record::load(data);
         bool changed = previous == -1 || !(previous & 1);
@@ -128,7 +153,7 @@ void provider() {
     Fake os;
     programs(data);
     auto hive = os.registry();
-    auto enable = parse({L"--console-sign-in"});
+    auto enable = parse({L"--console-sign-in", L"--no-vdd"});
     rejected([] { parse({L"--console-sign-in", L"--no-console-sign-in"}); });
     rejected([&] { install(os, data, data, enable); });
     require(!os.stops && !os.prepared && !fs::exists(data / "install-state.json"), "missing DLL changed state");
@@ -169,6 +194,62 @@ void provider() {
     uninstall(os, data);
     require(value(provider_key).empty() && value(provider_class).empty(), "uninstall provider");
 }
+void driver() {
+    arc::test::Temp temp;
+    const auto &data = temp.root;
+    programs(data);
+    Fake os;
+    auto directory = data / "driver package";
+    fs::create_directory(directory);
+    std::ofstream(directory / "display.cat") << "signature";
+    std::ofstream(directory / "Driver.inf") << "first";
+    constexpr auto first = L"BDF4DF730A27DCE74A6D8FB9756C53C83BB73AF5EC28BFBD5139247E8857D26E";
+    constexpr auto second = L"4874a44cafdee18d8a81a8f1b40a586fa7484ea485308b62c3da8c0a992ec38d";
+    auto add = parse({L"--vdd-package", directory.native(), L"--vdd-sha256", first, L"--no-advertise"});
+    auto remove = driver_options(std::array<std::wstring_view, 1>{L"remove"});
+    auto later = [&](auto pin) {
+        return driver_options(std::array<std::wstring_view, 5>{L"add", L"--sha256", pin, L"--package",
+                                                               directory.native()});
+    };
+    rejected([&] { install(os, data, data, {}); });
+    rejected([&] { parse({L"--vdd-package", directory.native()}); });
+    rejected([&] { parse({L"--no-vdd", L"--vdd-package", directory.native(), L"--vdd-sha256", first}); });
+    rejected([&] { install(os, data, data, later(second)); });
+    require(!os.stops && !os.publishes, "reject missing choice or wrong pin before stop");
+    os.fail_bind = true;
+    rejected([&] { install(os, data, data, add); });
+    require(!os.present && os.packages_removed == std::vector<std::string>{"oem8.inf"}, "bind failure cleanup");
+    os.fail_bind = false;
+    os.fail_start = true;
+    rejected([&] { install(os, data, data, add); });
+    require(!os.present && !Record::load(data).vdd_installed_by_us && os.deletes == 2, "driver rollback");
+    install(os, data, data, add);
+    require(os.disabled && os.present && !HostConfig::load(data).advertise &&
+            HostConfig::load(data).virtual_displays && Record::load(data).vdd_installed_by_us, "first driver");
+    auto count = os.publishes;
+    install(os, data, data, {});
+    change_driver(os, data, later(first));
+    require(os.publishes == count && !HostConfig::load(data).advertise, "preserve upgrade settings");
+    std::ofstream(directory / "Driver.inf") << "second";
+    os.package = "oem9.inf";
+    change_driver(os, data, later(second));
+    require(os.packages_removed.back() == "oem8.inf" && Record::load(data).vdd_published_inf == "oem9.inf",
+            "driver upgrade");
+    change_driver(os, data, remove);
+    require(!HostConfig::load(data).virtual_displays && os.packages_removed.back() == "oem9.inf" && !os.present,
+            "driver removal");
+    os.packages_removed.clear();
+    os.package.reset();
+    change_driver(os, data, later(second));
+    require(!Record::load(data).vdd_published_inf && os.present, "shared package");
+    install(os, data, data, parse({L"--no-vdd"}));
+    require(!os.present && os.packages_removed.empty(), "preserve pre-existing package");
+    os.present = true;
+    count = os.publishes;
+    change_driver(os, data, later(second));
+    uninstall(os, data);
+    require(os.present && os.publishes == count && os.packages_removed.empty(), "preserve third-party driver");
+}
 void test() {
     arc::test::Temp temp;
     auto data = temp.root;
@@ -177,7 +258,7 @@ void test() {
     rejected([] { parse({L"--advertise", L"--no-advertise"}); });
     rejected([] { parse({L"--unknown"}); });
     os.fail_start = true;
-    rejected([&] { install(os, data, data, {}); });
+    rejected([&] { install(os, data, data, parse({L"--no-vdd"})); });
     require(!os.service && os.rules.empty() && !fs::exists(data / account_record) &&
             !fs::exists(data / "host.toml"), "first install rollback");
     std::ofstream(data / "install-state.json") << R"json({"sas_changed":true,"sas_previous":2,
@@ -217,6 +298,7 @@ int main() try {
     test();
     policy();
     provider();
+    driver();
     std::cout << "Installer checks passed" << std::endl;
 } catch (const std::exception &error) {
     std::cerr << error.what() << std::endl;

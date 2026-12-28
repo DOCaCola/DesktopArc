@@ -7,7 +7,9 @@
 
 namespace arc::host::setup {
 struct Options {
-    std::optional<bool> advertise, console_sign_in;
+    std::optional<bool> advertise, console_sign_in, virtual_displays;
+    fs::path package;
+    std::string pin;
 };
 Options options(std::span<const std::wstring_view> args);
 
@@ -23,6 +25,11 @@ struct Record {
     void save(const fs::path &data) const;
 };
 
+struct Published {
+    std::string name;
+    bool added;
+};
+
 // Only the Windows operations are substituted in the installer tests.
 struct Machine {
     virtual ~Machine() = default;
@@ -35,8 +42,17 @@ struct Machine {
     virtual void configure(const fs::path &root, bool &created) = 0;
     virtual void start() = 0;
     virtual void remove_service() = 0;
+    virtual bool driver_present() = 0;
+    virtual Published publish(const fs::path &inf) = 0;
+    virtual void create_node() = 0;
+    virtual void bind(const fs::path &inf) = 0;
+    virtual void disable_node() = 0;
+    virtual void remove_node() = 0;
+    virtual void remove_package(const std::string &name) = 0;
 };
 void install(Machine &, const fs::path &root, const fs::path &data, const Options &);
 void uninstall(Machine &, const fs::path &data);
+void change_driver(Machine &, const fs::path &data, const Options &);
+Options driver_options(std::span<const std::wstring_view> args);
 void command(const fs::path &root, std::span<const std::wstring_view> args);
 } // namespace arc::host::setup

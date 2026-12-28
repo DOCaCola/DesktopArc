@@ -20,7 +20,7 @@ Host and client ship as separate setup programs, because the host needs administ
 | Host service | Yes, fixed | arc-host, arc-agent, arc-user, the tray app, the firewall rules, the software SAS generation policy |
 | Virtual displays | Yes | VDD's signed driver-only package ([03](03-virtual-display-driver.md)) |
 
-- A wizard page lists every system change before Setup applies it, which covers the service, VDD, the firewall rules, and the SAS policy, as SignPath Foundation's conditions require ([10](10-licensing.md)).
+- A wizard page lists every system change before Setup applies it, which covers the service, the restricted network account, VDD, the firewall rules, the SAS policy and optional console sign-in, as SignPath Foundation's conditions require ([10](10-licensing.md)).
 - A wizard page shows the privacy policy for the broker, the relays, and update checks, and offers direct mode only, with all three off ([10](10-licensing.md)).
 - The same page lists advertising on the local network with its own checkbox, selected by default ([15](15-local-discovery.md)).
 - A last page shows the host's pairing code or opens the tray app for sign-in to an account.
@@ -32,18 +32,31 @@ Inno Setup copies files and writes registry entries itself, and has no built-in 
 | Step | Done by `arc-host install` |
 | --- | --- |
 | Service | Registers arc-host as an automatic service under LocalSystem with recovery actions, and starts it at the end |
-| VDD | Verifies the package hash, adds it with `pnputil /add-driver`, creates the `Root\MttVDD` device node through SetupAPI, leaves the device disabled, and records whether VDD was present before ([03](03-virtual-display-driver.md)) |
+| VDD | Verifies the package hash, stages it with [`SetupCopyOEMInfW`](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupcopyoeminfw), creates the `Root\MttVDD` device node through SetupAPI, leaves the device disabled, and records whether VDD was present before ([03](03-virtual-display-driver.md)) |
 | Firewall | Adds inbound rules for arc-network on UDP 40401 to 40499 and arc-host on TCP 40400. Removes the old application rule for UDP 5353 ([05](05-connectivity-and-protocol.md), [15](15-local-discovery.md)) |
 | SAS policy | Enables software SAS generation for services ([06](06-security.md)) |
+| Console sign-in | Registers the optional DesktopArc credential provider and COM server |
 
-- The same Rust code serves the host settings, which add or remove VDD later, so Setup and the settings cannot drift apart.
-- `arc-host uninstall` reverses every step and removes VDD only when DesktopArc installed it.
-- Each step writes to Setup's log, and a failed step stops Setup with the step's error and rolls back the steps before it.
+### Host command line
+
+The C++ host implements these operations in [installation.cpp](../native/host/installation.cpp). The first install has no `host.toml`. It must choose whether to include virtual displays. On upgrade, omitting a choice keeps the existing setting. Setup passes only choices the user changed. It rejects conflicting options and incomplete package arguments before changing the system.
+
+| Choice | Enable | Disable | First install default |
+| --- | --- | --- | --- |
+| Virtual displays | `--vdd-package DIR --vdd-sha256 HASH` | `--no-vdd` | Explicit choice required |
+| Local advertising | `--advertise` | `--no-advertise` | On |
+| Windows console sign-in | `--console-sign-in` | `--no-console-sign-in` | Off |
+
+Console sign-in requires `arc_credprov.dll` next to the host. Setup checks for the DLL before writing anything. When no choice is supplied on upgrade, the actual Credential Providers entry determines whether to refresh the COM server path. A stale record alone cannot enable sign-in. Disabling sign-in removes both the provider and its COM class.
+
+The settings commands `arc-host vdd add --package DIR --sha256 HASH` and `arc-host vdd remove` use the same driver steps as Setup. The pin covers the flat package in filename order. For each file the SHA-256 input includes the UTF-8 name, one zero byte, its length as an unsigned 64-bit little-endian integer and its contents. Setup checks a private copy and requires a single INF. Existing third-party devices and pre-existing packages remain outside DesktopArc ownership.
+
+The protected host directory contains `install-state.json`. It records the firewall rule names, original SAS policy if changed, ownership of the virtual adapter, published INF and package hash, service registration and provider registration. The worker account has its own identity record. Each step logs its progress. A failed install unwinds newly acquired resources, restores edited settings and restarts a service that it stopped. Uninstall attempts all removal steps, reports failures together and retains failed steps for a retry. It removes all three DesktopArc firewall names, including the obsolete discovery rule. It keeps host settings, keys and pairings.
 
 ### Upgrades
 
 - Every release keeps the same `AppId`, so a new Setup upgrades in place and keeps settings, device keys, and pairings, which live under `ProgramData`.
-- In its `PrepareToInstall` step, Setup ends active sessions with a notice to connected clients and stops the service and the agents before it replaces files.
+- In its `PrepareToInstall` step, Setup ends active sessions with a notice to connected clients and runs `arc-host stop` before replacing files. The command succeeds if the service is absent or stopped. Otherwise it requests a normal stop and waits up to 30 seconds. Install and uninstall use that same stop operation. The service keeps its 30-second preshutdown budget and restart delays of 3, 15 and 30 seconds.
 - `arc-host install` runs again after the upgrade and changes only what differs, such as a newer VDD package.
 
 ## Client setup

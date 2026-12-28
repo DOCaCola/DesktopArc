@@ -21,6 +21,9 @@ class VirtualDriver final : public VirtualDevice {
   public:
     ~VirtualDriver() override;
     static std::unique_ptr<VirtualDriver> find();
+    static void create_node();
+    static void update(const std::filesystem::path &inf);
+    void remove_node();
     const std::wstring &instance_id() const override;
     bool disabled() const override;
     static constexpr wchar_t settings_directory[] = LR"(C:\VirtualDisplayDriver)";
