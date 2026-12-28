@@ -39,11 +39,11 @@ void contracts(const char *path) {
     auto msg = unframe<Control>(bytes);
     require(msg.hello().protocol_major() == 1 && msg.hello().device_name() == "fixture", "Hello");
     require(frame(msg) == bytes, "protobuf round trip");
-    auto error = check_version(0, 3).value();
-    require(!check_version(1, 99) && error.update_side() == "client" &&
-                check_version(2, 1)->update_side() == "host" &&
+    auto error = check_version(1, 3).value();
+    require(!check_version(2, 99) && error.update_side() == "client" &&
+                check_version(3, 1)->update_side() == "host" &&
                 error.code() == desktoparc::v1::ERROR_CODE_VERSION_MISMATCH &&
-                error.message() == "protocol 0.3 does not match the host's 1.0",
+                error.message() == "protocol 1.3 does not match the host's 2.0",
             "protocol versions");
     auto extra = bytes + std::string("\xf8\x7f\x01", 3);
     extra[0] += 3;

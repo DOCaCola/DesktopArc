@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // Disposable account and host. The owner of the test broker controls restart.
 #include "broker_session.hpp"
+#include "session_end.hpp"
+#include <boost/asio/ssl.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/ssl.hpp>
+#include <boost/beast/websocket.hpp>
+#include <boost/beast/websocket/ssl.hpp>
 #include <csignal>
 #include <iostream>
 #include <source_location>
@@ -55,6 +61,27 @@ struct Observer final : AccountEvents {
             throw std::runtime_error(failure);
     }
 };
+// Joins the disposable broker with a protocol version that Link never sends.
+struct OtherVersion {
+    boost::asio::io_context io;
+    boost::asio::ssl::context context{boost::asio::ssl::context::tls_client};
+    boost::beast::websocket::stream<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>, false> stream;
+    OtherVersion(const broker::Address &address, const broker::Profile &profile, unsigned major)
+        : stream(broker::connect_tcp(io, address), context) {
+        stream.next_layer().handshake(boost::asio::ssl::stream_base::client);
+        stream.handshake(address.authority, broker::connect_path);
+        stream.text(true);
+        auto proof = profile.authenticate(address, receive());
+        proof["protocol_major"] = major;
+        stream.write(boost::asio::buffer(proof.dump()));
+        check(receive().at("type") == "welcome");
+    }
+    Json receive() {
+        boost::beast::flat_buffer data;
+        stream.read(data);
+        return wire::parse(wire::Link::FromBroker, boost::beast::buffers_to_string(data.data()));
+    }
+};
 std::string incoming(broker::Link &host, const char *mode) {
     auto message = host.receive();
     check(message.at("type") == "incoming" && message.at("mode") == mode);
@@ -94,6 +121,18 @@ void run(const broker::Address &address, const std::filesystem::path &root, cons
         check(false);
     } catch (const std::runtime_error &error) {
         check(std::string_view(error.what()) == "session stopped");
+    }
+    for (auto [major, reason] : {std::pair(protocol_major + 1, ARC_CLIENT_OUTDATED),
+                                 std::pair(protocol_major - 1, ARC_HOST_OUTDATED)}) {
+        OtherVersion other(address, profile, major);
+        try {
+            open();
+            check(false);
+        } catch (const SessionEnded &end) {
+            check(end.reason == reason);
+        }
+        // The host's own link takes the place of the other one again.
+        host = std::make_unique<broker::Link>(address, profile);
     }
     Json bye = {{"type", "bye"}, {"reason", "ended"}, {"message", ""}};
     {

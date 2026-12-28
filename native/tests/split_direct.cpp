@@ -337,6 +337,21 @@ Time exercise(DirectService &service, const PublicKey &host, Events &events) {
         invalid.send(sign(client, Role::Client, Kind::Offer, "a=fingerprint:sha-256 01:AB"));
         refused(invalid);
     }
+    for (auto [major, side] :
+         {std::pair(arc::protocol_major - 1, "client"), std::pair(arc::protocol_major + 1, "host")}) {
+        auto other = connect();
+        auto greeting = arc::wire::parse(arc::wire::Link::Direct, hello(client, "client"));
+        greeting["protocol_major"] = major;
+        other.send(greeting.dump());
+        // An offer this large is still on its way when the host knows the version.
+        other.send(sign(client, Role::Client, Kind::Offer, sdp('A') + std::string(512 * 1024, 'x')));
+        auto bye = arc::wire::parse(arc::wire::Link::Direct, other.receive());
+        require(bye.at("type") == "bye" && bye.at("reason") == std::string(side) + "_outdated" &&
+                bye.at("message") == "protocol " + std::to_string(major) + ".0 does not match the host's " +
+                                         std::to_string(arc::protocol_major) + ".0 (update the " + side +
+                                         ")");
+        refused(other);
+    }
     // A client stalled before TLS and another stalled after upgrading must
     // neither monopolize the worker nor extend their own handshake deadlines.
     auto silent = dial();
@@ -380,14 +395,14 @@ Time exercise(DirectService &service, const PublicKey &host, Events &events) {
             std::this_thread::sleep_for(1ms);
         }
     };
-    released(4);
+    released(6);
     require(events.deliberate == 1);
     {
         auto lost = session('E');
         exchange(lost, 'd');
         // Drop TLS without a Bye. The outstanding read must retire as loss.
     }
-    released(5);
+    released(7);
     require(events.deliberate == 1);
     auto frames = [&](char code) {
         auto device = Device::generate();
@@ -411,7 +426,7 @@ Time exercise(DirectService &service, const PublicKey &host, Events &events) {
         link->stream.ping("between");
         require(link->receive() == "idle" && answered);
         link->send(bye.substr(15));
-        released(6);
+        released(8);
         require(events.deliberate == 2);
     }
     {
@@ -420,7 +435,7 @@ Time exercise(DirectService &service, const PublicKey &host, Events &events) {
         // An ordinary WebSocket close without a Bye still counts as loss.
         beast::error_code error;
         link->stream.close(beast::websocket::close_code::normal, error);
-        released(7);
+        released(9);
         require(events.deliberate == 2);
     }
     events.session_seconds = 2;
@@ -478,7 +493,7 @@ void parent_test(char *exe) {
 #ifndef _WIN32
     peer.join();
 #endif
-    require(events.released == 9 && events.deliberate == 4 && !bridge.running());
+    require(events.released == 11 && events.deliberate == 4 && !bridge.running());
 }
 } // namespace
 int main(int argc, char **argv) try {

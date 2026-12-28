@@ -226,7 +226,7 @@ struct TestHost {
               SIGN_IN_FAILURE_METHOD_DISABLED);
         auto incompatible = start(client);
         ControlMessage packet;
-        packet.mutable_hello()->set_protocol_major(2);
+        packet.mutable_hello()->set_protocol_major(arc::protocol_major + 1);
         check(std::get<End>(incompatible.handle(packet, ctx).at(0)).report.update_side() == "host");
         check(incompatible.stage() == Stage::Ended);
     }

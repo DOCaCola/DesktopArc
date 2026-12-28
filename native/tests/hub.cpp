@@ -18,7 +18,7 @@ int main() {
     Profile client{arc::identity::Device::generate(), DeviceRole::Client, "Client", "Mac"};
     Profile outsider{arc::identity::Device::generate(), DeviceRole::Client, "Other", "Mac"};
     Timestamp now{std::chrono::steady_clock::now(), 10};
-    auto attach = [&](auto &profile, uint32_t version = 1) {
+    auto attach = [&](auto &profile, uint32_t version = arc::protocol_major) {
         auto nonce = challenge();
         auto auth = profile.authenticate(broker, {{"type", "challenge"}, {"nonce", nonce}});
         auth["protocol_major"] = version;
@@ -44,7 +44,7 @@ int main() {
     hub.handle(x, msg, now);
     check(take().at(0).message->at("reason") == "unknown_host");
     auto old = h;
-    h = attach(host, 2).value();
+    h = attach(host, arc::protocol_major + 1).value();
     check(!take().at(0).message);
     hub.detach(old, now);
     hub.handle(old, {{"type", "leave"}}, now);

@@ -54,7 +54,7 @@ void discovery() {
     require(international.hostname() == "büro_pc.local.", "preserve DNS host label");
     Host host{service.instance, service.hostname(), service.port};
     host.read(service.text());
-    require(host.version == 1 && host.os == OS::Windows && host.key == "host" &&
+    require(host.version == arc::protocol_major && host.os == OS::Windows && host.key == "host" &&
                 host.adapters == service.adapters,
             "TXT");
 }

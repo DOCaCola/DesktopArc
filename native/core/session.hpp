@@ -29,7 +29,7 @@ inline constexpr std::array<Channel, 10> channels{{{"control", false},
                                                    {"pen", false},
                                                    {"files", false}}};
 
-inline constexpr unsigned protocol_major = 1, protocol_minor = 0;
+inline constexpr unsigned protocol_major = 2, protocol_minor = 0;
 inline std::optional<desktoparc::v1::ErrorReport> check_version(unsigned major, unsigned minor) {
     if (major == protocol_major)
         return {};

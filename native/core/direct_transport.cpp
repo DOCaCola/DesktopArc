@@ -373,6 +373,13 @@ struct TransportSocket::Stream {
         pipe.router.close(pipe.id);
         throw Terminated{};
     }
+    [[noreturn]] void refuse(const desktoparc::v1::ErrorReport &report) {
+        auto message = report.message() + " (update the " + report.update_side() + ")";
+        ws.write(asio::buffer(
+            wire::Json{{"type", "bye"}, {"reason", report.update_side() + "_outdated"}, {"message", message}}
+                .dump()));
+        throw std::runtime_error(message);
+    }
     void check_end(const wire::Json &signal) {
         if (signal.at("type") == "bye") {
             auto &pipe = ws.next_layer();
@@ -428,7 +435,7 @@ struct TransportSocket::Stream {
         upgraded.mutable_upgraded();
         check(call(std::move(upgraded)).accepted());
         auto greeting = wire::parse(wire::Link::Direct, receive());
-        check(greeting.at("type") == "hello" && greeting.at("protocol_major") == protocol_major);
+        check(greeting.at("type") == "hello");
         auto key = greeting.at("device_key").get<std::string>();
         check(key.size() <= 128);
         peer = identity::PublicKey::parse(key);
@@ -437,7 +444,12 @@ struct TransportSocket::Stream {
         auto permit = call(std::move(who));
         check(permit.has_permit() && permit.permit().negotiation());
         negotiation = permit.permit().negotiation();
-        auto offer = wire::parse(wire::Link::Direct, receive());
+        auto text = receive();
+        // The client sends its offer without waiting. Closing before it is
+        // read would reset the connection and could lose the reason.
+        if (auto report = check_version(greeting.at("protocol_major").get<unsigned>(), 0))
+            refuse(*report);
+        auto offer = wire::parse(wire::Link::Direct, text);
         check(offer.at("type") == "offer");
         remote_sdp = offer.at("sdp").get<std::string>();
         signature = offer.at("signature").get<std::string>();

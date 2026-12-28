@@ -448,6 +448,11 @@ void BrokerAccount::receive(Json message) {
                 auto &reason = message.at("reason");
                 auto end = reason == "offline" || reason == "unknown_host" ? ARC_HOST_UNREACHABLE
                                                                            : ARC_SESSION_FAILED;
+                if (reason == "version") {
+                    const auto &side = message.at("update_side").get_ref<const std::string &>();
+                    end = side == "client" ? ARC_CLIENT_OUTDATED : ARC_HOST_OUTDATED;
+                    failure = "protocol versions differ (update the " + side + ")";
+                }
                 retire(it->second, std::make_exception_ptr(SessionEnded(end, failure)));
                 pending.erase(it);
             }

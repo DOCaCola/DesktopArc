@@ -478,7 +478,7 @@ void exercise_session(std::string mode, VideoSamples *samples, const BrokerSigna
                std::ranges::all_of(channels, [](auto &c) { return c->isOpen(); });
     });
     ControlMessage hello;
-    hello.mutable_hello()->set_protocol_major(1);
+    hello.mutable_hello()->set_protocol_major(arc::protocol_major);
     hello.mutable_hello()->set_device_name("C++ probe");
     auto control_tx = *std::ranges::find_if(channels, [](auto &c) { return c->label() == "control"; });
     auto control_rx = inbox->channels.at("control");

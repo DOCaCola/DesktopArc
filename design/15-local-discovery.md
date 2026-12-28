@@ -35,7 +35,7 @@ sequenceDiagram
 
 | TXT key | Value | Use in the client |
 | --- | --- | --- |
-| `v` | Protocol version, `1` | Marks hosts whose protocol version the client lacks and offers an update |
+| `v` | Protocol major version, `2` | Marks hosts whose protocol version the client lacks and offers an update |
 | `id` | The first 16 bytes of the SHA-256 hash of the host's public device key, in base32 | Matches the entry to a saved computer after its name or address changes |
 | `os` | `win` or `mac` | Icon in the computer list |
 | `mac` | Addresses of the host's connected Ethernet and Wi-Fi adapters, separated by commas | Wake-on-LAN while the host sleeps |
