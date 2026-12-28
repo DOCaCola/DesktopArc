@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "../transport/video.hpp"
 #include "reports.hpp"
 #include "session_wake.hpp"
 #include "video_source.hpp"
@@ -130,9 +131,78 @@ void loopback() {
     until([&] { return track->isOpen() && peer->isOpen() && speaker->isOpen(); }, "replacement with sound");
     feedback_packet(feedback(1, 206, 1024, 12));
 }
+void multiple_displays() {
+    rtc::Configuration config;
+    config.bindAddress = "127.0.0.1";
+    config.disableAutoNegotiation = true;
+    config.pacedWritable = [] {};
+    rtc::PeerConnection host(config), client(config);
+    auto peers = std::make_shared<std::array<std::shared_ptr<rtc::Track>, 2>>();
+    client.onTrack([peers](auto track) {
+        auto slot = track->mid() == "screen-1" ? 0 : 1;
+        std::atomic_store(&peers->at(slot), track);
+    });
+    desktoparc::v1::DisplayStatus layout;
+    for (auto number : {1, 3}) {
+        auto display = layout.add_displays();
+        display->set_display(number);
+        display->set_codec(desktoparc::v1::CODEC_H264);
+        display->set_mid("screen-" + std::to_string(number));
+    }
+    uint32_t next_source = 1024;
+    direct::Video video(host, layout, next_source, [] {});
+    auto exchange = [](auto &a, auto &b, rtc::Description::Type type) {
+        a.setLocalDescription(type);
+        until([&] { return a.gatheringState() == rtc::PeerConnection::GatheringState::Complete; }, "ICE");
+        b.setRemoteDescription(rtc::Description(std::string(a.localDescription().value()), type));
+    };
+    exchange(host, client, rtc::Description::Type::Offer);
+    until([&] { return std::atomic_load(&peers->at(0)) && std::atomic_load(&peers->at(1)); }, "two tracks");
+    exchange(client, host, rtc::Description::Type::Answer);
+    auto first = std::atomic_load(&peers->at(0)), second = std::atomic_load(&peers->at(1));
+    until([&] { return video.open() && first->isOpen() && second->isOpen(); }, "both tracks open");
+
+    rtc::PendingRtp request(feedback(1, 206, 1026, 12));
+    check(second->trySendRtp(request) == rtc::RtpWrite::Accepted, "request second keyframe");
+    std::set<unsigned> keys, reported;
+    until([&] {
+        video.feedback([&](uint8_t number, bool key, auto...) {
+            reported.insert(number);
+            if (key)
+                keys.insert(number);
+        });
+        return !keys.empty();
+    }, "keyframe feedback");
+    check(keys == std::set<unsigned>{3} && reported == std::set<unsigned>{1, 3}, "per-screen feedback");
+
+    const uint8_t sample[] = {0, 0, 0, 1, 0x65, 0x81, 0x23};
+    video.enqueue(1, sample, 100000, true);
+    video.enqueue(3, sample, 200000, true);
+    std::map<uint32_t, uint16_t> sequences;
+    auto read = [&](auto &track, uint32_t source, uint32_t timestamp) {
+        while (auto message = track->receive()) {
+            auto packet = Packet::parse(std::get<binary>(*message));
+            if (!packet || packet->pt != 96)
+                continue;
+            check(packet->ssrc == source && packet->timestamp == timestamp && packet->twcc.has_value(),
+                  "display delivered to its negotiated track");
+            sequences[source] = *packet->twcc;
+        }
+    };
+    until([&] {
+        video.send(true);
+        read(first, 1024, 9000);
+        read(second, 1026, 18000);
+        return sequences.size() == 2;
+    }, "two pictures");
+    const auto distance = uint16_t(sequences.at(1024) - sequences.at(1026));
+    check(distance == 1 || distance == 65535, "one transport sequence space for both tracks");
+    video.retire();
+}
 } // namespace
 
 int main() try {
+    multiple_displays();
     compound();
     loopback();
 } catch (const std::exception &error) {

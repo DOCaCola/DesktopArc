@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "pacer.hpp"
+#include <algorithm>
 #include <functional>
 #include <mutex>
 namespace arc::rtp {
@@ -9,9 +10,14 @@ namespace arc::rtp {
 // Route video receiver reports here as well when the sender owns a video source.
 class FeedbackInbox final : public rtc::MediaHandler {
   public:
+    struct Route {
+        uint32_t source, receiver;
+    };
     FeedbackInbox() = default;
+    FeedbackInbox(std::vector<Route> routes, std::function<void()> notify)
+        : video(std::move(routes)), wake(std::move(notify)) {}
     FeedbackInbox(uint32_t source, uint32_t receiver, std::function<void()> notify)
-        : video(Route{source, receiver}), wake(std::move(notify)) {}
+        : FeedbackInbox({{source, receiver}}, std::move(notify)) {}
     struct Datagram {
         Time arrival;
         binary packet;
@@ -20,10 +26,10 @@ class FeedbackInbox final : public rtc::MediaHandler {
     std::deque<Datagram> take();
 
   private:
-    struct Route {
-        uint32_t source, receiver;
-    };
-    std::optional<Route> video;
+    std::vector<Route> video;
+    bool owns(uint32_t source) const {
+        return std::ranges::find(video, source, &Route::source) != video.end();
+    }
     std::function<void()> wake;
     bool handles(Bytes) const;
     std::mutex lock;

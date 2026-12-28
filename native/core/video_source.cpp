@@ -5,22 +5,22 @@ namespace arc::rtp {
 bool FeedbackInbox::handles(Bytes part) const {
     const auto type = unsigned(part[1]);
     if (type == 205 || type == 206) {
-        if (!video || part.size() < 12)
+        if (video.empty() || part.size() < 12)
             return true;
         // Transport-wide feedback and FIR can have a zero media SSRC.
         const auto target = get32(part, 8);
-        return !target || target == video->source;
+        return !target || owns(target);
     }
-    if (!video || part.size() < 8)
+    if (video.empty() || part.size() < 8)
         return false;
     // A standalone reference time report identifies the receiver, not a
     // local track. Receiver report blocks instead identify the sender.
     if (type == 207)
-        return get32(part, 4) == video->receiver;
+        return std::ranges::find(video, get32(part, 4), &Route::receiver) != video.end();
     if (type == 201) {
         const auto blocks = unsigned(part[0]) & 31;
         for (size_t i = 0; i < blocks && 8 + 24 * (i + 1) <= part.size(); ++i)
-            if (get32(part, 8 + 24 * i) == video->source)
+            if (owns(get32(part, 8 + 24 * i)))
                 return true;
     }
     return false;
@@ -55,7 +55,7 @@ void FeedbackInbox::incoming(rtc::message_vector &messages, const rtc::message_c
                     unsigned kept = 0;
                     for (size_t i = 0; i < count && 8 + 24 * (i + 1) <= content.size(); ++i) {
                         auto block = content.subspan(8 + 24 * i, 24);
-                        if (get32(block, 0) == video->source)
+                        if (owns(get32(block, 0)))
                             continue;
                         if (!kept++)
                             remaining.insert(remaining.end(), content.begin(), content.begin() + 8);

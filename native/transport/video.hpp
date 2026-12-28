@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "keyframe.hpp"
+#include "reports.hpp"
+#include "session.hpp"
+#include "video_source.hpp"
+
+namespace arc::direct {
+namespace pb = desktoparc::v1;
+using namespace std::chrono_literals;
+
+struct ScreenVideo {
+    const uint32_t primary;
+    rtp::Reports reports{primary};
+    rtp::KeyframeRequests keyframes{primary};
+    std::shared_ptr<rtc::Track> track;
+    std::unique_ptr<rtp::VideoSource> source;
+    bool refresh = false;
+
+    ScreenVideo(rtc::PeerConnection &connection, const pb::StreamedDisplay &display, uint32_t ssrc,
+                rtp::Pacer &pacer) : primary(ssrc) {
+        const uint32_t repair = primary + 1;
+        rtc::Description::Video desc(display.mid(), rtc::Description::Direction::SendOnly);
+        rtp::VideoCodec codec;
+        switch (display.codec()) {
+        case pb::CODEC_AV1:
+            desc.addAV1Codec(96);
+            codec = rtp::VideoCodec::AV1;
+            break;
+        case pb::CODEC_HEVC:
+            desc.addH265Codec(96);
+            codec = rtp::VideoCodec::HEVC;
+            break;
+        case pb::CODEC_H264:
+            desc.addH264Codec(96);
+            codec = rtp::VideoCodec::H264;
+            break;
+        default:
+            throw std::invalid_argument("unknown video codec");
+        }
+        desc.addSSRC(primary, display.mid(), display.mid(), display.mid());
+        desc.addRtxCodec(120, 96, 90000);
+        desc.addRtxSSRC(primary, repair, display.mid());
+        desc.addExtMap({3, "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"});
+        desc.rtpMap(96)->addFeedback("transport-cc");
+        track = connection.addTrack(desc);
+        rtp::VideoRoute route{primary, 96, rtp::VideoRoute::Repair{repair, 120}};
+        source = std::make_unique<rtp::VideoSource>(pacer, route, codec, display.mid());
+    }
+};
+
+// One congestion controller and transport sequence space per peer, including
+// repairs. Packetization, keyframe requests and RTCP reports belong to a track.
+class Video {
+    rtp::Pacer pacer;
+    std::map<uint32_t, ScreenVideo> screens;
+    std::map<uint32_t, ScreenVideo *> by_source;
+    std::shared_ptr<rtp::FeedbackInbox> inbox;
+    std::optional<std::chrono::milliseconds> rtt;
+    uint32_t rate = 0;
+    bool paused = false;
+    bool blocked = false;
+    Clock::time_point next_report = Clock::now();
+
+  public:
+    SendBudget capture{pacer.feedback_log.kbps, Clock::now()};
+
+    Video(rtc::PeerConnection &connection, const pb::DisplayStatus &layout, uint32_t &next_source,
+          std::function<void()> notify) {
+        if (layout.displays().empty() || layout.displays_size() > max_displays)
+            throw std::invalid_argument("invalid display count");
+        if (auto initial = connection.rtt()) {
+            rtt = std::max(*initial, 1ms);
+            auto now = Clock::now();
+            pacer.feedback_log.round_trip(*rtt, now);
+            capture.set_rate(pacer.feedback_log.kbps, now);
+        }
+        std::vector<rtp::FeedbackInbox::Route> routes;
+        for (const auto &display : layout.displays()) {
+            const auto number = display.display();
+            if (number >= max_displays || screens.contains(number))
+                throw std::invalid_argument("invalid video display number");
+            auto &screen = screens.try_emplace(number, connection, display, next_source, pacer).first->second;
+            by_source.emplace(next_source, &screen);
+            routes.push_back({next_source, 999 + number});
+            next_source += 2;
+            screen.track->onOpen(notify);
+        }
+        inbox = std::make_shared<rtp::FeedbackInbox>(std::move(routes), std::move(notify));
+        connection.setMediaHandler(inbox);
+    }
+    void retire() {
+        for (auto &[number, screen] : screens) {
+            auto retired = screen.track->description();
+            retired.markRemoved();
+            screen.track->setDescription(std::move(retired));
+            screen.track->close();
+        }
+    }
+    bool open() const {
+        return std::ranges::all_of(screens, [](const auto &entry) { return entry.second.track->isOpen(); });
+    }
+    void enqueue(uint32_t number, std::span<const uint8_t> bytes, uint64_t capture_us, bool keyframe) {
+        auto data = std::as_bytes(bytes);
+        capture.spend(data.size(), Clock::now());
+        auto dropped = screens.at(number).source->enqueue(
+            {data.begin(), data.end()}, uint32_t(capture_us * 9 / 100), keyframe);
+        capture.refund(dropped, Clock::now());
+    }
+    template <class Report> void feedback(Report report) {
+        auto refresh = [&](std::optional<rtp::Pacer::Refresh> request) {
+            if (request) {
+                capture.refund(request->dropped, Clock::now());
+                by_source.at(request->primary)->refresh = true;
+            }
+        };
+        for (auto &item : inbox->take()) {
+            auto kind = rtp::rtcp_kind(item.packet);
+            if (kind == 0x8fcd) {
+                pacer.feedback_log.update(item.packet, item.arrival);
+                capture.set_rate(pacer.feedback_log.kbps, Clock::now());
+            } else if (kind == 0x81cd) {
+                refresh(pacer.nack(item.packet, item.arrival, rtt.value_or(100ms)));
+            } else {
+                for (auto &[number, screen] : screens) {
+                    if (kind == 0x81ce || kind == 0x84ce) {
+                        if (screen.keyframes.accept(item.packet))
+                            refresh(pacer.keyframe_requested(screen.primary));
+                    } else if (unsigned(item.packet[1]) != 207 || rtp::get32(item.packet, 4) == 999 + number) {
+                        screen.reports.handle_feedback(item.packet, item.arrival);
+                    }
+                }
+            }
+        }
+        auto now = Clock::now();
+        const bool reporting = now >= next_report;
+        if (reporting) {
+            std::optional<std::chrono::milliseconds> measured;
+            for (auto &[number, screen] : screens) {
+                screen.reports.request_report();
+                if (auto sample = screen.reports.rtt)
+                    measured = std::max(measured.value_or(0ms), *sample);
+            }
+            if (measured) {
+                rtt = measured;
+                pacer.feedback_log.round_trip(*rtt, now);
+                capture.set_rate(pacer.feedback_log.kbps, now);
+            }
+            next_report = now + 500ms;
+        }
+        auto &estimate = pacer.feedback_log;
+        const auto kbps = uint32_t(estimate.kbps * (1 - estimate.reserve()));
+        bool hold = capture.poll(now) || pacer.stalled(now);
+        const bool changed = reporting || paused != hold || std::abs(double(kbps) - rate) > rate * 0.05;
+        for (auto &[number, screen] : screens) {
+            if (changed || screen.refresh)
+                report(uint8_t(number), std::exchange(screen.refresh, false), kbps, hold, rtt.value_or(0ms),
+                       float(estimate.loss.value_or(0)));
+        }
+        if (changed) {
+            paused = hold;
+            rate = kbps;
+        }
+    }
+    Clock::time_point send(bool writable) {
+        auto now = Clock::now();
+        if (!writable && (blocked || pacer.waiting_for_socket()))
+            return next_report;
+        auto sign = Clock::time_point::max();
+        const bool quiet = pacer.empty() && capture.poll(now);
+        const bool retry = blocked;
+        blocked = false;
+        for (auto &[number, screen] : screens) {
+            if (quiet)
+                sign = std::min(sign, screen.reports.keep_awake(now, pacer.quiet_since()));
+            if (!screen.reports.flush(*screen.track, now)) {
+                blocked = true;
+                break;
+            }
+        }
+        if (blocked || retry)
+            capture.set_blocked(blocked || pacer.waiting_for_socket(), now);
+        if (blocked)
+            return next_report;
+        if (pacer.waiting_for_socket())
+            pacer.writable(now);
+        auto next = std::min({next_report, pacer.probe(now), sign});
+        if (pacer.ready(now)) {
+            auto packet = pacer.send(now, [&](uint32_t primary) -> rtc::Track & {
+                return *by_source.at(primary)->track;
+            });
+            if (pacer.waiting_for_socket())
+                capture.set_blocked(true, Clock::now());
+            if (packet && (packet->blocked || packet->dropped)) {
+                const auto finished = packet->dropped ? Clock::now() : packet->accepted;
+                if (packet->blocked)
+                    capture.set_blocked(false, finished);
+                if (auto bytes = packet->refund_bytes())
+                    capture.refund(bytes, finished);
+            }
+            if (packet && packet->original && !packet->dropped)
+                by_source.at(packet->primary)->reports.sent(packet->timestamp, packet->payload, packet->accepted);
+        }
+        return pacer.empty() ? next : std::min(next, pacer.due());
+    }
+};
+} // namespace arc::direct
