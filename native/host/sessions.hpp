@@ -20,6 +20,8 @@ class Sessions final : public ServiceEvents {
         pb::StreamSettings settings;
         std::optional<display::VirtualLayout> pending_fit;
         pb::DisplayRequest request;
+        std::optional<pb::DisplayRequest> wanted;
+        uint64_t stream = 0;
         std::map<uint32_t, Screen> screens;
         std::map<uint32_t, pb::StreamedDisplay> negotiated;
         std::string notice;
@@ -75,7 +77,14 @@ class Sessions final : public ServiceEvents {
     void check_outputs();
     ServiceResponse select(ConnectionId, const pb::DisplayRequest &);
     std::map<ConnectionId, Viewer> viewers;
+    std::vector<ConnectionId> signed_in;
     std::optional<ConnectionId> streaming;
+    struct Sample { Time at; uint64_t bytes; };
+    std::map<uint32_t, Sample> samples;
+    ServiceResponse follow(ConnectionId, bool negotiate);
+    void update_followers(ConnectionId);
+    bool watching(const Viewer &) const;
+    void quality(const Viewer &);
     uint64_t next_stream = 1;
     std::shared_ptr<AgentCommands> commands;
     std::set<uint16_t> held_keys, held_buttons;
@@ -90,7 +99,7 @@ class Sessions final : public ServiceEvents {
     void feedback(Viewer &, const ipc::VideoFeedback &);
     void pause(const Screen &);
     unsigned sound_kbps = 0;
-    uint32_t share(const Viewer &, unsigned count) const;
+    uint32_t share(unsigned count) const;
     void rates(const Viewer &);
 
   public:

@@ -62,6 +62,9 @@ struct UserCommands {
 };
 struct ServiceEvents {
     SessionAudit *audit = nullptr;
+    // A shared display change can require offers on other connections.
+    // Their own session threads serialize negotiation with outstanding reads.
+    std::set<ConnectionId> layout_updates;
     pb::UserFilePolicy files;
     bool attended_helper = false;
     virtual void file_report(ConnectionId, const pb::FileTransferReport &) {}
@@ -184,6 +187,7 @@ class Worker {
     ConnectionId clipboard_owner = 0;
     unsigned clipboard_barriers = 0;
     void refresh_clipboard();
+    void publish_layouts();
     bool clipboard_allowed(pb::ClipboardMessage &) const;
     void stop_sound() noexcept;
     std::optional<std::string> endpoint_message;

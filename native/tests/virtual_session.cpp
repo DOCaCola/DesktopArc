@@ -548,8 +548,66 @@ void lookup() {
     sessions.dispatch(1, request());
     check(agent->last().has_save_topology() && sessions.adapter() == device->name, "driver installed after startup");
 }
+void shared_layout() {
+    Fixture f;
+    auto &host = f.sessions;
+    host.action(2, f.viewer);
+    auto initial = f.agent->sent.size();
+    check(host.dispatch(2, request(1280)).messages.empty() && f.agent->sent.size() == initial,
+          "a participant cannot select the desktop before the lead");
+    f.running();
+    check(host.layout_updates.contains(2), "wake waiting participant");
+    auto joined = host.reselect(2);
+    check(joined.media && joined.stream_id && joined.messages.at(0).display_status().displays(0).width_px() == 1920 &&
+          f.agent->starts() == 1, "participant joins the existing virtual monitor");
+    auto before = f.agent->sent.size();
+    auto fit = host.dispatch(2, request(1600, true));
+    check(fit.messages.at(0).display_status().displays(0).width_px() == 1920 &&
+          f.agent->sent.size() == before, "only the lead can resize the shared desktop");
+
+    ipc::VideoFeedback feedback;
+    feedback.set_bitrate_kbps(1800);
+    joined.feedback(feedback);
+    check(f.agent->last().set_bitrate().bitrate_kbps() == 1800, "shared bitrate follows the slower client");
+    pb::ControlMessage pause;
+    pause.mutable_video_pause()->set_paused(true);
+    host.dispatch(1, pause);
+    check(!f.agent->last().pause_capture().paused(), "one viewer still needs capture");
+    host.dispatch(2, pause);
+    check(f.agent->last().pause_capture().paused(), "pause when everyone paused");
+    pause.mutable_video_pause()->set_paused(false);
+    host.dispatch(2, pause);
+    check(!f.agent->last().pause_capture().paused(), "participant resumed");
+
+    auto now = arc::Clock::now();
+    pb::EncoderStatistics stats;
+    host.statistics(1, stats, now);
+    host.statistics(2, stats, now);
+    host.media.publish({arc::ipc::Kind::Video, 0, true, 1, 0, 0, 0, std::vector<uint8_t>(5000)});
+    for (auto id : {2, 1})
+        check(host.statistics(id, stats, now + 500ms)->actual_kbps() == 80, "both clients see one byte count");
+    auto incompatible = f.viewer;
+    incompatible.client_hello.mutable_codecs(0)->set_max_width(800);
+    host.action(3, incompatible);
+    auto denied = host.dispatch(3, request());
+    check(!denied.media && denied.messages.at(0).error().code() == pb::ERROR_CODE_ENCODER_FAILED,
+          "do not replace the lead's codec for another client");
+    host.release(3);
+    host.release(1);
+    check(f.agent->starts() == 1 && !f.device->stops &&
+          !std::ranges::any_of(f.agent->sent, &pb::AgentCommand::has_stop_stream),
+          "keep capture and adapter on lead departure");
+    host.dispatch(2, request(1280, true));
+    check(f.agent->last().has_resize_virtual_displays(), "successor owns virtual layout");
+    f.applied(1280);
+    host.release(2);
+    check(f.agent->last().has_restore_topology(), "last viewer restores the desktop");
+    f.restored();
+}
+
 int main() try {
     ownership();
+    shared_layout();
     fallback(true);
     fallback(false);
     changes();

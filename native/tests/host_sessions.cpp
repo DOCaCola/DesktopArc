@@ -161,8 +161,11 @@ void displays() {
           unsupported.code() == pb::ERROR_CODE_ENCODER_FAILED, "separate failure reasons");
     check(layout.displays_size() == 2 && layout.displays(0).display() == 1 && layout.displays(1).display() == 3 &&
           layout.displays(0).mid() != layout.displays(1).mid(), "original display numbers and unique tracks");
-    auto busy = sessions.dispatch(2, request({0, 1})).messages.at(0).error();
-    check(std::ranges::equal(busy.displays(), std::array{0u, 1u}), "busy request names every display");
+    auto join = sessions.dispatch(2, request({0, 1}));
+    check(join.media && join.stream_id == selection.stream_id && join.input_displays == 10 &&
+          join.messages.at(0).display_status().SerializeAsString() == layout.SerializeAsString(),
+          "a participant receives the existing sparse layout");
+    sessions.release(2);
     pb::EncoderStatistics stats;
     stats.set_display(1);
     check(sessions.statistics(1, stats, arc::Clock::now())->target_kbps() == 4000, "shared connection limit");
@@ -324,32 +327,33 @@ int main() try {
     sessions.input(1, keys);
     check(!sessions.statistics(1, sample, now + 1s), "late report after failure");
     first.feedback({});
-    check(sessions.dispatch(2, request).messages.at(0).has_error(), "no stream takeover");
+    check(sessions.dispatch(2, request).messages.empty(), "wait for the lead to retry");
     auto retry = sessions.dispatch(1, request);
     check(!retry.media && retry.messages.at(0).has_display_status() && retry.input_displays.test(0),
           "retry on existing negotiated track");
     publish(Kind::Video, 0);
     check(sessions.statistics(1, sample, now + 2s).value().actual_kbps() == 0, "fresh retry boundary");
     check(first.stream_id && retry.stream_id > first.stream_id, "retry has a new stream identity");
+    check(sessions.layout_updates.contains(2), "second client must negotiate on its own connection");
+    auto successor = sessions.reselect(2);
+    check(successor.media && successor.stream_id == retry.stream_id, "joined without restarting capture");
     sessions.release(1);
-    auto successor = sessions.dispatch(2, request);
-    check(successor.media && successor.stream_id > retry.stream_id, "successor has a new stream identity");
+    check(sessions.resume(2).messages.at(0).has_display_status(), "lead handoff retained the current picture");
     sessions.release(2);
     queue->close();
     std::vector<pb::AgentCommand> commands;
     queue->forward([&](auto frame) { commands.push_back(arc::unframe<pb::AgentCommand>(frame)); });
-    check(commands.size() == 11 && commands[3].has_input(), "keyboard after encoder failure");
+    check(commands.size() > 5 && commands[3].has_input(), "keyboard after encoder failure");
     const auto &bytes = commands[3].input().records();
     auto batch = arc::InputBatch::decode({reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()});
     check(std::ranges::equal(batch.records(), keys), "forward all keyboard records without a picture");
-    commands.erase(commands.begin() + 3);
-    check(commands[0].start_stream().stream_id() == first.stream_id &&
-              commands[3].start_stream().stream_id() == retry.stream_id &&
-              commands[7].start_stream().stream_id() == successor.stream_id, "start identifiers on agent pipe");
-    check(commands[0].has_start_stream() && commands[1].release_all_input() &&
-              commands[2].stop_stream() && commands[3].has_start_stream() && commands[4].has_pause_capture() &&
-              commands[5].stop_stream() && commands[6].reset_input() && commands[7].has_start_stream() &&
-              commands[8].stop_stream() && commands[9].reset_input(), "release before stopping a failed stream");
+    check(std::ranges::count_if(commands, &pb::AgentCommand::has_start_stream) == 2 &&
+          commands[0].start_stream().stream_id() == first.stream_id &&
+          commands[4].start_stream().stream_id() == retry.stream_id, "one capture across participant changes");
+    check(commands[1].release_all_input() && commands[2].stop_stream() &&
+          std::ranges::count_if(commands, &pb::AgentCommand::has_stop_stream) == 2 &&
+          commands.at(commands.size() - 2).stop_stream() && commands.back().reset_input(),
+          "stop on failure and last viewer departure");
 } catch (const std::exception &error) {
     std::cerr << error.what() << std::endl;
     return 1;

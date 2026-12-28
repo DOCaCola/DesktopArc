@@ -80,11 +80,14 @@ void Worker::disconnect(ConnectionId id, Time now, bool lost) {
     if (prompt && prompt->connection == id)
         close_prompt();
     if (entry != connections.end()) {
+        if (entry->second.session.controls())
+            events.action(id, InputReleased{});
         entry->second.session.finish(now);
         connections.erase(entry);
         if (events.audit)
             events.audit->end(id, lost ? "Connection lost" : "Client disconnected");
         events.ending(id, lost, now);
+        publish_layouts();
     }
     if (auto socket = direct.extract(id); !socket.empty())
         socket.mapped().endpoint->cancel();
@@ -98,12 +101,15 @@ void Worker::disconnect(ConnectionId id, Time now, bool lost) {
 // Expiry or replacement revokes all authority, including the resume grant,
 // before notifying the worker. Only the bounded final signaling write remains.
 void Worker::retire(ConnectionId id, ipc::Departure reason) {
+    if (connections.at(id).session.controls())
+        events.action(id, InputReleased{});
     connections.erase(id);
     refresh_clipboard();
     refresh_sound();
     if (events.audit)
         events.audit->end(id, ipc::Departure_Name(reason));
     events.ending(id, reason == ipc::REPLACED, Clock::now());
+    publish_layouts();
     if (auto link = direct.find(id); link != direct.end()) {
         link->second.departure = reason;
         link->second.remaining = 512;
@@ -177,9 +183,11 @@ void Worker::read_media(ConnectionId id, Connection &connection, ipc::Reply &rep
             return;
         }
         require(!frame->data.empty());
-        if (frame->kind == Kind::Video)
+        if (frame->kind == Kind::Video) {
             require(feed.video.test(frame->display));
-        else if (!connection.accepts(*frame))
+            if (!connection.live_video.test(frame->display))
+                continue;
+        } else if (!connection.accepts(*frame))
             continue;
         require(!audio_only || frame->kind != Kind::Video);
         require(reserve_media(id, frame->data.size(), audio_only));
@@ -370,7 +378,19 @@ void Worker::refresh_sound() {
         events.sound_rate(0);
     }
 }
+void Worker::publish_layouts() {
+    for (auto id : std::exchange(events.layout_updates, {})) {
+        auto it = connections.find(id);
+        if (it == connections.end() || it->second.session.stage() != Stage::Active)
+            continue;
+        auto &connection = it->second;
+        connection.displays.reset();
+        connection.live_video.reset();
+        notice(id).set_reselect(pb::DisplayRequest{}.SerializeAsString());
+    }
+}
 void Worker::recover(ConnectionId id, Connection &connection, ServiceResponse response) {
+    publish_layouts();
     for (auto &message : response.messages)
         notice(id).mutable_control()->add_messages(message.SerializeAsString());
     if (response.reselect) {
@@ -559,6 +579,7 @@ void Worker::microphone(ConnectionId id, bool on, ipc::Controls &reply) {
     events.action(id, MicrophoneStarted{session.fingerprint(), session.account_name(), cable->render_id});
 }
 void Worker::apply(ConnectionId id, ServiceResponse result, ipc::Controls &reply) {
+    publish_layouts();
     auto &connection = connections.at(id);
     for (auto &message : result.messages)
         reply.add_messages(message.SerializeAsString());

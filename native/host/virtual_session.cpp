@@ -126,10 +126,14 @@ void Sessions::topology_lost() {
 ServiceResponse Sessions::select(ConnectionId id, const pb::DisplayRequest &request) {
     if (!commands && !request.fit_running_modes())
         return resume(id);
-    if (desktop.stopping || (streaming && streaming != id) || (desktop.owner && desktop.owner != id))
-        return error("The desktop is in use.");
+    if (desktop.stopping)
+        return error("The host is stopping.");
     if (request.host_monitor_indexes_size() > max_displays || request.virtual_displays_size() > max_displays)
         return error("Too many displays requested.", pb::ERROR_CODE_INVALID_MESSAGE);
+    if (signed_in.front() != id) {
+        viewers.at(id).wanted = request;
+        return follow(id, true);
+    }
     const bool restoring = desktop.phase == Phase::Restoring || desktop.phase == Phase::Refreshing;
     auto defer = [&] {
         desktop.owner = id;
