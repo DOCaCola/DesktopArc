@@ -627,7 +627,10 @@ void helper_session() {
     auto grant = helper->inbox.back().grant();
     auto transfer = [&](ConnectionId peer) {
         auto packet = f.service.next(peer);
-        packet.set_files(std::string(arc::max_channel_message, 'f'));
+        pb::FileMessage message;
+        auto chunk = message.mutable_chunk();
+        chunk->set_data(std::string(arc::max_channel_message - 8, 'f'));
+        packet.set_files(message.SerializeAsString());
         return f.service.send(f.worker, packet);
     };
     check(!transfer(other).accepted());
@@ -651,6 +654,67 @@ void helper_session() {
     check(f.worker.take_notices().empty() && !transfer(first).accepted());
     f.worker.user_event(helper, {}, f.service.context);
     check(!transfer(other).accepted());
+}
+void file_outcomes() {
+    Shared f;
+    auto first = f.connect(f.service.client), second = f.connect(Device::generate());
+    f.worker.attach_console(std::make_shared<Console>());
+    f.login(first, "owner");
+    f.login(second, "owner");
+    auto offer = [&](ConnectionId peer) {
+        pb::FileMessage message;
+        message.mutable_offer()->set_transfer(12);
+        auto packet = f.service.next(peer);
+        packet.set_files(message.SerializeAsString());
+        return f.service.send(f.worker, packet).accepted();
+    };
+    auto refused = [&](ConnectionId peer, pb::FileRefusal reason) {
+        f.worker.take_notices();
+        check(!offer(peer));
+        auto notices = f.worker.take_notices();
+        check(notices.size() == 1 && notices[0].header().connection() == peer);
+        pb::FileMessage answer;
+        check(answer.ParseFromString(notices[0].files().payload()) && answer.refuse().reason() == reason &&
+              answer.refuse().transfer() == 12 && !answer.refuse().message().empty());
+    };
+    refused(first, pb::FILE_REFUSAL_OFF);
+    f.service.files.set_allowed(true);
+    refused(first, pb::FILE_REFUSAL_NO_DESTINATION);
+    auto helper = std::make_shared<Helper>();
+    pb::UserEvent event;
+    event.mutable_ready();
+    ipc::UserPacket packet;
+    packet.set_event(event.SerializeAsString());
+    f.worker.user_event(helper, packet, f.service.context);
+    refused(second, pb::FILE_REFUSAL_NOT_PERMITTED);
+    auto cancelled = [&](ConnectionId peer) {
+        std::set<std::pair<bool, uint64_t>> seen;
+        for (auto &notice : f.worker.take_notices()) {
+            if (!notice.has_files() || notice.files().payload().empty())
+                continue;
+            pb::FileMessage answer;
+            check(!notice.files().grant() && notice.header().connection() == peer &&
+                  answer.ParseFromString(notice.files().payload()) && answer.has_cancel());
+            seen.emplace(answer.cancel().by_receiver(), answer.cancel().transfer());
+        }
+        check(seen == std::set<std::pair<bool, uint64_t>>{{true, 12}, {false, 13}});
+    };
+    auto start = [&](ConnectionId id) {
+        check(offer(id));
+        packet.set_grant(helper->inbox.back().grant());
+        auto report = event.mutable_report();
+        report->set_sending(true);
+        report->set_stage(pb::FILE_TRANSFER_STAGE_STARTED);
+        report->set_transfer(13);
+        packet.set_event(event.SerializeAsString());
+        f.worker.user_event(helper, packet, f.service.context);
+    };
+    start(first);
+    check(f.take(second, true));
+    cancelled(first);
+    start(second);
+    f.worker.user_event(helper, {}, f.service.context);
+    cancelled(second);
 }
 void shared_sound() {
     Shared f;
@@ -1352,6 +1416,7 @@ int main() try {
     session_limits();
     agent_commands();
     helper_session();
+    file_outcomes();
     shared_sound();
     clipboard_owner();
     microphone_permissions();

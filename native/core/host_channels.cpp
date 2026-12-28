@@ -47,7 +47,8 @@ struct HostChannels::Inbox {
     };
     std::deque<Control> messages;
     std::deque<std::string> clipboard;
-    std::optional<TransportSocket::Files> files;
+    std::deque<TransportSocket::Files> files;
+    size_t file_bytes = 0;
     size_t clipboard_bytes = 0;
     bool reset_files = false, reset_clipboard = false, reset_presence = false;
     size_t pending_layouts = 0;
@@ -63,16 +64,31 @@ struct HostChannels::Inbox {
     };
     std::map<uint32_t, Point> pointers;
 
+    static bool terminal(const TransportSocket::Files &file) {
+        if (!file.grant)
+            return true;
+        pb::FileMessage packet;
+        return packet.ParseFromString(file.bytes) && (packet.has_refuse() || packet.has_cancel() ||
+               packet.has_complete() || packet.has_unavailable());
+    }
     void push(TransportSocket::Update event) {
         std::lock_guard lock(mutex);
         if (auto file = std::get_if<TransportSocket::Files>(&event)) {
             if (file->bytes.empty()) {
-                files.reset();
+                std::erase_if(files, [&](const auto &item) {
+                    if (terminal(item))
+                        return false;
+                    file_bytes -= item.bytes.size();
+                    return true;
+                });
                 reset_files = true;
-            } else if (files || file->bytes.size() > max_channel_message)
-                throw std::length_error("unexpected file packet");
-            else
-                files = std::move(*file);
+            } else {
+                if (file->bytes.size() > max_channel_message || files.size() >= 1024 ||
+                    file_bytes + file->bytes.size() > ChannelWriter::capacity)
+                    throw std::length_error("file reply queue full");
+                file_bytes += file->bytes.size();
+                files.push_back(std::move(*file));
+            }
         } else if (auto packet = std::get_if<TransportSocket::Clipboard>(&event)) {
             if (packet->bytes.empty()) {
                 reset_clipboard = true;
@@ -276,11 +292,19 @@ bool HostChannels::files(rtc::DataChannel &channel) {
     {
         std::lock_guard lock(inbox->mutex);
         reset_transfers();
-        if (!inbox->files || writer->submit("files", inbox->files->bytes, Clock::now()) != Admission::Accepted)
+        if (inbox->files.empty())
             return work;
-        packet = std::exchange(inbox->files, {});
+        auto &next = inbox->files.front();
+        auto accepted = Inbox::terminal(next) ? writer->submit_file_result(next.bytes, Clock::now())
+                                              : writer->submit("files", next.bytes, Clock::now());
+        if (accepted != Admission::Accepted)
+            return work;
+        inbox->file_bytes -= next.bytes.size();
+        packet = std::move(next);
+        inbox->files.pop_front();
     }
-    stream.files_consumed(packet->grant);
+    if (packet->grant)
+        stream.files_consumed(packet->grant);
     return true;
 }
 bool HostChannels::clipboard(rtc::DataChannel &channel) {

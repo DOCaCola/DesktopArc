@@ -169,6 +169,7 @@ message Reply {
 
 // A grant changes even if the same client regains input later.
 message FilePacket {
+  // Zero marks a service terminal reply that must survive a handoff.
   uint64 grant = 1;
   bytes payload = 2;
 }

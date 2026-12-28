@@ -64,7 +64,19 @@ class ChannelWriter {
     bool presence_open() const { return streams[index("presence")]->isOpen(); }
     void discard_presence() { discard("presence"); }
     void discard_transfers();
-    void discard_files() { discard("files"); }
+    // Terminal replies survive a change of input owner. Drop only the
+    // previous grant's data that has not been handed to SCTP yet.
+    Admission submit_file_result(std::string_view bytes, Clock::time_point now) {
+        return enqueue("files", bytes, now, false, 1);
+    }
+    void discard_files() {
+        std::erase_if(pending[index("files")], [&](const Pending &record) {
+            if (record.slot)
+                return false;
+            queued -= std::max<size_t>(1, record.bytes.size());
+            return true;
+        });
+    }
     void discard_clipboard() { discard("clipboard"); }
     Admission submit_presence(uint32_t participant, std::string_view bytes, Clock::time_point now) {
         return enqueue("presence", bytes, now, false, participant);

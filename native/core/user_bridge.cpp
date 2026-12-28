@@ -33,6 +33,72 @@ void Worker::close_prompt() {
     }
     prompt.reset();
 }
+void Worker::receive_file(ConnectionId id, const std::string &bytes, ipc::Reply &reply) {
+    auto &session = connections.at(id).session;
+    reply.set_accepted(false);
+    if (session.stage() != Stage::Active)
+        return;
+    pb::FileMessage packet;
+    if (!packet.ParseFromString(bytes))
+        return;
+    bool current = helper && file_owner == id && session.controls();
+    if (!current || (packet.has_offer() && (!events.files.allowed() || transfers.size() >= 512))) {
+        pb::FileMessage response;
+        if (packet.has_offer()) {
+            auto refusal = response.mutable_refuse();
+            refusal->set_transfer(packet.offer().transfer());
+            if (!events.files.allowed()) {
+                refusal->set_reason(pb::FILE_REFUSAL_OFF);
+                refusal->set_message("File transfer to this host is turned off.");
+            } else if (!session.controls()) {
+                refusal->set_reason(pb::FILE_REFUSAL_NOT_PERMITTED);
+                refusal->set_message("Only the client with input control can transfer files.");
+            } else {
+                refusal->set_reason(pb::FILE_REFUSAL_NO_DESTINATION);
+                refusal->set_message(current ? "The host is busy." : "Nobody is available to receive files on the host.");
+            }
+        } else if (packet.has_request()) {
+            response.mutable_unavailable()->set_request(packet.request().request());
+            response.mutable_unavailable()->set_message("The copied files are no longer available.");
+        } else
+            return;
+        notice(id).mutable_files()->set_payload(response.SerializeAsString());
+        return;
+    }
+    pb::UserCommand command;
+    command.set_files(bytes);
+    if (!user_command(command)) {
+        reply.set_bulk_busy(true);
+        return;
+    }
+    if (packet.has_offer())
+        transfers.emplace(false, packet.offer().transfer());
+    if (packet.has_cancel())
+        transfers.erase({packet.cancel().by_receiver(), packet.cancel().transfer()});
+    reply.set_accepted(true);
+}
+void Worker::cancel_files() {
+    // The old helper may have exited or may still be writing under the
+    // old grant. Terminate those transfers from the service in either case.
+    auto reason = helper ? "Input control changed." : "The Windows user session ended.";
+    if (helper) {
+        pb::UserCommand cancel;
+        cancel.set_cancel_files(reason);
+        user_command(cancel);
+    }
+    if (connections.contains(file_owner)) {
+        notice(file_owner).mutable_files();
+        for (auto [sending, transfer] : transfers) {
+            pb::FileMessage result;
+            auto cancel = result.mutable_cancel();
+            cancel->set_transfer(transfer);
+            cancel->set_by_receiver(!sending);
+            cancel->set_message(reason);
+            notice(file_owner).mutable_files()->set_payload(result.SerializeAsString());
+        }
+    }
+    transfers.clear();
+}
 void Worker::refresh_files() {
     ConnectionId owner = 0;
     if (helper && console)
@@ -44,8 +110,7 @@ void Worker::refresh_files() {
     if (owner == file_owner)
         return;
     if (file_owner) {
-        if (connections.contains(file_owner))
-            notice(file_owner).mutable_files();
+        cancel_files();
         pb::UserCommand release;
         release.set_session_ended(true);
         user_command(release);
@@ -96,12 +161,27 @@ void Worker::user_event(std::shared_ptr<UserCommands> source, const ipc::UserPac
     if (!file_owner || packet.grant() != grant)
         return;
     if (event.has_files() && !awaiting_file && !event.files().empty() && event.files().size() <= max_channel_message) {
+        pb::FileMessage response;
+        if (response.ParseFromString(event.files())) {
+            if (response.has_complete())
+                transfers.erase({false, response.complete().transfer()});
+            if (response.has_refuse())
+                transfers.erase({false, response.refuse().transfer()});
+            if (response.has_cancel())
+                transfers.erase({!response.cancel().by_receiver(), response.cancel().transfer()});
+        }
         auto out = notice(file_owner).mutable_files();
         out->set_grant(grant);
         out->set_payload(std::move(*event.mutable_files()));
         awaiting_file = true;
     } else if (event.has_report()) {
-        events.file_report(file_owner, event.report());
+        auto &report = event.report();
+        auto key = std::pair{report.sending(), report.transfer()};
+        if (report.stage() == pb::FILE_TRANSFER_STAGE_STARTED)
+            transfers.insert(key);
+        else if (report.sending())
+            transfers.erase(key);
+        events.file_report(file_owner, report);
     } else if (event.has_shared_files() && events.files.may_send() && events.clipboard.to_client() &&
                clipboard_owner == file_owner && event.shared_files().list().size() <= max_channel_message &&
                event.shared_files().names().size() <= max_channel_message) {

@@ -786,17 +786,10 @@ std::optional<ipc::Reply> Worker::dispatch(const ipc::Request &request, Context 
         reply.set_accepted(allowed);
         break;
     }
-    case ipc::Request::kFiles: {
+    case ipc::Request::kFiles:
         require(!request.files().empty() && request.files().size() <= max_channel_message);
-        bool current = helper && file_owner == id && connection.session.controls();
-        pb::UserCommand command;
-        command.set_files(request.files());
-        if (current && !user_command(command))
-            reply.set_bulk_busy(true);
-        else
-            reply.set_accepted(current);
+        receive_file(id, request.files(), reply);
         break;
-    }
     case ipc::Request::kFilesConsumed: {
         bool current = helper && file_owner == id && connection.session.controls() &&
                        request.files_consumed() == grant && awaiting_file;

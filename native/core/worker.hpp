@@ -9,6 +9,7 @@
 #include <functional>
 #include <filesystem>
 #include <bitset>
+#include <set>
 #include <utility>
 
 namespace arc::host {
@@ -169,6 +170,9 @@ class Worker {
     ConnectionId file_owner = 0;
     uint64_t grant = 0;
     bool awaiting_file = false;
+    std::set<std::pair<bool, uint64_t>> transfers;
+    void receive_file(ConnectionId, const std::string &, ipc::Reply &);
+    void cancel_files();
     void refresh_files();
     bool user_command(const pb::UserCommand &, bool watch = false);
     bool ask(const Approval &, Time);

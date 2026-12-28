@@ -204,7 +204,7 @@ class Session {
                 actions(files.command(message));
                 grant = 0;
                 replace = true;
-            } else if (message.has_files() || message.has_place_client_files()) {
+            } else if (message.has_files() || message.has_place_client_files() || message.has_cancel_files()) {
                 if (message.has_files() && watch && (last_copy != GetClipboardSequenceNumber() || !desktop()))
                     forget_copy();
                 try {
