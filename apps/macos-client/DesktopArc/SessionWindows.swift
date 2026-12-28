@@ -59,7 +59,14 @@ final class SessionWindows: NSObject {
         self.account = account
         self.fileTransfers = fileTransfers
         super.init()
-        for name in [NSWindow.didBecomeMainNotification, NSWindow.didBecomeKeyNotification, NSWindow.didEndSheetNotification] {
+        // While the app comes to the front, its windows report that they
+        // became main and key before NSApp has a main window again.
+        for name in [
+            NSWindow.didBecomeMainNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didEndSheetNotification,
+            NSApplication.didBecomeActiveNotification
+        ] {
             NotificationCenter.default.addObserver(self, selector: #selector(followMainWindow), name: name, object: nil)
         }
     }
