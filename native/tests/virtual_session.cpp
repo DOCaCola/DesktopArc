@@ -28,6 +28,15 @@ void startup_log() {
         started.set_refresh_mhz(59940);
         for (auto id : {2, 1})
             check(f.sessions.stream_started(id, started).has_value(), "stream status for each viewer");
+        f.monitor(1024, true, "Game");
+        f.monitor(1024, true, "Game");
+        started.set_width_px(1024);
+        started.set_height_px(576);
+        started.set_encoder_name("restarted encoder");
+        for (auto id : {2, 1})
+            f.sessions.stream_started(id, started);
+        f.monitor(1920, true);
+        f.monitor(1920, true);
         f.sessions.dispatch(1, request(1280, true));
         f.applied(1920); // Windows declined the resize.
         f.sessions.dispatch(1, request(1280, true));
@@ -39,8 +48,40 @@ void startup_log() {
     };
     check(once("screen started with test encoder") &&
           once("CODEC_HEVC 4:4:4 10-bit SDR, 1920x1080 at 59.940 Hz"), "one actual encoder per shared stream");
+    check(once("virtual display 0 set by app") && once("1024x576 60.000 Hz, app Game") &&
+          once("virtual display 0 back in host mode at 1920x1080 60.000 Hz"), "one entry per mode transition");
     check(once("virtual desktop running, display 0 1920x1080 at 60.000 Hz") &&
           once("virtual desktop running, display 0 1280x720 at 60.000 Hz"), "only confirmed display changes");
+}
+
+void capture_first_log() {
+    arc::test::Temp temp;
+    std::ostringstream terminal;
+    {
+        arc::log::Writer output(temp.root, "session", &terminal);
+        Fixture f;
+        f.running();
+        pb::StreamStarted started;
+        started.set_width_px(1024);
+        started.set_height_px(576);
+        started.set_refresh_mhz(60000);
+        f.sessions.stream_started(1, started);
+        f.monitor(1024, true, "Game");
+        f.monitor(1024, true, {});
+        f.monitor(1024, true, "Game");
+        f.monitor(1024, true, "Other");
+        f.monitor(1024, true, "Other");
+        f.monitor(1920, true, "Other");
+    }
+    std::istringstream lines(terminal.str());
+    std::vector<std::string> changes;
+    for (std::string line; std::getline(lines, line);)
+        if (auto pos = line.find("virtual display 0 "); pos != line.npos)
+            changes.push_back(line.substr(pos));
+    const std::string mode = "virtual display 0 set by app at 1024x576 60.000 Hz";
+    check(changes == std::vector<std::string>{mode, mode + ", app Game", mode + ", app Other",
+                                               "virtual display 0 back in host mode at 1920x1080 60.000 Hz"},
+          "capture followed by app identification, change and return");
 }
 
 void ownership() {
@@ -967,6 +1008,7 @@ void resume_lead(bool virt, bool within_window) {
 
 int main() try {
     startup_log();
+    capture_first_log();
     ownership();
     for (bool virt : {false, true})
         for (bool dual : {false, true})

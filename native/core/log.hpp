@@ -4,6 +4,7 @@
 #pragma once
 #include "diagnostic.hpp"
 #include <condition_variable>
+#include <exception>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -33,6 +34,10 @@ class Writer {
     bool stopped = false;
     std::thread thread;
     void run();
+#ifdef _WIN32
+    const std::terminate_handler previous = std::get_terminate();
+    static void terminate() noexcept;
+#endif
 
   public:
     Writer(std::filesystem::path directory, std::string name, std::ostream *terminal = nullptr);

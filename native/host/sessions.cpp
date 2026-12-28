@@ -738,7 +738,7 @@ std::optional<pb::DisplayStatus> Sessions::stream_started(ConnectionId id, const
             started.width_px(), started.height_px(), started.refresh_mhz() / 1000.0));
     }
     if (desktop.phase == Phase::Running && desktop.owner == streaming && watching(viewer))
-        update_mode(track, {});
+        update_mode(id, track, {});
     auto layout = status(viewer);
     if (layout.displays().empty())
         return {};

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "auth.hpp"
+#include "log.hpp"
 #include "win_pipe.hpp"
 #include <vector>
 
 namespace arc::host {
 namespace {
 using namespace arc::ipc::win;
+const Failure rejected{pb::SIGN_IN_FAILURE_WRONG_CREDENTIALS, "Windows refused the sign-in."};
+const Failure unavailable{pb::SIGN_IN_FAILURE_HOST_ERROR, "Windows could not verify the account."};
 std::wstring wide(std::string_view text) {
     auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), int(text.size()), nullptr, 0);
     check(length > 0, "decode Windows account");
@@ -45,6 +48,8 @@ std::optional<AccountName> split_account(std::string_view name) {
     return result;
 }
 Failure windows_failure(uint32_t error) {
+    // The client receives only a generic reason. Keep account data out of diagnostics.
+    log::write(log::Level::Info, "Windows refused account sign-in, error " + std::to_string(error));
     switch (error) {
     case ERROR_PASSWORD_EXPIRED:
     case ERROR_PASSWORD_MUST_CHANGE:
@@ -59,15 +64,15 @@ Failure windows_failure(uint32_t error) {
     case ERROR_INVALID_WORKSTATION:
     case ERROR_NO_SUCH_USER:
     case ERROR_WRONG_PASSWORD:
-        return {pb::SIGN_IN_FAILURE_WRONG_CREDENTIALS, "Windows refused the sign-in."};
+        return rejected;
     default:
-        return {pb::SIGN_IN_FAILURE_HOST_ERROR, "Windows could not verify the account."};
+        return unavailable;
     }
 }
 std::variant<Account, Failure> windows_account(std::string_view name, std::string_view password) {
     auto parsed = split_account(name);
     if (!parsed || password.find(char(0)) != password.npos)
-        return windows_failure(ERROR_LOGON_FAILURE);
+        return rejected;
     if (password.empty())
         return Failure{pb::SIGN_IN_FAILURE_EMPTY_PASSWORD, "A Windows password is required."};
     try {
@@ -83,8 +88,10 @@ std::variant<Account, Failure> windows_account(std::string_view name, std::strin
             return windows_failure(error);
         Handle token(raw);
         return Account{parsed->full, administrator(token.get()) ? pb::ROLE_OWNER : pb::ROLE_CONTROLLER};
-    } catch (const std::system_error &) {
-        return windows_failure(ERROR_INTERNAL_ERROR);
+    } catch (const std::system_error &error) {
+        log::write(log::Level::Warning, "Windows account verification failed, error " +
+                                            std::to_string(error.code().value()));
+        return unavailable;
     }
 }
 } // namespace arc::host

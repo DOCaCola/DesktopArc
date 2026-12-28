@@ -472,11 +472,22 @@ ServiceResponse Sessions::fit_pending() {
     *reply.mutable_display_status() = std::move(current);
     return {{std::move(reply)}, {}};
 }
-void Sessions::update_mode(pb::StreamedDisplay &track, const std::string &app) {
+void Sessions::update_mode(ConnectionId id, pb::StreamedDisplay &track, const std::string &app) {
     const auto &expected = desktop.layout.displays.at(track.display());
     const bool changed = track.width_px() != expected.width_px() ||
                          track.height_px() != expected.height_px() ||
                          display::hz(track.refresh_mhz()) != display::hz(expected.refresh_mhz());
+    // Stream starts also reach every viewer. Log transitions only for the owner.
+    // A restarted capture can report the mode before inventory identifies the app.
+    const bool new_app = changed && !app.empty() && app != track.resolution_app_name();
+    if (desktop.owner == id && (changed != track.resolution_set_by_app() || new_app)) {
+        auto mode = std::format("virtual display {} {} at {}x{} {:.3f} Hz", track.display(),
+                                changed ? "set by app" : "back in host mode", track.width_px(),
+                                track.height_px(), track.refresh_mhz() / 1000.0);
+        if (changed && !app.empty())
+            mode += ", app " + app;
+        log::write(log::Level::Info, mode);
+    }
     track.set_resolution_set_by_app(changed);
     if (!changed)
         track.clear_resolution_app_name();
@@ -495,7 +506,7 @@ void Sessions::update_modes() {
         track.set_width_px(actual->width_px());
         track.set_height_px(actual->height_px());
         track.set_refresh_mhz(actual->refresh_mhz());
-        update_mode(track, inventory.full_screen_app());
+        update_mode(*desktop.owner, track, inventory.full_screen_app());
     }
 }
 

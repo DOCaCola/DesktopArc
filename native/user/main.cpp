@@ -27,6 +27,7 @@ int wmain(int argc, wchar_t **argv) {
             case SendResult::unreadable: reason = L"DesktopArc could not read the selected files."; break;
             case SendResult::timeout: reason = L"The file helper did not respond in time."; break;
             }
+            arc::log::write(arc::log::Level::Warning, "Send to failed. " + utf8(reason));
             MessageBoxW(nullptr, reason, L"DesktopArc", MB_OK | MB_ICONWARNING);
             return 1;
         }

@@ -13,7 +13,52 @@ static void require(bool value, const char *message) {
     if (!value)
         throw std::runtime_error(message);
 }
-int main() try {
+#ifdef _WIN32
+// Fail inside the writer while its daily file is open. The previous handler
+// exits without running destructors, so a queued diagnostic would be lost.
+struct FailingTerminal : std::stringbuf {
+    int sync() override {
+        throw std::runtime_error("terminal failed\r\non flush");
+    }
+};
+static void termination() {
+    test::Temp temp;
+    std::wstring exe(32768, 0);
+    exe.resize(GetModuleFileNameW(nullptr, exe.data(), DWORD(exe.size())));
+    auto args = L"\"" + exe + L"\" --terminate";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION process{};
+    require(CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                           temp.root.c_str(), &startup, &process), "start terminating child");
+    CloseHandle(process.hThread);
+    DWORD code = 0;
+    if (WaitForSingleObject(process.hProcess, 5000) == WAIT_TIMEOUT)
+        TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+    bool exited = GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hProcess);
+    require(exited && code == 42, "previous termination handler");
+    std::string text;
+    for (auto &file : std::filesystem::directory_iterator(temp.root))
+        text += test::read(file.path());
+    require(text.find(" ERROR thread ") != text.npos &&
+            text.find(" terminated with an uncaught exception. terminal failed  on flush\n") != text.npos,
+            "missing or multiline terminal diagnostic");
+}
+#endif
+int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) try {
+#ifdef _WIN32
+    if (argc == 2 && std::string_view(argv[1]) == "--terminate") {
+        std::set_terminate([] { std::_Exit(42); });
+        FailingTerminal buffer;
+        std::ostream terminal(&buffer);
+        terminal.exceptions(std::ios::badbit);
+        log::Writer output(".", "arc-host.log", &terminal);
+        log::write(log::Level::Info, "before failure");
+        return 1;
+    }
+    auto previous = std::get_terminate();
+#endif
     require(log::threshold("DEBUG") == log::Level::Debug && log::threshold("off") == log::Level::Off &&
             log::threshold("trace") == log::Level::Trace && log::threshold("unknown") == log::Level::Info,
             "log levels");
@@ -38,6 +83,10 @@ int main() try {
                 test::read(std::filesystem::directory_iterator(temp.root)->path()) == lines, "console level");
     }
     level("info");
+#ifdef _WIN32
+    require(std::get_terminate() == previous, "restore previous handler on writer shutdown");
+    termination();
+#endif
     // Without a writer
     log::write(log::Level::Info, "nowhere");
 

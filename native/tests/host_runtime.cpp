@@ -6,7 +6,10 @@
 #include "process_exit.hpp"
 #include <windows.h>
 #include "temp.hpp"
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
+#include <sstream>
 #include <nlohmann/json.hpp>
 
 namespace {
@@ -15,6 +18,25 @@ using namespace std::chrono_literals;
 void check(bool valid, const char *why) {
     if (!valid)
         throw std::runtime_error(why);
+}
+void refused_logon() {
+    _putenv_s("DESKTOPARC_LOG", "info");
+    arc::test::Temp temp;
+    std::ostringstream terminal;
+    {
+        arc::log::Writer output(temp.root, "host.log", &terminal);
+        windows_failure(ERROR_LOGON_FAILURE);
+        // Rejected before Windows sees it. No attempt and no invented error code.
+        windows_account("private-user", std::string("private") + char(0) + "password");
+        auto invalid = windows_account("private-user", std::string("private-password") + char(0xff));
+        check(std::get<Failure>(invalid).code == pb::SIGN_IN_FAILURE_HOST_ERROR, "invalid UTF-8");
+    }
+    const auto text = terminal.str();
+    check(text.find(" INFO Windows refused account sign-in, error 1326\n") != text.npos &&
+          text.ends_with(" WARN Windows account verification failed, error " +
+                         std::to_string(ERROR_NO_UNICODE_TRANSLATION) + "\n") &&
+          std::count(text.begin(), text.end(), '\n') == 2 && text.find("private") == text.npos,
+          "only the Windows error numbers for refusal and verification");
 }
 void startup() {
     check(split_account("  local ")->domain == "." && !split_account("user@example.test")->domain,
@@ -218,6 +240,7 @@ void exit_code() {
 int main(int argc, char **argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--exit")
         return 2;
+    refused_logon();
     startup();
     exit_code();
 } catch (const std::exception &error) {
