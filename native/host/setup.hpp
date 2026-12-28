@@ -7,7 +7,7 @@
 
 namespace arc::host::setup {
 struct Options {
-    std::optional<bool> advertise;
+    std::optional<bool> advertise, console_sign_in;
 };
 Options options(std::span<const std::wstring_view> args);
 
@@ -26,6 +26,7 @@ struct Record {
 // Only the Windows operations are substituted in the installer tests.
 struct Machine {
     virtual ~Machine() = default;
+    virtual void prepare(const fs::path &data) = 0;
     virtual HKEY registry() = 0;
     virtual bool stop() = 0;
     virtual void prepare_display_directory() = 0;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "console_sign_in.hpp"
+#include "provider_keys.hpp"
 #include "control_secrets.hpp"
 #include "log.hpp"
 #include "diagnostic.hpp"
@@ -44,9 +45,8 @@ std::shared_ptr<Line> encode(const pb::ConsoleSignIn &credentials) {
 } // namespace
 
 bool console_provider_registered() {
-    constexpr auto key = LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{EB52D84A-28C4-4B7A-A57C-6CE3330F4F0A})";
     HKEY handle;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &handle) != ERROR_SUCCESS)
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, provider_key, 0, KEY_READ, &handle) != ERROR_SUCCESS)
         return false;
     RegCloseKey(handle);
     return true;

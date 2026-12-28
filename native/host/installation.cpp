@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "setup.hpp"
+#include "provider_keys.hpp"
 #include "state_file.hpp"
 #include <nlohmann/json.hpp>
 #include <chrono>
@@ -176,6 +177,7 @@ void check_directory(const fs::path &data) {
 namespace setup {
 namespace {
 struct Windows final : Machine {
+    void prepare(const fs::path &data) override { prepare_directory(data); }
     HKEY registry() override { return HKEY_LOCAL_MACHINE; }
     bool stop() override {
         using namespace std::chrono;
@@ -353,6 +355,39 @@ void restore_sas(HKEY hive, Record &record) {
     record.sas_changed = false;
     record.sas_previous.reset();
 }
+bool registered(HKEY hive) {
+    HKEY key;
+    auto status = RegOpenKeyExW(hive, provider_key, 0, KEY_READ, &key);
+    if (status == ERROR_FILE_NOT_FOUND)
+        return false;
+    registry_result(status, "read DesktopArc provider registration");
+    RegCloseKey(key);
+    return true;
+}
+void unregister_provider(HKEY hive, Record &record) {
+    Failures errors;
+    for (auto path : {provider_key, provider_class})
+        errors.attempt("remove DesktopArc registration", [&] {
+            auto result = RegDeleteTreeW(hive, path);
+            if (result != ERROR_FILE_NOT_FOUND)
+                registry_result(result, "delete DesktopArc registry key");
+        });
+    errors.finish();
+    record.credential_provider_registered = false;
+}
+void register_provider(HKEY hive, const fs::path &dll, Record &record) {
+    auto write = [&](const wchar_t *path, const wchar_t *name, std::wstring_view value) {
+        registry_result(RegSetKeyValueW(hive, path, name, REG_SZ, value.data(),
+                                         DWORD((value.size() + 1) * sizeof(wchar_t))),
+                        "register DesktopArc sign-in");
+    };
+    auto server = std::wstring(provider_class) + LR"(\InprocServer32)";
+    write(provider_class, nullptr, L"DesktopArc sign-in");
+    write(server.c_str(), nullptr, dll.native());
+    write(server.c_str(), L"ThreadingModel", L"Apartment");
+    write(provider_key, nullptr, L"DesktopArc");
+    record.credential_provider_registered = true;
+}
 } // namespace
 
 Options options(std::span<const std::wstring_view> args) {
@@ -360,6 +395,8 @@ Options options(std::span<const std::wstring_view> args) {
     for (auto arg : args) {
         if ((arg == L"--advertise" || arg == L"--no-advertise") && !opts.advertise)
             opts.advertise = arg == L"--advertise";
+        else if ((arg == L"--console-sign-in" || arg == L"--no-console-sign-in") && !opts.console_sign_in)
+            opts.console_sign_in = arg == L"--console-sign-in";
         else
             throw std::invalid_argument("unknown or conflicting installation options");
     }
@@ -370,11 +407,19 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
     for (auto name : {"arc-host.exe", "arc-network.exe", "arc-agent.exe", "arc-user.exe"})
         if (!fs::is_regular_file(root / name))
             throw std::runtime_error("incomplete DesktopArc installation directory");
+    const auto path = data / "host.toml";
+    const bool had_provider = registered(os.registry());
+    const bool enable_provider = opts.console_sign_in.value_or(fs::exists(path) && had_provider);
+    const auto dll = root / "arc_credprov.dll";
+    if (enable_provider && !fs::is_regular_file(dll))
+        throw std::runtime_error("arc_credprov.dll is missing");
+    os.prepare(data);
     const auto before = Record::load(data);
     auto record = before;
     bool created = false, account = false, edited = false;
     std::optional<std::string> original;
-    const auto path = data / "host.toml";
+    bool new_provider = false;
+    record.credential_provider_registered = had_provider;
     std::vector<const wchar_t *> added;
     const bool running = os.stop();
     try {
@@ -400,6 +445,13 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
         }
         std::clog << "SAS policy" << std::endl;
         enable_sas(os.registry(), record);
+        std::clog << "Console sign-in" << std::endl;
+        if (enable_provider) {
+            new_provider = !had_provider;
+            register_provider(os.registry(), dll, record);
+        } else if (opts.console_sign_in || !original) {
+            unregister_provider(os.registry(), record);
+        }
         std::clog << "Host service" << std::endl;
         os.configure(root, created);
         record.service_installed = true;
@@ -418,6 +470,8 @@ void install(Machine &os, const fs::path &root, const fs::path &data, const Opti
                 record.service_installed = false;
             });
         }
+        if (new_provider)
+            errors.attempt("remove new provider", [&] { unregister_provider(os.registry(), record); });
         if (!before.sas_changed)
             errors.attempt("restore SAS policy", [&] { restore_sas(os.registry(), record); });
         for (auto name : added)
@@ -450,6 +504,7 @@ void uninstall(Machine &os, const fs::path &data) {
         os.remove_service();
         record.service_installed = false;
     });
+    errors.attempt("provider removal", [&] { unregister_provider(os.registry(), record); });
     errors.attempt("restore SAS policy", [&] { restore_sas(os.registry(), record); });
     if (present)
         errors.attempt("account removal", [&] { os.account(data, false); });
@@ -472,7 +527,6 @@ void command(const fs::path &root, std::span<const std::wstring_view> args) {
     auto data = host_directory();
     if (args.front() == L"install") {
         auto opts = options(args.subspan(1));
-        prepare_directory(data);
         install(os, root, data, opts);
     } else if (args.front() == L"uninstall" && args.size() == 1) {
         if (fs::exists(data))
