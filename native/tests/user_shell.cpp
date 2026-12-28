@@ -25,6 +25,18 @@ void test() {
     check(!fs::exists(stale) && fs::exists(unrelated), "stale menu cleanup");
     auto program = temp.root / "arc-user.exe";
     std::ofstream(program) << "test";
+    SendTo unavailable(program);
+    unavailable.update(program, "Peer", 19);
+    {
+        std::ofstream(stale) << "locked";
+        auto lock = CreateFileW(stale.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        check(lock != INVALID_HANDLE_VALUE, "cannot lock old link");
+        SendTo locked(temp.root);
+        locked.update(program, "Peer", 20);
+        CloseHandle(lock);
+        check(fs::exists(stale) && !fs::exists(temp.root / "Peer (DesktopArc).lnk"), "locked Send To entry");
+        fs::remove(stale);
+    }
     menu.update(program, "Laptop", 21);
     auto path = temp.root / "Laptop (DesktopArc).lnk";
     check(fs::exists(path), "shortcut missing");

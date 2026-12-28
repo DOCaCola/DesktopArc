@@ -112,16 +112,25 @@ std::optional<pb::ApprovalReply> approval(const pb::ApprovalPrompt &prompt, std:
 }
 
 SendTo::SendTo(fs::path path) : directory(std::move(path)) {
-    for (const auto &item : fs::directory_iterator(directory))
-        if (item.path().filename().native().ends_with(suffix) && item.is_regular_file())
-            fs::remove(item.path());
+    if (directory.empty())
+        return;
+    try {
+        for (const auto &item : fs::directory_iterator(directory))
+            if (item.path().filename().native().ends_with(suffix) && item.is_regular_file())
+                fs::remove(item.path());
+    } catch (const fs::filesystem_error &) {
+        OutputDebugStringW(L"DesktopArc could not clean the Send To folder.");
+        directory.clear();
+    }
 }
 SendTo::~SendTo() {
     std::error_code error;
     if (!shortcut.empty())
         fs::remove(shortcut, error);
 }
-void SendTo::update(const fs::path &program, std::string client, uint64_t owner) {
+void SendTo::update(const fs::path &program, std::string client, uint64_t owner) try {
+    if (directory.empty())
+        return;
     if (!shortcut.empty()) {
         fs::remove(shortcut);
         shortcut.clear();
@@ -138,5 +147,7 @@ void SendTo::update(const fs::path &program, std::string client, uint64_t owner)
     require(link.As(&persistent));
     require(persistent->Save(target.c_str(), TRUE));
     shortcut = std::move(target);
+} catch (const std::system_error &) {
+    OutputDebugStringW(L"DesktopArc could not update the Send To shortcut.");
 }
 } // namespace arc::user

@@ -26,7 +26,13 @@ int wmain(int argc, wchar_t **argv) {
         DWORD session;
         if (!ProcessIdToSessionId(pid, &session) || session != 0)
             return 2;
-        run_session(pid, number(argv[3]), folder(FOLDERID_Downloads) / L"DesktopArc", folder(FOLDERID_SendTo),
+        fs::path menu;
+        try {
+            menu = folder(FOLDERID_SendTo);
+        } catch (const std::system_error &) {
+            OutputDebugStringW(L"DesktopArc could not locate the Send To folder.");
+        }
+        run_session(pid, number(argv[3]), folder(FOLDERID_Downloads) / L"DesktopArc", std::move(menu),
                     folder(FOLDERID_LocalAppData) / L"DesktopArc" / L"Clipboard");
         return 0;
     } catch (const std::exception &) {
