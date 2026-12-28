@@ -410,7 +410,7 @@ if(WIN32)
   add_dependencies(arc-host arc-agent arc-network arc-user)
   add_executable(arc-host-preview host/main.cpp host/user_process.cpp)
   target_compile_definitions(arc-host-preview PRIVATE ARC_PREVIEW=1)
-  target_link_libraries(arc-host-preview PRIVATE arc-host-sessions arc-direct-service arc-log arc-build-info advapi32 bcrypt wtsapi32 userenv)
+  target_link_libraries(arc-host-preview PRIVATE arc-host-sessions arc-direct-service arc-log arc-build-info arc-install advapi32 bcrypt wtsapi32 userenv)
   add_dependencies(arc-host-preview arc-agent arc-network)
 endif()
 add_library(arc-media STATIC core/rtp.cpp core/annex_b.cpp core/video.cpp core/video_receiver.cpp core/video_source.cpp

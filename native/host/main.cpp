@@ -11,8 +11,8 @@
 #include "win_pipe.hpp"
 #include "worker_process.hpp"
 #include "user_process.hpp"
-#ifndef ARC_PREVIEW
 #include "installation.hpp"
+#ifndef ARC_PREVIEW
 #include "advertise.hpp"
 #include "auth.hpp"
 #include <sas.h>
@@ -32,7 +32,7 @@ using namespace std::chrono_literals;
 #ifdef ARC_PREVIEW
 // The preview service runs alongside an installation. Its identity and
 // viewer grant live for one service run, and it never advertises.
-wchar_t service_name[] = L"DesktopArcPreview";
+wchar_t preview_name[] = L"DesktopArcPreview";
 #endif
 SERVICE_STATUS_HANDLE registration;
 std::stop_source stopping;
@@ -76,7 +76,7 @@ fs::path program_directory() {
     return fs::path(path).parent_path();
 }
 #ifdef ARC_PREVIEW
-std::shared_ptr<pipes::WorkerProcess> network(const fs::path &program) {
+std::shared_ptr<pipes::WorkerProcess> local_network(const fs::path &program) {
     HANDLE raw;
     check(LogonUserW(L"LocalService", L"NT AUTHORITY", nullptr, LOGON32_LOGON_SERVICE,
                      LOGON32_PROVIDER_DEFAULT, &raw), "open LocalService worker logon");
@@ -235,7 +235,8 @@ std::string computer_name();
 #endif
 void run_transport(const fs::path &root, const fs::path &logs, const identity::Device &device,
                    Access &store, DirectService::Endpoint endpoint, const pb::Hello &hello,
-                   WorkerSettings settings, const HostConfig &config, Audit *audit, bool &started_once) {
+                   WorkerSettings settings, const HostConfig &config, Audit *audit, bool &started_once,
+                   decltype(&network) launch) {
     const bool preview = !audit;
     // A side-by-side preview must never claim the installed host's driver,
     // including the orphan recovery path.
@@ -268,7 +269,7 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
     DirectService service(bridge, device, preview ? "desktoparc-preview" : "desktoparc", endpoint, hello, [&] {
         return session_context(config, Clock::now(), sessions.local_activity, uint64_t(std::time(nullptr)));
     }, {});
-    auto worker = network(root / "arc-network.exe");
+    auto worker = launch(root / "arc-network.exe");
 #ifndef ARC_PREVIEW
     std::jthread advertising;
     if (config.advertise)
@@ -323,7 +324,7 @@ void run_transport(const fs::path &root, const fs::path &logs, const identity::D
 
 void supervise(const fs::path &root, const fs::path &logs, const identity::Device &device, Access &store,
                DirectService::Endpoint endpoint, const pb::Hello &hello, WorkerSettings settings,
-               const HostConfig &config, Audit *audit) {
+               const HostConfig &config, Audit *audit, decltype(&network) launch = network) {
     bool started_once = false;
     RestartDelay retry;
     std::mutex mutex;
@@ -331,7 +332,7 @@ void supervise(const fs::path &root, const fs::path &logs, const identity::Devic
     while (!stopping.stop_requested()) {
         auto started = Clock::now();
         try {
-            run_transport(root, logs, device, store, endpoint, hello, settings, config, audit, started_once);
+            run_transport(root, logs, device, store, endpoint, hello, settings, config, audit, started_once, launch);
         } catch (const std::exception &error) {
             if (!started_once)
                 throw;
@@ -345,7 +346,7 @@ void supervise(const fs::path &root, const fs::path &logs, const identity::Devic
 
 #ifdef ARC_PREVIEW
 void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint viewer,
-           boost::asio::ip::address_v4 bind) {
+           boost::asio::ip::address_v4 bind, bool installed_worker) {
     HostConfig preview;
     preview.signaling_port = 41400;
     preview.ice_port_first = 41401;
@@ -362,11 +363,12 @@ void serve(const fs::path &root, const fs::path &logs, identity::Fingerprint vie
     store.pair(viewer, {{"Viewer", pb::ROLE_VIEWER}, "Preview", uint64_t(std::time(nullptr))});
     const auto hello = greeting();
     log::write(log::Level::Info, "preview public fingerprint " + device.public_key().fingerprint().hex());
-    supervise(root, logs, device, store, endpoint, hello, settings, preview, nullptr);
+    supervise(root, logs, device, store, endpoint, hello, settings, preview, nullptr,
+              installed_worker ? network : local_network);
 }
 
 void WINAPI service_main(DWORD argc, wchar_t **argv) {
-    registration = RegisterServiceCtrlHandlerExW(service_name, control, nullptr);
+    registration = RegisterServiceCtrlHandlerExW(preview_name, control, nullptr);
     if (!registration)
         return;
     status(SERVICE_START_PENDING);
@@ -377,13 +379,18 @@ void WINAPI service_main(DWORD argc, wchar_t **argv) {
         log::Writer output(logs, "arc-host.log");
         log::write(log::Level::Info, "DesktopArc preview " + std::string(version));
         try {
-            if (argc != 3)
-                throw std::invalid_argument("expected bind address and paired viewer fingerprint");
+            bool installed_worker = argc == 4 && std::wstring_view(argv[3]) == L"--installed-worker";
+            if (argc != 3 && !installed_worker)
+                throw std::invalid_argument("expected bind address, paired viewer fingerprint and optional --installed-worker");
+            if (installed_worker) {
+                check_directory(host_directory());
+                log::write(log::Level::Info, "preview using installed worker account");
+            }
             std::wstring address(argv[1]), pin(argv[2]);
             auto bind = boost::asio::ip::make_address_v4(std::string(address.begin(), address.end()));
             if (bind.is_unspecified())
                 throw std::invalid_argument("preview needs an explicit local address");
-            serve(root, logs, identity::Fingerprint::parse(std::string(pin.begin(), pin.end())), bind);
+            serve(root, logs, identity::Fingerprint::parse(std::string(pin.begin(), pin.end())), bind, installed_worker);
         } catch (const std::exception &error) {
             log::write(log::Level::Error, arc::diagnostic(error));
             throw;
@@ -454,6 +461,10 @@ int command(std::string_view verb) {
     if (verb == "console") {
         check(SetConsoleCtrlHandler(console_event, TRUE), "install console stop handler");
         production();
+    } else if (verb == "prepare-worker") {
+        auto data = host_directory();
+        check_directory(data);
+        install_account(data);
     } else if (verb == "install") {
         install_host(program_directory());
     } else if (verb == "uninstall") {
@@ -473,7 +484,7 @@ int command(std::string_view verb) {
     } else if (verb == "--version") {
         std::cout << version << std::endl;
     } else {
-        std::cerr << "arc-host run | console | install | uninstall | restore-displays | "
+        std::cerr << "arc-host run | console | prepare-worker | install | uninstall | restore-displays | "
                      "provision-tpm | provision-dpapi | --version" << std::endl;
         return 2;
     }
@@ -493,13 +504,13 @@ int main(int argc, char **argv) {
 #else
     if (argc == 2 && std::string_view(argv[1]) == "--configure-service") {
         try {
-            arc::host::configure_installed_service(arc::host::service_name);
+            arc::host::configure_installed_service(arc::host::preview_name);
             return 0;
         } catch (const std::system_error &failure) {
             return failure.code().value();
         }
     }
-    SERVICE_TABLE_ENTRYW services[] = {{arc::host::service_name, arc::host::service_main}, {}};
+    SERVICE_TABLE_ENTRYW services[] = {{arc::host::preview_name, arc::host::service_main}, {}};
     return StartServiceCtrlDispatcherW(services) ? 0 : int(GetLastError());
 #endif
 }
