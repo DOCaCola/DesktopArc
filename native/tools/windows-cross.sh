@@ -81,7 +81,8 @@ for arch in x86_64 aarch64; do
         trap 'tail -25 "$prefix/openssl.log" >&3' ERR
         cd "$work/ssl-$arch"
         perl ../openssl/Configure mingw64 --cross-compile-prefix="$target-" \
-            no-asm no-shared no-tests no-apps no-module --prefix='C:/DesktopArc'
+            no-asm no-shared no-tests no-apps no-module no-autoload-config \
+            --prefix='C:/Program Files/DesktopArc' --openssldir=ssl
         make -j"$jobs" build_libs
         cp -R ../openssl/include/openssl "$prefix/include/"
         cp include/openssl/*.h "$prefix/include/openssl/"

@@ -364,6 +364,10 @@ Run the [file tests](tests/files.cpp) with a local NTFS temporary directory. The
 
 Record skipped checks separately. The service and agent tests that require LocalSystem need a separate isolated runner with that identity. The [certificate fixture](tests/windows_trust.cpp) creates an in-memory root and leaves the system certificate stores unchanged. The [relay tests](tests/relay_stream.py) exercise loopback TCP, HTTP CONNECT, refusal, TLS and an untrusted issuer. The Windows TLS path checks unpinned server identities through the Windows SSL chain policy using cached revocation information. Network retrieval and stapled revocation evidence still require platform validation.
 
+Both Windows builds disable automatic OpenSSL configuration and put the compiled defaults under `C:/Program Files/DesktopArc/ssl`. The `check-windows-prefix` build target scans the host programs for the former prefix, including in cross builds. The `openssl_config` test uses a temporary file to check that the first TLS context ignores a configured minimum protocol version. A separate process explicitly loads the same file to verify the fixture.
+
+On a disposable Windows runner without DesktopArc installed, run `python native/tests/openssl_config.py <path-to-openssl-config-test.exe> --compiled-path` as administrator to repeat the test at the compiled default location. This check refuses an existing installation. It creates and removes its own directory under Program Files.
+
 ## Windows host programs
 
 `arc-host-preview.exe` keeps an in-memory viewer grant and runs in its own directory. `arc-host.exe` is the production entry point. Its `run` and `console` commands require LocalSystem. Both open the existing host key, settings and paired devices under ProgramData and append JSON events to the audit log. A key error stops startup. The explicit `provision-tpm` and `provision-dpapi` commands are for new installations only. An upgrade never calls them.

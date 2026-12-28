@@ -575,6 +575,18 @@ if(BUILD_TESTING)
   add_test(NAME relay_stream COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/relay_stream.py" $<TARGET_FILE:relay-stream-test>)
   set_tests_properties(relay_stream PROPERTIES TIMEOUT 60)
   if(WIN32)
+    set(prefix_check "${CMAKE_CURRENT_SOURCE_DIR}/tools/check-windows-prefix.py")
+    add_custom_command(OUTPUT windows-prefix.checked
+      COMMAND Python3::Interpreter "${prefix_check}"
+              $<TARGET_FILE:arc-host> $<TARGET_FILE:arc-host-preview> $<TARGET_FILE:arc-network>
+              $<TARGET_FILE:arc-agent> $<TARGET_FILE:arc-user>
+      COMMAND "${CMAKE_COMMAND}" -E touch windows-prefix.checked
+      DEPENDS "${prefix_check}" arc-host arc-host-preview arc-network arc-agent arc-user
+      VERBATIM)
+    add_custom_target(check-windows-prefix ALL DEPENDS windows-prefix.checked)
+    add_executable(openssl-config-test tests/openssl_config.cpp)
+    target_link_libraries(openssl-config-test PRIVATE OpenSSL::SSL)
+    add_test(NAME openssl_config COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/openssl_config.py" $<TARGET_FILE:openssl-config-test>)
     add_executable(windows-trust-test tests/windows_trust.cpp)
     target_link_libraries(windows-trust-test PRIVATE arc-windows-trust)
     add_test(NAME windows_trust COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/platform_trust.py" $<TARGET_FILE:windows-trust-test>)

@@ -94,7 +94,8 @@ if [[ ! -f "$prefix/recipe" || "$(cat "$prefix/recipe")" != "$recipe" ]]; then
         export MSYS2_ARG_CONV_EXCL='*'
         cd "$work/build-openssl"
         perl ../openssl/Configure mingw64 --cross-compile-prefix="$target-" \
-            -DOPENSSL_SYS_WIN_CORE no-shared no-tests no-apps no-module --prefix='C:/DesktopArc'
+            -DOPENSSL_SYS_WIN_CORE no-shared no-tests no-apps no-module no-autoload-config \
+            --prefix='C:/Program Files/DesktopArc' --openssldir=ssl
         make -j"$jobs" build_libs
     ) > "$prefix/openssl.log" 2>&1 || { tail -25 "$prefix/openssl.log"; exit 1; }
     cp -R "$work/openssl/include/openssl" "$prefix/include/"
