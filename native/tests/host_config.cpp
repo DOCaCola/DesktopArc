@@ -76,6 +76,16 @@ future_option = 1
         refused = true;
     }
     check(refused && arc::test::read(path) == saved, "refuse out-of-range save before publication");
+    for (auto setting : {"ice_port_first = 40500", "ice_port_last = 40400", "ice_port_first = 0"}) {
+        std::ofstream(path) << setting;
+        try {
+            HostConfig::load(temp.root);
+        } catch (const std::invalid_argument &error) {
+            check(std::string_view(error.what()).find("ice_port_") != std::string_view::npos, "name invalid range");
+            continue;
+        }
+        throw std::runtime_error("invalid service range");
+    }
     for (auto invalid : {"[", "signaling_port = 65536", "ice_port_last = -1", "advertise = 1",
                          "file_transfer = 'unknown'", "connection_mode = 'invalid'", "display_name = false",
                          "restore_shortcut = [1, '2']", "restore_shortcut = 1", "idle_timeout_minutes = 2.0"}) {

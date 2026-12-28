@@ -110,6 +110,10 @@ HostConfig HostConfig::load(const std::filesystem::path &directory) {
                 decode(*node, key, value, names...);
         });
     }
+    if (config.ice_port_first > config.ice_port_last)
+        invalid("ice_port_last (below ice_port_first)");
+    if (config.ice_port_first == 0 && config.ice_port_last != 0)
+        invalid("ice_port_first (zero requires ice_port_last = 0)");
     return config;
 }
 void HostConfig::save(const std::filesystem::path &directory) const {
